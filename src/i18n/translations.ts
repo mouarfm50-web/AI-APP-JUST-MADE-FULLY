@@ -1,13 +1,19 @@
 import type {
   AccountStatus,
   ActivityType,
+  BulkPromoScope,
+  CategoryRequestType,
   CorrectionFieldKey,
   FeeResolverScope,
   JobStatus,
   KycStatus,
   LedgerEntryType,
   Locale,
+  PromotionCreditStatus,
   ProviderType,
+  ReservationStatus,
+  UserRole,
+  WorkflowRequestStatus,
 } from '../domain/types';
 
 export function formatEgp(amount: number, locale: Locale): string {
@@ -78,6 +84,15 @@ export function labelAccountStatus(status: AccountStatus, locale: Locale): strin
     : 'Suspended';
 }
 
+export function labelUserRole(role: UserRole, locale: Locale): string {
+  const map: Record<UserRole, { ar: string; en: string }> = {
+    CUSTOMER: { ar: 'عميل', en: 'Customer' },
+    PROVIDER: { ar: 'مقدم خدمة', en: 'Provider' },
+    ADMIN: { ar: 'مشرف', en: 'Admin' },
+  };
+  return map[role][locale];
+}
+
 export function labelActivityType(type: ActivityType, locale: Locale): string {
   const map: Record<ActivityType, { ar: string; en: string }> = {
     SERVICES: { ar: 'خدمات ومصنعية', en: 'Services' },
@@ -119,6 +134,54 @@ export function labelLedgerType(type: LedgerEntryType, locale: Locale): string {
   return map[type][locale];
 }
 
+export function labelPromoStatus(status: PromotionCreditStatus, locale: Locale): string {
+  const map: Record<PromotionCreditStatus, { ar: string; en: string }> = {
+    ACTIVE: { ar: 'نشط', en: 'Active' },
+    USED: { ar: 'مستخدم', en: 'Used' },
+    EXPIRED: { ar: 'منتهي الصلاحية', en: 'Expired' },
+    REVOKED: { ar: 'ملغى', en: 'Revoked' },
+  };
+  return map[status][locale];
+}
+
+export function labelReservationStatus(status: ReservationStatus, locale: Locale): string {
+  const map: Record<ReservationStatus, { ar: string; en: string }> = {
+    ACTIVE: { ar: 'محجوز', en: 'Active Hold' },
+    CONSUMED: { ar: 'مُحصّل', en: 'Consumed' },
+    RELEASED: { ar: 'مفكوك', en: 'Released' },
+  };
+  return map[status][locale];
+}
+
+export function labelWorkflowStatus(status: WorkflowRequestStatus, locale: Locale): string {
+  const map: Record<WorkflowRequestStatus, { ar: string; en: string }> = {
+    PENDING_REVIEW: { ar: 'قيد المراجعة', en: 'Pending Review' },
+    AWAITING_PROVIDER_CONFIRMATION: { ar: 'بانتظار تأكيد مقدم الخدمة', en: 'Awaiting Provider' },
+    APPROVED: { ar: 'معتمد', en: 'Approved' },
+    REJECTED: { ar: 'مرفوض', en: 'Rejected' },
+    DECLINED: { ar: 'مرفوض من مقدم الخدمة', en: 'Declined' },
+  };
+  return map[status][locale];
+}
+
+export function labelCategoryRequestType(type: CategoryRequestType, locale: Locale): string {
+  const map: Record<CategoryRequestType, { ar: string; en: string }> = {
+    ADD_SECONDARY: { ar: 'إضافة فئة ثانوية', en: 'Add Secondary' },
+    REMOVE_SECONDARY: { ar: 'إزالة فئة ثانوية', en: 'Remove Secondary' },
+    CHANGE_PRIMARY: { ar: 'تغيير الفئة الرئيسية', en: 'Change Primary' },
+  };
+  return map[type][locale];
+}
+
+export function labelBulkPromoScope(scope: BulkPromoScope, locale: Locale): string {
+  const map: Record<BulkPromoScope, { ar: string; en: string }> = {
+    ALL_CUSTOMERS: { ar: 'جميع العملاء', en: 'All Customers' },
+    ALL_PROVIDERS: { ar: 'جميع مقدمي الخدمة', en: 'All Providers' },
+    ALL_USERS: { ar: 'جميع المستخدمين', en: 'All Users' },
+  };
+  return map[scope][locale];
+}
+
 export function labelCorrectionField(field: CorrectionFieldKey, locale: Locale): string {
   const map: Record<CorrectionFieldKey, { ar: string; en: string }> = {
     base_location: { ar: 'إحداثيات الموقع الأساسي', en: 'Base Location Coordinates' },
@@ -141,6 +204,7 @@ export function statusColorClass(status: string): string {
     case 'AWAITING_PROVIDER_CONFIRMATION':
     case 'DRAFT':
     case 'RELEASED':
+    case 'USED':
       return 'text-[#B45309]';
     case 'SUSPENDED':
     case 'REJECTED':

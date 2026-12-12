@@ -223,6 +223,41 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "actorId", "action", "targetType", "targetId", "summary", "createdAt"]
+    },
+    "PromotionCredit": {
+      "title": "PromotionCredit",
+      "description": "Admin-issued platform promotional credit or free-match voucher targeted to a user.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 2, "maxLength": 32, "pattern": "^[A-Z0-9_\\-]+$" },
+        "targetRole": { "type": "string", "enum": ["CUSTOMER", "PROVIDER"] },
+        "targetUserId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "discountType": { "type": "string", "enum": ["FIXED_EGP", "FREE_MATCH"] },
+        "value": { "type": "number" },
+        "titleAr": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "titleEn": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "status": { "type": "string", "enum": ["ACTIVE", "USED", "EXPIRED", "REVOKED"] },
+        "validFrom": { "type": "string", "format": "date-time" },
+        "validTo": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "code",
+        "targetRole",
+        "targetUserId",
+        "discountType",
+        "value",
+        "titleAr",
+        "titleEn",
+        "status",
+        "validFrom",
+        "validTo",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -256,15 +291,19 @@
     },
     "/wallets/{userId}": {
       "schema": { "$ref": "#/entities/WalletAccount" },
-      "description": "Operational EGP wallet summaries."
+      "description": "Operational EGP wallet summaries (admin/backend-managed writes)."
     },
     "/wallets/{userId}/ledgers/{entryId}": {
       "schema": { "$ref": "#/entities/WalletLedgerEntry" },
-      "description": "Append-only operational wallet ledger entries."
+      "description": "Append-only operational wallet ledger entries (admin/backend-managed writes)."
+    },
+    "/promotions/{promoId}": {
+      "schema": { "$ref": "#/entities/PromotionCredit" },
+      "description": "Admin-issued single and bulk promotional platform credits."
     },
     "/reviews/{reviewId}": {
       "schema": { "$ref": "#/entities/MatchReview" },
-      "description": "Post-match reviews submitted by customers."
+      "description": "Post-match reviews submitted by customers (1 review per match, doc ID == matchId)."
     },
     "/platform_settings/{settingId}": {
       "schema": { "$ref": "#/entities/PlatformSettings" },

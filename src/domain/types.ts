@@ -43,6 +43,8 @@ export type LedgerEntryType =
 
 export type PromotionTargetRole = 'CUSTOMER' | 'PROVIDER' | 'BOTH';
 
+export type BulkPromoScope = 'ALL_CUSTOMERS' | 'ALL_PROVIDERS' | 'ALL_USERS';
+
 export type PromotionCreditStatus = 'ACTIVE' | 'USED' | 'EXPIRED' | 'REVOKED';
 
 export type CorrectionFieldKey =
@@ -81,7 +83,8 @@ export type NotificationType =
   | 'ACCOUNT_SUSPENDED'
   | 'ACCOUNT_REACTIVATED'
   | 'CATEGORY_UPDATED'
-  | 'RECLASSIFICATION_UPDATED';
+  | 'RECLASSIFICATION_UPDATED'
+  | 'PROMOTION_GRANTED';
 
 export interface GeoPoint {
   lat: number;

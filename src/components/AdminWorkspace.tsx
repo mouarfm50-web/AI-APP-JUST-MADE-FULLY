@@ -1,13 +1,23 @@
-import React, { useMemo, useState } from 'react';
-import { RefreshCw, Search, ShieldCheck, ShieldOff } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Briefcase,
+  Gift,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  ShieldOff,
+  Users,
+} from 'lucide-react';
 import type {
   AccountStatus,
   ActivityType,
   AdminKycAction,
+  BulkPromoScope,
   CorrectionFieldKey,
   FeeResolverScope,
   FeeSide,
   JobActivityType,
+  KycStatus,
   Locale,
   MarketplaceState,
   PlatformSettings,
@@ -19,12 +29,17 @@ import {
   formatEgp,
   labelAccountStatus,
   labelActivityType,
+  labelBulkPromoScope,
+  labelCategoryRequestType,
   labelCorrectionField,
   labelFeeScope,
   labelKycStatus,
   labelProviderType,
+  labelUserRole,
+  labelWorkflowStatus,
   statusColorClass,
 } from '../i18n/translations';
+import { ConfirmDialog } from './ConfirmDialog';
 
 export type AdminTab = 'kyc' | 'accounts' | 'fees' | 'ops' | 'audit';
 
@@ -86,6 +101,16 @@ interface AdminWorkspaceProps {
     valueEgp: number;
     validDays: number;
   }) => void;
+  onGrantBulkPromo: (payload: {
+    scope: BulkPromoScope;
+    code: string;
+    titleAr: string;
+    titleEn: string;
+    discountType: 'FREE_MATCH' | 'FIXED_EGP';
+    valueEgp: number;
+    validDays: number;
+    onlyActiveAccounts: boolean;
+  }) => void;
   onToggleReviewVisibility: (reviewId: string, hide: boolean, note: string) => void;
   onRunMaintenance: () => void;
 }
@@ -96,6 +121,35 @@ const CORRECTION_FIELDS: CorrectionFieldKey[] = [
   'national_id_front_url',
   'base_location',
 ];
+
+type PendingConfirm =
+  | {
+      kind: 'KYC_DANGER';
+      action: 'REJECT' | 'SUSPEND';
+      providerId: string;
+      providerName: string;
+      reason: string;
+    }
+  | {
+      kind: 'SUSPEND_ACCOUNT';
+      targetRole: 'CUSTOMER' | 'PROVIDER';
+      userId: string;
+      name: string;
+      visibleReason: string;
+      internalNote: string;
+    }
+  | {
+      kind: 'BULK_PROMO';
+      scope: BulkPromoScope;
+      recipientCount: number;
+      code: string;
+      discountType: 'FREE_MATCH' | 'FIXED_EGP';
+      valueEgp: number;
+      validDays: number;
+      titleAr: string;
+      titleEn: string;
+      onlyActiveAccounts: boolean;
+    };
 
 export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   state,
@@ -111,30 +165,35 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   onDecideReclassification,
   onAdminInitiateReclassification,
   onGrantPromo,
+  onGrantBulkPromo,
   onToggleReviewVisibility,
   onRunMaintenance,
 }) => {
   const isAr = locale === 'ar';
 
-  // KYC Review state
+  // KYC Review state + search/filter
   const [selectedProviderId, setSelectedProviderId] = useState<string>(
     state.providers.find((p) => p.kycStatus === 'PENDING_REVIEW')?.id ??
       state.providers[0]?.id ??
       ''
   );
+  const [kycSearch, setKycSearch] = useState('');
+  const [kycStatusFilter, setKycStatusFilter] = useState<'ALL' | KycStatus>('ALL');
   const [kycReason, setKycReason] = useState('');
+  const [kycInlineError, setKycInlineError] = useState<string | null>(null);
   const [corrFieldChecks, setCorrFieldChecks] = useState<Partial<Record<CorrectionFieldKey, boolean>>>({
     base_location_address: true,
     national_id_back_url: true,
   });
-  const [corrFieldNotes, setCorrFieldNotes] = useState<Partial<Record<CorrectionFieldKey, string>>>({
-    base_location_address: isAr ? 'يرجى كتابة رقم العمارة والدور' : 'Please include building & floor number',
-    national_id_back_url: isAr ? 'الصورة غير واضحة — أعد الرفع' : 'Photo blurry — please re-upload',
-  });
+  const [corrFieldNotes, setCorrFieldNotes] = useState<Partial<Record<CorrectionFieldKey, string>>>({});
 
-  // Account Control Plane state
+  // Account Control Plane state + search/filters
   const [acpReason, setAcpReason] = useState('');
   const [acpInternalNote, setAcpInternalNote] = useState('');
+  const [acpError, setAcpError] = useState<string | null>(null);
+  const [acpSearch, setAcpSearch] = useState('');
+  const [acpRoleFilter, setAcpRoleFilter] = useState<'ALL' | 'CUSTOMER' | 'PROVIDER'>('ALL');
+  const [acpStatusFilter, setAcpStatusFilter] = useState<'ALL' | AccountStatus>('ALL');
 
   // Fee Config state
   const [feeSide, setFeeSide] = useState<FeeSide>('CUSTOMER');
@@ -143,22 +202,114 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   const [feeActivityType, setFeeActivityType] = useState<JobActivityType>('SERVICES');
   const [feeAmount, setFeeAmount] = useState<string>('35');
 
-  // Platform Settings state
+  // Platform Settings state (re-synced when state.settings changes e.g. Reset Demo)
   const [openWinInput, setOpenWinInput] = useState(String(state.settings.jobOpenWindowMinutes));
   const [maxWinInput, setMaxWinInput] = useState(String(state.settings.maxOpenWindowMinutes));
   const [commWinInput, setCommWinInput] = useState(String(state.settings.communicationWindowHours));
   const [minTopUpInput, setMinTopUpInput] = useState(String(state.settings.minTopUpEgp));
 
-  // Grant Promo state
-  const [promoUserId, setPromoUserId] = useState<string>('cust_nour');
-  const [promoCode, setPromoCode] = useState('SPRING15');
-  const [promoValue, setPromoValue] = useState('15');
+  useEffect(() => {
+    setOpenWinInput(String(state.settings.jobOpenWindowMinutes));
+    setMaxWinInput(String(state.settings.maxOpenWindowMinutes));
+    setCommWinInput(String(state.settings.communicationWindowHours));
+    setMinTopUpInput(String(state.settings.minTopUpEgp));
+  }, [state.settings]);
+
+  // Platform Credit (Single + Bulk) state
+  const [promoUserId, setPromoUserId] = useState<string>(state.customers[0]?.id ?? 'cust_nour');
+  const [promoCode, setPromoCode] = useState('BONUS20');
+  const [promoDiscountType, setPromoDiscountType] = useState<'FIXED_EGP' | 'FREE_MATCH'>('FIXED_EGP');
+  const [promoValue, setPromoValue] = useState('20');
+  const [promoValidDays, setPromoValidDays] = useState('14');
+  const [promoCustomTitle, setPromoCustomTitle] = useState('');
+  const [promoOnlyActive, setPromoOnlyActive] = useState(true);
+  const [promoError, setPromoError] = useState<string | null>(null);
+
+  // Admin-Initiated Reclassification form state
+  const [showProposeReclass, setShowProposeReclass] = useState(false);
+  const [proposeProviderId, setProposeProviderId] = useState<string>(state.providers[0]?.id ?? '');
+  const [proposeProvType, setProposeProvType] = useState<ProviderType>('HYBRID');
+  const [proposeActType, setProposeActType] = useState<ActivityType>('BOTH');
+  const [proposeReason, setProposeReason] = useState('');
+  const [proposeError, setProposeError] = useState<string | null>(null);
+
+  // Per-request decision notes
+  const [catDecisionNotes, setCatDecisionNotes] = useState<Record<string, string>>({});
+  const [reclassDecisionNotes, setReclassDecisionNotes] = useState<Record<string, string>>({});
 
   // Audit search
   const [auditQuery, setAuditQuery] = useState('');
 
+  // Unified confirmation modal
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
+
+  const filteredProviders = useMemo(() => {
+    const q = kycSearch.trim().toLowerCase();
+    return state.providers
+      .filter((p) => (kycStatusFilter === 'ALL' ? true : p.kycStatus === kycStatusFilter))
+      .filter((p) => {
+        if (!q) return true;
+        return (
+          p.fullNameAr.toLowerCase().includes(q) ||
+          p.fullNameEn.toLowerCase().includes(q) ||
+          p.phone.toLowerCase().includes(q) ||
+          p.email.toLowerCase().includes(q)
+        );
+      });
+  }, [state.providers, kycSearch, kycStatusFilter]);
+
   const selectedProvider =
-    state.providers.find((p) => p.id === selectedProviderId) ?? state.providers[0];
+    filteredProviders.find((p) => p.id === selectedProviderId) ??
+    state.providers.find((p) => p.id === selectedProviderId) ??
+    filteredProviders[0] ??
+    state.providers[0];
+
+  const allAccounts = useMemo(
+    () => [
+      ...state.customers.map((c) => ({
+        id: c.id,
+        role: 'CUSTOMER' as const,
+        name: isAr ? c.fullNameAr : c.fullNameEn,
+        email: c.email,
+        status: c.accountStatus,
+        reason: c.suspensionReasonVisible,
+      })),
+      ...state.providers.map((p) => ({
+        id: p.id,
+        role: 'PROVIDER' as const,
+        name: isAr ? p.fullNameAr : p.fullNameEn,
+        email: p.email,
+        status: p.accountStatus,
+        reason: p.suspensionReasonVisible,
+      })),
+    ],
+    [state.customers, state.providers, isAr]
+  );
+
+  const filteredAccounts = useMemo(() => {
+    const q = acpSearch.trim().toLowerCase();
+    return allAccounts
+      .filter((a) => (acpRoleFilter === 'ALL' ? true : a.role === acpRoleFilter))
+      .filter((a) => (acpStatusFilter === 'ALL' ? true : a.status === acpStatusFilter))
+      .filter((a) => {
+        if (!q) return true;
+        return a.name.toLowerCase().includes(q) || a.email.toLowerCase().includes(q);
+      });
+  }, [allAccounts, acpSearch, acpRoleFilter, acpStatusFilter]);
+
+  const bulkRecipientCounts = useMemo(() => {
+    const custCount = state.customers.filter((c) =>
+      promoOnlyActive ? c.accountStatus === 'ACTIVE' : true
+    ).length;
+    const provCount = state.providers.filter((p) =>
+      promoOnlyActive ? p.accountStatus === 'ACTIVE' : true
+    ).length;
+    return {
+      ALL_CUSTOMERS: custCount,
+      ALL_PROVIDERS: provCount,
+      ALL_USERS: custCount + provCount,
+    };
+  }, [state.customers, state.providers, promoOnlyActive]);
 
   const kpis = useMemo(() => {
     const openJobs = state.jobs.filter((j) => j.status === 'OPEN').length;
@@ -184,6 +335,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
 
   const handleRequestCorrection = () => {
     if (!selectedProvider) return;
+    setKycInlineError(null);
     const requestedFields: Partial<Record<CorrectionFieldKey, string>> = {};
     for (const key of CORRECTION_FIELDS) {
       if (corrFieldChecks[key]) {
@@ -192,6 +344,12 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
           (isAr ? 'مطلوب مراجعة وتصحيح هذا الحقل' : 'Please review and correct this field');
       }
     }
+    if (Object.keys(requestedFields).length === 0) {
+      setKycInlineError(
+        isAr ? 'اختر حقلاً واحداً على الأقل لطلب التصحيح.' : 'Select at least one field to request correction.'
+      );
+      return;
+    }
     onReviewKyc({
       providerId: selectedProvider.id,
       action: 'REQUEST_CORRECTION',
@@ -199,6 +357,186 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
       requestedFields,
     });
     setKycReason('');
+  };
+
+  const triggerDangerousKycAction = (action: 'REJECT' | 'SUSPEND') => {
+    if (!selectedProvider) return;
+    setKycInlineError(null);
+    if (kycReason.trim().length < 3) {
+      setKycInlineError(
+        isAr
+          ? 'يرجى كتابة سبب واضح (3 أحرف على الأقل) قبل الرفض أو التعليق.'
+          : 'Please enter a clear reason (3+ chars) before rejecting or suspending KYC.'
+      );
+      return;
+    }
+    setPendingConfirm({
+      kind: 'KYC_DANGER',
+      action,
+      providerId: selectedProvider.id,
+      providerName: isAr ? selectedProvider.fullNameAr : selectedProvider.fullNameEn,
+      reason: kycReason.trim(),
+    });
+  };
+
+  const triggerSuspendAccount = (acc: { id: string; role: 'CUSTOMER' | 'PROVIDER'; name: string }) => {
+    setAcpError(null);
+    if (acpReason.trim().length < 3) {
+      setAcpError(
+        isAr
+          ? 'يرجى إدخال سبب التعليق الظاهر للمستخدم (3 أحرف على الأقل) قبل تعليق الحساب.'
+          : 'Please enter a user-visible suspension reason (3+ chars) before suspending.'
+      );
+      return;
+    }
+    setPendingConfirm({
+      kind: 'SUSPEND_ACCOUNT',
+      targetRole: acc.role,
+      userId: acc.id,
+      name: acc.name,
+      visibleReason: acpReason.trim(),
+      internalNote: acpInternalNote.trim(),
+    });
+  };
+
+  const validatePromoInputs = () => {
+    const cleanCode = promoCode.trim().toUpperCase();
+    if (!/^[A-Z0-9_-]{2,32}$/.test(cleanCode)) {
+      setPromoError(
+        isAr
+          ? 'كود الرصيد يجب أن يتكون من 2 إلى 32 حرفاً إنجليزياً أو أرقاماً (مثل BONUS20).'
+          : 'Promo code must be 2–32 uppercase letters, digits, _ or - (e.g. BONUS20).'
+      );
+      return null;
+    }
+    const parsedValue = Number(promoValue);
+    if (promoDiscountType === 'FIXED_EGP' && (!Number.isFinite(parsedValue) || parsedValue <= 0 || parsedValue > 10000)) {
+      setPromoError(
+        isAr
+          ? 'قيمة الرصيد يجب أن تكون بين 1 و 10,000 ج.م.'
+          : 'Credit amount must be between 1 and 10,000 EGP.'
+      );
+      return null;
+    }
+    const parsedDays = Math.round(Number(promoValidDays));
+    if (!Number.isFinite(parsedDays) || parsedDays < 1 || parsedDays > 365) {
+      setPromoError(
+        isAr ? 'مدة الصلاحية يجب أن تكون بين 1 و 365 يوماً.' : 'Validity must be between 1 and 365 days.'
+      );
+      return null;
+    }
+    setPromoError(null);
+    const val = promoDiscountType === 'FREE_MATCH' ? 0 : parsedValue;
+    const custom = promoCustomTitle.trim();
+    const titleAr =
+      custom ||
+      (promoDiscountType === 'FREE_MATCH'
+        ? 'رصيد منصي — مطابقة مجانية كاملة'
+        : `رصيد منصي بقيمة ${val} ج.م`);
+    const titleEn =
+      custom ||
+      (promoDiscountType === 'FREE_MATCH'
+        ? 'Platform Credit — Free Match'
+        : `Platform Credit (${val} EGP)`);
+    return { cleanCode, valueEgp: val, validDays: parsedDays, titleAr, titleEn };
+  };
+
+  const triggerBulkPromo = (scope: BulkPromoScope) => {
+    const validated = validatePromoInputs();
+    if (!validated) return;
+    const count = bulkRecipientCounts[scope];
+    if (count === 0) {
+      setPromoError(
+        isAr
+          ? 'لا توجد حسابات مؤهلة في الفئة المختارة حالياً.'
+          : 'No eligible accounts found in the selected group.'
+      );
+      return;
+    }
+    setPendingConfirm({
+      kind: 'BULK_PROMO',
+      scope,
+      recipientCount: count,
+      code: validated.cleanCode,
+      discountType: promoDiscountType,
+      valueEgp: validated.valueEgp,
+      validDays: validated.validDays,
+      titleAr: validated.titleAr,
+      titleEn: validated.titleEn,
+      onlyActiveAccounts: promoOnlyActive,
+    });
+  };
+
+  const handleSinglePromoGrant = () => {
+    const validated = validatePromoInputs();
+    if (!validated) return;
+    const isCustomer = state.customers.some((c) => c.id === promoUserId);
+    onGrantPromo({
+      userId: promoUserId,
+      code: validated.cleanCode,
+      titleAr: validated.titleAr,
+      titleEn: validated.titleEn,
+      targetRole: isCustomer ? 'CUSTOMER' : 'PROVIDER',
+      discountType: promoDiscountType,
+      valueEgp: validated.valueEgp,
+      validDays: validated.validDays,
+    });
+  };
+
+  const handleProposeReclassSubmit = () => {
+    setProposeError(null);
+    if (!proposeProviderId) {
+      setProposeError(isAr ? 'اختر مقدم الخدمة أولاً.' : 'Select a provider first.');
+      return;
+    }
+    if (proposeReason.trim().length < 3) {
+      setProposeError(
+        isAr ? 'اكتب مبرر إعادة التصنيف (3 أحرف على الأقل).' : 'Enter a reason (at least 3 characters).'
+      );
+      return;
+    }
+    onAdminInitiateReclassification({
+      providerId: proposeProviderId,
+      targetProviderType: proposeProvType,
+      targetActivityType: proposeActType,
+      reason: proposeReason.trim(),
+    });
+    setProposeReason('');
+    setShowProposeReclass(false);
+  };
+
+  const executeConfirmedAction = () => {
+    if (!pendingConfirm) return;
+    if (pendingConfirm.kind === 'KYC_DANGER') {
+      onReviewKyc({
+        providerId: pendingConfirm.providerId,
+        action: pendingConfirm.action,
+        reason: pendingConfirm.reason,
+      });
+      setKycReason('');
+    } else if (pendingConfirm.kind === 'SUSPEND_ACCOUNT') {
+      onSetAccountStatus({
+        targetRole: pendingConfirm.targetRole,
+        userId: pendingConfirm.userId,
+        nextStatus: 'SUSPENDED',
+        visibleReason: pendingConfirm.visibleReason,
+        internalNote: pendingConfirm.internalNote,
+      });
+      setAcpReason('');
+      setAcpInternalNote('');
+    } else if (pendingConfirm.kind === 'BULK_PROMO') {
+      onGrantBulkPromo({
+        scope: pendingConfirm.scope,
+        code: pendingConfirm.code,
+        titleAr: pendingConfirm.titleAr,
+        titleEn: pendingConfirm.titleEn,
+        discountType: pendingConfirm.discountType,
+        valueEgp: pendingConfirm.valueEgp,
+        validDays: pendingConfirm.validDays,
+        onlyActiveAccounts: pendingConfirm.onlyActiveAccounts,
+      });
+    }
+    setPendingConfirm(null);
   };
 
   return (
@@ -229,10 +567,10 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
       <div className="flex items-center gap-1 p-1 bg-stone-200/70 rounded-lg w-fit max-w-full overflow-x-auto">
         {(
           [
-            { id: 'kyc', ar: 'مراجعة التوثيق KYC', en: 'KYC Review Queue' },
+            { id: 'kyc', ar: 'مراجعة التوثيق', en: 'KYC Review Queue' },
             { id: 'accounts', ar: 'إدارة الحسابات', en: 'Account Control' },
             { id: 'fees', ar: 'الفئات والرسوم', en: 'Categories & Fees' },
-            { id: 'ops', ar: 'الاعتمادات والصيانة', en: 'Approvals & Ops' },
+            { id: 'ops', ar: 'الأرصدة والاعتمادات', en: 'Credits & Approvals' },
             { id: 'audit', ar: 'سجل التدقيق', en: 'Audit Log' },
           ] as const
         ).map((tab) => (
@@ -240,7 +578,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
             key={tab.id}
             type="button"
             onClick={() => onTabChange(tab.id)}
-            className={`px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+            className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
               activeTab === tab.id
                 ? 'bg-white text-[#14171A] shadow-xs'
                 : 'text-stone-600 hover:text-[#14171A]'
@@ -254,54 +592,93 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
       {/* TAB 1: KYC Review Queue */}
       {activeTab === 'kyc' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          {/* Provider Queue List */}
+          {/* Provider Queue List with Search & Filter */}
           <section className="lg:col-span-5 bg-white border border-stone-200 rounded-xl overflow-hidden">
-            <div className="px-4 py-3 border-b border-stone-200">
-              <h2 className="text-sm font-bold text-[#14171A]">
-                {isAr ? 'قائمة مقدمي الخدمة' : 'Providers KYC Directory'}
-              </h2>
+            <div className="p-4 border-b border-stone-200 space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold text-[#14171A]">
+                  {isAr ? 'قائمة مقدمي الخدمة' : 'Providers KYC Directory'}
+                </h2>
+                <span className="text-xs font-mono-num text-stone-500">
+                  {filteredProviders.length}/{state.providers.length}
+                </span>
+              </div>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <div className="relative flex-1">
+                  <Search className="w-3.5 h-3.5 text-stone-400 absolute start-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="search"
+                    value={kycSearch}
+                    onChange={(e) => setKycSearch(e.target.value)}
+                    placeholder={isAr ? 'بحث بالاسم أو الهاتف...' : 'Search name or phone...'}
+                    aria-label={isAr ? 'بحث في مقدمي الخدمة' : 'Search providers'}
+                    className="w-full min-h-[34px] ps-8 pe-2.5 py-1 text-xs border border-stone-300 rounded-lg"
+                  />
+                </div>
+                <select
+                  aria-label={isAr ? 'تصفية حسب حالة التوثيق' : 'Filter by KYC status'}
+                  value={kycStatusFilter}
+                  onChange={(e) => setKycStatusFilter(e.target.value as 'ALL' | KycStatus)}
+                  className="min-h-[34px] px-2.5 py-1 text-xs bg-white border border-stone-300 rounded-lg"
+                >
+                  <option value="ALL">{isAr ? 'كل الحالات' : 'All Statuses'}</option>
+                  <option value="PENDING_REVIEW">{labelKycStatus('PENDING_REVIEW', locale)}</option>
+                  <option value="APPROVED">{labelKycStatus('APPROVED', locale)}</option>
+                  <option value="REJECTED">{labelKycStatus('REJECTED', locale)}</option>
+                  <option value="SUSPENDED">{labelKycStatus('SUSPENDED', locale)}</option>
+                </select>
+              </div>
             </div>
             <div className="divide-y divide-stone-100">
-              {state.providers.map((prov) => {
-                const isSelected = prov.id === selectedProvider?.id;
-                const openTask = state.kycTasks.find(
-                  (t) => t.providerId === prov.id && t.status === 'OPEN'
-                );
-                return (
-                  <button
-                    key={prov.id}
-                    type="button"
-                    onClick={() => setSelectedProviderId(prov.id)}
-                    className={`w-full text-start px-4 py-3.5 hover:bg-stone-50 ${
-                      isSelected ? 'bg-teal-50/50' : 'bg-white'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-bold text-[#14171A]">
-                        {isAr ? prov.fullNameAr : prov.fullNameEn}
-                      </span>
-                      <span className={`text-xs font-semibold ${statusColorClass(prov.kycStatus)}`}>
-                        {labelKycStatus(prov.kycStatus, locale)}
-                      </span>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500 mt-1">
-                      <span>{labelProviderType(prov.providerType, locale)}</span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono-num">
-                        {isAr ? `الجولة ${prov.reviewRound}` : `Round ${prov.reviewRound}`}
-                      </span>
-                      {openTask && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="text-[#B45309] font-semibold">
-                            {isAr ? 'بانتظار التصحيح' : 'Correction Open'}
-                          </span>
-                        </>
-                      )}
-                    </div>
-                  </button>
-                );
-              })}
+              {filteredProviders.length === 0 ? (
+                <p className="p-6 text-center text-xs text-stone-500">
+                  {isAr ? 'لا توجد حسابات مطابقة للبحث.' : 'No providers match your filter.'}
+                </p>
+              ) : (
+                filteredProviders.map((prov) => {
+                  const isSelected = prov.id === selectedProvider?.id;
+                  const openTask = state.kycTasks.find(
+                    (t) => t.providerId === prov.id && t.status === 'OPEN'
+                  );
+                  return (
+                    <button
+                      key={prov.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedProviderId(prov.id);
+                        setKycInlineError(null);
+                      }}
+                      className={`w-full text-start px-4 py-3.5 hover:bg-stone-50 ${
+                        isSelected ? 'bg-teal-50/50' : 'bg-white'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-bold text-[#14171A]">
+                          {isAr ? prov.fullNameAr : prov.fullNameEn}
+                        </span>
+                        <span className={`text-xs font-semibold ${statusColorClass(prov.kycStatus)}`}>
+                          {labelKycStatus(prov.kycStatus, locale)}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500 mt-1">
+                        <span>{labelProviderType(prov.providerType, locale)}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono-num">
+                          {isAr ? `الجولة ${prov.reviewRound}` : `Round ${prov.reviewRound}`}
+                        </span>
+                        {openTask && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-[#B45309] font-semibold">
+                              {isAr ? 'بانتظار التصحيح' : 'Correction Open'}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })
+              )}
             </div>
           </section>
 
@@ -360,9 +737,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
               {/* Guided Correction Field Selector */}
               <div className="space-y-3 border-t border-stone-100 pt-4">
                 <h3 className="text-xs font-bold text-[#14171A]">
-                  {isAr
-                    ? 'طلب تصحيح حقول محددة (REQUEST_CORRECTION)'
-                    : 'Request Field-Level Corrections (REQUEST_CORRECTION)'}
+                  {isAr ? 'طلب تصحيح حقول محددة' : 'Request Field-Level Corrections'}
                 </h3>
                 <div className="space-y-2">
                   {CORRECTION_FIELDS.map((fieldKey) => (
@@ -395,8 +770,16 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                             [fieldKey]: e.target.value,
                           }))
                         }
-                        placeholder={isAr ? 'سبب التصحيح...' : 'Correction instruction...'}
-                        className="sm:col-span-7 px-2.5 py-1.5 text-xs border border-stone-300 rounded-lg disabled:bg-stone-100"
+                        placeholder={
+                          fieldKey === 'base_location_address'
+                            ? isAr
+                              ? 'مثال: يرجى كتابة رقم العمارة والدور'
+                              : 'e.g. Please include building & floor'
+                            : isAr
+                            ? 'سبب التصحيح المطلوب...'
+                            : 'Correction instruction...'
+                        }
+                        className="sm:col-span-7 min-h-[36px] px-2.5 py-1.5 text-xs border border-stone-300 rounded-lg disabled:bg-stone-100"
                       />
                     </div>
                   ))}
@@ -416,73 +799,82 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                   id="admin-kyc-reason"
                   type="text"
                   value={kycReason}
-                  onChange={(e) => setKycReason(e.target.value)}
+                  onChange={(e) => {
+                    setKycReason(e.target.value);
+                    setKycInlineError(null);
+                  }}
                   placeholder={
                     isAr
                       ? 'اكتب سبب القرار الإداري أو سبب التأخير...'
                       : 'Enter reason for rejection, suspension, or delay...'
                   }
-                  className="w-full px-3 py-2 text-xs border border-stone-300 rounded-lg"
+                  className="w-full min-h-[38px] px-3 py-2 text-xs border border-stone-300 rounded-lg"
                 />
               </div>
+
+              {kycInlineError && (
+                <p className="text-xs text-[#B91C1C]" role="alert">
+                  {kycInlineError}
+                </p>
+              )}
 
               <div className="flex flex-wrap items-center gap-2 pt-1">
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
+                    setKycInlineError(null);
                     onReviewKyc({
                       providerId: selectedProvider.id,
                       action: 'APPROVE',
                       reason: kycReason,
-                    })
-                  }
-                  className="px-3.5 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg whitespace-nowrap"
+                    });
+                    setKycReason('');
+                  }}
+                  className="min-h-[38px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg whitespace-nowrap"
                 >
                   {isAr ? 'اعتماد التوثيق' : 'Approve KYC'}
                 </button>
                 <button
                   type="button"
                   onClick={handleRequestCorrection}
-                  className="px-3 py-2 text-xs font-semibold text-[#B45309] bg-amber-50 border border-amber-300 hover:bg-amber-100 rounded-lg whitespace-nowrap"
+                  className="min-h-[38px] px-3 py-2 text-xs font-semibold text-[#B45309] bg-amber-50 border border-amber-300 hover:bg-amber-100 rounded-lg whitespace-nowrap"
                 >
                   {isAr ? 'طلب تصحيح الحقول' : 'Request Correction'}
                 </button>
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
+                    if (kycReason.trim().length < 3) {
+                      setKycInlineError(
+                        isAr
+                          ? 'يرجى كتابة سبب التأخير أولاً (3 أحرف على الأقل).'
+                          : 'Please enter the delay reason first (3+ chars).'
+                      );
+                      return;
+                    }
+                    setKycInlineError(null);
                     onReviewKyc({
                       providerId: selectedProvider.id,
                       action: 'SET_DELAY_REASON',
-                      reason: kycReason || (isAr ? 'مراجعة أمنية إضافية' : 'Extended document check'),
-                    })
-                  }
-                  className="px-3 py-2 text-xs font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg whitespace-nowrap"
+                      reason: kycReason.trim(),
+                    });
+                    setKycReason('');
+                  }}
+                  className="min-h-[38px] px-3 py-2 text-xs font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg whitespace-nowrap"
                 >
                   {isAr ? 'سبب تأخير' : 'Set Delay'}
                 </button>
                 <button
                   type="button"
-                  onClick={() =>
-                    onReviewKyc({
-                      providerId: selectedProvider.id,
-                      action: 'REJECT',
-                      reason: kycReason,
-                    })
-                  }
-                  className="px-3 py-2 text-xs font-semibold text-[#B91C1C] bg-white border border-red-200 hover:bg-red-50 rounded-lg whitespace-nowrap"
+                  onClick={() => triggerDangerousKycAction('REJECT')}
+                  className="min-h-[38px] px-3 py-2 text-xs font-semibold text-[#B91C1C] bg-white border border-red-200 hover:bg-red-50 rounded-lg whitespace-nowrap"
                 >
                   {isAr ? 'رفض' : 'Reject'}
                 </button>
                 <button
                   type="button"
-                  onClick={() =>
-                    onReviewKyc({
-                      providerId: selectedProvider.id,
-                      action: 'SUSPEND',
-                      reason: kycReason,
-                    })
-                  }
-                  className="px-3 py-2 text-xs font-semibold text-[#B91C1C] bg-red-50 border border-red-200 hover:bg-red-100 rounded-lg whitespace-nowrap"
+                  onClick={() => triggerDangerousKycAction('SUSPEND')}
+                  className="min-h-[38px] px-3 py-2 text-xs font-semibold text-[#B91C1C] bg-red-50 border border-red-200 hover:bg-red-100 rounded-lg whitespace-nowrap"
                 >
                   {isAr ? 'تعليق التوثيق' : 'Suspend KYC'}
                 </button>
@@ -492,49 +884,92 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
         </div>
       )}
 
-      {/* TAB 2: Account Control Plane (ACP v1.3.6) */}
+      {/* TAB 2: Account Control Plane */}
       {activeTab === 'accounts' && (
         <div className="space-y-4">
-          <div className="bg-white border border-stone-200 rounded-xl p-5 grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div>
-              <label htmlFor="acp-visible-reason" className="block text-xs font-semibold text-stone-700 mb-1">
-                {isAr ? 'سبب التعليق الظاهر للمستخدم' : 'User-Visible Suspension Reason'}
-              </label>
-              <input
-                id="acp-visible-reason"
-                type="text"
-                value={acpReason}
-                onChange={(e) => setAcpReason(e.target.value)}
-                placeholder={
-                  isAr
-                    ? 'مثال: مراجعة أمنية مؤقتة على طلبات الحساب'
-                    : 'e.g. Temporary policy review on account activity'
-                }
-                className="w-full px-3 py-2 text-xs border border-stone-300 rounded-lg"
-              />
+          <div className="bg-white border border-stone-200 rounded-xl p-5 space-y-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label htmlFor="acp-visible-reason" className="block text-xs font-semibold text-stone-700 mb-1">
+                  {isAr ? 'سبب التعليق الظاهر للمستخدم (إلزامي قبل التعليق)' : 'User-Visible Suspension Reason (Required)'}
+                </label>
+                <input
+                  id="acp-visible-reason"
+                  type="text"
+                  value={acpReason}
+                  onChange={(e) => {
+                    setAcpReason(e.target.value);
+                    setAcpError(null);
+                  }}
+                  placeholder={
+                    isAr
+                      ? 'مثال: مراجعة أمنية مؤقتة على طلبات الحساب'
+                      : 'e.g. Temporary policy review on account activity'
+                  }
+                  className="w-full min-h-[38px] px-3 py-2 text-xs border border-stone-300 rounded-lg"
+                />
+              </div>
+              <div>
+                <label htmlFor="acp-internal-note" className="block text-xs font-semibold text-stone-700 mb-1">
+                  {isAr ? 'ملاحظة داخلية لفريق العمليات' : 'Internal Ops Note (Admin Only)'}
+                </label>
+                <input
+                  id="acp-internal-note"
+                  type="text"
+                  value={acpInternalNote}
+                  onChange={(e) => setAcpInternalNote(e.target.value)}
+                  placeholder={isAr ? 'تذكرة داخلية #OPS-412' : 'Internal ticket #OPS-412'}
+                  className="w-full min-h-[38px] px-3 py-2 text-xs border border-stone-300 rounded-lg"
+                />
+              </div>
             </div>
-            <div>
-              <label htmlFor="acp-internal-note" className="block text-xs font-semibold text-stone-700 mb-1">
-                {isAr ? 'ملاحظة داخلية لفريق العمليات' : 'Internal Ops Note (Admin Only)'}
-              </label>
-              <input
-                id="acp-internal-note"
-                type="text"
-                value={acpInternalNote}
-                onChange={(e) => setAcpInternalNote(e.target.value)}
-                placeholder={isAr ? 'تذكرة داخلية #OPS-412' : 'Internal ticket #OPS-412'}
-                className="w-full px-3 py-2 text-xs border border-stone-300 rounded-lg"
-              />
-            </div>
+            {acpError && (
+              <p className="text-xs text-[#B91C1C]" role="alert">
+                {acpError}
+              </p>
+            )}
           </div>
 
           <section className="bg-white border border-stone-200 rounded-xl overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-stone-200">
+            <div className="px-5 py-3.5 border-b border-stone-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <h2 className="text-sm font-bold text-[#14171A]">
                 {isAr
-                  ? 'لوحة التحكم في حالة الحسابات (مستقلة عن حالة KYC)'
+                  ? 'لوحة التحكم في حالة الحسابات (مستقلة عن التوثيق)'
                   : 'Account Status Control Plane (Independent of KYC)'}
               </h2>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-stone-400 absolute start-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="search"
+                    value={acpSearch}
+                    onChange={(e) => setAcpSearch(e.target.value)}
+                    placeholder={isAr ? 'بحث بالاسم أو البريد...' : 'Search account...'}
+                    aria-label={isAr ? 'بحث في الحسابات' : 'Search accounts'}
+                    className="min-h-[34px] ps-8 pe-2.5 py-1 text-xs border border-stone-300 rounded-lg w-44"
+                  />
+                </div>
+                <select
+                  aria-label={isAr ? 'تصفية بالدور' : 'Filter by role'}
+                  value={acpRoleFilter}
+                  onChange={(e) => setAcpRoleFilter(e.target.value as 'ALL' | 'CUSTOMER' | 'PROVIDER')}
+                  className="min-h-[34px] px-2.5 py-1 text-xs bg-white border border-stone-300 rounded-lg"
+                >
+                  <option value="ALL">{isAr ? 'كل الأدوار' : 'All Roles'}</option>
+                  <option value="CUSTOMER">{labelUserRole('CUSTOMER', locale)}</option>
+                  <option value="PROVIDER">{labelUserRole('PROVIDER', locale)}</option>
+                </select>
+                <select
+                  aria-label={isAr ? 'تصفية بالحالة' : 'Filter by status'}
+                  value={acpStatusFilter}
+                  onChange={(e) => setAcpStatusFilter(e.target.value as 'ALL' | AccountStatus)}
+                  className="min-h-[34px] px-2.5 py-1 text-xs bg-white border border-stone-300 rounded-lg"
+                >
+                  <option value="ALL">{isAr ? 'كل الحالات' : 'All Statuses'}</option>
+                  <option value="ACTIVE">{labelAccountStatus('ACTIVE', locale)}</option>
+                  <option value="SUSPENDED">{labelAccountStatus('SUSPENDED', locale)}</option>
+                </select>
+              </div>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
@@ -548,79 +983,60 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-stone-100">
-                  {[
-                    ...state.customers.map((c) => ({
-                      id: c.id,
-                      role: 'CUSTOMER' as const,
-                      name: isAr ? c.fullNameAr : c.fullNameEn,
-                      email: c.email,
-                      status: c.accountStatus,
-                      reason: c.suspensionReasonVisible,
-                    })),
-                    ...state.providers.map((p) => ({
-                      id: p.id,
-                      role: 'PROVIDER' as const,
-                      name: isAr ? p.fullNameAr : p.fullNameEn,
-                      email: p.email,
-                      status: p.accountStatus,
-                      reason: p.suspensionReasonVisible,
-                    })),
-                  ].map((acc) => (
-                    <tr key={acc.id} className="hover:bg-stone-50/60">
-                      <td className="py-3 px-4">
-                        <p className="font-semibold text-[#14171A]">{acc.name}</p>
-                        <p className="text-xs text-stone-500 font-mono-num">{acc.email}</p>
-                      </td>
-                      <td className="py-3 px-4 text-xs text-stone-600">{acc.role}</td>
-                      <td className={`py-3 px-4 text-xs font-bold ${statusColorClass(acc.status)}`}>
-                        {labelAccountStatus(acc.status, locale)}
-                      </td>
-                      <td className="py-3 px-4 text-xs text-stone-600">
-                        {acc.reason || '—'}
-                      </td>
-                      <td className="py-3 px-4 text-end whitespace-nowrap">
-                        {acc.status === 'ACTIVE' ? (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onSetAccountStatus({
-                                targetRole: acc.role,
-                                userId: acc.id,
-                                nextStatus: 'SUSPENDED',
-                                visibleReason:
-                                  acpReason.trim() ||
-                                  (isAr
-                                    ? 'مراجعة تشغيلية مؤقتة على الحساب'
-                                    : 'Temporary operational review'),
-                                internalNote: acpInternalNote,
-                              })
-                            }
-                            className="px-3 py-1.5 text-xs font-semibold text-[#B91C1C] bg-red-50 border border-red-200 hover:bg-red-100 rounded-lg inline-flex items-center gap-1"
-                          >
-                            <ShieldOff className="w-3.5 h-3.5" />
-                            <span>{isAr ? 'تعليق الحساب' : 'Suspend'}</span>
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onSetAccountStatus({
-                                targetRole: acc.role,
-                                userId: acc.id,
-                                nextStatus: 'ACTIVE',
-                                visibleReason: '',
-                                internalNote: acpInternalNote,
-                              })
-                            }
-                            className="px-3 py-1.5 text-xs font-semibold text-[#15803D] bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-lg inline-flex items-center gap-1"
-                          >
-                            <ShieldCheck className="w-3.5 h-3.5" />
-                            <span>{isAr ? 'إعادة التفعيل' : 'Reactivate'}</span>
-                          </button>
-                        )}
+                  {filteredAccounts.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="py-8 text-center text-xs text-stone-500">
+                        {isAr ? 'لا توجد حسابات مطابقة للتصفية.' : 'No matching accounts.'}
                       </td>
                     </tr>
-                  ))}
+                  ) : (
+                    filteredAccounts.map((acc) => (
+                      <tr key={acc.id} className="hover:bg-stone-50/60">
+                        <td className="py-3 px-4">
+                          <p className="font-semibold text-[#14171A]">{acc.name}</p>
+                          <p className="text-xs text-stone-500 font-mono-num">{acc.email}</p>
+                        </td>
+                        <td className="py-3 px-4 text-xs text-stone-600 whitespace-nowrap">
+                          {labelUserRole(acc.role, locale)}
+                        </td>
+                        <td className={`py-3 px-4 text-xs font-bold whitespace-nowrap ${statusColorClass(acc.status)}`}>
+                          {labelAccountStatus(acc.status, locale)}
+                        </td>
+                        <td className="py-3 px-4 text-xs text-stone-600">
+                          {acc.reason || '—'}
+                        </td>
+                        <td className="py-3 px-4 text-end whitespace-nowrap">
+                          {acc.status === 'ACTIVE' ? (
+                            <button
+                              type="button"
+                              onClick={() => triggerSuspendAccount(acc)}
+                              className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-[#B91C1C] bg-red-50 border border-red-200 hover:bg-red-100 rounded-lg inline-flex items-center gap-1"
+                            >
+                              <ShieldOff className="w-3.5 h-3.5" />
+                              <span>{isAr ? 'تعليق الحساب' : 'Suspend'}</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onSetAccountStatus({
+                                  targetRole: acc.role,
+                                  userId: acc.id,
+                                  nextStatus: 'ACTIVE',
+                                  visibleReason: '',
+                                  internalNote: acpInternalNote,
+                                })
+                              }
+                              className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-[#15803D] bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-lg inline-flex items-center gap-1"
+                            >
+                              <ShieldCheck className="w-3.5 h-3.5" />
+                              <span>{isAr ? 'إعادة التفعيل' : 'Reactivate'}</span>
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
                 </tbody>
               </table>
             </div>
@@ -636,16 +1052,16 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
             <section className="lg:col-span-6 bg-white border border-stone-200 rounded-xl p-5 space-y-4">
               <div>
                 <h2 className="text-base font-bold text-[#14171A]">
-                  {isAr ? 'تكوين رسوم المطابقة (§F.7)' : 'Match Fee Configuration (§F.7)'}
+                  {isAr ? 'تكوين رسوم المطابقة' : 'Match Fee Configuration'}
                 </h2>
                 <p className="text-xs text-stone-500 mt-1">
                   {isAr
-                    ? 'الأولوية: تخصيص الفئة ← الفئة الأم ← افتراضي النشاط (يُتخطى لفئات BOTH) ← الافتراضي العام. يؤثر على الطلبات الجديدة فقط.'
-                    : 'Precedence: Category → Parent → Activity (skipped on BOTH) → General. Affects future jobs only.'}
+                    ? 'الأولوية: تخصيص الفئة ← الفئة الأم ← افتراضي النشاط (يُتخطى لفئات الخدمات والمنتجات معاً) ← الافتراضي العام. يؤثر على الطلبات الجديدة فقط.'
+                    : 'Precedence: Category → Parent → Activity (skipped on combined categories) → General. Affects future jobs only.'}
                 </p>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label htmlFor="fee-side-select" className="block text-xs font-semibold text-stone-700 mb-1">
                     {isAr ? 'الطرف' : 'Fee Side'}
@@ -654,10 +1070,10 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                     id="fee-side-select"
                     value={feeSide}
                     onChange={(e) => setFeeSide(e.target.value as FeeSide)}
-                    className="w-full px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
+                    className="w-full min-h-[38px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
                   >
-                    <option value="CUSTOMER">{isAr ? 'العميل (CUSTOMER)' : 'Customer'}</option>
-                    <option value="PROVIDER">{isAr ? 'مقدم الخدمة (PROVIDER)' : 'Provider'}</option>
+                    <option value="CUSTOMER">{labelUserRole('CUSTOMER', locale)}</option>
+                    <option value="PROVIDER">{labelUserRole('PROVIDER', locale)}</option>
                   </select>
                 </div>
 
@@ -669,7 +1085,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                     id="fee-scope-select"
                     value={feeScope}
                     onChange={(e) => setFeeScope(e.target.value as FeeResolverScope)}
-                    className="w-full px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
+                    className="w-full min-h-[38px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
                   >
                     <option value="CATEGORY_OVERRIDE">
                       {labelFeeScope('CATEGORY_OVERRIDE', locale)}
@@ -693,7 +1109,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                     id="fee-category-select"
                     value={feeCategoryId}
                     onChange={(e) => setFeeCategoryId(e.target.value)}
-                    className="w-full px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
+                    className="w-full min-h-[38px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
                   >
                     {state.categories.map((cat) => (
                       <option key={cat.id} value={cat.id}>
@@ -713,7 +1129,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                     id="fee-activity-select"
                     value={feeActivityType}
                     onChange={(e) => setFeeActivityType(e.target.value as JobActivityType)}
-                    className="w-full px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
+                    className="w-full min-h-[38px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
                   >
                     <option value="SERVICES">{labelActivityType('SERVICES', locale)}</option>
                     <option value="PRODUCTS_AND_GOODS">
@@ -735,7 +1151,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                     max={10000}
                     value={feeAmount}
                     onChange={(e) => setFeeAmount(e.target.value)}
-                    className="w-full px-3 py-2 text-sm font-mono-num border border-stone-300 rounded-lg"
+                    className="w-full min-h-[38px] px-3 py-2 text-sm font-mono-num border border-stone-300 rounded-lg"
                   />
                 </div>
                 <button
@@ -749,7 +1165,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                       amountEgp: Number(feeAmount),
                     })
                   }
-                  className="px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg whitespace-nowrap shrink-0"
+                  className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg whitespace-nowrap shrink-0"
                 >
                   {isAr ? 'حفظ قاعدة التسعير' : 'Save Fee Rule'}
                 </button>
@@ -767,11 +1183,12 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                     return (
                       <div key={cfg.id} className="py-2 flex items-center justify-between gap-2">
                         <span className="text-stone-700">
-                          <strong>{cfg.side}</strong> · {labelFeeScope(cfg.scope, locale)}
+                          <strong>{labelUserRole(cfg.side, locale)}</strong> ·{' '}
+                          {labelFeeScope(cfg.scope, locale)}
                           {cat ? ` (${isAr ? cat.nameAr : cat.nameEn})` : ''}
                           {cfg.activityType ? ` (${labelActivityType(cfg.activityType, locale)})` : ''}
                         </span>
-                        <span className="font-mono-num font-bold text-[#14171A]">
+                        <span className="font-mono-num font-bold text-[#14171A] shrink-0">
                           {formatEgp(cfg.amountEgp, locale)}
                         </span>
                       </div>
@@ -794,7 +1211,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                 </p>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label htmlFor="set-open-win" className="block text-xs font-semibold text-stone-700 mb-1">
                     {isAr ? 'نافذة فتح الطلب (دقيقة)' : 'Job Open Window (min)'}
@@ -806,7 +1223,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                     max={1440}
                     value={openWinInput}
                     onChange={(e) => setOpenWinInput(e.target.value)}
-                    className="w-full px-3 py-2 text-sm font-mono-num border border-stone-300 rounded-lg"
+                    className="w-full min-h-[38px] px-3 py-2 text-sm font-mono-num border border-stone-300 rounded-lg"
                   />
                 </div>
                 <div>
@@ -820,7 +1237,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                     max={1440}
                     value={maxWinInput}
                     onChange={(e) => setMaxWinInput(e.target.value)}
-                    className="w-full px-3 py-2 text-sm font-mono-num border border-stone-300 rounded-lg"
+                    className="w-full min-h-[38px] px-3 py-2 text-sm font-mono-num border border-stone-300 rounded-lg"
                   />
                 </div>
                 <div>
@@ -834,7 +1251,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                     max={720}
                     value={commWinInput}
                     onChange={(e) => setCommWinInput(e.target.value)}
-                    className="w-full px-3 py-2 text-sm font-mono-num border border-stone-300 rounded-lg"
+                    className="w-full min-h-[38px] px-3 py-2 text-sm font-mono-num border border-stone-300 rounded-lg"
                   />
                 </div>
                 <div>
@@ -847,7 +1264,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                     min={1}
                     value={minTopUpInput}
                     onChange={(e) => setMinTopUpInput(e.target.value)}
-                    className="w-full px-3 py-2 text-sm font-mono-num border border-stone-300 rounded-lg"
+                    className="w-full min-h-[38px] px-3 py-2 text-sm font-mono-num border border-stone-300 rounded-lg"
                   />
                 </div>
               </div>
@@ -862,14 +1279,14 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                     minTopUpEgp: Number(minTopUpInput),
                   })
                 }
-                className="px-4 py-2 text-xs font-semibold text-white bg-[#14171A] hover:bg-stone-800 rounded-lg whitespace-nowrap"
+                className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#14171A] hover:bg-stone-800 rounded-lg whitespace-nowrap"
               >
                 {isAr ? 'حفظ الإعدادات العالمية' : 'Save Platform Settings'}
               </button>
             </section>
           </div>
 
-          {/* Adopted Taxonomy Table */}
+          {/* Adopted Taxonomy Table with Editable Open Window */}
           <section className="bg-white border border-stone-200 rounded-xl overflow-hidden">
             <div className="px-5 py-3.5 border-b border-stone-200">
               <h2 className="text-sm font-bold text-[#14171A]">
@@ -884,14 +1301,14 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                   <tr className="bg-stone-50/70 border-b border-stone-200 text-stone-500">
                     <th className="py-2.5 px-4 text-start font-semibold">{isAr ? 'الفئة' : 'Category'}</th>
                     <th className="py-2.5 px-4 text-start font-semibold">{isAr ? 'قابلية النشاط' : 'Activity'}</th>
-                    <th className="py-2.5 px-4 text-start font-semibold">{isAr ? 'تخصيص النافذة' : 'Window Override'}</th>
+                    <th className="py-2.5 px-4 text-start font-semibold">{isAr ? 'تخصيص النافذة (دقيقة)' : 'Window Override (min)'}</th>
                     <th className="py-2.5 px-4 text-end font-semibold">{isAr ? 'الحالة' : 'State'}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-stone-100">
                   {state.categories.map((cat) => (
                     <tr key={cat.id} className="hover:bg-stone-50/60">
-                      <td className="py-2.5 px-4 font-semibold text-[#14171A]">
+                      <td className="py-2.5 px-4 font-semibold text-[#14171A] whitespace-nowrap">
                         {cat.parentId ? '↳ ' : ''}
                         {isAr ? cat.nameAr : cat.nameEn}
                       </td>
@@ -907,7 +1324,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                               isActive: cat.isActive,
                             })
                           }
-                          className="px-2 py-1 text-xs bg-white border border-stone-300 rounded"
+                          className="min-h-[32px] px-2 py-1 text-xs bg-white border border-stone-300 rounded"
                         >
                           <option value="SERVICES">{labelActivityType('SERVICES', locale)}</option>
                           <option value="PRODUCTS_AND_GOODS">
@@ -916,14 +1333,45 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                           <option value="BOTH">{labelActivityType('BOTH', locale)}</option>
                         </select>
                       </td>
-                      <td className="py-2.5 px-4 font-mono-num text-stone-700">
-                        {cat.openWindowMinutes
-                          ? `${cat.openWindowMinutes} ${isAr ? 'د' : 'min'}`
-                          : isAr
-                          ? 'افتراضي عام'
-                          : 'Global default'}
+                      <td className="py-2.5 px-4">
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="number"
+                            min={1}
+                            max={state.settings.maxOpenWindowMinutes}
+                            aria-label={`${cat.nameEn} open window override`}
+                            placeholder={isAr ? 'افتراضي' : 'Default'}
+                            value={cat.openWindowMinutes ?? ''}
+                            onChange={(e) => {
+                              const raw = e.target.value.trim();
+                              onUpdateCategory({
+                                categoryId: cat.id,
+                                activityApplicability: cat.activityApplicability,
+                                openWindowMinutes: raw === '' ? null : Number(raw),
+                                isActive: cat.isActive,
+                              });
+                            }}
+                            className="w-24 min-h-[30px] px-2 py-1 text-xs font-mono-num bg-white border border-stone-300 rounded"
+                          />
+                          {cat.openWindowMinutes !== null && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onUpdateCategory({
+                                  categoryId: cat.id,
+                                  activityApplicability: cat.activityApplicability,
+                                  openWindowMinutes: null,
+                                  isActive: cat.isActive,
+                                })
+                              }
+                              className="text-[11px] text-stone-500 hover:text-[#14171A] underline"
+                            >
+                              {isAr ? 'افتراضي' : 'Reset'}
+                            </button>
+                          )}
+                        </div>
                       </td>
-                      <td className="py-2.5 px-4 text-end">
+                      <td className="py-2.5 px-4 text-end whitespace-nowrap">
                         <button
                           type="button"
                           onClick={() =>
@@ -950,9 +1398,239 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
         </div>
       )}
 
-      {/* TAB 4: Approvals, Promotions, Reviews & Financial Maintenance */}
+      {/* TAB 4: Platform Credits (Bulk + Single), Approvals, Reviews & Financial Maintenance */}
       {activeTab === 'ops' && (
         <div className="space-y-6">
+          {/* Platform Credit & Bulk Grant Hub (Customers / Providers / Individual) */}
+          <section
+            data-testid="admin-promo-hub"
+            className="bg-white border border-stone-200 rounded-xl p-5 space-y-5"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+              <div>
+                <h2 className="text-base font-bold text-[#14171A] inline-flex items-center gap-2">
+                  <Gift className="w-4 h-4 text-[#0F766E]" />
+                  <span>
+                    {isAr
+                      ? 'منح الرصيد المنصي والترويجي (جماعي أو فردي)'
+                      : 'Platform Credit Grants (Bulk & Individual)'}
+                  </span>
+                </h2>
+                <p className="text-xs text-stone-500 mt-1">
+                  {isAr
+                    ? 'يمكنك منح رصيد منصي لجميع العملاء دفعة واحدة أو لجميع مقدمي الخدمة دفعة واحدة، أو لمستخدم محدد، مع إشعار فوري وتسجيل في سجل التدقيق.'
+                    : 'Issue platform credit to all customers at once, all service providers at once, everyone, or a specific user with instant notification and audit logging.'}
+                </p>
+              </div>
+            </div>
+
+            {/* Shared Credit Parameters */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div>
+                <label htmlFor="promo-code-input" className="block text-xs font-semibold text-stone-700 mb-1">
+                  {isAr ? 'كود الحملة / الرصيد' : 'Credit Code'}
+                </label>
+                <input
+                  id="promo-code-input"
+                  type="text"
+                  value={promoCode}
+                  onChange={(e) => {
+                    setPromoCode(e.target.value.toUpperCase());
+                    setPromoError(null);
+                  }}
+                  placeholder="BONUS20"
+                  className="w-full min-h-[38px] px-3 py-2 text-xs font-mono-num uppercase border border-stone-300 rounded-lg"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="promo-discount-type" className="block text-xs font-semibold text-stone-700 mb-1">
+                  {isAr ? 'نوع الرصيد المنصي' : 'Credit Type'}
+                </label>
+                <select
+                  id="promo-discount-type"
+                  value={promoDiscountType}
+                  onChange={(e) => {
+                    setPromoDiscountType(e.target.value as 'FIXED_EGP' | 'FREE_MATCH');
+                    setPromoError(null);
+                  }}
+                  className="w-full min-h-[38px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
+                >
+                  <option value="FIXED_EGP">
+                    {isAr ? 'مبلغ ثابت (ج.م)' : 'Fixed EGP Amount'}
+                  </option>
+                  <option value="FREE_MATCH">
+                    {isAr ? 'مطابقة مجانية كاملة' : 'Free Match Coverage'}
+                  </option>
+                </select>
+              </div>
+
+              <div>
+                <label htmlFor="promo-value-input" className="block text-xs font-semibold text-stone-700 mb-1">
+                  {isAr ? 'القيمة (ج.م)' : 'Amount (EGP)'}
+                </label>
+                <input
+                  id="promo-value-input"
+                  type="number"
+                  min={1}
+                  max={10000}
+                  disabled={promoDiscountType === 'FREE_MATCH'}
+                  value={promoDiscountType === 'FREE_MATCH' ? '0' : promoValue}
+                  onChange={(e) => {
+                    setPromoValue(e.target.value);
+                    setPromoError(null);
+                  }}
+                  className="w-full min-h-[38px] px-3 py-2 text-xs font-mono-num border border-stone-300 rounded-lg disabled:bg-stone-100 disabled:text-stone-400"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="promo-days-input" className="block text-xs font-semibold text-stone-700 mb-1">
+                  {isAr ? 'مدة الصلاحية (أيام)' : 'Valid For (Days)'}
+                </label>
+                <input
+                  id="promo-days-input"
+                  type="number"
+                  min={1}
+                  max={365}
+                  value={promoValidDays}
+                  onChange={(e) => {
+                    setPromoValidDays(e.target.value);
+                    setPromoError(null);
+                  }}
+                  className="w-full min-h-[38px] px-3 py-2 text-xs font-mono-num border border-stone-300 rounded-lg"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+              <div>
+                <label htmlFor="promo-custom-title" className="block text-xs font-semibold text-stone-700 mb-1">
+                  {isAr ? 'عنوان العرض للمستخدمين (اختياري)' : 'Campaign Title (Optional)'}
+                </label>
+                <input
+                  id="promo-custom-title"
+                  type="text"
+                  value={promoCustomTitle}
+                  onChange={(e) => setPromoCustomTitle(e.target.value)}
+                  placeholder={
+                    isAr ? 'مثال: هدية المنصة لجميع العملاء' : 'e.g. Platform Appreciation Credit'
+                  }
+                  className="w-full min-h-[38px] px-3 py-2 text-xs border border-stone-300 rounded-lg"
+                />
+              </div>
+              <label className="flex items-center gap-2 text-xs text-stone-700 cursor-pointer pt-4 sm:pt-5">
+                <input
+                  type="checkbox"
+                  checked={promoOnlyActive}
+                  onChange={(e) => setPromoOnlyActive(e.target.checked)}
+                  className="accent-[#0F766E]"
+                />
+                <span>
+                  {isAr
+                    ? 'شمل الحسابات النشطة فقط عند المنح الجماعي (استبعاد الموقوفة)'
+                    : 'Active accounts only for bulk grants (exclude suspended accounts)'}
+                </span>
+              </label>
+            </div>
+
+            {promoError && (
+              <p className="text-xs text-[#B91C1C]" role="alert">
+                {promoError}
+              </p>
+            )}
+
+            {/* Bulk Grant Action Bar */}
+            <div className="p-4 rounded-xl bg-stone-50 border border-stone-200 space-y-3">
+              <p className="text-xs font-bold text-[#14171A]">
+                {isAr ? 'منح جماعي بضغطة واحدة' : 'One-Click Bulk Platform Credit Grant'}
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <button
+                  type="button"
+                  data-testid="bulk-grant-customers-btn"
+                  disabled={bulkRecipientCounts.ALL_CUSTOMERS === 0}
+                  onClick={() => triggerBulkPromo('ALL_CUSTOMERS')}
+                  className="min-h-[42px] px-4 py-2.5 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 inline-flex items-center justify-center gap-2 whitespace-nowrap"
+                >
+                  <Users className="w-4 h-4 shrink-0" />
+                  <span>
+                    {isAr
+                      ? `منح جميع العملاء (${bulkRecipientCounts.ALL_CUSTOMERS})`
+                      : `Grant All Customers (${bulkRecipientCounts.ALL_CUSTOMERS})`}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="bulk-grant-providers-btn"
+                  disabled={bulkRecipientCounts.ALL_PROVIDERS === 0}
+                  onClick={() => triggerBulkPromo('ALL_PROVIDERS')}
+                  className="min-h-[42px] px-4 py-2.5 text-xs font-semibold text-white bg-[#14171A] hover:bg-stone-800 rounded-lg disabled:opacity-40 inline-flex items-center justify-center gap-2 whitespace-nowrap"
+                >
+                  <Briefcase className="w-4 h-4 shrink-0" />
+                  <span>
+                    {isAr
+                      ? `منح جميع مقدمي الخدمة (${bulkRecipientCounts.ALL_PROVIDERS})`
+                      : `Grant All Providers (${bulkRecipientCounts.ALL_PROVIDERS})`}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="bulk-grant-all-btn"
+                  disabled={bulkRecipientCounts.ALL_USERS === 0}
+                  onClick={() => triggerBulkPromo('ALL_USERS')}
+                  className="min-h-[42px] px-4 py-2.5 text-xs font-semibold text-[#0F766E] bg-white border border-[#0F766E] hover:bg-teal-50 rounded-lg disabled:opacity-40 inline-flex items-center justify-center gap-2 whitespace-nowrap"
+                >
+                  <Gift className="w-4 h-4 shrink-0" />
+                  <span>
+                    {isAr
+                      ? `منح الجميع معاً (${bulkRecipientCounts.ALL_USERS})`
+                      : `Grant Everyone (${bulkRecipientCounts.ALL_USERS})`}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {/* Individual User Grant */}
+            <div className="pt-3 border-t border-stone-100 flex flex-col sm:flex-row items-stretch sm:items-end gap-3">
+              <div className="flex-1">
+                <label htmlFor="single-promo-user" className="block text-xs font-semibold text-stone-700 mb-1">
+                  {isAr ? 'أو منح لمستخدم محدد فقط' : 'Or Grant to a Specific User'}
+                </label>
+                <select
+                  id="single-promo-user"
+                  value={promoUserId}
+                  onChange={(e) => setPromoUserId(e.target.value)}
+                  className="w-full min-h-[38px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
+                >
+                  <optgroup label={isAr ? 'العملاء' : 'Customers'}>
+                    {state.customers.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {isAr ? c.fullNameAr : c.fullNameEn}
+                      </option>
+                    ))}
+                  </optgroup>
+                  <optgroup label={isAr ? 'مقدمو الخدمة' : 'Providers'}>
+                    {state.providers.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {isAr ? p.fullNameAr : p.fullNameEn}
+                      </option>
+                    ))}
+                  </optgroup>
+                </select>
+              </div>
+              <button
+                type="button"
+                onClick={handleSinglePromoGrant}
+                className="min-h-[38px] px-4 py-2 text-xs font-semibold text-stone-800 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg whitespace-nowrap shrink-0"
+              >
+                {isAr ? 'إصدار للمستخدم المختار' : 'Issue to Selected User'}
+              </button>
+            </div>
+          </section>
+
           {/* Financial Maintenance Runner */}
           <section className="bg-white border border-stone-200 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div>
@@ -961,14 +1639,14 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
               </h2>
               <p className="text-xs text-stone-500 mt-1">
                 {isAr
-                  ? 'ينفّذ release_expired_jobs لفك حجوزات الطلبات المنتهية و expire_stale_promotion_credits للأرصدة الترويجية المنتهية.'
-                  : 'Runs release_expired_jobs to release elapsed reservations and expire_stale_promotion_credits for stale promos.'}
+                  ? 'يُغلق الطلبات التي انتهت نافذتها ويفك الحجوزات المالية وينهي الأرصدة الترويجية منتهية الصلاحية.'
+                  : 'Closes elapsed open jobs, releases active holds, and expires stale promotion credits.'}
               </p>
             </div>
             <button
               type="button"
               onClick={onRunMaintenance}
-              className="px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center gap-2 whitespace-nowrap shrink-0"
+              className="min-h-[40px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
             >
               <RefreshCw className="w-4 h-4" />
               <span>{isAr ? 'تشغيل الصيانة المالية الآن' : 'Run Financial Maintenance'}</span>
@@ -988,39 +1666,60 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                   {state.categoryRequests.map((req) => {
                     const prov = state.providers.find((p) => p.id === req.providerId);
                     const targetCat = state.categories.find((c) => c.id === req.targetCategoryId);
+                    const noteVal = catDecisionNotes[req.id] ?? '';
                     return (
                       <div key={req.id} className="py-3 space-y-2">
-                        <div className="flex items-center justify-between text-xs">
+                        <div className="flex items-center justify-between text-xs gap-2">
                           <span className="font-bold text-[#14171A]">
                             {isAr ? prov?.fullNameAr : prov?.fullNameEn}
                           </span>
                           <span className={`font-semibold ${statusColorClass(req.status)}`}>
-                            {req.status}
+                            {labelWorkflowStatus(req.status, locale)}
                           </span>
                         </div>
                         <p className="text-xs text-stone-600">
-                          {req.requestType} → {isAr ? targetCat?.nameAr : targetCat?.nameEn} · {req.reason}
+                          {labelCategoryRequestType(req.requestType, locale)} →{' '}
+                          {isAr ? targetCat?.nameAr : targetCat?.nameEn} · {req.reason}
                         </p>
                         {req.status === 'PENDING_REVIEW' && (
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onDecideCategoryRequest(req.id, 'APPROVED', 'Approved by operations')
+                          <div className="space-y-2 pt-1">
+                            <input
+                              type="text"
+                              value={noteVal}
+                              onChange={(e) =>
+                                setCatDecisionNotes((prev) => ({ ...prev, [req.id]: e.target.value }))
                               }
-                              className="px-3 py-1 text-xs font-semibold text-white bg-[#0F766E] rounded-md"
-                            >
-                              {isAr ? 'اعتماد' : 'Approve'}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onDecideCategoryRequest(req.id, 'REJECTED', 'Insufficient trade proof')
-                              }
-                              className="px-3 py-1 text-xs font-semibold text-[#B91C1C] border border-red-200 rounded-md"
-                            >
-                              {isAr ? 'رفض' : 'Reject'}
-                            </button>
+                              placeholder={isAr ? 'ملاحظة القرار (اختياري)...' : 'Decision note (optional)...'}
+                              className="w-full min-h-[34px] px-2.5 py-1 text-xs border border-stone-300 rounded-lg"
+                            />
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onDecideCategoryRequest(
+                                    req.id,
+                                    'APPROVED',
+                                    noteVal.trim() || (isAr ? 'معتمد من العمليات' : 'Approved by operations')
+                                  )
+                                }
+                                className="min-h-[32px] px-3 py-1 text-xs font-semibold text-white bg-[#0F766E] rounded-md"
+                              >
+                                {isAr ? 'اعتماد' : 'Approve'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onDecideCategoryRequest(
+                                    req.id,
+                                    'REJECTED',
+                                    noteVal.trim() || (isAr ? 'مرفوض لعدم استيفاء الشروط' : 'Rejected by operations')
+                                  )
+                                }
+                                className="min-h-[32px] px-3 py-1 text-xs font-semibold text-[#B91C1C] border border-red-200 rounded-md"
+                              >
+                                {isAr ? 'رفض' : 'Reject'}
+                              </button>
+                            </div>
                           </div>
                         )}
                       </div>
@@ -1030,7 +1729,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
               )}
             </section>
 
-            {/* Reclassification Queue + Admin Initiate */}
+            {/* Reclassification Queue + Admin Initiate Form */}
             <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="text-sm font-bold text-[#14171A]">
@@ -1038,21 +1737,90 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                 </h2>
                 <button
                   type="button"
-                  onClick={() =>
-                    onAdminInitiateReclassification({
-                      providerId: 'prov_hassan',
-                      targetProviderType: 'HYBRID',
-                      targetActivityType: 'BOTH',
-                      reason: isAr
-                        ? 'ترقية مقترحة بناءً على نشاط بيع قطع الغيار'
-                        : 'Suggested upgrade based on parts & service orders',
-                    })
-                  }
+                  onClick={() => {
+                    setShowProposeReclass((v) => !v);
+                    setProposeError(null);
+                  }}
                   className="text-xs font-semibold text-[#0F766E] hover:underline whitespace-nowrap"
                 >
-                  {isAr ? '+ اقتراح إعادة تصنيف لحسن' : '+ Propose for Hassan'}
+                  {showProposeReclass
+                    ? isAr
+                      ? 'إغلاق النموذج'
+                      : 'Close Form'
+                    : isAr
+                    ? '+ اقتراح إعادة تصنيف'
+                    : '+ Propose Reclassification'}
                 </button>
               </div>
+
+              {showProposeReclass && (
+                <div className="p-3.5 rounded-lg bg-stone-50 border border-stone-200 space-y-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <select
+                      aria-label={isAr ? 'اختر مقدم الخدمة' : 'Select provider'}
+                      value={proposeProviderId}
+                      onChange={(e) => setProposeProviderId(e.target.value)}
+                      className="min-h-[34px] px-2.5 py-1 text-xs bg-white border border-stone-300 rounded-lg"
+                    >
+                      {state.providers.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {isAr ? p.fullNameAr : p.fullNameEn}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      aria-label={isAr ? 'نوع مقدم الخدمة المستهدف' : 'Target provider type'}
+                      value={proposeProvType}
+                      onChange={(e) => setProposeProvType(e.target.value as ProviderType)}
+                      className="min-h-[34px] px-2.5 py-1 text-xs bg-white border border-stone-300 rounded-lg"
+                    >
+                      {(['CRAFTSMAN', 'SHOP_STORE', 'TRADER_MERCHANT', 'SERVICE_PROVIDER', 'HYBRID'] as ProviderType[]).map(
+                        (pt) => (
+                          <option key={pt} value={pt}>
+                            {labelProviderType(pt, locale)}
+                          </option>
+                        )
+                      )}
+                    </select>
+                    <select
+                      aria-label={isAr ? 'نوع النشاط المستهدف' : 'Target activity type'}
+                      value={proposeActType}
+                      onChange={(e) => setProposeActType(e.target.value as ActivityType)}
+                      className="min-h-[34px] px-2.5 py-1 text-xs bg-white border border-stone-300 rounded-lg"
+                    >
+                      {(['SERVICES', 'PRODUCTS_AND_GOODS', 'BOTH'] as ActivityType[]).map((at) => (
+                        <option key={at} value={at}>
+                          {labelActivityType(at, locale)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="text"
+                      value={proposeReason}
+                      onChange={(e) => setProposeReason(e.target.value)}
+                      placeholder={
+                        isAr ? 'سبب مقترح إعادة التصنيف...' : 'Reason for proposed reclassification...'
+                      }
+                      className="flex-1 min-h-[34px] px-2.5 py-1 text-xs bg-white border border-stone-300 rounded-lg"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleProposeReclassSubmit}
+                      className="min-h-[34px] px-3 py-1 text-xs font-semibold text-white bg-[#0F766E] rounded-lg whitespace-nowrap"
+                    >
+                      {isAr ? 'إرسال المقترح' : 'Send Proposal'}
+                    </button>
+                  </div>
+                  {proposeError && (
+                    <p className="text-xs text-[#B91C1C]" role="alert">
+                      {proposeError}
+                    </p>
+                  )}
+                </div>
+              )}
+
               {state.reclassificationRequests.length === 0 ? (
                 <p className="text-xs text-stone-500">
                   {isAr ? 'لا توجد طلبات إعادة تصنيف حالياً.' : 'No reclassification requests yet.'}
@@ -1061,14 +1829,15 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                 <div className="divide-y divide-stone-100">
                   {state.reclassificationRequests.map((req) => {
                     const prov = state.providers.find((p) => p.id === req.providerId);
+                    const noteVal = reclassDecisionNotes[req.id] ?? '';
                     return (
                       <div key={req.id} className="py-3 space-y-2">
-                        <div className="flex items-center justify-between text-xs">
+                        <div className="flex items-center justify-between text-xs gap-2">
                           <span className="font-bold text-[#14171A]">
                             {isAr ? prov?.fullNameAr : prov?.fullNameEn}
                           </span>
                           <span className={`font-semibold ${statusColorClass(req.status)}`}>
-                            {req.status}
+                            {labelWorkflowStatus(req.status, locale)}
                           </span>
                         </div>
                         <p className="text-xs text-stone-600">
@@ -1076,25 +1845,47 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                           {labelActivityType(req.targetActivityType, locale)} — {req.reason}
                         </p>
                         {req.status === 'PENDING_REVIEW' && (
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onDecideReclassification(req.id, 'APPROVE', 'Verified')
+                          <div className="space-y-2 pt-1">
+                            <input
+                              type="text"
+                              value={noteVal}
+                              onChange={(e) =>
+                                setReclassDecisionNotes((prev) => ({
+                                  ...prev,
+                                  [req.id]: e.target.value,
+                                }))
                               }
-                              className="px-3 py-1 text-xs font-semibold text-white bg-[#0F766E] rounded-md"
-                            >
-                              {isAr ? 'اعتماد' : 'Approve'}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onDecideReclassification(req.id, 'REJECT', 'Missing signage')
-                              }
-                              className="px-3 py-1 text-xs font-semibold text-[#B91C1C] border border-red-200 rounded-md"
-                            >
-                              {isAr ? 'رفض' : 'Reject'}
-                            </button>
+                              placeholder={isAr ? 'ملاحظة الاعتماد أو الرفض...' : 'Approval or rejection note...'}
+                              className="w-full min-h-[34px] px-2.5 py-1 text-xs border border-stone-300 rounded-lg"
+                            />
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onDecideReclassification(
+                                    req.id,
+                                    'APPROVE',
+                                    noteVal.trim() || (isAr ? 'تم التحقق والاعتماد' : 'Verified')
+                                  )
+                                }
+                                className="min-h-[32px] px-3 py-1 text-xs font-semibold text-white bg-[#0F766E] rounded-md"
+                              >
+                                {isAr ? 'اعتماد' : 'Approve'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onDecideReclassification(
+                                    req.id,
+                                    'REJECT',
+                                    noteVal.trim() || (isAr ? 'المستندات غير مكتملة' : 'Missing verification evidence')
+                                  )
+                                }
+                                className="min-h-[32px] px-3 py-1 text-xs font-semibold text-[#B91C1C] border border-red-200 rounded-md"
+                              >
+                                {isAr ? 'رفض' : 'Reject'}
+                              </button>
+                            </div>
                           </div>
                         )}
                       </div>
@@ -1105,104 +1896,64 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
             </section>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* Grant Promotion Credit */}
-            <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-3">
-              <h2 className="text-sm font-bold text-[#14171A]">
-                {isAr ? 'منح رصيد ترويجي لمستخدم' : 'Grant Promotion Credit'}
-              </h2>
-              <div className="grid grid-cols-3 gap-2">
-                <select
-                  aria-label={isAr ? 'المستخدم' : 'User'}
-                  value={promoUserId}
-                  onChange={(e) => setPromoUserId(e.target.value)}
-                  className="px-2.5 py-2 text-xs bg-white border border-stone-300 rounded-lg"
-                >
-                  {state.customers.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {isAr ? c.fullNameAr : c.fullNameEn}
-                    </option>
-                  ))}
-                  {state.providers.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {isAr ? p.fullNameAr : p.fullNameEn}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  type="text"
-                  aria-label="Promo code"
-                  value={promoCode}
-                  onChange={(e) => setPromoCode(e.target.value)}
-                  className="px-2.5 py-2 text-xs font-mono-num border border-stone-300 rounded-lg"
-                />
-                <input
-                  type="number"
-                  aria-label="Promo EGP value"
-                  min={5}
-                  value={promoValue}
-                  onChange={(e) => setPromoValue(e.target.value)}
-                  className="px-2.5 py-2 text-xs font-mono-num border border-stone-300 rounded-lg"
-                />
-              </div>
-              <button
-                type="button"
-                onClick={() =>
-                  onGrantPromo({
-                    userId: promoUserId,
-                    code: promoCode || 'BONUS15',
-                    titleAr: `رصيد ترويجي ${promoValue} ج.م`,
-                    titleEn: `${promoValue} EGP Promotion Credit`,
-                    targetRole: 'BOTH',
-                    discountType: 'FIXED_EGP',
-                    valueEgp: Number(promoValue) || 15,
-                    validDays: 14,
-                  })
-                }
-                className="px-4 py-2 text-xs font-semibold text-white bg-[#14171A] hover:bg-stone-800 rounded-lg"
-              >
-                {isAr ? 'إصدار الرصيد الترويجي' : 'Issue Credit'}
-              </button>
-            </section>
-
-            {/* Review Moderation */}
-            <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-3">
-              <h2 className="text-sm font-bold text-[#14171A]">
-                {isAr ? 'مراجعة وإشراف التقييمات' : 'Review Moderation'}
-              </h2>
+          {/* Review Moderation */}
+          <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-3">
+            <h2 className="text-sm font-bold text-[#14171A]">
+              {isAr ? 'مراجعة وإشراف التقييمات' : 'Review Moderation'}
+            </h2>
+            {state.reviews.length === 0 ? (
+              <p className="text-xs text-stone-500">
+                {isAr ? 'لا توجد تقييمات مسجلة بعد.' : 'No reviews recorded yet.'}
+              </p>
+            ) : (
               <div className="divide-y divide-stone-100">
-                {state.reviews.map((rev) => (
-                  <div key={rev.id} className="py-2.5 flex items-start justify-between gap-3 text-xs">
-                    <div className="space-y-0.5">
-                      <p className="font-semibold text-[#14171A] font-mono-num">
-                        ★ {rev.rating}/5 · {rev.providerId}
-                      </p>
-                      <p className="text-stone-600">{rev.comment}</p>
+                {state.reviews.map((rev) => {
+                  const prov = state.providers.find((p) => p.id === rev.providerId);
+                  const cust = state.customers.find((c) => c.id === rev.customerId);
+                  return (
+                    <div key={rev.id} className="py-2.5 flex items-start justify-between gap-3 text-xs">
+                      <div className="space-y-0.5">
+                        <p className="font-semibold text-[#14171A]">
+                          <span className="font-mono-num text-[#B45309]">★ {rev.rating}/5</span>
+                          {' · '}
+                          {isAr ? prov?.fullNameAr ?? rev.providerId : prov?.fullNameEn ?? rev.providerId}
+                          <span className="text-stone-400 font-normal">
+                            {' '}
+                            ({isAr ? cust?.fullNameAr : cust?.fullNameEn})
+                          </span>
+                          {rev.isHidden && (
+                            <span className="text-[#B91C1C] ms-1.5">
+                              [{isAr ? 'مخفي' : 'Hidden'}]
+                            </span>
+                          )}
+                        </p>
+                        <p className="text-stone-600">{rev.comment || '—'}</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onToggleReviewVisibility(
+                            rev.id,
+                            !rev.isHidden,
+                            rev.isHidden ? 'Restored' : 'Policy moderation'
+                          )
+                        }
+                        className="min-h-[30px] px-2.5 py-1 text-xs font-semibold text-[#0F766E] hover:bg-teal-50 rounded-md whitespace-nowrap shrink-0"
+                      >
+                        {rev.isHidden
+                          ? isAr
+                            ? 'إظهار'
+                            : 'Restore'
+                          : isAr
+                          ? 'إخفاء'
+                          : 'Hide'}
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onToggleReviewVisibility(
-                          rev.id,
-                          !rev.isHidden,
-                          rev.isHidden ? 'Restored' : 'Policy moderation'
-                        )
-                      }
-                      className="text-xs font-semibold text-[#0F766E] hover:underline whitespace-nowrap shrink-0"
-                    >
-                      {rev.isHidden
-                        ? isAr
-                          ? 'إظهار'
-                          : 'Restore'
-                        : isAr
-                        ? 'إخفاء'
-                        : 'Hide'}
-                    </button>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
-            </section>
-          </div>
+            )}
+          </section>
         </div>
       )}
 
@@ -1215,11 +1966,13 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                 {isAr ? 'سجل التدقيق الإداري غير القابل للتعديل' : 'Immutable Operations Audit Log'}
               </h2>
               <p className="text-xs text-stone-500">
-                {isAr ? 'توثيق كامل لكل قرار KYC أو تسعير أو تعليق حساب' : 'Every KYC, fee, suspension, and maintenance action is recorded permanently'}
+                {isAr
+                  ? 'توثيق كامل لكل قرار توثيق أو تسعير أو منح رصيد أو تعليق حساب'
+                  : 'Every KYC, fee, credit grant, suspension, and maintenance action is recorded permanently'}
               </p>
             </div>
             <div className="relative">
-              <Search className="w-3.5 h-3.5 text-stone-400 absolute start-3 top-1/2 -translate-y-1/2" />
+              <Search className="w-3.5 h-3.5 text-stone-400 absolute start-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <label htmlFor="audit-search-input" className="sr-only">
                 {isAr ? 'بحث في السجل' : 'Search audit log'}
               </label>
@@ -1229,7 +1982,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                 value={auditQuery}
                 onChange={(e) => setAuditQuery(e.target.value)}
                 placeholder={isAr ? 'بحث بالإجراء أو المعرف...' : 'Filter by action or ID...'}
-                className="ps-8 pe-3 py-1.5 text-xs border border-stone-300 rounded-lg w-full sm:w-60"
+                className="min-h-[36px] ps-8 pe-3 py-1.5 text-xs border border-stone-300 rounded-lg w-full sm:w-60"
               />
             </div>
           </div>
@@ -1266,6 +2019,83 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
           </div>
         </section>
       )}
+
+      {/* Confirmation Dialog for Dangerous / Bulk Admin Actions */}
+      <ConfirmDialog
+        open={pendingConfirm !== null}
+        locale={locale}
+        tone={pendingConfirm?.kind === 'BULK_PROMO' ? 'primary' : 'danger'}
+        title={
+          pendingConfirm?.kind === 'KYC_DANGER'
+            ? pendingConfirm.action === 'REJECT'
+              ? isAr
+                ? 'تأكيد رفض التوثيق'
+                : 'Confirm KYC Rejection'
+              : isAr
+              ? 'تأكيد تعليق التوثيق'
+              : 'Confirm KYC Suspension'
+            : pendingConfirm?.kind === 'SUSPEND_ACCOUNT'
+            ? isAr
+              ? 'تأكيد تعليق الحساب'
+              : 'Confirm Account Suspension'
+            : isAr
+            ? 'تأكيد المنح الجماعي للرصيد المنصي'
+            : 'Confirm Bulk Platform Credit Grant'
+        }
+        description={
+          pendingConfirm?.kind === 'KYC_DANGER'
+            ? isAr
+              ? 'سيتم إيقاف توفر مقدم الخدمة فوراً وإبلاغه بسبب القرار وتسجيله في سجل التدقيق.'
+              : 'This will immediately disable provider availability, notify them of the reason, and record an audit entry.'
+            : pendingConfirm?.kind === 'SUSPEND_ACCOUNT'
+            ? isAr
+              ? 'سيدخل هذا الحساب في وضع القراءة فقط (يُمنع النشر، الشحن، القبول، والمراسلة) مع إظهار سبب التعليق للمستخدم.'
+              : 'This account will enter read-only mode (no publishing, top-ups, job acceptance, or messaging) with the reason shown to the user.'
+            : isAr
+            ? 'سيتم إصدار رصيد منصي وإرسال إشعار لكل حساب مؤهل في المجموعة المحددة دفعة واحدة.'
+            : 'A platform credit and notification will be issued to every eligible account in the selected group at once.'
+        }
+        details={
+          pendingConfirm?.kind === 'KYC_DANGER'
+            ? [
+                `${isAr ? 'مقدم الخدمة:' : 'Provider:'} ${pendingConfirm.providerName}`,
+                `${isAr ? 'السبب:' : 'Reason:'} ${pendingConfirm.reason}`,
+              ]
+            : pendingConfirm?.kind === 'SUSPEND_ACCOUNT'
+            ? [
+                `${isAr ? 'الحساب:' : 'Account:'} ${pendingConfirm.name} (${labelUserRole(pendingConfirm.targetRole, locale)})`,
+                `${isAr ? 'السبب الظاهر:' : 'Visible Reason:'} ${pendingConfirm.visibleReason}`,
+              ]
+            : pendingConfirm?.kind === 'BULK_PROMO'
+            ? [
+                `${isAr ? 'الفئة المستهدفة:' : 'Target Group:'} ${labelBulkPromoScope(pendingConfirm.scope, locale)}`,
+                `${isAr ? 'عدد المستفيدين:' : 'Recipients:'} ${pendingConfirm.recipientCount}`,
+                `${isAr ? 'الكود والقيمة:' : 'Code & Value:'} ${pendingConfirm.code} — ${
+                  pendingConfirm.discountType === 'FREE_MATCH'
+                    ? isAr
+                      ? 'مطابقة مجانية كاملة'
+                      : 'Full Free Match'
+                    : `${formatEgp(pendingConfirm.valueEgp, locale)} (${isAr ? 'إجمالي أقصى' : 'Max exposure'}: ${formatEgp(
+                        pendingConfirm.valueEgp * pendingConfirm.recipientCount,
+                        locale
+                      )})`
+                }`,
+                `${isAr ? 'الصلاحية:' : 'Validity:'} ${pendingConfirm.validDays} ${isAr ? 'يوم' : 'days'}`,
+              ]
+            : undefined
+        }
+        confirmLabel={
+          pendingConfirm?.kind === 'BULK_PROMO'
+            ? isAr
+              ? `تأكيد المنح (${pendingConfirm.recipientCount})`
+              : `Confirm Grant (${pendingConfirm.recipientCount})`
+            : isAr
+            ? 'تأكيد التنفيذ'
+            : 'Confirm Action'
+        }
+        onCancel={() => setPendingConfirm(null)}
+        onConfirm={executeConfirmedAction}
+      />
     </div>
   );
 };

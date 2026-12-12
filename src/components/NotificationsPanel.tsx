@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { Check, X } from 'lucide-react';
 import type { AppNotification, Locale } from '../domain/types';
 import { formatDateTime } from '../i18n/translations';
@@ -18,14 +18,26 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
 }) => {
   const isAr = locale === 'ar';
 
+  useEffect(() => {
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [onClose]);
+
   return (
     <div
       className="fixed inset-0 z-50 bg-stone-950/35 flex justify-end"
       role="dialog"
       aria-modal="true"
       aria-label={isAr ? 'الإشعارات' : 'Notifications'}
+      onClick={onClose}
     >
-      <div className="w-full max-w-md bg-white h-full flex flex-col border-s border-stone-200">
+      <div
+        className="w-full max-w-md bg-white h-full flex flex-col border-s border-stone-200"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="px-5 py-4 border-b border-stone-200 flex items-center justify-between gap-3">
           <h2 className="text-base font-bold text-[#14171A]">
             {isAr ? 'مركز الإشعارات' : 'Notifications'}
@@ -35,7 +47,7 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
               <button
                 type="button"
                 onClick={onMarkAllRead}
-                className="px-2.5 py-1 text-xs font-semibold text-[#0F766E] hover:bg-stone-100 rounded-md inline-flex items-center gap-1 whitespace-nowrap"
+                className="min-h-[34px] px-2.5 py-1 text-xs font-semibold text-[#0F766E] hover:bg-stone-100 rounded-md inline-flex items-center gap-1 whitespace-nowrap"
               >
                 <Check className="w-3.5 h-3.5" />
                 <span>{isAr ? 'تحديد الكل كمقروء' : 'Mark all read'}</span>
@@ -45,7 +57,7 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
               type="button"
               onClick={onClose}
               aria-label={isAr ? 'إغلاق الإشعارات' : 'Close notifications'}
-              className="p-1.5 text-stone-500 hover:text-[#14171A] rounded-lg hover:bg-stone-100"
+              className="min-h-[34px] min-w-[34px] flex items-center justify-center p-1.5 text-stone-500 hover:text-[#14171A] rounded-lg hover:bg-stone-100"
             >
               <X className="w-4 h-4" />
             </button>

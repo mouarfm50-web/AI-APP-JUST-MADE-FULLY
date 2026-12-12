@@ -27,6 +27,12 @@ import {
   decideReclassificationRequest,
   adminSetAccountStatus,
   adminUpsertFeeConfig,
+  adminGrantBulkPromotionCredit,
+  adminGrantPromotionCredit,
+  adminUpdatePlatformSettings,
+  customerCancelOpenJob,
+  customerDeleteDraftJob,
+  providerToggleServiceListing,
 } from './engine';
 
 test('Fee resolution follows Blueprint §F.7 precedence and skips ACTIVITY_DEFAULT on BOTH categories', () => {
@@ -475,3 +481,333 @@ test('createJobCommercialSnapshot captures exact independent customer & provider
   assert.equal(snap.openWindowMinutes, 20);
   assert.equal(snap.openWindowSource, 'CATEGORY_OVERRIDE');
 });
+
+test('Bulk platform credit grants issue credits to all customers, all providers, or all users with notifications and audit logs', () => {
+  let state = createInitialMarketplaceState(BASE_NOW_ISO);
+
+  // Suspend customer Salma to verify onlyActiveAccounts filtering
+  const susp = adminSetAccountStatus(state, {
+    targetRole: 'CUSTOMER',
+    userId: 'cust_salma',
+    nextStatus: 'SUSPENDED',
+    visibleReason: 'مراجعة مؤقتة',
+    internalNote: 'Test filter',
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(susp.ok, true);
+  if (!susp.ok) return;
+  state = susp.state;
+
+  // 1. Grant ALL_CUSTOMERS with onlyActiveAccounts = true -> only Nour gets credit
+  const bulkActiveCust = adminGrantBulkPromotionCredit(state, {
+    scope: 'ALL_CUSTOMERS',
+    code: 'EID25',
+    titleAr: 'هدية العيد للعملاء',
+    titleEn: 'Eid Customer Credit',
+    discountType: 'FIXED_EGP',
+    valueEgp: 25,
+    validDays: 14,
+    onlyActiveAccounts: true,
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(bulkActiveCust.ok, true);
+  if (!bulkActiveCust.ok) return;
+  assert.equal(bulkActiveCust.data.grantedCount, 1);
+  assert.deepEqual(bulkActiveCust.data.recipientIds, ['cust_nour']);
+  const grantedCustCredit = bulkActiveCust.state.promotionCredits.find(
+    (c) => c.id === bulkActiveCust.data.creditIds[0]
+  )!;
+  assert.equal(grantedCustCredit.userId, 'cust_nour');
+  assert.equal(grantedCustCredit.targetRole, 'CUSTOMER');
+  state = bulkActiveCust.state;
+
+  // Verify audit log and notification created
+  assert.equal(state.auditLogs[0].action, 'PROMOTION_BULK_GRANTED');
+  assert.ok(
+    state.notifications.some(
+      (n) => n.userId === 'cust_nour' && n.type === 'PROMOTION_GRANTED' && n.titleEn.includes('EID25')
+    )
+  );
+
+  // 2. Grant ALL_CUSTOMERS with onlyActiveAccounts = false -> both Nour and Salma get credit
+  const bulkAllCust = adminGrantBulkPromotionCredit(state, {
+    scope: 'ALL_CUSTOMERS',
+    code: 'WELCOME_ALL',
+    titleAr: 'رصيد ترحيبي لجميع العملاء',
+    titleEn: 'Welcome Credit for All Customers',
+    discountType: 'FREE_MATCH',
+    valueEgp: 0,
+    validDays: 30,
+    onlyActiveAccounts: false,
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(bulkAllCust.ok, true);
+  if (!bulkAllCust.ok) return;
+  assert.equal(bulkAllCust.data.grantedCount, 2);
+  state = bulkAllCust.state;
+
+  // 3. Grant ALL_PROVIDERS -> all 3 providers receive provider-targeted credits
+  const bulkProv = adminGrantBulkPromotionCredit(state, {
+    scope: 'ALL_PROVIDERS',
+    code: 'PRO_BOOST20',
+    titleAr: 'دعم مقدمي الخدمة',
+    titleEn: 'Provider Boost Credit',
+    discountType: 'FIXED_EGP',
+    valueEgp: 20,
+    validDays: 7,
+    onlyActiveAccounts: true,
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(bulkProv.ok, true);
+  if (!bulkProv.ok) return;
+  assert.equal(bulkProv.data.grantedCount, 3);
+  const provCreditSet = new Set(bulkProv.data.creditIds);
+  assert.ok(
+    bulkProv.state.promotionCredits
+      .filter((c) => provCreditSet.has(c.id))
+      .every((c) => c.targetRole === 'PROVIDER')
+  );
+  state = bulkProv.state;
+
+  // 4. Grant ALL_USERS (active only -> 1 active customer + 3 active providers = 4)
+  const bulkEveryone = adminGrantBulkPromotionCredit(state, {
+    scope: 'ALL_USERS',
+    code: 'PLATFORM10',
+    titleAr: 'رصيد للجميع',
+    titleEn: 'Platform Credit',
+    discountType: 'FIXED_EGP',
+    valueEgp: 10,
+    validDays: 10,
+    onlyActiveAccounts: true,
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(bulkEveryone.ok, true);
+  if (!bulkEveryone.ok) return;
+  assert.equal(bulkEveryone.data.grantedCount, 4);
+
+  // 5. Validation rejections
+  const badCode = adminGrantBulkPromotionCredit(state, {
+    scope: 'ALL_CUSTOMERS',
+    code: '!',
+    titleAr: 'x',
+    titleEn: 'x',
+    discountType: 'FIXED_EGP',
+    valueEgp: 10,
+    validDays: 10,
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(badCode.ok, false);
+
+  const badVal = adminGrantBulkPromotionCredit(state, {
+    scope: 'ALL_PROVIDERS',
+    code: 'VALID10',
+    titleAr: 'x',
+    titleEn: 'x',
+    discountType: 'FIXED_EGP',
+    valueEgp: 0,
+    validDays: 10,
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(badVal.ok, false);
+
+  const badSingleUser = adminGrantPromotionCredit(state, {
+    userId: 'non_existent_user',
+    code: 'BONUS15',
+    titleAr: 'x',
+    titleEn: 'x',
+    targetRole: 'CUSTOMER',
+    discountType: 'FIXED_EGP',
+    valueEgp: 15,
+    validDays: 14,
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(badSingleUser.ok, false);
+});
+
+test('Bulk-granted platform credit automatically covers match fees for customers and providers', () => {
+  let state = createInitialMarketplaceState(BASE_NOW_ISO);
+
+  // Issue a 50 EGP bulk credit to all customers (covers 100% of Salma's 20 EGP plumbing fee!)
+  const bulkCust = adminGrantBulkPromotionCredit(state, {
+    scope: 'ALL_CUSTOMERS',
+    code: 'GIFT50',
+    titleAr: 'رصيد منصي 50 ج.م',
+    titleEn: '50 EGP Platform Gift',
+    discountType: 'FIXED_EGP',
+    valueEgp: 50,
+    validDays: 14,
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(bulkCust.ok, true);
+  if (!bulkCust.ok) return;
+  state = bulkCust.state;
+
+  // Customer Salma (originally 50 EGP balance, no prior promos) publishes a plumbing job -> 0 EGP reserved!
+  const pub = createAndOptionallyPublishJob(state, {
+    customerId: 'cust_salma',
+    craftId: 'cat_plumbing',
+    activityType: 'SERVICES',
+    regionId: 'reg_maadi',
+    location: { lat: 29.961, lng: 31.258 },
+    addressDetails: 'شارع 9، المعادي، شقة 3',
+    title: 'تغيير محبس مياه رئيسي',
+    description: 'تغيير محبس المياه الرئيسي للحمام وفحص التوصيلات.',
+    publishImmediately: true,
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(pub.ok, true);
+  if (!pub.ok) return;
+  assert.equal(pub.data.job.status, 'OPEN');
+
+  const resv = pub.state.reservations.find((r) => r.jobId === pub.data.job.id)!;
+  assert.equal(resv.reservedAmountEgp, 0);
+  assert.equal(resv.promotionCoverageEgp, 20);
+});
+
+test('Customer can cancel an OPEN job to release reservation and delete a DRAFT job', () => {
+  let state = createInitialMarketplaceState(BASE_NOW_ISO);
+
+  // Create draft job and delete it
+  const draftRes = createAndOptionallyPublishJob(state, {
+    customerId: 'cust_nour',
+    craftId: 'cat_plumbing',
+    activityType: 'SERVICES',
+    regionId: 'reg_maadi',
+    location: { lat: 29.9602, lng: 31.2569 },
+    addressDetails: 'Maadi St 9, Apt 2',
+    title: 'مسودة فحص مواسير',
+    description: 'فحص أولي لتسريب خفيف أسفل الحوض.',
+    publishImmediately: false,
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(draftRes.ok, true);
+  if (!draftRes.ok) return;
+  state = draftRes.state;
+  const draftId = draftRes.data.job.id;
+
+  const delOk = customerDeleteDraftJob(state, { jobId: draftId, customerId: 'cust_nour' });
+  assert.equal(delOk.ok, true);
+  if (!delOk.ok) return;
+  state = delOk.state;
+  assert.equal(state.jobs.some((j) => j.id === draftId), false);
+
+  // Cannot delete an OPEN job via deleteDraft
+  const delOpenBlocked = customerDeleteDraftJob(state, {
+    jobId: 'job_open_plumbing_1',
+    customerId: 'cust_nour',
+  });
+  assert.equal(delOpenBlocked.ok, false);
+
+  // Cancel seeded OPEN job -> restores 10 EGP reserved balance to Nour
+  const beforeCancel = computeWalletSummary({
+    userId: 'cust_nour',
+    ledgers: state.ledgers,
+    reservations: state.reservations,
+    promotionCredits: state.promotionCredits,
+    nowIso: BASE_NOW_ISO,
+  });
+  const cancelRes = customerCancelOpenJob(state, {
+    jobId: 'job_open_plumbing_1',
+    customerId: 'cust_nour',
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(cancelRes.ok, true);
+  if (!cancelRes.ok) return;
+  state = cancelRes.state;
+
+  const cancelledJob = state.jobs.find((j) => j.id === 'job_open_plumbing_1')!;
+  assert.equal(cancelledJob.status, 'EXPIRED');
+  assert.equal(cancelledJob.expiredReason, 'CUSTOMER_CANCELLED');
+
+  const afterCancel = computeWalletSummary({
+    userId: 'cust_nour',
+    ledgers: state.ledgers,
+    reservations: state.reservations,
+    promotionCredits: state.promotionCredits,
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(beforeCancel.reservedBalanceEgp, 20);
+  assert.equal(afterCancel.reservedBalanceEgp, 0);
+  assert.equal(
+    afterCancel.availableBalanceEgp,
+    beforeCancel.availableBalanceEgp + beforeCancel.reservedBalanceEgp
+  );
+});
+
+test('Provider can withdraw active service listing to unblock secondary category removal', () => {
+  let state = createInitialMarketplaceState(BASE_NOW_ISO);
+
+  // Withdraw Hassan's active service in cat_plumbing_leak (srv_hassan_2)
+  const toggleRes = providerToggleServiceListing(state, {
+    providerId: 'prov_hassan',
+    serviceId: 'srv_hassan_2',
+    isActive: false,
+  });
+  assert.equal(toggleRes.ok, true);
+  if (!toggleRes.ok) return;
+  state = toggleRes.state;
+
+  // Now REMOVE_SECONDARY for cat_plumbing_leak succeeds!
+  const removeRes = submitCategoryChangeRequest(state, {
+    providerId: 'prov_hassan',
+    requestType: 'REMOVE_SECONDARY',
+    targetCategoryId: 'cat_plumbing_leak',
+    reason: 'أركز حالياً على السباكة العامة فقط',
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(removeRes.ok, true);
+  if (!removeRes.ok) return;
+  assert.equal(
+    removeRes.state.providers
+      .find((p) => p.id === 'prov_hassan')!
+      .secondaryCategoryIds.includes('cat_plumbing_leak'),
+    false
+  );
+  assert.equal(removeRes.state.auditLogs[0].action, 'SECONDARY_CATEGORY_REMOVED');
+});
+
+test('Hardened validations reject bad coordinates, incomplete resubmits, and safely clamp platform settings', () => {
+  let state = createInitialMarketplaceState(BASE_NOW_ISO);
+
+  // Request correction on base_location + base_location_address
+  const req = adminReviewKyc(state, {
+    providerId: 'prov_tarek',
+    action: 'REQUEST_CORRECTION',
+    requestedFields: {
+      base_location: 'حدث الإحداثيات',
+      base_location_address: 'أكمل العنوان',
+    },
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(req.ok, true);
+  if (!req.ok) return;
+  state = req.state;
+
+  // Invalid coordinates rejected
+  const badCoords = providerHandleCorrection(state, {
+    providerId: 'prov_tarek',
+    mode: 'RESUBMIT',
+    updates: {
+      baseLocation: { lat: 999, lng: 31.2 },
+      baseLocationAddress: 'عمارة 10 شارع الطيران',
+    },
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(badCoords.ok, false);
+
+  // Platform settings clamp NaN / out-of-range values safely
+  const clamped = adminUpdatePlatformSettings(state, {
+    jobOpenWindowMinutes: 5000,
+    maxOpenWindowMinutes: 120,
+    communicationWindowHours: Number.NaN,
+    minTopUpEgp: -50,
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(clamped.ok, true);
+  if (!clamped.ok) return;
+  assert.equal(clamped.state.settings.maxOpenWindowMinutes, 120);
+  assert.equal(clamped.state.settings.jobOpenWindowMinutes, 120);
+  assert.equal(clamped.state.settings.communicationWindowHours, state.settings.communicationWindowHours);
+  assert.equal(clamped.state.settings.minTopUpEgp, 1);
+});
+

@@ -1,10 +1,12 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { computeWalletSummary } from '../domain/eligibility';
-import type { AccountStatus, Locale, MarketplaceState } from '../domain/types';
+import type { AccountStatus, LedgerEntryType, Locale, MarketplaceState } from '../domain/types';
 import {
   formatDateTime,
   formatEgp,
   labelLedgerType,
+  labelPromoStatus,
+  labelReservationStatus,
   statusColorClass,
 } from '../i18n/translations';
 
@@ -26,6 +28,8 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
   const isAr = locale === 'ar';
   const [amountInput, setAmountInput] = useState<string>('100');
   const [formError, setFormError] = useState<string | null>(null);
+  const [ledgerFilter, setLedgerFilter] = useState<'ALL' | LedgerEntryType>('ALL');
+  const lastSubmitMsRef = useRef<number>(0);
 
   const nowIso = new Date().toISOString();
   const summary = computeWalletSummary({
@@ -36,13 +40,23 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
     nowIso,
   });
 
-  const userLedgers = state.ledgers.filter((l) => l.userId === userId);
+  const allUserLedgers = state.ledgers.filter((l) => l.userId === userId);
+  const userLedgers =
+    ledgerFilter === 'ALL'
+      ? allUserLedgers
+      : allUserLedgers.filter((l) => l.entryType === ledgerFilter);
   const userReservations = state.reservations.filter((r) => r.customerId === userId);
   const userCredits = state.promotionCredits.filter((c) => c.userId === userId);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
+
+    const now = Date.now();
+    if (now - lastSubmitMsRef.current < 400) {
+      return;
+    }
+
     const parsed = Number(amountInput);
     if (!Number.isFinite(parsed) || parsed < state.settings.minTopUpEgp) {
       setFormError(
@@ -52,7 +66,16 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
       );
       return;
     }
-    const idempotencyKey = `topup_${userId}_${Date.now()}`;
+    if (parsed > 50000) {
+      setFormError(
+        isAr
+          ? 'الحد الأقصى للعملية الواحدة هو 50,000 ج.م.'
+          : 'Maximum single top-up is 50,000 EGP.'
+      );
+      return;
+    }
+    lastSubmitMsRef.current = now;
+    const idempotencyKey = `topup_${userId}_${now}`;
     onTopUp(parsed, idempotencyKey);
   };
 
@@ -106,7 +129,7 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
           </p>
           <p className="mt-1 text-xs text-stone-500">
             {isAr
-              ? `${summary.activeReservationsCount} حجز نشط · ${summary.activePromotionCreditsCount} رصيد ترويجي`
+              ? `${summary.activeReservationsCount} حجز نشط · ${summary.activePromotionCreditsCount} رصيد ترويجي نشط`
               : `${summary.activeReservationsCount} active hold(s) · ${summary.activePromotionCreditsCount} active promo credit(s)`}
           </p>
         </div>
@@ -119,10 +142,10 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
             <h2 className="text-base font-bold text-[#14171A]">
               {isAr ? 'شحن المحفظة التشغيلية' : 'Operational Wallet Top-Up'}
             </h2>
-            <p className="text-xs text-stone-500 mt-1">
+            <p className="text-xs text-stone-500 mt-1 leading-relaxed">
               {isAr
-                ? `شحن فوري بمحاكاة بوابة Paymob بمفتاح منع التكرار (الحد الأدنى ${state.settings.minTopUpEgp} ج.م).`
-                : `Instant verified top-up with idempotency protection (minimum ${state.settings.minTopUpEgp} EGP).`}
+                ? `محاكاة شحن محلي بمفتاح منع التكرار (الحد الأدنى ${state.settings.minTopUpEgp} ج.م). الشحن الحقيقي بـ Paymob يتطلب خادم webhooks معتمد.`
+                : `Simulated local top-up with idempotency key (min ${state.settings.minTopUpEgp} EGP). Live Paymob settlement requires a trusted server webhook.`}
             </p>
           </div>
 
@@ -138,11 +161,12 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
                 id={`topup-amount-${userId}`}
                 type="number"
                 min={state.settings.minTopUpEgp}
+                max={50000}
                 step="5"
                 value={amountInput}
                 onChange={(e) => setAmountInput(e.target.value)}
                 disabled={accountStatus !== 'ACTIVE'}
-                className="w-full px-3 py-2 text-sm font-mono-num bg-white border border-stone-300 rounded-lg disabled:bg-stone-100 disabled:text-stone-400"
+                className="w-full min-h-[40px] px-3 py-2 text-sm font-mono-num bg-white border border-stone-300 rounded-lg disabled:bg-stone-100 disabled:text-stone-400"
               />
             </div>
 
@@ -152,8 +176,15 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
                   key={preset}
                   type="button"
                   disabled={accountStatus !== 'ACTIVE'}
-                  onClick={() => setAmountInput(String(preset))}
-                  className="px-3 py-1.5 text-xs font-mono-num font-semibold border border-stone-200 rounded-lg text-stone-700 hover:border-[#0F766E] hover:text-[#0F766E] disabled:opacity-40 whitespace-nowrap shrink-0"
+                  onClick={() => {
+                    setAmountInput(String(preset));
+                    setFormError(null);
+                  }}
+                  className={`min-h-[36px] px-3 py-1.5 text-xs font-mono-num font-semibold border rounded-lg disabled:opacity-40 whitespace-nowrap shrink-0 ${
+                    amountInput === String(preset)
+                      ? 'border-[#0F766E] bg-teal-50/70 text-[#0F766E]'
+                      : 'border-stone-200 text-stone-700 hover:border-[#0F766E] hover:text-[#0F766E]'
+                  }`}
                 >
                   +{preset} {isAr ? 'ج.م' : 'EGP'}
                 </button>
@@ -177,7 +208,7 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
             <button
               type="submit"
               disabled={accountStatus !== 'ACTIVE'}
-              className="w-full py-2.5 px-4 text-sm font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+              className="w-full min-h-[42px] py-2.5 px-4 text-sm font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
             >
               {isAr ? 'تأكيد شحن المحفظة' : 'Confirm Wallet Top-Up'}
             </button>
@@ -187,7 +218,7 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
         <section className="lg:col-span-7 bg-white border border-stone-200 rounded-xl p-5 space-y-4">
           <div className="flex items-center justify-between">
             <h2 className="text-base font-bold text-[#14171A]">
-              {isAr ? 'الأرصدة الترويجية والقسائم' : 'Promotion Credits'}
+              {isAr ? 'الأرصدة الترويجية والمنصية' : 'Platform & Promotion Credits'}
             </h2>
             <span className="text-xs text-stone-500 font-mono-num">
               {userCredits.length}
@@ -201,10 +232,11 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
                 : 'No promotion credits are assigned to this account yet.'}
             </p>
           ) : (
-            <div className="divide-y divide-stone-100">
+            <div className="divide-y divide-stone-100 max-h-72 overflow-y-auto">
               {userCredits.map((credit) => (
                 <div
                   key={credit.id}
+                  data-testid={`promo-credit-${credit.code}`}
                   className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
                 >
                   <div>
@@ -234,7 +266,7 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
                       credit.status
                     )}`}
                   >
-                    {credit.status}
+                    {labelPromoStatus(credit.status, locale)}
                   </span>
                 </div>
               ))}
@@ -250,13 +282,13 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
                 {userReservations.slice(0, 5).map((res) => (
                   <div
                     key={res.id}
-                    className="py-2 flex items-center justify-between text-xs gap-4"
+                    className="py-2 flex flex-wrap items-center justify-between text-xs gap-2"
                   >
                     <div className="text-stone-600 truncate">
                       <span className="font-mono-num">{res.jobId}</span>
                       <span className="mx-1.5 text-stone-400">·</span>
                       <span>
-                        {isAr ? 'الرسوم الإجمالية' : 'Gross'}:{' '}
+                        {isAr ? 'الرسوم' : 'Gross'}:{' '}
                         <span className="font-mono-num">
                           {formatEgp(res.grossFeeEgp, locale)}
                         </span>
@@ -276,7 +308,7 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
                         {formatEgp(res.reservedAmountEgp, locale)}
                       </span>
                       <span className={`font-semibold ${statusColorClass(res.status)}`}>
-                        {res.status}
+                        {labelReservationStatus(res.status, locale)}
                       </span>
                     </div>
                   </div>
@@ -289,7 +321,7 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
 
       {/* Append-Only Ledger Table */}
       <section className="bg-white border border-stone-200 rounded-xl overflow-hidden">
-        <div className="px-5 py-4 border-b border-stone-200 flex items-center justify-between">
+        <div className="px-5 py-4 border-b border-stone-200 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-base font-bold text-[#14171A]">
               {isAr ? 'دفتر حركات المحفظة (غير قابل للتعديل)' : 'Append-Only Wallet Ledger'}
@@ -300,9 +332,27 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
                 : 'Every credit and match deduction is permanently recorded'}
             </p>
           </div>
-          <span className="text-xs text-stone-500 font-mono-num">
-            {userLedgers.length} {isAr ? 'قيد' : 'entries'}
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1 p-1 bg-stone-200/70 rounded-lg max-w-full overflow-x-auto">
+              {(['ALL', 'TOP_UP', 'MATCH_FEE', 'PROMOTION_COVERAGE'] as const).map((ft) => (
+                <button
+                  key={ft}
+                  type="button"
+                  onClick={() => setLedgerFilter(ft)}
+                  className={`px-2.5 py-1 text-xs font-semibold rounded-md whitespace-nowrap ${
+                    ledgerFilter === ft
+                      ? 'bg-white text-[#14171A] shadow-xs'
+                      : 'text-stone-600 hover:text-[#14171A]'
+                  }`}
+                >
+                  {ft === 'ALL' ? (isAr ? 'الكل' : 'All') : labelLedgerType(ft, locale)}
+                </button>
+              ))}
+            </div>
+            <span className="text-xs text-stone-500 font-mono-num">
+              {userLedgers.length} {isAr ? 'قيد' : 'entries'}
+            </span>
+          </div>
         </div>
 
         <div className="overflow-x-auto">
@@ -327,7 +377,7 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
               {userLedgers.length === 0 ? (
                 <tr>
                   <td colSpan={4} className="py-8 text-center text-stone-500 text-sm">
-                    {isAr ? 'لا توجد حركات مسجلة بعد.' : 'No ledger entries recorded yet.'}
+                    {isAr ? 'لا توجد حركات مطابقة للتصفية.' : 'No matching ledger entries.'}
                   </td>
                 </tr>
               ) : (

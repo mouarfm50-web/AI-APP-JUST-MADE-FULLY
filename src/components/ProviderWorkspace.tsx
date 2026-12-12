@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, MapPin, MessageSquare, ShieldAlert, Star } from 'lucide-react';
 import {
   computeWalletSummary,
@@ -45,6 +45,7 @@ interface ProviderWorkspaceProps {
     mode: 'SAVE' | 'RESUBMIT',
     updates: {
       baseLocationAddress?: string;
+      baseLocation?: { lat: number; lng: number };
       nationalIdFrontUrl?: string;
       nationalIdBackUrl?: string;
     }
@@ -60,6 +61,7 @@ interface ProviderWorkspaceProps {
     }>;
     reason: string;
   }) => void;
+  onToggleServiceListing: (serviceId: string, isActive: boolean) => void;
   onSubmitReclassification: (payload: {
     targetProviderType: ProviderType;
     targetActivityType: ActivityType;
@@ -86,6 +88,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
   onUpdateProfile,
   onHandleCorrection,
   onSubmitCategoryRequest,
+  onToggleServiceListing,
   onSubmitReclassification,
   onRespondReclassification,
   onTopUp,
@@ -94,16 +97,19 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
   const isAr = locale === 'ar';
   const nowIso = new Date(nowMs).toISOString();
 
-  // Guided Correction form state
+  // Guided Correction form state (re-synced when provider changes)
   const [corrAddress, setCorrAddress] = useState(provider.baseLocationAddress);
   const [corrFrontUrl, setCorrFrontUrl] = useState(provider.nationalIdFrontUrl);
   const [corrBackUrl, setCorrBackUrl] = useState(provider.nationalIdBackUrl);
+  const [corrLat, setCorrLat] = useState(String(provider.baseLocation.lat));
+  const [corrLng, setCorrLng] = useState(String(provider.baseLocation.lng));
 
   // Category Change Request state
   const [catReqType, setCatReqType] = useState<CategoryRequestType>('ADD_SECONDARY');
-  const [targetCatId, setTargetCatId] = useState<string>('cat_painting');
+  const [targetCatId, setTargetCatId] = useState<string>('');
   const [retainOldPrimary, setRetainOldPrimary] = useState<boolean>(false);
   const [catReason, setCatReason] = useState('');
+  const [catError, setCatError] = useState<string | null>(null);
   const [reconcileActions, setReconcileActions] = useState<Record<string, 'REMAP' | 'WITHDRAW'>>({});
 
   // Reclassification Request state
@@ -111,6 +117,52 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
   const [targetActType, setTargetActType] = useState<ActivityType>('BOTH');
   const [storefrontUrl, setStorefrontUrl] = useState(provider.storefrontPhotoUrl ?? '');
   const [reclassReason, setReclassReason] = useState('');
+  const [reclassError, setReclassError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setCorrAddress(provider.baseLocationAddress);
+    setCorrFrontUrl(provider.nationalIdFrontUrl);
+    setCorrBackUrl(provider.nationalIdBackUrl);
+    setCorrLat(String(provider.baseLocation.lat));
+    setCorrLng(String(provider.baseLocation.lng));
+    setStorefrontUrl(provider.storefrontPhotoUrl ?? '');
+    setCatError(null);
+    setReclassError(null);
+  }, [
+    provider.id,
+    provider.reviewRound,
+    provider.baseLocationAddress,
+    provider.nationalIdFrontUrl,
+    provider.nationalIdBackUrl,
+    provider.baseLocation.lat,
+    provider.baseLocation.lng,
+    provider.storefrontPhotoUrl,
+  ]);
+
+  const availableTargetCategories = useMemo(() => {
+    const active = state.categories.filter((c) => c.isActive);
+    if (catReqType === 'REMOVE_SECONDARY') {
+      return state.categories.filter((c) => provider.secondaryCategoryIds.includes(c.id));
+    }
+    if (catReqType === 'ADD_SECONDARY') {
+      return active.filter(
+        (c) =>
+          c.id !== provider.primaryCategoryId && !provider.secondaryCategoryIds.includes(c.id)
+      );
+    }
+    // CHANGE_PRIMARY
+    return active.filter((c) => c.id !== provider.primaryCategoryId);
+  }, [state.categories, catReqType, provider.primaryCategoryId, provider.secondaryCategoryIds]);
+
+  useEffect(() => {
+    if (availableTargetCategories.length === 0) {
+      setTargetCatId('');
+      return;
+    }
+    if (!availableTargetCategories.some((c) => c.id === targetCatId)) {
+      setTargetCatId(availableTargetCategories[0].id);
+    }
+  }, [availableTargetCategories, targetCatId]);
 
   const wallet = useMemo(
     () =>
@@ -179,12 +231,19 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
     [state.matches, provider.id]
   );
 
+  const myServices = useMemo(
+    () => state.providerServices.filter((s) => s.providerId === provider.id),
+    [state.providerServices, provider.id]
+  );
+
   const myActivePrimaryServices = useMemo(
-    () =>
-      state.providerServices.filter(
-        (s) => s.providerId === provider.id && s.categoryId === provider.primaryCategoryId && s.isActive
-      ),
-    [state.providerServices, provider.id, provider.primaryCategoryId]
+    () => myServices.filter((s) => s.categoryId === provider.primaryCategoryId && s.isActive),
+    [myServices, provider.primaryCategoryId]
+  );
+
+  const myVisibleReviews = useMemo(
+    () => state.reviews.filter((r) => r.providerId === provider.id && !r.isHidden),
+    [state.reviews, provider.id]
   );
 
   const isSuspended = provider.accountStatus !== 'ACTIVE';
@@ -198,6 +257,71 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
     if (next.length > 0) {
       onUpdateProfile({ workRegionIds: next });
     }
+  };
+
+  const handleSubmitCategory = () => {
+    setCatError(null);
+    if (!targetCatId) {
+      setCatError(
+        isAr ? 'لا توجد فئة مستهدفة متاحة لهذا الإجراء.' : 'No eligible target category for this action.'
+      );
+      return;
+    }
+    if (catReason.trim().length < 3) {
+      setCatError(
+        isAr
+          ? 'يرجى كتابة مبرر واضح للطلب (3 أحرف على الأقل).'
+          : 'Please enter a brief justification (at least 3 characters).'
+      );
+      return;
+    }
+    onSubmitCategoryRequest({
+      requestType: catReqType,
+      targetCategoryId: targetCatId,
+      retainOldPrimaryAsSecondary: retainOldPrimary,
+      reconciliationPlan:
+        catReqType === 'CHANGE_PRIMARY' && !retainOldPrimary
+          ? myActivePrimaryServices.map((s) => ({
+              serviceId: s.id,
+              action: reconcileActions[s.id] ?? 'REMAP',
+              newCategoryId: targetCatId,
+            }))
+          : [],
+      reason: catReason.trim(),
+    });
+    setCatReason('');
+  };
+
+  const handleSubmitReclass = () => {
+    setReclassError(null);
+    if (reclassReason.trim().length < 3) {
+      setReclassError(
+        isAr
+          ? 'يرجى توضيح سبب إعادة التصنيف (3 أحرف على الأقل).'
+          : 'Please explain the reason for reclassification (at least 3 characters).'
+      );
+      return;
+    }
+    if (
+      (targetProvType === 'SHOP_STORE' ||
+        targetProvType === 'TRADER_MERCHANT' ||
+        targetProvType === 'HYBRID') &&
+      storefrontUrl.trim().length < 3
+    ) {
+      setReclassError(
+        isAr
+          ? 'صورة واجهة النشاط التجاري مطلوبة لهذا النوع من مقدمي الخدمة.'
+          : 'Storefront photo evidence is required for this provider type.'
+      );
+      return;
+    }
+    onSubmitReclassification({
+      targetProviderType: targetProvType,
+      targetActivityType: targetActType,
+      storefrontPhotoUrl: storefrontUrl.trim(),
+      reason: reclassReason.trim(),
+    });
+    setReclassReason('');
   };
 
   return (
@@ -218,7 +342,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
         </div>
       )}
 
-      {/* Guided KYC Correction Banner (v1.9.1) */}
+      {/* Guided KYC Correction Banner */}
       {openCorrectionTask && (
         <section
           data-testid="provider-correction-panel"
@@ -257,7 +381,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                       type="text"
                       value={corrAddress}
                       onChange={(e) => setCorrAddress(e.target.value)}
-                      className="w-full px-3 py-1.5 text-sm border border-stone-300 rounded-lg"
+                      className="w-full min-h-[38px] px-3 py-1.5 text-sm border border-stone-300 rounded-lg"
                     />
                   )}
                   {fieldKey === 'national_id_front_url' && (
@@ -266,7 +390,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                       type="text"
                       value={corrFrontUrl}
                       onChange={(e) => setCorrFrontUrl(e.target.value)}
-                      className="w-full px-3 py-1.5 text-sm font-mono-num border border-stone-300 rounded-lg"
+                      className="w-full min-h-[38px] px-3 py-1.5 text-sm font-mono-num border border-stone-300 rounded-lg"
                     />
                   )}
                   {fieldKey === 'national_id_back_url' && (
@@ -275,13 +399,38 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                       type="text"
                       value={corrBackUrl}
                       onChange={(e) => setCorrBackUrl(e.target.value)}
-                      className="w-full px-3 py-1.5 text-sm font-mono-num border border-stone-300 rounded-lg"
+                      className="w-full min-h-[38px] px-3 py-1.5 text-sm font-mono-num border border-stone-300 rounded-lg"
                     />
                   )}
                   {fieldKey === 'base_location' && (
-                    <p className="text-xs font-mono-num text-stone-600">
-                      {provider.baseLocation.lat.toFixed(4)}, {provider.baseLocation.lng.toFixed(4)}
-                    </p>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label htmlFor="corr-lat" className="block text-[11px] text-stone-500 mb-0.5">
+                          {isAr ? 'خط العرض (Lat)' : 'Latitude'}
+                        </label>
+                        <input
+                          id="corr-lat"
+                          type="number"
+                          step="0.0001"
+                          value={corrLat}
+                          onChange={(e) => setCorrLat(e.target.value)}
+                          className="w-full min-h-[36px] px-2.5 py-1 text-xs font-mono-num border border-stone-300 rounded-lg"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="corr-lng" className="block text-[11px] text-stone-500 mb-0.5">
+                          {isAr ? 'خط الطول (Lng)' : 'Longitude'}
+                        </label>
+                        <input
+                          id="corr-lng"
+                          type="number"
+                          step="0.0001"
+                          value={corrLng}
+                          onChange={(e) => setCorrLng(e.target.value)}
+                          className="w-full min-h-[36px] px-2.5 py-1 text-xs font-mono-num border border-stone-300 rounded-lg"
+                        />
+                      </div>
+                    </div>
                   )}
                 </div>
               )
@@ -294,11 +443,12 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
               onClick={() =>
                 onHandleCorrection('SAVE', {
                   baseLocationAddress: corrAddress,
+                  baseLocation: { lat: Number(corrLat), lng: Number(corrLng) },
                   nationalIdFrontUrl: corrFrontUrl,
                   nationalIdBackUrl: corrBackUrl,
                 })
               }
-              className="px-4 py-2 text-xs font-semibold text-stone-800 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg whitespace-nowrap"
+              className="min-h-[38px] px-4 py-2 text-xs font-semibold text-stone-800 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg whitespace-nowrap"
             >
               {isAr ? 'حفظ التعديلات كمسودة' : 'Save Correction Draft'}
             </button>
@@ -307,11 +457,12 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
               onClick={() =>
                 onHandleCorrection('RESUBMIT', {
                   baseLocationAddress: corrAddress,
+                  baseLocation: { lat: Number(corrLat), lng: Number(corrLng) },
                   nationalIdFrontUrl: corrFrontUrl,
                   nationalIdBackUrl: corrBackUrl,
                 })
               }
-              className="px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg whitespace-nowrap"
+              className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg whitespace-nowrap"
             >
               {isAr ? 'إعادة الإرسال للمراجعة' : 'Resubmit for Review'}
             </button>
@@ -340,14 +491,14 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
             <button
               type="button"
               onClick={() => onRespondReclassification(req.id, 'CONFIRM', storefrontUrl)}
-              className="px-3.5 py-1.5 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg whitespace-nowrap"
+              className="min-h-[36px] px-3.5 py-1.5 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg whitespace-nowrap"
             >
               {isAr ? 'تأكيد وإرسال للاعتماد' : 'Confirm'}
             </button>
             <button
               type="button"
               onClick={() => onRespondReclassification(req.id, 'DECLINE')}
-              className="px-3.5 py-1.5 text-xs font-semibold text-[#B91C1C] bg-white border border-red-200 hover:bg-red-50 rounded-lg whitespace-nowrap"
+              className="min-h-[36px] px-3.5 py-1.5 text-xs font-semibold text-[#B91C1C] bg-white border border-red-200 hover:bg-red-50 rounded-lg whitespace-nowrap"
             >
               {isAr ? 'رفض' : 'Decline'}
             </button>
@@ -393,18 +544,30 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-4 shrink-0">
-          <div className="text-xs text-stone-600">
-            {isAr ? 'المتاح' : 'Available'}:{' '}
-            <strong className="font-mono-num text-[#14171A]">
-              {formatEgp(wallet.availableBalanceEgp, locale)}
-            </strong>
+          <div className="flex items-center gap-3 text-xs text-stone-600">
+            <span>
+              {isAr ? 'المتاح' : 'Available'}:{' '}
+              <strong className="font-mono-num text-[#14171A]">
+                {formatEgp(wallet.availableBalanceEgp, locale)}
+              </strong>
+            </span>
+            {wallet.activePromotionCreditsCount > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-[#15803D] font-semibold">
+                  {isAr
+                    ? `${wallet.activePromotionCreditsCount} رصيد منصي`
+                    : `${wallet.activePromotionCreditsCount} promo credit`}
+                </span>
+              </>
+            )}
           </div>
           <button
             type="button"
             data-testid="provider-availability-toggle"
             disabled={isSuspended || provider.kycStatus !== 'APPROVED'}
             onClick={() => onUpdateProfile({ isAvailable: !provider.isAvailable })}
-            className={`px-4 py-2 text-xs font-semibold rounded-lg border whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed ${
+            className={`min-h-[38px] px-4 py-2 text-xs font-semibold rounded-lg border whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed ${
               provider.isAvailable
                 ? 'bg-[#0F766E] text-white border-[#0F766E] hover:bg-[#115E59]'
                 : 'bg-white text-stone-700 border-stone-300 hover:bg-stone-50'
@@ -426,7 +589,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
         <button
           type="button"
           onClick={() => onTabChange('feed')}
-          className={`px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+          className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
             activeTab === 'feed'
               ? 'bg-white text-[#14171A] shadow-xs'
               : 'text-stone-600 hover:text-[#14171A]'
@@ -438,7 +601,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
         <button
           type="button"
           onClick={() => onTabChange('matches')}
-          className={`px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+          className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
             activeTab === 'matches'
               ? 'bg-white text-[#14171A] shadow-xs'
               : 'text-stone-600 hover:text-[#14171A]'
@@ -450,18 +613,18 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
         <button
           type="button"
           onClick={() => onTabChange('profile')}
-          className={`px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+          className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
             activeTab === 'profile'
               ? 'bg-white text-[#14171A] shadow-xs'
               : 'text-stone-600 hover:text-[#14171A]'
           }`}
         >
-          {isAr ? 'النطاق والفئات والتصنيف' : 'Radius, Categories & KYC'}
+          {isAr ? 'النطاق والفئات والخدمات' : 'Radius, Categories & Services'}
         </button>
         <button
           type="button"
           onClick={() => onTabChange('wallet')}
-          className={`px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+          className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
             activeTab === 'wallet'
               ? 'bg-white text-[#14171A] shadow-xs'
               : 'text-stone-600 hover:text-[#14171A]'
@@ -562,7 +725,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                       <button
                         type="button"
                         onClick={() => onAcceptJob(job.id)}
-                        className="px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                        className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
                       >
                         <CheckCircle2 className="w-4 h-4" />
                         <span>{isAr ? 'قبول الطلب الآن' : 'Accept Job'}</span>
@@ -612,7 +775,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={() => onOpenMatch(match)}
-                    className="px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
                   >
                     <MessageSquare className="w-4 h-4" />
                     <span>
@@ -626,98 +789,200 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
         </div>
       )}
 
-      {/* TAB 3: Operational Profile, Radius, Categories & Reclassification */}
+      {/* TAB 3: Operational Profile, Radius, Categories, Services & Reviews */}
       {activeTab === 'profile' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* Left: Radius & Work Areas */}
-          <section className="lg:col-span-5 bg-white border border-stone-200 rounded-xl p-5 space-y-5">
-            <div>
-              <h2 className="text-base font-bold text-[#14171A]">
-                {isAr ? 'نطاق المطابقة ومناطق العمل' : 'Match Radius & Work Areas'}
-              </h2>
-              <p className="text-xs text-stone-500 mt-1">
-                {isAr
-                  ? 'نطاق التغطية الجغرافي المخصص بين 300 متر و 5000 متر من موقعك الأساسي.'
-                  : 'Custom geodesic discovery radius between 300m and 5000m from your base location.'}
-              </p>
-            </div>
+          {/* Left: Radius, Work Areas & Customer Reviews */}
+          <div className="lg:col-span-5 space-y-6">
+            <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-5">
+              <div>
+                <h2 className="text-base font-bold text-[#14171A]">
+                  {isAr ? 'نطاق المطابقة ومناطق العمل' : 'Match Radius & Work Areas'}
+                </h2>
+                <p className="text-xs text-stone-500 mt-1">
+                  {isAr
+                    ? 'نطاق التغطية الجغرافي المخصص بين 300 متر و 5000 متر من موقعك الأساسي.'
+                    : 'Custom geodesic discovery radius between 300m and 5000m from your base location.'}
+                </p>
+              </div>
 
-            <div className="space-y-2">
-              <div className="flex items-center justify-between text-xs">
-                <label htmlFor="provider-radius-slider" className="font-semibold text-stone-700">
-                  {isAr ? 'نطاق المطابقة المخصص' : 'Custom Match Radius'}
-                </label>
-                <span className="font-mono-num font-bold text-[#0F766E]">
-                  {provider.customMatchRadiusMeters} m
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <label htmlFor="provider-radius-slider" className="font-semibold text-stone-700">
+                    {isAr ? 'نطاق المطابقة المخصص' : 'Custom Match Radius'}
+                  </label>
+                  <span className="font-mono-num font-bold text-[#0F766E]">
+                    {provider.customMatchRadiusMeters} m
+                  </span>
+                </div>
+                <input
+                  id="provider-radius-slider"
+                  type="range"
+                  min={300}
+                  max={5000}
+                  step={100}
+                  disabled={isSuspended}
+                  value={provider.customMatchRadiusMeters}
+                  onChange={(e) =>
+                    onUpdateProfile({ customMatchRadiusMeters: Number(e.target.value) })
+                  }
+                  className="w-full accent-[#0F766E]"
+                />
+                <div className="flex justify-between text-[11px] font-mono-num text-stone-400">
+                  <span>300m</span>
+                  <span>2500m</span>
+                  <span>5000m</span>
+                </div>
+              </div>
+
+              <div className="space-y-2 pt-3 border-t border-stone-100">
+                <p className="text-xs font-semibold text-stone-700">
+                  {isAr ? 'المناطق الإدارية المعتمدة' : 'Active Work Regions'}
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  {state.regions.map((reg) => {
+                    const checked = provider.workRegionIds.includes(reg.id);
+                    return (
+                      <label
+                        key={reg.id}
+                        className="flex items-center gap-2 text-xs text-stone-700 p-2 rounded-lg border border-stone-200 cursor-pointer hover:bg-stone-50"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={isSuspended}
+                          onChange={() => handleToggleRegion(reg.id)}
+                          className="accent-[#0F766E]"
+                        />
+                        <span className="truncate">{isAr ? reg.nameAr : reg.nameEn}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-stone-100 text-xs text-stone-600 space-y-1">
+                <p className="font-semibold text-stone-700">
+                  {isAr ? 'مستندات التوثيق المسجلة' : 'Recorded KYC Documents'}
+                </p>
+                <p>
+                  {isAr ? 'العنوان' : 'Address'}: {provider.baseLocationAddress}
+                </p>
+                <p className="font-mono-num text-[11px] text-stone-500">
+                  {isAr ? 'وجه البطاقة' : 'ID Front'}: {provider.nationalIdFrontUrl}
+                </p>
+                <p className="font-mono-num text-[11px] text-stone-500">
+                  {isAr ? 'ظهر البطاقة' : 'ID Back'}: {provider.nationalIdBackUrl}
+                </p>
+                <p className="font-mono-num text-[11px] text-stone-500">
+                  {isAr ? 'جولة المراجعة' : 'Review Round'}: #{provider.reviewRound}
+                </p>
+              </div>
+            </section>
+
+            {/* Received Customer Reviews */}
+            <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold text-[#14171A]">
+                  {isAr ? 'تقييمات العملاء' : 'Customer Reviews'}
+                </h2>
+                <span className="text-xs font-mono-num text-[#B45309] font-semibold">
+                  ★ {provider.ratingAverage} ({myVisibleReviews.length})
                 </span>
               </div>
-              <input
-                id="provider-radius-slider"
-                type="range"
-                min={300}
-                max={5000}
-                step={100}
-                disabled={isSuspended}
-                value={provider.customMatchRadiusMeters}
-                onChange={(e) =>
-                  onUpdateProfile({ customMatchRadiusMeters: Number(e.target.value) })
-                }
-                className="w-full accent-[#0F766E]"
-              />
-              <div className="flex justify-between text-[11px] font-mono-num text-stone-400">
-                <span>300m</span>
-                <span>2500m</span>
-                <span>5000m</span>
-              </div>
-            </div>
+              {myVisibleReviews.length === 0 ? (
+                <p className="text-xs text-stone-500 py-4 text-center">
+                  {isAr ? 'لا توجد تقييمات ظاهرة حتى الآن.' : 'No visible reviews yet.'}
+                </p>
+              ) : (
+                <div className="divide-y divide-stone-100">
+                  {myVisibleReviews.map((rev) => {
+                    const cust = state.customers.find((c) => c.id === rev.customerId);
+                    return (
+                      <div key={rev.id} className="py-2.5 space-y-1 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-[#14171A]">
+                            {isAr ? cust?.fullNameAr : cust?.fullNameEn}
+                          </span>
+                          <span className="font-mono-num text-[#B45309] font-semibold">
+                            ★ {rev.rating}/5
+                          </span>
+                        </div>
+                        <p className="text-stone-600">{rev.comment || '—'}</p>
+                        <p className="text-[11px] text-stone-400 font-mono-num">
+                          {formatDateTime(rev.createdAt, locale)}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          </div>
 
-            <div className="space-y-2 pt-3 border-t border-stone-100">
-              <p className="text-xs font-semibold text-stone-700">
-                {isAr ? 'المناطق الإدارية المعتمدة' : 'Active Work Regions'}
-              </p>
-              <div className="grid grid-cols-2 gap-2">
-                {state.regions.map((reg) => {
-                  const checked = provider.workRegionIds.includes(reg.id);
-                  return (
-                    <label
-                      key={reg.id}
-                      className="flex items-center gap-2 text-xs text-stone-700 p-2 rounded-lg border border-stone-200 cursor-pointer hover:bg-stone-50"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        disabled={isSuspended}
-                        onChange={() => handleToggleRegion(reg.id)}
-                        className="accent-[#0F766E]"
-                      />
-                      <span className="truncate">{isAr ? reg.nameAr : reg.nameEn}</span>
-                    </label>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="pt-3 border-t border-stone-100 text-xs text-stone-600 space-y-1">
-              <p className="font-semibold text-stone-700">
-                {isAr ? 'مستندات التوثيق المسجلة' : 'Recorded KYC Documents'}
-              </p>
-              <p>
-                {isAr ? 'العنوان' : 'Address'}: {provider.baseLocationAddress}
-              </p>
-              <p className="font-mono-num text-[11px] text-stone-500">
-                ID Front: {provider.nationalIdFrontUrl}
-              </p>
-              <p className="font-mono-num text-[11px] text-stone-500">
-                ID Back: {provider.nationalIdBackUrl}
-              </p>
-              <p className="font-mono-num text-[11px] text-stone-500">
-                {isAr ? 'جولة المراجعة' : 'Review Round'}: #{provider.reviewRound}
-              </p>
-            </div>
-          </section>
-
-          {/* Right: Category Management + Reclassification Workflows */}
+          {/* Right: My Service Listings + Category Management + Reclassification Workflows */}
           <div className="lg:col-span-7 space-y-6">
+            {/* My Service Listings */}
+            <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h2 className="text-base font-bold text-[#14171A]">
+                    {isAr ? 'قائمة خدماتي المرتبطة بالفئات' : 'My Service Listings'}
+                  </h2>
+                  <p className="text-xs text-stone-500 mt-0.5">
+                    {isAr
+                      ? 'يجب إيقاف/سحب الخدمات النشطة التابعة لفئة ثانوية قبل إزالتها.'
+                      : 'Active services tied to a secondary category must be withdrawn before removing that category.'}
+                  </p>
+                </div>
+                <span className="text-xs font-mono-num text-stone-500">{myServices.length}</span>
+              </div>
+              {myServices.length === 0 ? (
+                <p className="text-xs text-stone-500 py-3">
+                  {isAr ? 'لا توجد خدمات مسجلة.' : 'No service listings yet.'}
+                </p>
+              ) : (
+                <div className="divide-y divide-stone-100">
+                  {myServices.map((srv) => {
+                    const cat = state.categories.find((c) => c.id === srv.categoryId);
+                    return (
+                      <div
+                        key={srv.id}
+                        className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                      >
+                        <div>
+                          <p className="font-semibold text-[#14171A]">
+                            {isAr ? srv.titleAr : srv.titleEn}
+                          </p>
+                          <p className="text-stone-500">
+                            {isAr ? cat?.nameAr : cat?.nameEn} ·{' '}
+                            <span className={srv.isActive ? 'text-[#15803D] font-semibold' : 'text-stone-400'}>
+                              {srv.isActive ? (isAr ? 'نشطة' : 'Active') : isAr ? 'مسحوبة' : 'Withdrawn'}
+                            </span>
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={isSuspended}
+                          onClick={() => onToggleServiceListing(srv.id, !srv.isActive)}
+                          className="min-h-[32px] px-3 py-1 text-xs font-semibold rounded-lg border border-stone-300 text-stone-700 hover:bg-stone-50 disabled:opacity-40 whitespace-nowrap"
+                        >
+                          {srv.isActive
+                            ? isAr
+                              ? 'سحب الخدمة'
+                              : 'Withdraw'
+                            : isAr
+                            ? 'إعادة تفعيل'
+                            : 'Activate'}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            {/* Primary & Secondary Category Management */}
             <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-4">
               <div>
                 <h2 className="text-base font-bold text-[#14171A]">
@@ -751,8 +1016,11 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                   <select
                     id="cat-req-type"
                     value={catReqType}
-                    onChange={(e) => setCatReqType(e.target.value as CategoryRequestType)}
-                    className="w-full px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
+                    onChange={(e) => {
+                      setCatReqType(e.target.value as CategoryRequestType);
+                      setCatError(null);
+                    }}
+                    className="w-full min-h-[38px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
                   >
                     <option value="ADD_SECONDARY">
                       {isAr ? 'إضافة فئة ثانوية (يتطلب اعتماد)' : 'Add Secondary Category'}
@@ -773,14 +1041,21 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                   <select
                     id="cat-target-id"
                     value={targetCatId}
+                    disabled={availableTargetCategories.length === 0}
                     onChange={(e) => setTargetCatId(e.target.value)}
-                    className="w-full px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
+                    className="w-full min-h-[38px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
                   >
-                    {state.categories.map((cat) => (
-                      <option key={cat.id} value={cat.id}>
-                        {isAr ? cat.nameAr : cat.nameEn}
+                    {availableTargetCategories.length === 0 ? (
+                      <option value="">
+                        {isAr ? 'لا توجد فئات متاحة لهذا الإجراء' : 'No eligible categories'}
                       </option>
-                    ))}
+                    ) : (
+                      availableTargetCategories.map((cat) => (
+                        <option key={cat.id} value={cat.id}>
+                          {isAr ? cat.nameAr : cat.nameEn}
+                        </option>
+                      ))
+                    )}
                   </select>
                 </div>
               </div>
@@ -838,7 +1113,13 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                 </div>
               )}
 
-              <div className="flex gap-2">
+              {catError && (
+                <p className="text-xs text-[#B91C1C]" role="alert">
+                  {catError}
+                </p>
+              )}
+
+              <div className="flex flex-col sm:flex-row gap-2">
                 <label htmlFor="cat-reason-input" className="sr-only">
                   {isAr ? 'سبب الطلب' : 'Reason'}
                 </label>
@@ -847,30 +1128,14 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                   type="text"
                   value={catReason}
                   onChange={(e) => setCatReason(e.target.value)}
-                  placeholder={isAr ? 'اكتب مبرر أو تفاصيل الخبرة...' : 'Brief justification or experience note...'}
-                  className="flex-1 px-3 py-2 text-xs border border-stone-300 rounded-lg"
+                  placeholder={isAr ? 'اكتب مبرر أو تفاصيل الخبرة (إلزامي)...' : 'Brief justification or experience note (required)...'}
+                  className="flex-1 min-h-[38px] px-3 py-2 text-xs border border-stone-300 rounded-lg"
                 />
                 <button
                   type="button"
-                  disabled={isSuspended}
-                  onClick={() => {
-                    onSubmitCategoryRequest({
-                      requestType: catReqType,
-                      targetCategoryId: targetCatId,
-                      retainOldPrimaryAsSecondary: retainOldPrimary,
-                      reconciliationPlan:
-                        catReqType === 'CHANGE_PRIMARY' && !retainOldPrimary
-                          ? myActivePrimaryServices.map((s) => ({
-                              serviceId: s.id,
-                              action: reconcileActions[s.id] ?? 'REMAP',
-                              newCategoryId: targetCatId,
-                            }))
-                          : [],
-                      reason: catReason || (isAr ? 'توسيع نطاق العمل' : 'Expanding trade scope'),
-                    });
-                    setCatReason('');
-                  }}
-                  className="px-4 py-2 text-xs font-semibold text-white bg-[#14171A] hover:bg-stone-800 rounded-lg disabled:opacity-40 whitespace-nowrap shrink-0"
+                  disabled={isSuspended || availableTargetCategories.length === 0}
+                  onClick={handleSubmitCategory}
+                  className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#14171A] hover:bg-stone-800 rounded-lg disabled:opacity-40 whitespace-nowrap shrink-0"
                 >
                   {isAr ? 'إرسال الطلب' : 'Submit Request'}
                 </button>
@@ -886,7 +1151,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                 <p className="text-xs text-stone-500 mt-1">
                   {isAr
                     ? 'التحول إلى محل أو تاجر أو هجين يتطلب إرفاق صورة واجهة النشاط التجاري وموافقة الإدارة.'
-                    : 'Changing to SHOP_STORE, TRADER_MERCHANT, or HYBRID requires storefront photo evidence and Admin approval.'}
+                    : 'Changing to Shop/Store, Trader, or Hybrid requires storefront photo evidence and Admin approval.'}
                 </p>
               </div>
 
@@ -899,7 +1164,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                     id="reclass-provider-type"
                     value={targetProvType}
                     onChange={(e) => setTargetProvType(e.target.value as ProviderType)}
-                    className="w-full px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
+                    className="w-full min-h-[38px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
                   >
                     {(['CRAFTSMAN', 'SHOP_STORE', 'TRADER_MERCHANT', 'SERVICE_PROVIDER', 'HYBRID'] as ProviderType[]).map(
                       (pt) => (
@@ -919,7 +1184,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                     id="reclass-activity-type"
                     value={targetActType}
                     onChange={(e) => setTargetActType(e.target.value as ActivityType)}
-                    className="w-full px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
+                    className="w-full min-h-[38px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
                   >
                     {(['SERVICES', 'PRODUCTS_AND_GOODS', 'BOTH'] as ActivityType[]).map((at) => (
                       <option key={at} value={at}>
@@ -941,12 +1206,12 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                     value={storefrontUrl}
                     onChange={(e) => setStorefrontUrl(e.target.value)}
                     placeholder="kyc/storefront_photo.jpg"
-                    className="w-full px-3 py-2 text-xs font-mono-num border border-stone-300 rounded-lg"
+                    className="w-full min-h-[38px] px-3 py-2 text-xs font-mono-num border border-stone-300 rounded-lg"
                   />
                 </div>
                 <div>
                   <label htmlFor="reclass-reason" className="block text-xs font-semibold text-stone-700 mb-1">
-                    {isAr ? 'سبب إعادة التصنيف' : 'Reason'}
+                    {isAr ? 'سبب إعادة التصنيف (إلزامي)' : 'Reason (Required)'}
                   </label>
                   <input
                     id="reclass-reason"
@@ -954,24 +1219,22 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                     value={reclassReason}
                     onChange={(e) => setReclassReason(e.target.value)}
                     placeholder={isAr ? 'افتتاح معرض قطع غيار...' : 'Opened hardware storefront...'}
-                    className="w-full px-3 py-2 text-xs border border-stone-300 rounded-lg"
+                    className="w-full min-h-[38px] px-3 py-2 text-xs border border-stone-300 rounded-lg"
                   />
                 </div>
               </div>
 
+              {reclassError && (
+                <p className="text-xs text-[#B91C1C]" role="alert">
+                  {reclassError}
+                </p>
+              )}
+
               <button
                 type="button"
                 disabled={isSuspended}
-                onClick={() => {
-                  onSubmitReclassification({
-                    targetProviderType: targetProvType,
-                    targetActivityType: targetActType,
-                    storefrontPhotoUrl: storefrontUrl,
-                    reason: reclassReason || (isAr ? 'تطوير النشاط التجاري' : 'Business expansion'),
-                  });
-                  setReclassReason('');
-                }}
-                className="px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 whitespace-nowrap"
+                onClick={handleSubmitReclass}
+                className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 whitespace-nowrap"
               >
                 {isAr ? 'تقديم طلب إعادة التصنيف' : 'Request Reclassification'}
               </button>

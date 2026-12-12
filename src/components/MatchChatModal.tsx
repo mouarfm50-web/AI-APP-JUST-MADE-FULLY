@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Phone, Send, Star, X } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { MapPin, Phone, Send, Star, X } from 'lucide-react';
 import type { AccountStatus, Locale, MarketplaceState, MatchRecord } from '../domain/types';
 import { formatDateTime, formatEgp } from '../i18n/translations';
 
@@ -10,6 +10,7 @@ interface MatchChatModalProps {
   viewerId: string;
   viewerAccountStatus: AccountStatus;
   locale: Locale;
+  nowMs: number;
   onClose: () => void;
   onSendMessage: (matchId: string, body: string) => void;
   onSubmitReview?: (matchId: string, rating: number, comment: string) => void;
@@ -22,6 +23,7 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
   viewerId,
   viewerAccountStatus,
   locale,
+  nowMs,
   onClose,
   onSendMessage,
   onSubmitReview,
@@ -30,13 +32,22 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
   const [messageBody, setMessageBody] = useState('');
   const [rating, setRating] = useState<number>(5);
   const [comment, setComment] = useState('');
+  const [reviewError, setReviewError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [onClose]);
 
   const job = state.jobs.find((j) => j.id === match.jobId);
   const customer = state.customers.find((c) => c.id === match.customerId);
   const provider = state.providers.find((p) => p.id === match.providerId);
   const messages = state.chatMessages.filter((m) => m.matchId === match.id);
   const existingReview = state.reviews.find((r) => r.matchId === match.id);
-  const windowOpen = Date.parse(match.communicationWindowUntil) > Date.now();
+  const windowOpen = Date.parse(match.communicationWindowUntil) > nowMs;
   const canSend = viewerAccountStatus === 'ACTIVE' && windowOpen;
 
   const counterpartName =
@@ -61,7 +72,14 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
   const handleReview = (e: React.FormEvent) => {
     e.preventDefault();
     if (!onSubmitReview) return;
-    onSubmitReview(match.id, rating, comment);
+    if (comment.trim().length > 600) {
+      setReviewError(
+        isAr ? 'الحد الأقصى للتعليق هو 600 حرف.' : 'Review comment must be 600 characters or less.'
+      );
+      return;
+    }
+    setReviewError(null);
+    onSubmitReview(match.id, rating, comment.trim());
     setComment('');
   };
 
@@ -71,13 +89,17 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label={isAr ? 'تفاصيل ومحادثة المطابقة' : 'Match Details & Chat'}
+      onClick={onClose}
     >
-      <div className="w-full max-w-xl bg-white h-full flex flex-col border-s border-stone-200">
+      <div
+        className="w-full max-w-xl bg-white h-full flex flex-col border-s border-stone-200"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Header */}
         <div className="px-5 py-4 border-b border-stone-200 flex items-start justify-between gap-4">
           <div className="min-w-0">
             <p className="text-xs text-stone-500 font-mono-num">
-              {match.id} · {formatDateTime(match.createdAt, locale)}
+              {isAr ? 'مطابقة' : 'Match'} #{match.id.split('_').pop()?.toUpperCase() ?? match.id.slice(-4).toUpperCase()} · {formatDateTime(match.createdAt, locale)}
             </p>
             <h2 className="text-base font-bold text-[#14171A] truncate mt-0.5">
               {job?.title ?? (isAr ? 'مطابقة نشطة' : 'Active Match')}
@@ -87,13 +109,13 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label={isAr ? 'إغلاق المحادثة' : 'Close match drawer'}
-            className="p-2 text-stone-500 hover:text-[#14171A] rounded-lg hover:bg-stone-100 shrink-0"
+            className="min-h-[36px] min-w-[36px] flex items-center justify-center p-2 text-stone-500 hover:text-[#14171A] rounded-lg hover:bg-stone-100 shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        {/* Contact & Commercial Breakdown */}
+        {/* Contact, Revealed Address & Commercial Breakdown */}
         <div className="px-5 py-4 bg-stone-50 border-b border-stone-200 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -113,6 +135,18 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
               <span dir="ltr">{counterpartPhone}</span>
             </div>
           </div>
+
+          {job?.addressDetails && (
+            <div className="flex items-start gap-2 text-xs text-stone-700 bg-white border border-stone-200 rounded-lg px-3 py-2">
+              <MapPin className="w-3.5 h-3.5 text-[#0F766E] shrink-0 mt-0.5" />
+              <div>
+                <span className="font-semibold text-[#14171A]">
+                  {isAr ? 'العنوان المكشوف للزيارة: ' : 'Revealed Service Address: '}
+                </span>
+                <span>{job.addressDetails}</span>
+              </div>
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-stone-600 pt-2 border-t border-stone-200">
             <span>
@@ -223,12 +257,12 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
               placeholder={
                 isAr ? 'اكتب رسالة للطرف الآخر...' : 'Write a message to coordinate...'
               }
-              className="flex-1 px-3 py-2 text-sm border border-stone-300 rounded-lg disabled:bg-stone-100"
+              className="flex-1 min-h-[40px] px-3 py-2 text-sm border border-stone-300 rounded-lg disabled:bg-stone-100"
             />
             <button
               type="submit"
               disabled={!canSend || !messageBody.trim()}
-              className="px-4 py-2 text-sm font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              className="min-h-[40px] px-4 py-2 text-sm font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <Send className="w-4 h-4" />
               <span>{isAr ? 'إرسال' : 'Send'}</span>
@@ -279,7 +313,12 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
                     ))}
                   </div>
                 </div>
-                <div className="flex gap-2">
+                {reviewError && (
+                  <p className="text-xs text-[#B91C1C]" role="alert">
+                    {reviewError}
+                  </p>
+                )}
+                <div className="flex flex-col sm:flex-row gap-2">
                   <label htmlFor="review-comment-input" className="sr-only">
                     {isAr ? 'تعليق التقييم' : 'Review comment'}
                   </label>
@@ -291,11 +330,11 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
                     placeholder={
                       isAr ? 'اكتب تقييمك لجودة الخدمة والالتزام...' : 'Share feedback on quality and punctuality...'
                     }
-                    className="flex-1 px-3 py-1.5 text-xs bg-white border border-stone-300 rounded-lg"
+                    className="flex-1 min-h-[38px] px-3 py-1.5 text-xs bg-white border border-stone-300 rounded-lg"
                   />
                   <button
                     type="submit"
-                    className="px-3 py-1.5 text-xs font-semibold text-white bg-[#14171A] hover:bg-stone-800 rounded-lg whitespace-nowrap shrink-0"
+                    className="min-h-[38px] px-3.5 py-1.5 text-xs font-semibold text-white bg-[#14171A] hover:bg-stone-800 rounded-lg whitespace-nowrap shrink-0"
                   >
                     {isAr ? 'إرسال التقييم' : 'Submit Review'}
                   </button>

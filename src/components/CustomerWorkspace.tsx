@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { MessageSquare, PlusCircle, ShieldAlert } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { MessageSquare, PlusCircle, Search, ShieldAlert, Trash2, Wallet, XCircle } from 'lucide-react';
 import {
   computeWalletSummary,
   findEligibleProvidersForJob,
@@ -23,8 +23,10 @@ import {
   labelActivityType,
   labelFeeScope,
   labelJobStatus,
+  labelReservationStatus,
   statusColorClass,
 } from '../i18n/translations';
+import { ConfirmDialog } from './ConfirmDialog';
 import { WalletPanel } from './WalletPanel';
 
 export type CustomerTab = 'request' | 'jobs' | 'wallet';
@@ -49,6 +51,8 @@ interface CustomerWorkspaceProps {
     publishImmediately: boolean;
   }) => void;
   onPublishDraft: (jobId: string) => void;
+  onCancelOpenJob: (jobId: string) => void;
+  onDeleteDraftJob: (jobId: string) => void;
   onTopUp: (amountEgp: number, idempotencyKey: string) => void;
   onOpenMatch: (match: MatchRecord) => void;
 }
@@ -62,6 +66,8 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
   nowMs,
   onCreateJob,
   onPublishDraft,
+  onCancelOpenJob,
+  onDeleteDraftJob,
   onTopUp,
   onOpenMatch,
 }) => {
@@ -79,7 +85,19 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
   const [addressDetails, setAddressDetails] = useState('');
   const [budgetText, setBudgetText] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | JobStatus>('ALL');
+  const [searchQuery, setSearchQuery] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
+  const [pendingAction, setPendingAction] = useState<
+    | { type: 'cancel'; jobId: string; title: string; reservedAmountEgp: number }
+    | { type: 'delete'; jobId: string; title: string }
+    | null
+  >(null);
+
+  // Sync default region when switching active customer persona
+  useEffect(() => {
+    setRegionId(customer.regionId || 'reg_maadi');
+    setFormError(null);
+  }, [customer.id, customer.regionId]);
 
   const selectedCategory =
     state.categories.find((c) => c.id === craftId) ?? activeCategories[0];
@@ -164,13 +182,27 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
     nowIso,
   ]);
 
-  const myJobs = useMemo(
-    () =>
-      state.jobs
-        .filter((j) => j.customerId === customer.id)
-        .filter((j) => (statusFilter === 'ALL' ? true : j.status === statusFilter)),
-    [state.jobs, customer.id, statusFilter]
+  const allMyJobs = useMemo(
+    () => state.jobs.filter((j) => j.customerId === customer.id),
+    [state.jobs, customer.id]
   );
+
+  const myJobs = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return allMyJobs
+      .filter((j) => (statusFilter === 'ALL' ? true : j.status === statusFilter))
+      .filter((j) => {
+        if (!q) return true;
+        const cat = state.categories.find((c) => c.id === j.craftId);
+        const reg = state.regions.find((r) => r.id === j.regionId);
+        return (
+          j.title.toLowerCase().includes(q) ||
+          j.description.toLowerCase().includes(q) ||
+          (cat && (cat.nameAr.toLowerCase().includes(q) || cat.nameEn.toLowerCase().includes(q))) ||
+          (reg && (reg.nameAr.toLowerCase().includes(q) || reg.nameEn.toLowerCase().includes(q)))
+        );
+      });
+  }, [allMyJobs, statusFilter, searchQuery, state.categories, state.regions]);
 
   const handleSubmit = (publishImmediately: boolean) => {
     setFormError(null);
@@ -185,8 +217,16 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
     if (title.trim().length < 3 || description.trim().length < 5 || addressDetails.trim().length < 3) {
       setFormError(
         isAr
-          ? 'يرجى استكمال عنوان الطلب والوصف وتفاصيل الموقع بشكل واضح.'
-          : 'Please complete the request title, description, and address details.'
+          ? 'يرجى استكمال عنوان الطلب (3 أحرف على الأقل) والوصف (5 أحرف) وتفاصيل الموقع.'
+          : 'Please complete the request title (3+ chars), description (5+ chars), and address details.'
+      );
+      return;
+    }
+    if (publishImmediately && wallet.availableBalanceEgp < promoPreview.netDueEgp) {
+      setFormError(
+        isAr
+          ? 'الرصيد المتاح لا يكفي لحجز رسوم النشر. يمكنك حفظ الطلب كمسودة أو شحن المحفظة أولاً.'
+          : 'Available balance is too low to reserve the publish fee. Save as draft or top up your wallet first.'
       );
       return;
     }
@@ -246,7 +286,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
           <button
             type="button"
             onClick={() => onTabChange('request')}
-            className={`px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+            className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
               activeTab === 'request'
                 ? 'bg-white text-[#14171A] shadow-xs'
                 : 'text-stone-600 hover:text-[#14171A]'
@@ -257,22 +297,19 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
           <button
             type="button"
             onClick={() => onTabChange('jobs')}
-            className={`px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+            className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
               activeTab === 'jobs'
                 ? 'bg-white text-[#14171A] shadow-xs'
                 : 'text-stone-600 hover:text-[#14171A]'
             }`}
           >
             {isAr ? 'طلباتي والمطابقات' : 'My Jobs & Matches'} (
-            <span className="font-mono-num">
-              {state.jobs.filter((j) => j.customerId === customer.id).length}
-            </span>
-            )
+            <span className="font-mono-num">{allMyJobs.length}</span>)
           </button>
           <button
             type="button"
             onClick={() => onTabChange('wallet')}
-            className={`px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+            className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
               activeTab === 'wallet'
                 ? 'bg-white text-[#14171A] shadow-xs'
                 : 'text-stone-600 hover:text-[#14171A]'
@@ -282,7 +319,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
           </button>
         </div>
 
-        <div className="flex items-center gap-3 text-xs text-stone-600">
+        <div className="flex flex-wrap items-center gap-3 text-xs text-stone-600">
           <span>
             {isAr ? 'الرصيد المتاح' : 'Available'}:{' '}
             <strong className="font-mono-num text-[#14171A]">
@@ -296,13 +333,23 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
               {formatEgp(wallet.reservedBalanceEgp, locale)}
             </strong>
           </span>
+          {wallet.activePromotionCreditsCount > 0 && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="text-[#15803D] font-semibold">
+                {isAr
+                  ? `${wallet.activePromotionCreditsCount} رصيد منصي`
+                  : `${wallet.activePromotionCreditsCount} promo credit`}
+              </span>
+            </>
+          )}
         </div>
       </div>
 
       {/* TAB 1: New Job Request Card Builder */}
       {activeTab === 'request' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          <section className="lg:col-span-7 bg-white border border-stone-200 rounded-xl p-6 space-y-5">
+          <section className="lg:col-span-7 bg-white border border-stone-200 rounded-xl p-5 sm:p-6 space-y-5">
             <div>
               <h2 className="text-lg font-bold text-[#14171A]">
                 {isAr ? 'بطاقة طلب خدمة أو منتج' : 'Create Job Request Card'}
@@ -327,7 +374,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                   value={craftId}
                   onChange={(e) => setCraftId(e.target.value)}
                   disabled={isSuspended}
-                  className="w-full px-3 py-2 text-sm bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
+                  className="w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
                 >
                   {activeCategories.map((cat) => (
                     <option key={cat.id} value={cat.id}>
@@ -352,7 +399,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                   disabled={
                     isSuspended || selectedCategory?.activityApplicability !== 'BOTH'
                   }
-                  className="w-full px-3 py-2 text-sm bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
+                  className="w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
                 >
                   {(selectedCategory?.activityApplicability === 'SERVICES' ||
                     selectedCategory?.activityApplicability === 'BOTH') && (
@@ -381,7 +428,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                   value={regionId}
                   onChange={(e) => setRegionId(e.target.value)}
                   disabled={isSuspended}
-                  className="w-full px-3 py-2 text-sm bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
+                  className="w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
                 >
                   {state.regions.map((reg) => (
                     <option key={reg.id} value={reg.id}>
@@ -407,7 +454,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                   onChange={(e) => setBudgetText(e.target.value)}
                   disabled={isSuspended}
                   placeholder={isAr ? 'مثال: 400 - 600 ج.م' : 'e.g. 400 - 600 EGP'}
-                  className="w-full px-3 py-2 text-sm bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
+                  className="w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
                 />
               </div>
             </div>
@@ -430,7 +477,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                     ? 'مثال: إصلاح تسريب مياه في حوض المطبخ وتغيير السيفون'
                     : 'e.g. Repair kitchen sink leak and replace trap'
                 }
-                className="w-full px-3 py-2 text-sm bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
+                className="w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
               />
             </div>
 
@@ -439,7 +486,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                 htmlFor="job-address-input"
                 className="block text-xs font-semibold text-stone-700 mb-1.5"
               >
-                {isAr ? 'تفاصيل العنوان (يُكشف كاملاً بعد المطابقة)' : 'Address Details'}
+                {isAr ? 'تفاصيل العنوان (يُكشف كاملاً بعد المطابقة)' : 'Address Details (Revealed after Match)'}
               </label>
               <input
                 id="job-address-input"
@@ -452,7 +499,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                     ? 'رقم العمارة، اسم الشارع، الدور وأقرب علامة مميزة'
                     : 'Building no., street name, floor, nearest landmark'
                 }
-                className="w-full px-3 py-2 text-sm bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
+                className="w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
               />
             </div>
 
@@ -489,7 +536,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                 type="button"
                 disabled={isSuspended}
                 onClick={() => handleSubmit(true)}
-                className="px-5 py-2.5 text-sm font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-2 whitespace-nowrap"
+                className="min-h-[42px] px-5 py-2.5 text-sm font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-2 whitespace-nowrap"
               >
                 <PlusCircle className="w-4 h-4" />
                 <span>{isAr ? 'نشر الطلب وحجز الرسوم' : 'Publish & Reserve Fee'}</span>
@@ -498,7 +545,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                 type="button"
                 disabled={isSuspended}
                 onClick={() => handleSubmit(false)}
-                className="px-4 py-2.5 text-sm font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg disabled:opacity-40 whitespace-nowrap"
+                className="min-h-[42px] px-4 py-2.5 text-sm font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg disabled:opacity-40 whitespace-nowrap"
               >
                 {isAr ? 'حفظ كمسودة' : 'Save as Draft'}
               </button>
@@ -506,7 +553,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
           </section>
 
           {/* Live Commercial Snapshot Preview */}
-          <aside className="lg:col-span-5 bg-white border border-stone-200 rounded-xl p-6 space-y-5">
+          <aside className="lg:col-span-5 bg-white border border-stone-200 rounded-xl p-5 sm:p-6 space-y-5">
             <div>
               <h3 className="text-sm font-bold text-[#14171A]">
                 {isAr ? 'معاينة اللقطة التجارية للطلب' : 'Commercial Snapshot Preview'}
@@ -579,10 +626,20 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
             )}
 
             {wallet.availableBalanceEgp < promoPreview.netDueEgp && (
-              <div className="p-3.5 rounded-lg bg-red-50/70 border border-red-200 text-xs text-[#B91C1C]">
-                {isAr
-                  ? 'رصيدك المتاح غير كافٍ. يرجى شحن المحفظة التشغيلية أولاً.'
-                  : 'Insufficient available balance. Please top up your operational wallet first.'}
+              <div className="p-3.5 rounded-lg bg-red-50/70 border border-red-200 space-y-2.5">
+                <p className="text-xs text-[#B91C1C]">
+                  {isAr
+                    ? 'رصيدك المتاح غير كافٍ لحجز رسوم الطلب. يرجى شحن المحفظة التشغيلية أولاً.'
+                    : 'Insufficient available balance for the fee reservation. Please top up your wallet first.'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => onTabChange('wallet')}
+                  className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center gap-1.5"
+                >
+                  <Wallet className="w-3.5 h-3.5" />
+                  <span>{isAr ? 'الانتقال لشحن المحفظة' : 'Go to Wallet Top-Up'}</span>
+                </button>
               </div>
             )}
           </aside>
@@ -592,25 +649,38 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
       {/* TAB 2: My Jobs & Matches */}
       {activeTab === 'jobs' && (
         <div className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <h2 className="text-base font-bold text-[#14171A]">
               {isAr ? 'سجل طلباتي وحالة المطابقات' : 'My Requests & Matches'}
             </h2>
-            <div className="flex items-center gap-1 p-1 bg-stone-200/70 rounded-lg max-w-full overflow-x-auto">
-              {(['ALL', 'OPEN', 'MATCHED', 'DRAFT', 'EXPIRED'] as const).map((st) => (
-                <button
-                  key={st}
-                  type="button"
-                  onClick={() => setStatusFilter(st)}
-                  className={`px-2.5 py-1 text-xs font-semibold rounded-md whitespace-nowrap ${
-                    statusFilter === st
-                      ? 'bg-white text-[#14171A] shadow-xs'
-                      : 'text-stone-600 hover:text-[#14171A]'
-                  }`}
-                >
-                  {st === 'ALL' ? (isAr ? 'الكل' : 'All') : labelJobStatus(st, locale)}
-                </button>
-              ))}
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative flex-1 sm:flex-none sm:w-56">
+                <Search className="w-3.5 h-3.5 text-stone-400 absolute top-1/2 -translate-y-1/2 start-3 pointer-events-none" />
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder={isAr ? 'بحث في طلباتي...' : 'Search my jobs...'}
+                  aria-label={isAr ? 'بحث في طلباتي' : 'Search my jobs'}
+                  className="w-full min-h-[36px] ps-8 pe-3 py-1.5 text-xs bg-white border border-stone-300 rounded-lg"
+                />
+              </div>
+              <div className="flex items-center gap-1 p-1 bg-stone-200/70 rounded-lg max-w-full overflow-x-auto">
+                {(['ALL', 'OPEN', 'MATCHED', 'DRAFT', 'EXPIRED'] as const).map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => setStatusFilter(st)}
+                    className={`min-h-[32px] px-2.5 py-1 text-xs font-semibold rounded-md whitespace-nowrap ${
+                      statusFilter === st
+                        ? 'bg-white text-[#14171A] shadow-xs'
+                        : 'text-stone-600 hover:text-[#14171A]'
+                    }`}
+                  >
+                    {st === 'ALL' ? (isAr ? 'الكل' : 'All') : labelJobStatus(st, locale)}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
 
@@ -621,8 +691,12 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
               </p>
               <button
                 type="button"
-                onClick={() => onTabChange('request')}
-                className="px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg"
+                onClick={() => {
+                  setStatusFilter('ALL');
+                  setSearchQuery('');
+                  onTabChange('request');
+                }}
+                className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg"
               >
                 {isAr ? 'إنشاء طلب جديد' : 'Create New Request'}
               </button>
@@ -666,22 +740,54 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2 shrink-0">
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
                         {job.status === 'DRAFT' && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={isSuspended}
+                              onClick={() => onPublishDraft(job.id)}
+                              className="min-h-[36px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 whitespace-nowrap"
+                            >
+                              {isAr ? 'نشر الطلب الآن' : 'Publish Now'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isSuspended}
+                              onClick={() =>
+                                setPendingAction({ type: 'delete', jobId: job.id, title: job.title })
+                              }
+                              aria-label={isAr ? 'حذف المسودة' : 'Delete draft'}
+                              className="min-h-[36px] px-3 py-2 text-xs font-semibold text-[#B91C1C] bg-white border border-red-200 hover:bg-red-50 rounded-lg disabled:opacity-40 inline-flex items-center gap-1 whitespace-nowrap"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>{isAr ? 'حذف' : 'Delete'}</span>
+                            </button>
+                          </>
+                        )}
+                        {job.status === 'OPEN' && (
                           <button
                             type="button"
                             disabled={isSuspended}
-                            onClick={() => onPublishDraft(job.id)}
-                            className="px-3.5 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 whitespace-nowrap"
+                            onClick={() =>
+                              setPendingAction({
+                                type: 'cancel',
+                                jobId: job.id,
+                                title: job.title,
+                                reservedAmountEgp: reservation?.reservedAmountEgp ?? 0,
+                              })
+                            }
+                            className="min-h-[36px] px-3 py-2 text-xs font-semibold text-[#B91C1C] bg-white border border-red-200 hover:bg-red-50 rounded-lg disabled:opacity-40 inline-flex items-center gap-1.5 whitespace-nowrap"
                           >
-                            {isAr ? 'نشر الطلب الآن' : 'Publish Now'}
+                            <XCircle className="w-3.5 h-3.5" />
+                            <span>{isAr ? 'إلغاء الطلب' : 'Cancel Request'}</span>
                           </button>
                         )}
                         {match && (
                           <button
                             type="button"
                             onClick={() => onOpenMatch(match)}
-                            className="px-3.5 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap"
+                            className="min-h-[36px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap"
                           >
                             <MessageSquare className="w-3.5 h-3.5" />
                             <span>{isAr ? 'المحادثة والتقييم' : 'Chat & Review'}</span>
@@ -716,7 +822,8 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                             <span>
                               {isAr ? 'الحجز' : 'Hold'}:{' '}
                               <span className="font-mono-num">
-                                {formatEgp(reservation.reservedAmountEgp, locale)} ({reservation.status})
+                                {formatEgp(reservation.reservedAmountEgp, locale)} (
+                                {labelReservationStatus(reservation.status, locale)})
                               </span>
                             </span>
                           </>
@@ -741,6 +848,10 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                               ? isAr
                                 ? 'لا يوجد مقدمو خدمة مؤهلون (تم فك الحجز)'
                                 : 'No eligible providers (hold released)'
+                              : job.expiredReason === 'CUSTOMER_CANCELLED'
+                              ? isAr
+                                ? 'تم إلغاء الطلب بواسطة العميل (تم فك الحجز)'
+                                : 'Cancelled by customer (hold released)'
                               : isAr
                               ? 'انتهت نافذة الطلب (تم فك الحجز)'
                               : 'Open window elapsed (hold released)'}
@@ -769,6 +880,65 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
           onTopUp={onTopUp}
         />
       )}
+
+      {/* Confirmation Dialog for Cancel / Delete */}
+      <ConfirmDialog
+        open={pendingAction !== null}
+        locale={locale}
+        tone="danger"
+        title={
+          pendingAction?.type === 'cancel'
+            ? isAr
+              ? 'تأكيد إلغاء الطلب المفتوح'
+              : 'Cancel Open Request'
+            : isAr
+            ? 'تأكيد حذف المسودة'
+            : 'Delete Draft Request'
+        }
+        description={
+          pendingAction?.type === 'cancel'
+            ? isAr
+              ? 'سيتم إغلاق هذا الطلب فوراً وإيقاف بثه لمقدمي الخدمة وفك الحجز المالي وإعادته لرصيدك المتاح.'
+              : 'This request will close immediately, stop matching, and release the reserved hold back to your available balance.'
+            : isAr
+            ? 'سيتم حذف هذه المسودة نهائياً ولن يمكن استرجاعها.'
+            : 'This draft will be permanently removed.'
+        }
+        details={
+          pendingAction
+            ? [
+                `${isAr ? 'الطلب:' : 'Request:'} ${pendingAction.title}`,
+                ...(pendingAction.type === 'cancel'
+                  ? [
+                      `${isAr ? 'الحجز الذي سيتم فكه:' : 'Hold to release:'} ${formatEgp(
+                        pendingAction.reservedAmountEgp,
+                        locale
+                      )}`,
+                    ]
+                  : []),
+              ]
+            : undefined
+        }
+        confirmLabel={
+          pendingAction?.type === 'cancel'
+            ? isAr
+              ? 'تأكيد الإلغاء وفك الحجز'
+              : 'Confirm Cancel & Release'
+            : isAr
+            ? 'حذف المسودة'
+            : 'Delete Draft'
+        }
+        onCancel={() => setPendingAction(null)}
+        onConfirm={() => {
+          if (!pendingAction) return;
+          if (pendingAction.type === 'cancel') {
+            onCancelOpenJob(pendingAction.jobId);
+          } else {
+            onDeleteDraftJob(pendingAction.jobId);
+          }
+          setPendingAction(null);
+        }}
+      />
     </div>
   );
 };

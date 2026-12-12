@@ -8,6 +8,8 @@ import type { User } from 'firebase/auth';
 import {
   Bell,
   Briefcase,
+  ChevronLeft,
+  ChevronRight,
   Globe,
   LogIn,
   LogOut,
@@ -21,6 +23,7 @@ import {
 import {
   acceptJobMatch,
   adminDecideCategoryChangeRequest,
+  adminGrantBulkPromotionCredit,
   adminGrantPromotionCredit,
   adminReviewKyc,
   adminSetAccountStatus,
@@ -29,8 +32,11 @@ import {
   adminUpdatePlatformSettings,
   adminUpsertFeeConfig,
   createAndOptionallyPublishJob,
+  customerCancelOpenJob,
+  customerDeleteDraftJob,
   decideReclassificationRequest,
   providerHandleCorrection,
+  providerToggleServiceListing,
   providerUpdateOperationalProfile,
   publishDraftJob,
   runFinancialMaintenance,
@@ -44,19 +50,26 @@ import {
 import { createInitialMarketplaceState } from './domain/seed';
 import type { Locale, MarketplaceState, MatchRecord, UserRole } from './domain/types';
 import {
+  checkIsVerifiedAdmin,
   signInWithGoogle,
   signOutUser,
   subscribeToAuth,
+  syncAuditLogToFirestore,
+  syncJobStatusToFirestore,
+  syncPlatformSettingsToFirestore,
+  syncPromotionCreditsToFirestore,
   syncPublishedJobToFirestore,
   syncWalletLedgerToFirestore,
   testFirestoreConnection,
 } from './lib/firebase';
 import { computeWalletSummary } from './domain/eligibility';
+import { labelKycStatus } from './i18n/translations';
 import { CustomerWorkspace, type CustomerTab } from './components/CustomerWorkspace';
 import { ProviderWorkspace, type ProviderTab } from './components/ProviderWorkspace';
 import { AdminWorkspace, type AdminTab } from './components/AdminWorkspace';
 import { MatchChatModal } from './components/MatchChatModal';
 import { NotificationsPanel } from './components/NotificationsPanel';
+import { ConfirmDialog } from './components/ConfirmDialog';
 
 const STORAGE_KEY = 'sanayee_marketplace_state_v1';
 
@@ -94,9 +107,11 @@ export default function App() {
   const [openMatchId, setOpenMatchId] = useState<string | null>(null);
   const [showNotifications, setShowNotifications] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [showResetConfirm, setShowResetConfirm] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [isCloudAdmin, setIsCloudAdmin] = useState<boolean>(false);
 
   const isAr = locale === 'ar';
 
@@ -105,6 +120,16 @@ export default function App() {
     document.documentElement.lang = locale;
     document.documentElement.dir = locale === 'ar' ? 'rtl' : 'ltr';
   }, [locale]);
+
+  // Close mobile drawer on Escape
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileMenuOpen(false);
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [mobileMenuOpen]);
 
   // Persist marketplace state locally
   useEffect(() => {
@@ -126,6 +151,11 @@ export default function App() {
     void testFirestoreConnection();
     const unsub = subscribeToAuth((user) => {
       setFirebaseUser(user);
+      if (user) {
+        void checkIsVerifiedAdmin(user).then(setIsCloudAdmin);
+      } else {
+        setIsCloudAdmin(false);
+      }
     });
     return unsub;
   }, []);
@@ -196,9 +226,29 @@ export default function App() {
     const fresh = createInitialMarketplaceState();
     setState(fresh);
     setOpenMatchId(null);
+    setShowResetConfirm(false);
     setToast({
       kind: 'success',
       text: isAr ? 'تمت إعادة ضبط بيانات المنصة بنجاح.' : 'Marketplace workspace reset to defaults.',
+    });
+  };
+
+  const handleGoogleSignIn = async () => {
+    const { user, error } = await signInWithGoogle();
+    if (error || !user) {
+      setToast({
+        kind: 'error',
+        text: isAr
+          ? 'تعذر إتمام تسجيل الدخول بحساب Google. تأكد من السماح بالنوافذ المنبثقة.'
+          : `Google sign-in failed: ${error || 'cancelled'}.`,
+      });
+      return;
+    }
+    setToast({
+      kind: 'success',
+      text: isAr
+        ? `تم تسجيل الدخول بنجاح (${user.email}).`
+        : `Signed in as ${user.email}.`,
     });
   };
 
@@ -209,7 +259,7 @@ export default function App() {
       `تم شحن المحفظة بمبلغ ${amountEgp} ج.م بنجاح.`,
       `Wallet topped up with ${amountEgp} EGP.`
     );
-    if (data && res.ok && firebaseUser?.emailVerified) {
+    if (data && res.ok && firebaseUser?.emailVerified && isCloudAdmin) {
       const summary = computeWalletSummary({
         userId,
         ledgers: res.state.ledgers,
@@ -218,6 +268,7 @@ export default function App() {
         nowIso: new Date().toISOString(),
       });
       void syncWalletLedgerToFirestore({
+        targetUserId: userId,
         entryId: data.ledgerEntryId,
         entryType: 'TOP_UP',
         amount: amountEgp,
@@ -225,7 +276,7 @@ export default function App() {
         bookBalance: summary.bookBalanceEgp,
         reservedBalance: summary.reservedBalanceEgp,
         availableBalance: summary.availableBalanceEgp,
-      }).catch(() => {});
+      });
     }
   };
 
@@ -241,6 +292,40 @@ export default function App() {
       : isAr
       ? 'لوحة عمليات الإدارة'
       : 'Admin Operations Console';
+
+  const activeSubSectionLabel = useMemo(() => {
+    if (activeRole === 'CUSTOMER') {
+      if (customerTab === 'request') return isAr ? 'إنشاء طلب جديد' : 'New Request';
+      if (customerTab === 'jobs') return isAr ? 'طلباتي والمطابقات' : 'My Jobs & Matches';
+      return isAr ? 'المحفظة التشغيلية' : 'Operational Wallet';
+    }
+    if (activeRole === 'PROVIDER') {
+      if (providerTab === 'feed') return isAr ? 'الطلبات المتاحة' : 'Live Job Feed';
+      if (providerTab === 'matches') return isAr ? 'مطابقاتي والمحادثات' : 'Matches & Chat';
+      if (providerTab === 'profile') return isAr ? 'النطاق والفئات والخدمات' : 'Radius & Services';
+      return isAr ? 'المحفظة التشغيلية' : 'Operational Wallet';
+    }
+    if (adminTab === 'kyc') return isAr ? 'مراجعة التوثيق' : 'KYC Review Queue';
+    if (adminTab === 'accounts') return isAr ? 'إدارة الحسابات' : 'Account Control';
+    if (adminTab === 'fees') return isAr ? 'الفئات والرسوم' : 'Categories & Fees';
+    if (adminTab === 'ops') return isAr ? 'الأرصدة والاعتمادات' : 'Credits & Approvals';
+    return isAr ? 'سجل التدقيق' : 'Audit Log';
+  }, [activeRole, customerTab, providerTab, adminTab, isAr]);
+
+  const activeActorDisplayName =
+    activeRole === 'CUSTOMER'
+      ? isAr
+        ? activeCustomer.fullNameAr
+        : activeCustomer.fullNameEn
+      : activeRole === 'PROVIDER'
+      ? isAr
+        ? activeProvider.fullNameAr
+        : activeProvider.fullNameEn
+      : isAr
+      ? state.admin.fullNameAr
+      : state.admin.fullNameEn;
+
+  const BreadcrumbChevron = isAr ? ChevronLeft : ChevronRight;
 
   const sidebarContent = (
     <div className="h-full flex flex-col bg-white border-e border-stone-200">
@@ -258,7 +343,7 @@ export default function App() {
           type="button"
           onClick={() => setMobileMenuOpen(false)}
           aria-label={isAr ? 'إغلاق القائمة' : 'Close menu'}
-          className="lg:hidden p-1.5 text-stone-500 hover:text-[#14171A] rounded-lg"
+          className="lg:hidden min-h-[36px] min-w-[36px] flex items-center justify-center p-1.5 text-stone-500 hover:text-[#14171A] rounded-lg"
         >
           <X className="w-4 h-4" />
         </button>
@@ -277,14 +362,14 @@ export default function App() {
                 setActiveRole('CUSTOMER');
                 setMobileMenuOpen(false);
               }}
-              className={`w-full px-3 py-2 text-sm font-semibold rounded-lg flex items-center gap-2.5 whitespace-nowrap ${
+              className={`w-full min-h-[40px] px-3 py-2 text-sm font-semibold rounded-lg flex items-center gap-2.5 whitespace-nowrap ${
                 activeRole === 'CUSTOMER'
                   ? 'bg-[#0F766E] text-white'
                   : 'text-stone-700 hover:bg-stone-100'
               }`}
             >
               <UserIcon className="w-4 h-4 shrink-0" />
-              <span>{isAr ? 'العميل (Customer)' : 'Customer Portal'}</span>
+              <span>{isAr ? 'بوابة العميل' : 'Customer Portal'}</span>
             </button>
 
             <button
@@ -293,14 +378,14 @@ export default function App() {
                 setActiveRole('PROVIDER');
                 setMobileMenuOpen(false);
               }}
-              className={`w-full px-3 py-2 text-sm font-semibold rounded-lg flex items-center gap-2.5 whitespace-nowrap ${
+              className={`w-full min-h-[40px] px-3 py-2 text-sm font-semibold rounded-lg flex items-center gap-2.5 whitespace-nowrap ${
                 activeRole === 'PROVIDER'
                   ? 'bg-[#0F766E] text-white'
                   : 'text-stone-700 hover:bg-stone-100'
               }`}
             >
               <Briefcase className="w-4 h-4 shrink-0" />
-              <span>{isAr ? 'مقدم الخدمة (Provider)' : 'Provider Portal'}</span>
+              <span>{isAr ? 'بوابة مقدم الخدمة' : 'Provider Portal'}</span>
             </button>
 
             <button
@@ -309,14 +394,14 @@ export default function App() {
                 setActiveRole('ADMIN');
                 setMobileMenuOpen(false);
               }}
-              className={`w-full px-3 py-2 text-sm font-semibold rounded-lg flex items-center gap-2.5 whitespace-nowrap ${
+              className={`w-full min-h-[40px] px-3 py-2 text-sm font-semibold rounded-lg flex items-center gap-2.5 whitespace-nowrap ${
                 activeRole === 'ADMIN'
                   ? 'bg-[#0F766E] text-white'
                   : 'text-stone-700 hover:bg-stone-100'
               }`}
             >
               <Shield className="w-4 h-4 shrink-0" />
-              <span>{isAr ? 'إدارة المنصة (Admin)' : 'Admin Console'}</span>
+              <span>{isAr ? 'إدارة المنصة' : 'Admin Console'}</span>
             </button>
           </nav>
         </div>
@@ -334,7 +419,7 @@ export default function App() {
               id="active-customer-select"
               value={activeCustomer.id}
               onChange={(e) => setActiveCustomerId(e.target.value)}
-              className="w-full px-3 py-2 text-xs font-semibold bg-stone-50 border border-stone-200 rounded-lg text-[#14171A]"
+              className="w-full min-h-[38px] px-3 py-2 text-xs font-semibold bg-stone-50 border border-stone-200 rounded-lg text-[#14171A]"
             >
               {state.customers.map((c) => (
                 <option key={c.id} value={c.id}>
@@ -362,11 +447,11 @@ export default function App() {
               id="active-provider-select"
               value={activeProvider.id}
               onChange={(e) => setActiveProviderId(e.target.value)}
-              className="w-full px-3 py-2 text-xs font-semibold bg-stone-50 border border-stone-200 rounded-lg text-[#14171A]"
+              className="w-full min-h-[38px] px-3 py-2 text-xs font-semibold bg-stone-50 border border-stone-200 rounded-lg text-[#14171A]"
             >
               {state.providers.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {isAr ? p.fullNameAr : p.fullNameEn} — {p.kycStatus}
+                  {isAr ? p.fullNameAr : p.fullNameEn} — {labelKycStatus(p.kycStatus, locale)}
                 </option>
               ))}
             </select>
@@ -387,16 +472,16 @@ export default function App() {
           </div>
         )}
 
-        {/* Language & Cloud Sync Controls */}
+        {/* Language & Cloud Account Controls */}
         <div className="pt-4 border-t border-stone-100 space-y-2">
           <p className="px-2 text-[11px] font-semibold text-stone-400">
-            {isAr ? 'التفضيلات والمزامنة' : 'Preferences & Sync'}
+            {isAr ? 'التفضيلات والحساب' : 'Preferences & Account'}
           </p>
 
           <button
             type="button"
             onClick={() => setLocale((prev) => (prev === 'ar' ? 'en' : 'ar'))}
-            className="w-full px-3 py-2 text-xs font-semibold text-stone-700 bg-stone-50 hover:bg-stone-100 border border-stone-200 rounded-lg flex items-center justify-between"
+            className="w-full min-h-[38px] px-3 py-2 text-xs font-semibold text-stone-700 bg-stone-50 hover:bg-stone-100 border border-stone-200 rounded-lg flex items-center justify-between"
           >
             <span className="inline-flex items-center gap-2">
               <Globe className="w-3.5 h-3.5" />
@@ -411,19 +496,21 @@ export default function App() {
             <button
               type="button"
               onClick={() => void signOutUser()}
-              className="w-full px-3 py-2 text-xs font-semibold text-stone-700 bg-stone-50 hover:bg-stone-100 border border-stone-200 rounded-lg flex items-center justify-between"
+              className="w-full min-h-[38px] px-3 py-2 text-xs font-semibold text-stone-700 bg-stone-50 hover:bg-stone-100 border border-stone-200 rounded-lg flex items-center justify-between gap-2"
             >
               <span className="inline-flex items-center gap-2 truncate">
                 <LogOut className="w-3.5 h-3.5 shrink-0" />
                 <span className="truncate">{firebaseUser.displayName || firebaseUser.email}</span>
               </span>
-              <span className="text-[#15803D] shrink-0">{isAr ? 'متصل' : 'Synced'}</span>
+              <span className="text-[#15803D] shrink-0">
+                {isCloudAdmin ? (isAr ? 'مشرف' : 'Admin') : isAr ? 'خروج' : 'Sign out'}
+              </span>
             </button>
           ) : (
             <button
               type="button"
-              onClick={() => void signInWithGoogle()}
-              className="w-full px-3 py-2 text-xs font-semibold text-stone-700 bg-stone-50 hover:bg-stone-100 border border-stone-200 rounded-lg flex items-center gap-2"
+              onClick={() => void handleGoogleSignIn()}
+              className="w-full min-h-[38px] px-3 py-2 text-xs font-semibold text-stone-700 bg-stone-50 hover:bg-stone-100 border border-stone-200 rounded-lg flex items-center gap-2"
             >
               <LogIn className="w-3.5 h-3.5 shrink-0 text-[#0F766E]" />
               <span className="truncate">
@@ -434,8 +521,8 @@ export default function App() {
 
           <button
             type="button"
-            onClick={handleResetDemo}
-            className="w-full px-3 py-2 text-xs font-medium text-stone-500 hover:text-[#14171A] hover:bg-stone-100 rounded-lg flex items-center gap-2"
+            onClick={() => setShowResetConfirm(true)}
+            className="w-full min-h-[38px] px-3 py-2 text-xs font-medium text-stone-500 hover:text-[#14171A] hover:bg-stone-100 rounded-lg flex items-center gap-2"
           >
             <RotateCcw className="w-3.5 h-3.5 shrink-0" />
             <span>{isAr ? 'إعادة ضبط البيانات التجريبية' : 'Reset Demo Data'}</span>
@@ -467,70 +554,41 @@ export default function App() {
 
       {/* Main Column */}
       <div className="flex-1 min-w-0 flex flex-col overflow-x-hidden">
-        {/* Strict 3-Zone Top Bar (<= 56px height) */}
+        {/* Clean 3-Zone Top Bar (<= 56px height, no duplicated role nav) */}
         <header className="h-14 sticky top-0 z-30 bg-white border-b border-stone-200 px-4 lg:px-8 flex items-center justify-between gap-3">
-          {/* Zone 1: Brand / Breadcrumb */}
-          <div className="flex items-center gap-2.5 min-w-0">
+          {/* Zone 1: Mobile Menu + Contextual Breadcrumb */}
+          <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
               aria-label={isAr ? 'فتح القائمة' : 'Open navigation menu'}
-              className="lg:hidden p-1.5 text-stone-600 hover:text-[#14171A] rounded-lg shrink-0"
+              className="lg:hidden min-h-[38px] min-w-[38px] flex items-center justify-center p-1.5 text-stone-600 hover:text-[#14171A] rounded-lg shrink-0"
             >
               <Menu className="w-5 h-5" />
             </button>
-            <h1 className="text-sm sm:text-base font-bold text-[#14171A] whitespace-nowrap truncate">
-              {topBarTitle}
-            </h1>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <h1 className="text-sm sm:text-base font-bold text-[#14171A] whitespace-nowrap truncate">
+                {topBarTitle}
+              </h1>
+              <BreadcrumbChevron className="hidden sm:block w-4 h-4 text-stone-400 shrink-0" />
+              <span className="hidden sm:inline text-xs font-medium text-stone-500 whitespace-nowrap truncate">
+                {activeSubSectionLabel}
+              </span>
+            </div>
           </div>
 
-          {/* Zone 2: Concise Role Quick-Nav Links */}
-          <nav
-            aria-label={isAr ? 'روابط سريعة' : 'Quick workspace navigation'}
-            className="hidden md:flex items-center gap-6 text-sm font-medium text-stone-600"
-          >
-            <button
-              type="button"
-              onClick={() => setActiveRole('CUSTOMER')}
-              className={`whitespace-nowrap shrink-0 hover:text-[#14171A] ${
-                activeRole === 'CUSTOMER'
-                  ? 'text-[#0F766E] font-bold underline underline-offset-8 decoration-2'
-                  : ''
-              }`}
-            >
-              {isAr ? 'العميل' : 'Customer'}
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveRole('PROVIDER')}
-              className={`whitespace-nowrap shrink-0 hover:text-[#14171A] ${
-                activeRole === 'PROVIDER'
-                  ? 'text-[#0F766E] font-bold underline underline-offset-8 decoration-2'
-                  : ''
-              }`}
-            >
-              {isAr ? 'مقدم الخدمة' : 'Provider'}
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveRole('ADMIN')}
-              className={`whitespace-nowrap shrink-0 hover:text-[#14171A] ${
-                activeRole === 'ADMIN'
-                  ? 'text-[#0F766E] font-bold underline underline-offset-8 decoration-2'
-                  : ''
-              }`}
-            >
-              {isAr ? 'الإدارة' : 'Admin'}
-            </button>
-          </nav>
+          {/* Zone 2: Active Persona Context (Desktop) */}
+          <div className="hidden md:flex items-center gap-2 text-xs text-stone-500 min-w-0">
+            <span className="truncate font-semibold text-stone-700">{activeActorDisplayName}</span>
+          </div>
 
-          {/* Zone 3: Single Primary Utility Action (Notifications) */}
+          {/* Zone 3: Notifications Utility */}
           <div className="shrink-0">
             <button
               type="button"
               onClick={() => setShowNotifications(true)}
               aria-label={isAr ? 'الإشعارات' : 'Notifications'}
-              className="px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-stone-700 bg-stone-100 hover:bg-stone-200 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              className="min-h-[36px] px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-stone-700 bg-stone-100 hover:bg-stone-200 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <Bell className="w-4 h-4 text-[#0F766E]" />
               <span className="hidden sm:inline">{isAr ? 'الإشعارات' : 'Notifications'}</span>
@@ -558,7 +616,7 @@ export default function App() {
                 type="button"
                 onClick={() => setToast(null)}
                 aria-label={isAr ? 'إخفاء التنبيه' : 'Dismiss notification'}
-                className="p-1 hover:opacity-70"
+                className="p-1 hover:opacity-70 shrink-0"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
@@ -615,7 +673,7 @@ export default function App() {
                     customerGrossFee: data.job.snapshot.customerGrossFeeEgp,
                     providerGrossFee: data.job.snapshot.providerGrossFeeEgp,
                     openWindowMinutes: data.job.snapshot.openWindowMinutes,
-                  }).catch(() => {});
+                  });
                 }
               }}
               onPublishDraft={(jobId) => {
@@ -623,11 +681,47 @@ export default function App() {
                   jobId,
                   customerId: activeCustomer.id,
                 });
-                applyResult(
+                const data = applyResult(
                   res,
                   'تم نشر المسودة وحجز رسوم المطابقة بنجاح.',
                   'Draft published and fee reserved.'
                 );
+                if (data && data.job.snapshot && firebaseUser?.emailVerified) {
+                  void syncPublishedJobToFirestore({
+                    id: data.job.id,
+                    craftId: data.job.craftId,
+                    activityType: data.job.activityType,
+                    regionId: data.job.regionId,
+                    title: data.job.title,
+                    description: data.job.description,
+                    budgetText: data.job.budgetText,
+                    status: data.job.status,
+                    customerGrossFee: data.job.snapshot.customerGrossFeeEgp,
+                    providerGrossFee: data.job.snapshot.providerGrossFeeEgp,
+                    openWindowMinutes: data.job.snapshot.openWindowMinutes,
+                  });
+                }
+              }}
+              onCancelOpenJob={(jobId) => {
+                const res = customerCancelOpenJob(state, {
+                  jobId,
+                  customerId: activeCustomer.id,
+                });
+                const data = applyResult(
+                  res,
+                  'تم إلغاء الطلب المفتوح وفك الحجز المالي بنجاح.',
+                  'Open request cancelled and reservation released.'
+                );
+                if (data && firebaseUser?.emailVerified) {
+                  void syncJobStatusToFirestore(jobId, 'EXPIRED');
+                }
+              }}
+              onDeleteDraftJob={(jobId) => {
+                const res = customerDeleteDraftJob(state, {
+                  jobId,
+                  customerId: activeCustomer.id,
+                });
+                applyResult(res, 'تم حذف المسودة بنجاح.', 'Draft request deleted.');
               }}
               onTopUp={(amount, idemKey) => handleTopUp(activeCustomer.id, amount, idemKey)}
               onOpenMatch={(match) => setOpenMatchId(match.id)}
@@ -692,6 +786,18 @@ export default function App() {
                   res,
                   'تم تسجيل طلب تعديل الفئة بنجاح.',
                   'Category change request submitted.'
+                );
+              }}
+              onToggleServiceListing={(serviceId, isActive) => {
+                const res = providerToggleServiceListing(state, {
+                  providerId: activeProvider.id,
+                  serviceId,
+                  isActive,
+                });
+                applyResult(
+                  res,
+                  isActive ? 'تمت إعادة تفعيل الخدمة.' : 'تم سحب الخدمة بنجاح.',
+                  isActive ? 'Service listing reactivated.' : 'Service listing withdrawn.'
                 );
               }}
               onSubmitReclassification={(payload) => {
@@ -772,11 +878,30 @@ export default function App() {
               }}
               onUpdateSettings={(payload) => {
                 const res = adminUpdatePlatformSettings(state, payload);
-                applyResult(
+                const ok = applyResult(
                   res,
                   'تم تحديث إعدادات المنصة العالمية.',
                   'Global platform settings updated.'
                 );
+                if (ok && res.ok && isCloudAdmin) {
+                  const s = res.state.settings;
+                  const custFee =
+                    res.state.feeConfigs.find(
+                      (f) => f.side === 'CUSTOMER' && f.scope === 'GENERAL_DEFAULT'
+                    )?.amountEgp ?? 20;
+                  const provFee =
+                    res.state.feeConfigs.find(
+                      (f) => f.side === 'PROVIDER' && f.scope === 'GENERAL_DEFAULT'
+                    )?.amountEgp ?? 30;
+                  void syncPlatformSettingsToFirestore({
+                    jobOpenWindowMinutes: s.jobOpenWindowMinutes,
+                    maxOpenWindowMinutes: s.maxOpenWindowMinutes,
+                    communicationWindowHours: s.communicationWindowHours,
+                    minTopUpEgp: s.minTopUpEgp,
+                    defaultCustomerFeeEgp: custFee,
+                    defaultProviderFeeEgp: provFee,
+                  });
+                }
               }}
               onDecideCategoryRequest={(requestId, decision, adminNote) => {
                 const res = adminDecideCategoryChangeRequest(state, {
@@ -816,11 +941,85 @@ export default function App() {
               }}
               onGrantPromo={(payload) => {
                 const res = adminGrantPromotionCredit(state, payload);
-                applyResult(
+                const data = applyResult(
                   res,
-                  'تم منح الرصيد الترويجي بنجاح.',
-                  'Promotion credit issued.'
+                  'تم منح الرصيد المنصي بنجاح وإخطار المستخدم.',
+                  'Platform credit issued and user notified.'
                 );
+                if (data && res.ok && isCloudAdmin) {
+                  const created = res.state.promotionCredits.find((c) => c.id === data.creditId);
+                  if (created) {
+                    const role: 'CUSTOMER' | 'PROVIDER' =
+                      created.targetRole === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER';
+                    const nowIso = new Date().toISOString();
+                    void syncPromotionCreditsToFirestore([
+                      {
+                        id: created.id,
+                        code: created.code,
+                        targetRole: role,
+                        targetUserId: created.userId,
+                        discountType: created.discountType,
+                        value: created.valueEgp,
+                        titleAr: created.titleAr,
+                        titleEn: created.titleEn,
+                        status: created.status,
+                        validFrom: nowIso,
+                        validTo: created.expiresAt,
+                      },
+                    ]);
+                  }
+                  const latestAudit = res.state.auditLogs[0];
+                  if (latestAudit) {
+                    void syncAuditLogToFirestore({
+                      id: latestAudit.id,
+                      action: latestAudit.action,
+                      targetType: latestAudit.targetType,
+                      targetId: latestAudit.targetId,
+                      summary: latestAudit.summaryEn,
+                    });
+                  }
+                }
+              }}
+              onGrantBulkPromo={(payload) => {
+                const res = adminGrantBulkPromotionCredit(state, payload);
+                const count = res.ok ? res.data.grantedCount : 0;
+                const data = applyResult(
+                  res,
+                  `تم منح الرصيد المنصي (${payload.code}) لعدد ${count} حساب بنجاح وإرسال الإشعارات.`,
+                  `Issued platform credit (${payload.code}) to ${count} accounts with notifications.`
+                );
+                if (data && res.ok && isCloudAdmin) {
+                  const idSet = new Set(data.creditIds);
+                  const createdCredits = res.state.promotionCredits.filter((c) => idSet.has(c.id));
+                  const nowIso = new Date().toISOString();
+                  if (createdCredits.length > 0) {
+                    void syncPromotionCreditsToFirestore(
+                      createdCredits.map((c) => ({
+                        id: c.id,
+                        code: c.code,
+                        targetRole: c.targetRole === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER',
+                        targetUserId: c.userId,
+                        discountType: c.discountType,
+                        value: c.valueEgp,
+                        titleAr: c.titleAr,
+                        titleEn: c.titleEn,
+                        status: c.status,
+                        validFrom: nowIso,
+                        validTo: c.expiresAt,
+                      }))
+                    );
+                  }
+                  const latestAudit = res.state.auditLogs[0];
+                  if (latestAudit) {
+                    void syncAuditLogToFirestore({
+                      id: latestAudit.id,
+                      action: latestAudit.action,
+                      targetType: latestAudit.targetType,
+                      targetId: latestAudit.targetId,
+                      summary: latestAudit.summaryEn,
+                    });
+                  }
+                }
               }}
               onToggleReviewVisibility={(reviewId, hide, note) => {
                 const res = adminToggleReviewVisibility(state, { reviewId, hide, note });
@@ -858,6 +1057,7 @@ export default function App() {
               : activeProvider.accountStatus
           }
           locale={locale}
+          nowMs={nowMs}
           onClose={() => setOpenMatchId(null)}
           onSendMessage={(matchId, body) => {
             const res = sendMatchChatMessage(state, {
@@ -892,6 +1092,22 @@ export default function App() {
           onMarkAllRead={handleMarkNotificationsRead}
         />
       )}
+
+      {/* Reset Demo Data Confirmation */}
+      <ConfirmDialog
+        open={showResetConfirm}
+        locale={locale}
+        tone="danger"
+        title={isAr ? 'إعادة ضبط البيانات التجريبية' : 'Reset Demo Data'}
+        description={
+          isAr
+            ? 'سيتم مسح جميع التعديلات والطلبات والمحافظ والأرصدة المنصية المحلية والعودة للبيانات الافتراضية.'
+            : 'All local jobs, wallet transactions, platform credits, and admin changes will be cleared back to default seed data.'
+        }
+        confirmLabel={isAr ? 'نعم، إعادة الضبط' : 'Yes, Reset Data'}
+        onCancel={() => setShowResetConfirm(false)}
+        onConfirm={handleResetDemo}
+      />
     </div>
   );
 }

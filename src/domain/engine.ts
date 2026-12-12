@@ -14,6 +14,7 @@ import type {
   AdminKycAction,
   AppNotification,
   AuditLogEntry,
+  BulkPromoScope,
   CategoryRequestType,
   CorrectionFieldKey,
   FeeResolverScope,
@@ -24,6 +25,7 @@ import type {
   MarketplaceState,
   MatchRecord,
   PlatformSettings,
+  PromotionCredit,
   PromotionTargetRole,
   ProviderType,
 } from './types';
@@ -164,7 +166,7 @@ export function createAndOptionallyPublishJob(
     addressDetails: string;
     title: string;
     description: string;
-    budgetText: string;
+    budgetText?: string;
     publishImmediately: boolean;
     nowIso?: string;
   }
@@ -233,7 +235,7 @@ export function createAndOptionallyPublishJob(
     addressDetails,
     title,
     description,
-    budgetText: params.budgetText.trim(),
+    budgetText: (params.budgetText ?? '').trim(),
     status: 'DRAFT',
     snapshot: null,
     publishedAt: null,
@@ -458,6 +460,123 @@ export function publishDraftJob(
     ok: true,
     state: nextState,
     data: { job: openJob, eligibleCount: eligibleProviders.length },
+  };
+}
+
+/**
+ * Allows an ACTIVE customer to cancel their own OPEN job before match acceptance,
+ * atomically releasing the ACTIVE financial reservation back to available balance.
+ */
+export function customerCancelOpenJob(
+  state: MarketplaceState,
+  params: { jobId: string; customerId: string; nowIso?: string }
+): EngineResult<{ releasedAmountEgp: number }> {
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const customer = state.customers.find((c) => c.id === params.customerId);
+  if (!customer || customer.accountStatus !== 'ACTIVE') {
+    return {
+      ok: false,
+      code: 'ACCOUNT_SUSPENDED',
+      messageAr: 'لا يمكن إلغاء الطلب أثناء تعليق الحساب.',
+      messageEn: 'Cannot cancel request while account is suspended.',
+    };
+  }
+
+  const job = state.jobs.find((j) => j.id === params.jobId && j.customerId === customer.id);
+  if (!job) {
+    return {
+      ok: false,
+      code: 'JOB_NOT_FOUND',
+      messageAr: 'الطلب غير موجود.',
+      messageEn: 'Job request not found.',
+    };
+  }
+
+  if (job.status !== 'OPEN') {
+    return {
+      ok: false,
+      code: 'JOB_NOT_OPEN',
+      messageAr: 'يمكن إلغاء الطلبات المفتوحة فقط قبل قبول مقدم الخدمة.',
+      messageEn: 'Only open requests can be cancelled before provider acceptance.',
+    };
+  }
+
+  let releasedAmountEgp = 0;
+  const nextReservations = state.reservations.map((res) => {
+    if (res.jobId === job.id && res.customerId === customer.id && res.status === 'ACTIVE') {
+      releasedAmountEgp += res.reservedAmountEgp;
+      return { ...res, status: 'RELEASED' as const, resolvedAt: nowIso };
+    }
+    return res;
+  });
+
+  const nextState: MarketplaceState = {
+    ...state,
+    jobs: state.jobs.map((j) =>
+      j.id === job.id
+        ? {
+            ...j,
+            status: 'EXPIRED' as const,
+            expiredReason: 'CUSTOMER_CANCELLED',
+            updatedAt: nowIso,
+          }
+        : j
+    ),
+    reservations: nextReservations,
+    notifications: appendNotifications(
+      state,
+      [
+        {
+          userId: customer.id,
+          type: 'JOB_EXPIRED',
+          titleAr: 'تم إلغاء الطلب وفك الحجز المالي',
+          titleEn: 'Request Cancelled & Hold Released',
+          bodyAr: `تم إلغاء الطلب "${job.title}" وإعادة ${releasedAmountEgp} ج.م إلى رصيدك المتاح.`,
+          bodyEn: `Request "${job.title}" was cancelled and ${releasedAmountEgp} EGP was released back to your available balance.`,
+          referenceId: job.id,
+        },
+      ],
+      nowIso
+    ),
+  };
+
+  return { ok: true, state: nextState, data: { releasedAmountEgp } };
+}
+
+/**
+ * Deletes an unpublished DRAFT job belonging to an ACTIVE customer.
+ */
+export function customerDeleteDraftJob(
+  state: MarketplaceState,
+  params: { jobId: string; customerId: string }
+): EngineResult {
+  const customer = state.customers.find((c) => c.id === params.customerId);
+  if (!customer || customer.accountStatus !== 'ACTIVE') {
+    return {
+      ok: false,
+      code: 'ACCOUNT_SUSPENDED',
+      messageAr: 'لا يمكن حذف المسودة أثناء تعليق الحساب.',
+      messageEn: 'Cannot delete draft while account is suspended.',
+    };
+  }
+
+  const job = state.jobs.find((j) => j.id === params.jobId && j.customerId === customer.id);
+  if (!job || job.status !== 'DRAFT') {
+    return {
+      ok: false,
+      code: 'DRAFT_NOT_FOUND',
+      messageAr: 'المسودة غير موجودة أو تم نشرها بالفعل.',
+      messageEn: 'Draft not found or already published.',
+    };
+  }
+
+  return {
+    ok: true,
+    state: {
+      ...state,
+      jobs: state.jobs.filter((j) => j.id !== job.id),
+    },
+    data: undefined,
   };
 }
 
@@ -1268,7 +1387,23 @@ export function providerHandleCorrection(
 
   const nextProvider = { ...provider };
   if (params.updates.baseLocation && allowed.has('base_location')) {
-    nextProvider.baseLocation = params.updates.baseLocation;
+    const { lat, lng } = params.updates.baseLocation;
+    if (
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lng) ||
+      lat < -90 ||
+      lat > 90 ||
+      lng < -180 ||
+      lng > 180
+    ) {
+      return {
+        ok: false,
+        code: 'INVALID_COORDINATES',
+        messageAr: 'يرجى إدخال إحداثيات جغرافية صالحة.',
+        messageEn: 'Please provide valid geographic coordinates.',
+      };
+    }
+    nextProvider.baseLocation = { lat, lng };
   }
   if (
     typeof params.updates.baseLocationAddress === 'string' &&
@@ -1295,6 +1430,20 @@ export function providerHandleCorrection(
       providers: state.providers.map((p) => (p.id === provider.id ? nextProvider : p)),
     };
     return { ok: true, state: nextState, data: { reviewRound: nextProvider.reviewRound } };
+  }
+
+  // RESUBMIT validation: every requested text field must be non-empty
+  if (
+    (allowed.has('base_location_address') && nextProvider.baseLocationAddress.length < 3) ||
+    (allowed.has('national_id_front_url') && nextProvider.nationalIdFrontUrl.length < 3) ||
+    (allowed.has('national_id_back_url') && nextProvider.nationalIdBackUrl.length < 3)
+  ) {
+    return {
+      ok: false,
+      code: 'CORRECTION_INCOMPLETE',
+      messageAr: 'يرجى استكمال جميع الحقول المطلوبة قبل إعادة الإرسال للمراجعة.',
+      messageEn: 'Please fill in all requested correction fields before resubmitting.',
+    };
   }
 
   // RESUBMIT
@@ -1396,6 +1545,59 @@ export function providerUpdateOperationalProfile(
 }
 
 /**
+ * Allows an ACTIVE provider to activate or withdraw one of their own service listings.
+ * Withdrawing a listing preserves its historical record (no silent deletion) and allows
+ * removing a secondary category once no active listings remain in it.
+ */
+export function providerToggleServiceListing(
+  state: MarketplaceState,
+  params: { providerId: string; serviceId: string; isActive: boolean }
+): EngineResult {
+  const provider = state.providers.find((p) => p.id === params.providerId);
+  if (!provider || provider.accountStatus !== 'ACTIVE') {
+    return {
+      ok: false,
+      code: 'ACCOUNT_SUSPENDED',
+      messageAr: 'لا يمكن تعديل الخدمات أثناء تعليق الحساب.',
+      messageEn: 'Cannot modify service listings while account is suspended.',
+    };
+  }
+
+  const srv = state.providerServices.find(
+    (s) => s.id === params.serviceId && s.providerId === provider.id
+  );
+  if (!srv) {
+    return {
+      ok: false,
+      code: 'SERVICE_NOT_FOUND',
+      messageAr: 'الخدمة غير موجودة.',
+      messageEn: 'Service listing not found.',
+    };
+  }
+
+  const approvedCats = [provider.primaryCategoryId, ...provider.secondaryCategoryIds];
+  if (params.isActive && !approvedCats.includes(srv.categoryId)) {
+    return {
+      ok: false,
+      code: 'CATEGORY_NOT_APPROVED',
+      messageAr: 'لا يمكن تفعيل خدمة خارج فئاتك المعتمدة.',
+      messageEn: 'Cannot activate a service outside your approved categories.',
+    };
+  }
+
+  return {
+    ok: true,
+    state: {
+      ...state,
+      providerServices: state.providerServices.map((s) =>
+        s.id === srv.id ? { ...s, isActive: params.isActive } : s
+      ),
+    },
+    data: undefined,
+  };
+}
+
+/**
  * Primary / Secondary Category Change Workflow (Founder Addendum §4):
  * - ADD_SECONDARY -> requires Admin approval
  * - REMOVE_SECONDARY -> blocks if active services still exist in that category
@@ -1428,7 +1630,36 @@ export function submitCategoryChangeRequest(
     };
   }
 
+  const trimmedReason = params.reason.trim();
+  if (trimmedReason.length < 3) {
+    return {
+      ok: false,
+      code: 'REASON_REQUIRED',
+      messageAr: 'يرجى كتابة مبرر واضح للطلب (3 أحرف على الأقل).',
+      messageEn: 'Please provide a brief reason (at least 3 characters).',
+    };
+  }
+
+  const targetCategory = state.categories.find((c) => c.id === params.targetCategoryId && c.isActive);
+  if (!targetCategory) {
+    return {
+      ok: false,
+      code: 'INVALID_CATEGORY',
+      messageAr: 'الفئة المستهدفة غير متاحة.',
+      messageEn: 'Target category is invalid or inactive.',
+    };
+  }
+
   if (params.requestType === 'REMOVE_SECONDARY') {
+    if (!provider.secondaryCategoryIds.includes(params.targetCategoryId)) {
+      return {
+        ok: false,
+        code: 'SECONDARY_NOT_ASSIGNED',
+        messageAr: 'هذه الفئة غير مضافة حالياً ضمن فئاتك الثانوية.',
+        messageEn: 'This category is not currently in your approved secondary categories.',
+      };
+    }
+
     const activeServicesInCategory = state.providerServices.filter(
       (s) =>
         s.providerId === provider.id &&
@@ -1456,8 +1687,62 @@ export function submitCategoryChangeRequest(
             }
           : p
       ),
+      auditLogs: appendAudit(
+        state,
+        {
+          actorId: provider.id,
+          actorName: provider.fullNameEn,
+          action: 'SECONDARY_CATEGORY_REMOVED',
+          targetType: 'PROVIDER',
+          targetId: provider.id,
+          summaryAr: `إزالة الفئة الثانوية ${targetCategory.nameAr} بواسطة مقدم الخدمة`,
+          summaryEn: `Provider withdrew secondary category ${targetCategory.nameEn}`,
+        },
+        nowIso
+      ),
     };
     return { ok: true, state: nextState, data: { requestId: 'immediate_removed' } };
+  }
+
+  if (params.requestType === 'ADD_SECONDARY') {
+    if (
+      provider.primaryCategoryId === params.targetCategoryId ||
+      provider.secondaryCategoryIds.includes(params.targetCategoryId)
+    ) {
+      return {
+        ok: false,
+        code: 'CATEGORY_ALREADY_ASSIGNED',
+        messageAr: 'هذه الفئة معتمدة لديك بالفعل.',
+        messageEn: 'This category is already assigned to your profile.',
+      };
+    }
+  }
+
+  if (params.requestType === 'CHANGE_PRIMARY') {
+    if (provider.primaryCategoryId === params.targetCategoryId) {
+      return {
+        ok: false,
+        code: 'SAME_PRIMARY_CATEGORY',
+        messageAr: 'الفئة المختارة هي بالفعل فئتك الرئيسية الحالية.',
+        messageEn: 'Selected category is already your current primary category.',
+      };
+    }
+  }
+
+  const duplicatePending = state.categoryRequests.some(
+    (r) =>
+      r.providerId === provider.id &&
+      r.requestType === params.requestType &&
+      r.targetCategoryId === params.targetCategoryId &&
+      r.status === 'PENDING_REVIEW'
+  );
+  if (duplicatePending) {
+    return {
+      ok: false,
+      code: 'DUPLICATE_PENDING_REQUEST',
+      messageAr: 'يوجد بالفعل طلب مماثل قيد المراجعة لهذه الفئة.',
+      messageEn: 'An identical category change request is already pending review.',
+    };
   }
 
   if (params.requestType === 'CHANGE_PRIMARY' && !params.retainOldPrimaryAsSecondary) {
@@ -1491,7 +1776,7 @@ export function submitCategoryChangeRequest(
         retainOldPrimaryAsSecondary: Boolean(params.retainOldPrimaryAsSecondary),
         reconciliationPlan: params.reconciliationPlan ?? [],
         status: 'PENDING_REVIEW',
-        reason: params.reason.trim(),
+        reason: trimmedReason,
         adminNote: null,
         createdAt: nowIso,
         decidedAt: null,
@@ -1637,6 +1922,42 @@ export function submitReclassificationRequest(
       code: 'PROVIDER_NOT_FOUND',
       messageAr: 'مقدم الخدمة غير موجود.',
       messageEn: 'Provider not found.',
+    };
+  }
+
+  const trimmedReason = params.reason.trim();
+  if (trimmedReason.length < 3) {
+    return {
+      ok: false,
+      code: 'REASON_REQUIRED',
+      messageAr: 'يرجى كتابة سبب واضح لإعادة التصنيف.',
+      messageEn: 'Please provide a clear reason for reclassification.',
+    };
+  }
+
+  if (
+    provider.providerType === params.targetProviderType &&
+    provider.activityType === params.targetActivityType
+  ) {
+    return {
+      ok: false,
+      code: 'NO_CLASSIFICATION_CHANGE',
+      messageAr: 'التصنيف المستهدف مطابق لتصنيف مقدم الخدمة الحالي بالفعل.',
+      messageEn: 'Target classification matches the current provider classification.',
+    };
+  }
+
+  const hasOpenReclass = state.reclassificationRequests.some(
+    (r) =>
+      r.providerId === provider.id &&
+      (r.status === 'PENDING_REVIEW' || r.status === 'AWAITING_PROVIDER_CONFIRMATION')
+  );
+  if (hasOpenReclass) {
+    return {
+      ok: false,
+      code: 'RECLASS_ALREADY_OPEN',
+      messageAr: 'يوجد بالفعل طلب إعادة تصنيف مفتوح لهذا الحساب.',
+      messageEn: 'An open reclassification request already exists for this provider.',
     };
   }
 
@@ -2058,13 +2379,41 @@ export function adminUpdatePlatformSettings(
   params: Partial<PlatformSettings> & { nowIso?: string }
 ): EngineResult {
   const nowIso = params.nowIso ?? new Date().toISOString();
-  const maxOpenWindowMinutes = Math.max(
+  const safeNum = (val: number | undefined, fallback: number, min: number, max: number) => {
+    const n = typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+    return Math.max(min, Math.min(max, Math.round(n)));
+  };
+
+  const maxOpenWindowMinutes = safeNum(
+    params.maxOpenWindowMinutes,
+    state.settings.maxOpenWindowMinutes,
     15,
-    Math.min(1440, Math.round(params.maxOpenWindowMinutes ?? state.settings.maxOpenWindowMinutes))
+    1440
   );
-  const jobOpenWindowMinutes = Math.max(
+  const jobOpenWindowMinutes = safeNum(
+    params.jobOpenWindowMinutes,
+    state.settings.jobOpenWindowMinutes,
     1,
-    Math.min(maxOpenWindowMinutes, Math.round(params.jobOpenWindowMinutes ?? state.settings.jobOpenWindowMinutes))
+    maxOpenWindowMinutes
+  );
+  const communicationWindowHours = safeNum(
+    params.communicationWindowHours,
+    state.settings.communicationWindowHours,
+    1,
+    720
+  );
+  const minTopUpEgp = safeNum(params.minTopUpEgp, state.settings.minTopUpEgp, 1, 100_000);
+  const chatRateLimitPerMinute = safeNum(
+    params.chatRateLimitPerMinute,
+    state.settings.chatRateLimitPerMinute,
+    1,
+    120
+  );
+  const broadcastFanoutLimit = safeNum(
+    params.broadcastFanoutLimit,
+    state.settings.broadcastFanoutLimit,
+    1,
+    500
   );
 
   const nextSettings: PlatformSettings = {
@@ -2072,6 +2421,10 @@ export function adminUpdatePlatformSettings(
     ...params,
     maxOpenWindowMinutes,
     jobOpenWindowMinutes,
+    communicationWindowHours,
+    minTopUpEgp,
+    chatRateLimitPerMinute,
+    broadcastFanoutLimit,
   };
 
   const nextState: MarketplaceState = {
@@ -2095,6 +2448,46 @@ export function adminUpdatePlatformSettings(
   return { ok: true, state: nextState, data: undefined };
 }
 
+function validatePromotionInput(params: {
+  code: string;
+  discountType: 'FREE_MATCH' | 'FIXED_EGP';
+  valueEgp: number;
+  validDays: number;
+}): { ok: true; code: string; valueEgp: number; validDays: number } | { ok: false; code: string; messageAr: string; messageEn: string } {
+  const cleanCode = params.code.trim().toUpperCase();
+  if (cleanCode.length < 2 || cleanCode.length > 32 || !/^[A-Z0-9_\-]+$/.test(cleanCode)) {
+    return {
+      ok: false,
+      code: 'INVALID_PROMO_CODE',
+      messageAr: 'كود الرصيد المنصي يجب أن يكون بين 2 و 32 حرفاً إنجليزياً أو رقماً.',
+      messageEn: 'Promotion code must be 2–32 alphanumeric characters (A-Z, 0-9, _, -).',
+    };
+  }
+  const value = Math.round(params.valueEgp * 100) / 100;
+  if (
+    !Number.isFinite(value) ||
+    value > 10_000 ||
+    (params.discountType === 'FIXED_EGP' ? value <= 0 : value < 0)
+  ) {
+    return {
+      ok: false,
+      code: 'INVALID_PROMO_VALUE',
+      messageAr: 'قيمة الرصيد المنصي يجب أن تكون رقماً صالحاً أكبر من صفر (بحد أقصى 10,000 ج.م).',
+      messageEn: 'Credit value must be a valid positive number up to 10,000 EGP.',
+    };
+  }
+  const days = Math.round(params.validDays);
+  if (!Number.isFinite(days) || days < 1 || days > 365) {
+    return {
+      ok: false,
+      code: 'INVALID_VALIDITY',
+      messageAr: 'مدة الصلاحية يجب أن تكون بين 1 و 365 يوماً.',
+      messageEn: 'Validity duration must be between 1 and 365 days.',
+    };
+  }
+  return { ok: true, code: cleanCode, valueEgp: value, validDays: days };
+}
+
 export function adminGrantPromotionCredit(
   state: MarketplaceState,
   params: {
@@ -2110,10 +2503,40 @@ export function adminGrantPromotionCredit(
   }
 ): EngineResult<{ creditId: string }> {
   const nowIso = params.nowIso ?? new Date().toISOString();
+  const validation = validatePromotionInput(params);
+  if (!validation.ok) return validation;
+
+  const customer = state.customers.find((c) => c.id === params.userId);
+  const provider = state.providers.find((p) => p.id === params.userId);
+  if (!customer && !provider) {
+    return {
+      ok: false,
+      code: 'USER_NOT_FOUND',
+      messageAr: 'المستخدم المستهدف غير موجود.',
+      messageEn: 'Target user not found.',
+    };
+  }
+
+  const recipientNameAr = customer?.fullNameAr ?? provider!.fullNameAr;
+  const recipientNameEn = customer?.fullNameEn ?? provider!.fullNameEn;
+  const resolvedRole: PromotionTargetRole =
+    params.targetRole === 'BOTH' ? (customer ? 'CUSTOMER' : 'PROVIDER') : params.targetRole;
+
   const creditId = nextId('promo');
   const expiresAt = new Date(
-    Date.parse(nowIso) + Math.max(1, params.validDays) * 86_400_000
+    Date.parse(nowIso) + validation.validDays * 86_400_000
   ).toISOString();
+
+  const titleAr =
+    params.titleAr.trim() ||
+    (params.discountType === 'FREE_MATCH'
+      ? 'رصيد منصي — مطابقة مجانية'
+      : `رصيد منصي ${validation.valueEgp} ج.م`);
+  const titleEn =
+    params.titleEn.trim() ||
+    (params.discountType === 'FREE_MATCH'
+      ? 'Platform Credit — Free Match'
+      : `${validation.valueEgp} EGP Platform Credit`);
 
   const nextState: MarketplaceState = {
     ...state,
@@ -2121,12 +2544,12 @@ export function adminGrantPromotionCredit(
       {
         id: creditId,
         userId: params.userId,
-        code: params.code.trim().toUpperCase(),
-        titleAr: params.titleAr.trim(),
-        titleEn: params.titleEn.trim(),
-        targetRole: params.targetRole,
+        code: validation.code,
+        titleAr,
+        titleEn,
+        targetRole: resolvedRole,
         discountType: params.discountType,
-        valueEgp: Math.max(0, params.valueEgp),
+        valueEgp: validation.valueEgp,
         status: 'ACTIVE',
         expiresAt,
         usedAt: null,
@@ -2134,6 +2557,27 @@ export function adminGrantPromotionCredit(
       },
       ...state.promotionCredits,
     ],
+    notifications: appendNotifications(
+      state,
+      [
+        {
+          userId: params.userId,
+          type: 'PROMOTION_GRANTED',
+          titleAr: `تمت إضافة رصيد منصي جديد (${validation.code})`,
+          titleEn: `New Platform Credit Added (${validation.code})`,
+          bodyAr:
+            params.discountType === 'FREE_MATCH'
+              ? `تم منحك مطابقة مجانية بالكامل صالحة لمدة ${validation.validDays} يوماً.`
+              : `تمت إضافة رصيد منصي بقيمة ${validation.valueEgp} ج.م صالح لمدة ${validation.validDays} يوماً.`,
+          bodyEn:
+            params.discountType === 'FREE_MATCH'
+              ? `You received a full Free Match platform credit valid for ${validation.validDays} day(s).`
+              : `You received ${validation.valueEgp} EGP in platform match credit valid for ${validation.validDays} day(s).`,
+          referenceId: creditId,
+        },
+      ],
+      nowIso
+    ),
     auditLogs: appendAudit(
       state,
       {
@@ -2142,14 +2586,163 @@ export function adminGrantPromotionCredit(
         action: 'PROMOTION_GRANTED',
         targetType: 'PROMOTION',
         targetId: creditId,
-        summaryAr: `منح رصيد ترويجي ${params.code.toUpperCase()} للمستخدم ${params.userId}`,
-        summaryEn: `Granted promotion credit ${params.code.toUpperCase()} to ${params.userId}`,
+        summaryAr: `منح رصيد منصي ${validation.code} إلى ${recipientNameAr}`,
+        summaryEn: `Granted platform credit ${validation.code} to ${recipientNameEn}`,
       },
       nowIso
     ),
   };
 
   return { ok: true, state: nextState, data: { creditId } };
+}
+
+/**
+ * Bulk Platform Credit Grant:
+ * Grants platform promotional credit to ALL customers, ALL providers, or ALL users at once
+ * in a single atomic operation with per-recipient credits, user notifications, and a unified audit entry.
+ */
+export function adminGrantBulkPromotionCredit(
+  state: MarketplaceState,
+  params: {
+    scope: BulkPromoScope;
+    onlyActiveAccounts?: boolean;
+    code: string;
+    titleAr: string;
+    titleEn: string;
+    discountType: 'FREE_MATCH' | 'FIXED_EGP';
+    valueEgp: number;
+    validDays: number;
+    nowIso?: string;
+  }
+): EngineResult<{ grantedCount: number; recipientIds: string[]; creditIds: string[] }> {
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const validation = validatePromotionInput(params);
+  if (!validation.ok) return validation;
+
+  const onlyActive = params.onlyActiveAccounts ?? true;
+
+  const customerRecipients =
+    params.scope === 'ALL_CUSTOMERS' || params.scope === 'ALL_USERS'
+      ? state.customers
+          .filter((c) => (!onlyActive ? true : c.accountStatus === 'ACTIVE'))
+          .map((c) => ({ userId: c.id, role: 'CUSTOMER' as const }))
+      : [];
+
+  const providerRecipients =
+    params.scope === 'ALL_PROVIDERS' || params.scope === 'ALL_USERS'
+      ? state.providers
+          .filter((p) => (!onlyActive ? true : p.accountStatus === 'ACTIVE'))
+          .map((p) => ({ userId: p.id, role: 'PROVIDER' as const }))
+      : [];
+
+  const recipients = [...customerRecipients, ...providerRecipients];
+
+  if (recipients.length === 0) {
+    return {
+      ok: false,
+      code: 'NO_ELIGIBLE_RECIPIENTS',
+      messageAr: 'لا يوجد مستخدمون مؤهلون ضمن الفئة المختارة لمنح الرصيد المنصي.',
+      messageEn: 'No eligible recipients found in the selected group.',
+    };
+  }
+
+  const expiresAt = new Date(
+    Date.parse(nowIso) + validation.validDays * 86_400_000
+  ).toISOString();
+
+  const titleAr =
+    params.titleAr.trim() ||
+    (params.discountType === 'FREE_MATCH'
+      ? 'رصيد منصي جماعي — مطابقة مجانية'
+      : `رصيد منصي جماعي ${validation.valueEgp} ج.م`);
+  const titleEn =
+    params.titleEn.trim() ||
+    (params.discountType === 'FREE_MATCH'
+      ? 'Bulk Platform Credit — Free Match'
+      : `${validation.valueEgp} EGP Bulk Platform Credit`);
+
+  const newCredits: PromotionCredit[] = [];
+  const newNotifs: Array<Omit<AppNotification, 'id' | 'read' | 'createdAt'>> = [];
+
+  for (const recipient of recipients) {
+    const creditId = nextId('promo');
+    newCredits.push({
+      id: creditId,
+      userId: recipient.userId,
+      code: validation.code,
+      titleAr,
+      titleEn,
+      targetRole: recipient.role,
+      discountType: params.discountType,
+      valueEgp: validation.valueEgp,
+      status: 'ACTIVE',
+      expiresAt,
+      usedAt: null,
+      matchId: null,
+    });
+    newNotifs.push({
+      userId: recipient.userId,
+      type: 'PROMOTION_GRANTED',
+      titleAr: `هدية رصيد منصي (${validation.code})`,
+      titleEn: `Platform Credit Issued (${validation.code})`,
+      bodyAr:
+        params.discountType === 'FREE_MATCH'
+          ? `تمت إضافة مطابقة مجانية إلى حسابك صالحة لمدة ${validation.validDays} يوماً.`
+          : `تمت إضافة رصيد منصي بقيمة ${validation.valueEgp} ج.م إلى حسابك صالح لمدة ${validation.validDays} يوماً.`,
+      bodyEn:
+        params.discountType === 'FREE_MATCH'
+          ? `A Free Match platform credit has been added to your account for ${validation.validDays} day(s).`
+          : `${validation.valueEgp} EGP in platform credit has been added to your account for ${validation.validDays} day(s).`,
+      referenceId: creditId,
+    });
+  }
+
+  const scopeLabelAr =
+    params.scope === 'ALL_CUSTOMERS'
+      ? 'جميع العملاء'
+      : params.scope === 'ALL_PROVIDERS'
+      ? 'جميع مقدمي الخدمة'
+      : 'جميع المستخدمين';
+  const scopeLabelEn =
+    params.scope === 'ALL_CUSTOMERS'
+      ? 'all customers'
+      : params.scope === 'ALL_PROVIDERS'
+      ? 'all providers'
+      : 'all users';
+
+  const valueTextAr =
+    params.discountType === 'FREE_MATCH' ? 'مطابقة مجانية' : `${validation.valueEgp} ج.م`;
+  const valueTextEn =
+    params.discountType === 'FREE_MATCH' ? 'Free Match' : `${validation.valueEgp} EGP`;
+
+  const nextState: MarketplaceState = {
+    ...state,
+    promotionCredits: [...newCredits, ...state.promotionCredits],
+    notifications: appendNotifications(state, newNotifs, nowIso),
+    auditLogs: appendAudit(
+      state,
+      {
+        actorId: state.admin.id,
+        actorName: state.admin.fullNameEn,
+        action: 'PROMOTION_BULK_GRANTED',
+        targetType: params.scope,
+        targetId: validation.code,
+        summaryAr: `منح رصيد منصي جماعي (${validation.code} — ${valueTextAr}) إلى ${scopeLabelAr} (${recipients.length} حساب)`,
+        summaryEn: `Bulk granted platform credit (${validation.code} — ${valueTextEn}) to ${scopeLabelEn} (${recipients.length} accounts)`,
+      },
+      nowIso
+    ),
+  };
+
+  return {
+    ok: true,
+    state: nextState,
+    data: {
+      grantedCount: recipients.length,
+      recipientIds: recipients.map((r) => r.userId),
+      creditIds: newCredits.map((c) => c.id),
+    },
+  };
 }
 
 export function adminToggleReviewVisibility(

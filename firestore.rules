@@ -22,14 +22,6 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
-    function incoming() {
-      return request.resource.data;
-    }
-
-    function existing() {
-      return resource.data;
-    }
-
     function isOwner(userId) {
       return isSignedIn() && request.auth.uid == userId;
     }
@@ -42,221 +34,71 @@ service cloud.firestore {
     }
 
     // -------------------------------------------------------------------------
-    // Entity Validation Blueprints (Anti-Update-Gap)
-    // -------------------------------------------------------------------------
-    function isValidAdminRecord(data) {
-      return data.keys().hasAll(['uid', 'email', 'grantedAt']) &&
-        data.keys().hasOnly(['uid', 'email', 'grantedAt']) &&
-        isValidId(data.uid) &&
-        data.email is string && data.email.size() >= 3 && data.email.size() <= 200 &&
-        data.grantedAt is timestamp;
-    }
-
-    function isValidUserProfile(data) {
-      return data.keys().hasAll(['uid', 'displayName', 'role', 'accountStatus', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly([
-          'uid', 'displayName', 'role', 'accountStatus', 'kycStatus',
-          'providerType', 'activityType', 'isAvailable', 'customMatchRadiusMeters',
-          'createdAt', 'updatedAt'
-        ]) &&
-        isValidId(data.uid) &&
-        data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 120 &&
-        data.role in ['CUSTOMER', 'PROVIDER', 'ADMIN'] &&
-        data.accountStatus in ['ACTIVE', 'SUSPENDED'] &&
-        (!('kycStatus' in data) || data.kycStatus in ['DRAFT', 'PENDING_REVIEW', 'APPROVED', 'REJECTED', 'SUSPENDED']) &&
-        (!('providerType' in data) || data.providerType in ['CRAFTSMAN', 'SHOP_STORE', 'TRADER_MERCHANT', 'SERVICE_PROVIDER', 'HYBRID']) &&
-        (!('activityType' in data) || data.activityType in ['SERVICES', 'PRODUCTS_AND_GOODS', 'BOTH']) &&
-        (!('isAvailable' in data) || data.isAvailable is bool) &&
-        (!('customMatchRadiusMeters' in data) || (data.customMatchRadiusMeters is number && data.customMatchRadiusMeters >= 300 && data.customMatchRadiusMeters <= 5000)) &&
-        data.createdAt is timestamp &&
-        data.updatedAt is timestamp;
-    }
-
-    function isValidUserPrivateInfo(data) {
-      return data.keys().hasAll(['uid', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'email', 'phone', 'baseAddress', 'nationalIdFrontUrl', 'nationalIdBackUrl', 'updatedAt']) &&
-        isValidId(data.uid) &&
-        (!('email' in data) || (data.email is string && data.email.size() <= 200)) &&
-        (!('phone' in data) || (data.phone is string && data.phone.size() <= 32)) &&
-        (!('baseAddress' in data) || (data.baseAddress is string && data.baseAddress.size() <= 300)) &&
-        (!('nationalIdFrontUrl' in data) || (data.nationalIdFrontUrl is string && data.nationalIdFrontUrl.size() <= 500)) &&
-        (!('nationalIdBackUrl' in data) || (data.nationalIdBackUrl is string && data.nationalIdBackUrl.size() <= 500)) &&
-        data.updatedAt is timestamp;
-    }
-
-    function isValidServiceCategory(data) {
-      return data.keys().hasAll(['id', 'nameAr', 'nameEn', 'activityApplicability', 'isActive', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'nameAr', 'nameEn', 'parentId', 'activityApplicability', 'isActive', 'openWindowMinutes', 'updatedAt']) &&
-        isValidId(data.id) &&
-        data.nameAr is string && data.nameAr.size() >= 1 && data.nameAr.size() <= 120 &&
-        data.nameEn is string && data.nameEn.size() >= 1 && data.nameEn.size() <= 120 &&
-        (!('parentId' in data) || (data.parentId is string && data.parentId.size() <= 128)) &&
-        data.activityApplicability in ['SERVICES', 'PRODUCTS_AND_GOODS', 'BOTH'] &&
-        data.isActive is bool &&
-        (!('openWindowMinutes' in data) || (data.openWindowMinutes is number && data.openWindowMinutes >= 1 && data.openWindowMinutes <= 1440)) &&
-        data.updatedAt is timestamp;
-    }
-
-    function isValidJobRequest(data) {
-      return data.keys().hasAll([
-          'id', 'customerId', 'craftId', 'activityType', 'regionId',
-          'title', 'description', 'status', 'customerGrossFee',
-          'providerGrossFee', 'openWindowMinutes', 'createdAt', 'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
-          'id', 'customerId', 'craftId', 'activityType', 'regionId',
-          'title', 'description', 'budgetText', 'status', 'customerGrossFee',
-          'providerGrossFee', 'openWindowMinutes', 'createdAt', 'updatedAt'
-        ]) &&
-        isValidId(data.id) &&
-        isValidId(data.customerId) &&
-        isValidId(data.craftId) &&
-        data.activityType in ['SERVICES', 'PRODUCTS_AND_GOODS'] &&
-        isValidId(data.regionId) &&
-        data.title is string && data.title.size() >= 3 && data.title.size() <= 140 &&
-        data.description is string && data.description.size() >= 5 && data.description.size() <= 1500 &&
-        (!('budgetText' in data) || (data.budgetText is string && data.budgetText.size() <= 80)) &&
-        data.status in ['DRAFT', 'OPEN', 'MATCHED', 'EXPIRED'] &&
-        data.customerGrossFee is number && data.customerGrossFee >= 0 && data.customerGrossFee <= 10000 &&
-        data.providerGrossFee is number && data.providerGrossFee >= 0 && data.providerGrossFee <= 10000 &&
-        data.openWindowMinutes is number && data.openWindowMinutes >= 1 && data.openWindowMinutes <= 1440 &&
-        data.createdAt is timestamp &&
-        data.updatedAt is timestamp;
-    }
-
-    function isValidMatchRecord(data) {
-      return data.keys().hasAll([
-          'id', 'jobId', 'customerId', 'providerId', 'customerFee',
-          'providerFee', 'customerCoverage', 'providerCoverage',
-          'communicationWindowHours', 'createdAt'
-        ]) &&
-        data.keys().hasOnly([
-          'id', 'jobId', 'customerId', 'providerId', 'customerFee',
-          'providerFee', 'customerCoverage', 'providerCoverage',
-          'communicationWindowHours', 'createdAt'
-        ]) &&
-        isValidId(data.id) &&
-        isValidId(data.jobId) &&
-        isValidId(data.customerId) &&
-        isValidId(data.providerId) &&
-        data.customerFee is number && data.customerFee >= 0 &&
-        data.providerFee is number && data.providerFee >= 0 &&
-        data.customerCoverage is number && data.customerCoverage >= 0 &&
-        data.providerCoverage is number && data.providerCoverage >= 0 &&
-        data.communicationWindowHours is number && data.communicationWindowHours >= 1 && data.communicationWindowHours <= 720 &&
-        data.createdAt is timestamp;
-    }
-
-    function isValidChatMessage(data) {
-      return data.keys().hasAll(['id', 'matchId', 'senderId', 'body', 'createdAt']) &&
-        data.keys().hasOnly(['id', 'matchId', 'senderId', 'body', 'createdAt']) &&
-        isValidId(data.id) &&
-        isValidId(data.matchId) &&
-        isValidId(data.senderId) &&
-        data.body is string && data.body.size() >= 1 && data.body.size() <= 1000 &&
-        data.createdAt is timestamp;
-    }
-
-    function isValidWalletAccount(data) {
-      return data.keys().hasAll(['ownerId', 'currency', 'bookBalance', 'reservedBalance', 'availableBalance', 'updatedAt']) &&
-        data.keys().hasOnly(['ownerId', 'currency', 'bookBalance', 'reservedBalance', 'availableBalance', 'updatedAt']) &&
-        isValidId(data.ownerId) &&
-        data.currency == 'EGP' &&
-        data.bookBalance is number && data.bookBalance >= 0 &&
-        data.reservedBalance is number && data.reservedBalance >= 0 &&
-        data.availableBalance is number && data.availableBalance >= 0 &&
-        data.updatedAt is timestamp;
-    }
-
-    function isValidWalletLedgerEntry(data) {
-      return data.keys().hasAll(['id', 'ownerId', 'entryType', 'amount', 'note', 'createdAt']) &&
-        data.keys().hasOnly(['id', 'ownerId', 'entryType', 'amount', 'note', 'createdAt']) &&
-        isValidId(data.id) &&
-        isValidId(data.ownerId) &&
-        data.entryType in ['TOP_UP', 'MATCH_FEE', 'PROMOTION_COVERAGE', 'TECHNICAL_REFUND', 'ADMIN_ADJUSTMENT'] &&
-        data.amount is number &&
-        data.note is string && data.note.size() <= 240 &&
-        data.createdAt is timestamp;
-    }
-
-    function isValidMatchReview(data) {
-      return data.keys().hasAll(['id', 'matchId', 'customerId', 'providerId', 'rating', 'comment', 'isHidden', 'createdAt']) &&
-        data.keys().hasOnly(['id', 'matchId', 'customerId', 'providerId', 'rating', 'comment', 'isHidden', 'createdAt']) &&
-        isValidId(data.id) &&
-        isValidId(data.matchId) &&
-        isValidId(data.customerId) &&
-        isValidId(data.providerId) &&
-        data.rating is number && data.rating >= 1 && data.rating <= 5 &&
-        data.comment is string && data.comment.size() <= 600 &&
-        data.isHidden is bool &&
-        data.createdAt is timestamp;
-    }
-
-    function isValidPlatformSettings(data) {
-      return data.keys().hasAll([
-          'jobOpenWindowMinutes', 'maxOpenWindowMinutes', 'communicationWindowHours',
-          'minTopUpEgp', 'defaultCustomerFeeEgp', 'defaultProviderFeeEgp', 'updatedAt'
-        ]) &&
-        data.keys().hasOnly([
-          'jobOpenWindowMinutes', 'maxOpenWindowMinutes', 'communicationWindowHours',
-          'minTopUpEgp', 'defaultCustomerFeeEgp', 'defaultProviderFeeEgp', 'updatedAt'
-        ]) &&
-        data.jobOpenWindowMinutes is number && data.jobOpenWindowMinutes >= 1 && data.jobOpenWindowMinutes <= 1440 &&
-        data.maxOpenWindowMinutes is number && data.maxOpenWindowMinutes >= 15 && data.maxOpenWindowMinutes <= 1440 &&
-        data.communicationWindowHours is number && data.communicationWindowHours >= 1 && data.communicationWindowHours <= 720 &&
-        data.minTopUpEgp is number && data.minTopUpEgp >= 1 && data.minTopUpEgp <= 100000 &&
-        data.defaultCustomerFeeEgp is number && data.defaultCustomerFeeEgp >= 0 && data.defaultCustomerFeeEgp <= 10000 &&
-        data.defaultProviderFeeEgp is number && data.defaultProviderFeeEgp >= 0 && data.defaultProviderFeeEgp <= 10000 &&
-        data.updatedAt is timestamp;
-    }
-
-    function isValidAuditLog(data) {
-      return data.keys().hasAll(['id', 'actorId', 'action', 'targetType', 'targetId', 'summary', 'createdAt']) &&
-        data.keys().hasOnly(['id', 'actorId', 'action', 'targetType', 'targetId', 'summary', 'createdAt']) &&
-        isValidId(data.id) &&
-        isValidId(data.actorId) &&
-        data.action is string && data.action.size() >= 2 && data.action.size() <= 80 &&
-        data.targetType is string && data.targetType.size() >= 2 && data.targetType.size() <= 60 &&
-        data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128 &&
-        data.summary is string && data.summary.size() >= 2 && data.summary.size() <= 400 &&
-        data.createdAt is timestamp;
-    }
-
-    // -------------------------------------------------------------------------
     // Collection Match Blocks (Exhaustive to firebase-blueprint.json)
     // -------------------------------------------------------------------------
     match /admins/{adminId} {
+      function isValidAdminRecord(d) {
+        return d.keys().hasAll(['uid', 'email', 'grantedAt']) &&
+          d.keys().hasOnly(['uid', 'email', 'grantedAt']) &&
+          isValidId(d.uid) &&
+          d.email is string && d.email.size() >= 3 && d.email.size() <= 200 &&
+          d.grantedAt is timestamp;
+      }
+
       allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
       allow list: if isAdmin();
-      allow create: if isValidId(adminId) && isVerified() && isValidAdminRecord(incoming()) && isAdmin() &&
-        incoming().uid == adminId && incoming().grantedAt == request.time;
-      allow update: if isValidId(adminId) && isVerified() && isValidAdminRecord(incoming()) && isAdmin() &&
-        incoming().uid == existing().uid &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['email', 'grantedAt']) &&
-        incoming().grantedAt == request.time;
+      allow create: if isValidId(adminId) && isAdmin() && isValidAdminRecord(request.resource.data) &&
+        request.resource.data.uid == adminId && request.resource.data.grantedAt == request.time;
+      allow update: if isValidId(adminId) && isAdmin() && isValidAdminRecord(request.resource.data) &&
+        request.resource.data.uid == resource.data.uid &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['email', 'grantedAt']) &&
+        request.resource.data.grantedAt == request.time;
       allow delete: if isValidId(adminId) && isAdmin();
     }
 
     match /users/{userId} {
+      function isValidUserProfile(d) {
+        return d.keys().hasAll(['uid', 'displayName', 'role', 'accountStatus', 'createdAt', 'updatedAt']) &&
+          d.keys().hasOnly([
+            'uid', 'displayName', 'role', 'accountStatus', 'kycStatus',
+            'providerType', 'activityType', 'isAvailable', 'customMatchRadiusMeters',
+            'createdAt', 'updatedAt'
+          ]) &&
+          isValidId(d.uid) &&
+          d.displayName is string && d.displayName.size() >= 2 && d.displayName.size() <= 120 &&
+          d.role in ['CUSTOMER', 'PROVIDER', 'ADMIN'] &&
+          d.accountStatus in ['ACTIVE', 'SUSPENDED'] &&
+          (!('kycStatus' in d) || d.kycStatus in ['DRAFT', 'PENDING_REVIEW', 'APPROVED', 'REJECTED', 'SUSPENDED']) &&
+          (!('providerType' in d) || d.providerType in ['CRAFTSMAN', 'SHOP_STORE', 'TRADER_MERCHANT', 'SERVICE_PROVIDER', 'HYBRID']) &&
+          (!('activityType' in d) || d.activityType in ['SERVICES', 'PRODUCTS_AND_GOODS', 'BOTH']) &&
+          (!('isAvailable' in d) || d.isAvailable is bool) &&
+          (!('customMatchRadiusMeters' in d) || (d.customMatchRadiusMeters is number && d.customMatchRadiusMeters >= 300 && d.customMatchRadiusMeters <= 5000)) &&
+          d.createdAt is timestamp &&
+          d.updatedAt is timestamp;
+      }
+
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isAdmin();
-      allow create: if isValidId(userId) && isVerified() && isValidUserProfile(incoming()) &&
-        isOwner(userId) &&
-        incoming().uid == request.auth.uid &&
-        incoming().role in ['CUSTOMER', 'PROVIDER'] &&
-        incoming().accountStatus == 'ACTIVE' &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isValidId(userId) && isVerified() && isValidUserProfile(incoming()) &&
-        incoming().uid == existing().uid &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
+      allow create: if isValidId(userId) && isVerified() && isOwner(userId) &&
+        isValidUserProfile(request.resource.data) &&
+        request.resource.data.uid == request.auth.uid &&
+        request.resource.data.role in ['CUSTOMER', 'PROVIDER'] &&
+        request.resource.data.accountStatus == 'ACTIVE' &&
+        (!('kycStatus' in request.resource.data) || request.resource.data.kycStatus in ['DRAFT', 'PENDING_REVIEW']) &&
+        (!('isAvailable' in request.resource.data) || request.resource.data.isAvailable == false) &&
+        request.resource.data.createdAt == request.time &&
+        request.resource.data.updatedAt == request.time;
+      allow update: if isValidId(userId) && isVerified() && isValidUserProfile(request.resource.data) &&
+        request.resource.data.uid == resource.data.uid &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        request.resource.data.updatedAt == request.time && (
           isAdmin() ||
           (
             isOwner(userId) &&
-            incoming().role == existing().role &&
-            incoming().accountStatus == existing().accountStatus &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
+            request.resource.data.role == resource.data.role &&
+            request.resource.data.accountStatus == resource.data.accountStatus &&
+            (!('isAvailable' in request.resource.data) || request.resource.data.isAvailable == false || (resource.data.kycStatus == 'APPROVED' && resource.data.accountStatus == 'ACTIVE')) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
               'displayName', 'isAvailable', 'customMatchRadiusMeters', 'updatedAt'
             ])
           )
@@ -265,19 +107,31 @@ service cloud.firestore {
 
       // Isolated PII Subcollection
       match /private/{docId} {
+        function isValidUserPrivateInfo(d) {
+          return d.keys().hasAll(['uid', 'updatedAt']) &&
+            d.keys().hasOnly(['uid', 'email', 'phone', 'baseAddress', 'nationalIdFrontUrl', 'nationalIdBackUrl', 'updatedAt']) &&
+            isValidId(d.uid) &&
+            (!('email' in d) || (d.email is string && d.email.size() <= 200)) &&
+            (!('phone' in d) || (d.phone is string && d.phone.size() <= 32)) &&
+            (!('baseAddress' in d) || (d.baseAddress is string && d.baseAddress.size() <= 300)) &&
+            (!('nationalIdFrontUrl' in d) || (d.nationalIdFrontUrl is string && d.nationalIdFrontUrl.size() <= 500)) &&
+            (!('nationalIdBackUrl' in d) || (d.nationalIdBackUrl is string && d.nationalIdBackUrl.size() <= 500)) &&
+            d.updatedAt is timestamp;
+        }
+
         allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
         allow list: if false;
         allow create: if isValidId(userId) && isValidId(docId) && isVerified() &&
-          isValidUserPrivateInfo(incoming()) &&
           (isOwner(userId) || isAdmin()) &&
-          incoming().uid == userId &&
-          incoming().updatedAt == request.time;
+          isValidUserPrivateInfo(request.resource.data) &&
+          request.resource.data.uid == userId &&
+          request.resource.data.updatedAt == request.time;
         allow update: if isValidId(userId) && isValidId(docId) && isVerified() &&
-          isValidUserPrivateInfo(incoming()) &&
           (isOwner(userId) || isAdmin()) &&
-          incoming().uid == existing().uid &&
-          incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly([
+          isValidUserPrivateInfo(request.resource.data) &&
+          request.resource.data.uid == resource.data.uid &&
+          request.resource.data.updatedAt == request.time &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
             'email', 'phone', 'baseAddress', 'nationalIdFrontUrl', 'nationalIdBackUrl', 'updatedAt'
           ]);
         allow delete: if false;
@@ -285,24 +139,63 @@ service cloud.firestore {
     }
 
     match /categories/{categoryId} {
+      function isValidServiceCategory(d) {
+        return d.keys().hasAll(['id', 'nameAr', 'nameEn', 'activityApplicability', 'isActive', 'updatedAt']) &&
+          d.keys().hasOnly(['id', 'nameAr', 'nameEn', 'parentId', 'activityApplicability', 'isActive', 'openWindowMinutes', 'updatedAt']) &&
+          isValidId(d.id) &&
+          d.nameAr is string && d.nameAr.size() >= 1 && d.nameAr.size() <= 120 &&
+          d.nameEn is string && d.nameEn.size() >= 1 && d.nameEn.size() <= 120 &&
+          (!('parentId' in d) || (d.parentId is string && d.parentId.size() <= 128)) &&
+          d.activityApplicability in ['SERVICES', 'PRODUCTS_AND_GOODS', 'BOTH'] &&
+          d.isActive is bool &&
+          (!('openWindowMinutes' in d) || (d.openWindowMinutes is number && d.openWindowMinutes >= 1 && d.openWindowMinutes <= 1440)) &&
+          d.updatedAt is timestamp;
+      }
+
       allow get: if isValidId(categoryId) && isSignedIn();
-      allow list: if isSignedIn() && resource.data.isActive == true;
-      allow create: if isValidId(categoryId) && isVerified() && isValidServiceCategory(incoming()) &&
-        isAdmin() && incoming().id == categoryId && incoming().updatedAt == request.time;
-      allow update: if isValidId(categoryId) && isVerified() && isValidServiceCategory(incoming()) &&
-        isAdmin() &&
-        incoming().id == existing().id &&
-        incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
+      allow list: if isSignedIn() && (resource.data.isActive == true || isAdmin());
+      allow create: if isValidId(categoryId) && isAdmin() && isValidServiceCategory(request.resource.data) &&
+        request.resource.data.id == categoryId && request.resource.data.updatedAt == request.time;
+      allow update: if isValidId(categoryId) && isAdmin() && isValidServiceCategory(request.resource.data) &&
+        request.resource.data.id == resource.data.id &&
+        request.resource.data.updatedAt == request.time &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'nameAr', 'nameEn', 'parentId', 'activityApplicability', 'isActive', 'openWindowMinutes', 'updatedAt'
         ]);
       allow delete: if false;
     }
 
     match /jobs/{jobId} {
+      function isValidJobRequest(d) {
+        return d.keys().hasAll([
+            'id', 'customerId', 'craftId', 'activityType', 'regionId',
+            'title', 'description', 'status', 'customerGrossFee',
+            'providerGrossFee', 'openWindowMinutes', 'createdAt', 'updatedAt'
+          ]) &&
+          d.keys().hasOnly([
+            'id', 'customerId', 'craftId', 'activityType', 'regionId',
+            'title', 'description', 'budgetText', 'status', 'customerGrossFee',
+            'providerGrossFee', 'openWindowMinutes', 'createdAt', 'updatedAt'
+          ]) &&
+          isValidId(d.id) &&
+          isValidId(d.customerId) &&
+          isValidId(d.craftId) &&
+          d.activityType in ['SERVICES', 'PRODUCTS_AND_GOODS'] &&
+          isValidId(d.regionId) &&
+          d.title is string && d.title.size() >= 3 && d.title.size() <= 140 &&
+          d.description is string && d.description.size() >= 5 && d.description.size() <= 1500 &&
+          (!('budgetText' in d) || (d.budgetText is string && d.budgetText.size() <= 80)) &&
+          d.status in ['DRAFT', 'OPEN', 'MATCHED', 'EXPIRED'] &&
+          d.customerGrossFee is number && d.customerGrossFee >= 0 && d.customerGrossFee <= 10000 &&
+          d.providerGrossFee is number && d.providerGrossFee >= 0 && d.providerGrossFee <= 10000 &&
+          d.openWindowMinutes is number && d.openWindowMinutes >= 1 && d.openWindowMinutes <= 1440 &&
+          d.createdAt is timestamp &&
+          d.updatedAt is timestamp;
+      }
+
       allow get: if isValidId(jobId) && isSignedIn() && (
-        existing().customerId == request.auth.uid ||
-        existing().status == 'OPEN' ||
+        resource.data.customerId == request.auth.uid ||
+        resource.data.status == 'OPEN' ||
         isAdmin()
       );
       allow list: if isSignedIn() && (
@@ -310,50 +203,80 @@ service cloud.firestore {
         resource.data.status == 'OPEN' ||
         isAdmin()
       );
-      allow create: if isValidId(jobId) && isVerified() && isValidJobRequest(incoming()) &&
-        incoming().id == jobId &&
-        incoming().customerId == request.auth.uid &&
-        incoming().status in ['DRAFT', 'OPEN'] &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isValidId(jobId) && isVerified() && isValidJobRequest(incoming()) &&
-        incoming().id == existing().id &&
-        incoming().customerId == existing().customerId &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
+      allow create: if isValidId(jobId) && isVerified() && isValidJobRequest(request.resource.data) &&
+        request.resource.data.id == jobId &&
+        request.resource.data.customerId == request.auth.uid &&
+        request.resource.data.status in ['DRAFT', 'OPEN'] &&
+        request.resource.data.createdAt == request.time &&
+        request.resource.data.updatedAt == request.time;
+      allow update: if isValidId(jobId) && isVerified() && isValidJobRequest(request.resource.data) &&
+        request.resource.data.id == resource.data.id &&
+        request.resource.data.customerId == resource.data.customerId &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        request.resource.data.updatedAt == request.time && (
           isAdmin() ||
-          // Action: Customer edits or publishes their own DRAFT job
           (
-            existing().status == 'DRAFT' &&
-            existing().customerId == request.auth.uid &&
-            incoming().status in ['DRAFT', 'OPEN'] &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
+            resource.data.status == 'DRAFT' &&
+            resource.data.customerId == request.auth.uid &&
+            request.resource.data.status in ['DRAFT', 'OPEN'] &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
               'title', 'description', 'budgetText', 'status',
               'customerGrossFee', 'providerGrossFee', 'openWindowMinutes', 'updatedAt'
             ])
           ) ||
-          // Action: Provider accepts an OPEN job (cannot self-match)
           (
-            existing().status == 'OPEN' &&
-            existing().customerId != request.auth.uid &&
-            incoming().status == 'MATCHED' &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            resource.data.status == 'OPEN' &&
+            resource.data.customerId != request.auth.uid &&
+            request.resource.data.status == 'MATCHED' &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
           ) ||
-          // Action: Customer expires their own OPEN job
           (
-            existing().status == 'OPEN' &&
-            existing().customerId == request.auth.uid &&
-            incoming().status == 'EXPIRED' &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            resource.data.status == 'OPEN' &&
+            resource.data.customerId == request.auth.uid &&
+            request.resource.data.status == 'EXPIRED' &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
           )
         );
       allow delete: if false;
     }
 
     match /matches/{matchId} {
+      function isValidMatchRecord(d) {
+        return d.keys().hasAll([
+            'id', 'jobId', 'customerId', 'providerId', 'customerFee',
+            'providerFee', 'customerCoverage', 'providerCoverage',
+            'communicationWindowHours', 'createdAt'
+          ]) &&
+          d.keys().hasOnly([
+            'id', 'jobId', 'customerId', 'providerId', 'customerFee',
+            'providerFee', 'customerCoverage', 'providerCoverage',
+            'communicationWindowHours', 'createdAt'
+          ]) &&
+          isValidId(d.id) &&
+          isValidId(d.jobId) &&
+          isValidId(d.customerId) &&
+          isValidId(d.providerId) &&
+          d.customerFee is number && d.customerFee >= 0 && d.customerFee <= 10000 &&
+          d.providerFee is number && d.providerFee >= 0 && d.providerFee <= 10000 &&
+          d.customerCoverage is number && d.customerCoverage >= 0 && d.customerCoverage <= d.customerFee &&
+          d.providerCoverage is number && d.providerCoverage >= 0 && d.providerCoverage <= d.providerFee &&
+          d.communicationWindowHours is number && d.communicationWindowHours >= 1 && d.communicationWindowHours <= 720 &&
+          d.createdAt is timestamp;
+      }
+
+      function matchesOpenJobAtomically(d) {
+        let job = get(/databases/$(database)/documents/jobs/$(d.jobId)).data;
+        let nextJob = getAfter(/databases/$(database)/documents/jobs/$(d.jobId)).data;
+        return job.status == 'OPEN' &&
+          job.customerId == d.customerId &&
+          job.customerGrossFee == d.customerFee &&
+          job.providerGrossFee == d.providerFee &&
+          nextJob.status == 'MATCHED';
+      }
+
       allow get: if isValidId(matchId) && isSignedIn() && (
-        existing().customerId == request.auth.uid ||
-        existing().providerId == request.auth.uid ||
+        resource.data.customerId == request.auth.uid ||
+        resource.data.providerId == request.auth.uid ||
         isAdmin()
       );
       allow list: if isSignedIn() && (
@@ -361,111 +284,221 @@ service cloud.firestore {
         resource.data.providerId == request.auth.uid ||
         isAdmin()
       );
-      allow create: if isValidId(matchId) && isVerified() && isValidMatchRecord(incoming()) &&
-        incoming().id == matchId &&
-        incoming().providerId == request.auth.uid &&
-        incoming().customerId != request.auth.uid &&
-        incoming().createdAt == request.time &&
-        exists(/databases/$(database)/documents/jobs/$(incoming().jobId));
+      allow create: if isValidId(matchId) && isVerified() && isValidMatchRecord(request.resource.data) &&
+        request.resource.data.id == matchId &&
+        request.resource.data.providerId == request.auth.uid &&
+        request.resource.data.customerId != request.auth.uid &&
+        request.resource.data.createdAt == request.time &&
+        matchesOpenJobAtomically(request.resource.data);
       allow update: if false;
       allow delete: if false;
 
       // Master Gate on Match Chat Subcollection
       match /messages/{messageId} {
-        allow get: if isValidId(matchId) && isValidId(messageId) && isSignedIn() && (
-          get(/databases/$(database)/documents/matches/$(matchId)).data.customerId == request.auth.uid ||
-          get(/databases/$(database)/documents/matches/$(matchId)).data.providerId == request.auth.uid ||
-          isAdmin()
-        );
-        allow list: if isValidId(matchId) && isSignedIn() && (
-          get(/databases/$(database)/documents/matches/$(matchId)).data.customerId == request.auth.uid ||
-          get(/databases/$(database)/documents/matches/$(matchId)).data.providerId == request.auth.uid ||
-          isAdmin()
-        );
+        function isMatchParticipant() {
+          let m = get(/databases/$(database)/documents/matches/$(matchId)).data;
+          return m.customerId == request.auth.uid || m.providerId == request.auth.uid;
+        }
+
+        function isValidChatMessage(d) {
+          return d.keys().hasAll(['id', 'matchId', 'senderId', 'body', 'createdAt']) &&
+            d.keys().hasOnly(['id', 'matchId', 'senderId', 'body', 'createdAt']) &&
+            isValidId(d.id) &&
+            isValidId(d.matchId) &&
+            isValidId(d.senderId) &&
+            d.body is string && d.body.size() >= 1 && d.body.size() <= 1000 &&
+            d.createdAt is timestamp;
+        }
+
+        allow get: if isValidId(matchId) && isValidId(messageId) && isSignedIn() && (isMatchParticipant() || isAdmin());
+        allow list: if isValidId(matchId) && isSignedIn() && (isMatchParticipant() || isAdmin());
         allow create: if isValidId(matchId) && isValidId(messageId) && isVerified() &&
-          isValidChatMessage(incoming()) &&
-          incoming().id == messageId &&
-          incoming().matchId == matchId &&
-          incoming().senderId == request.auth.uid &&
-          incoming().createdAt == request.time && (
-            get(/databases/$(database)/documents/matches/$(matchId)).data.customerId == request.auth.uid ||
-            get(/databases/$(database)/documents/matches/$(matchId)).data.providerId == request.auth.uid
-          );
+          isValidChatMessage(request.resource.data) &&
+          request.resource.data.id == messageId &&
+          request.resource.data.matchId == matchId &&
+          request.resource.data.senderId == request.auth.uid &&
+          request.resource.data.createdAt == request.time &&
+          isMatchParticipant();
         allow update, delete: if false;
       }
     }
 
+    // Operational Wallets — strictly admin / trusted backend managed writes
     match /wallets/{userId} {
+      function isValidWalletAccount(d) {
+        return d.keys().hasAll(['ownerId', 'currency', 'bookBalance', 'reservedBalance', 'availableBalance', 'updatedAt']) &&
+          d.keys().hasOnly(['ownerId', 'currency', 'bookBalance', 'reservedBalance', 'availableBalance', 'updatedAt']) &&
+          isValidId(d.ownerId) &&
+          d.currency == 'EGP' &&
+          d.bookBalance is number && d.bookBalance >= 0 &&
+          d.reservedBalance is number && d.reservedBalance >= 0 &&
+          d.availableBalance is number && d.availableBalance >= 0 &&
+          d.bookBalance == d.reservedBalance + d.availableBalance &&
+          d.updatedAt is timestamp;
+      }
+
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isAdmin();
-      allow create: if isValidId(userId) && isVerified() && isValidWalletAccount(incoming()) &&
-        (isOwner(userId) || isAdmin()) &&
-        incoming().ownerId == userId &&
-        incoming().updatedAt == request.time;
-      allow update: if isValidId(userId) && isVerified() && isValidWalletAccount(incoming()) &&
-        (isOwner(userId) || isAdmin()) &&
-        incoming().ownerId == existing().ownerId &&
-        incoming().currency == existing().currency &&
-        incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
+      allow create: if isValidId(userId) && isAdmin() && isValidWalletAccount(request.resource.data) &&
+        request.resource.data.ownerId == userId &&
+        request.resource.data.updatedAt == request.time;
+      allow update: if isValidId(userId) && isAdmin() && isValidWalletAccount(request.resource.data) &&
+        request.resource.data.ownerId == resource.data.ownerId &&
+        request.resource.data.currency == resource.data.currency &&
+        request.resource.data.updatedAt == request.time &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'bookBalance', 'reservedBalance', 'availableBalance', 'updatedAt'
         ]);
       allow delete: if false;
 
       match /ledgers/{entryId} {
+        function isValidWalletLedgerEntry(d) {
+          return d.keys().hasAll(['id', 'ownerId', 'entryType', 'amount', 'note', 'createdAt']) &&
+            d.keys().hasOnly(['id', 'ownerId', 'entryType', 'amount', 'note', 'createdAt']) &&
+            isValidId(d.id) &&
+            isValidId(d.ownerId) &&
+            d.entryType in ['TOP_UP', 'MATCH_FEE', 'PROMOTION_COVERAGE', 'TECHNICAL_REFUND', 'ADMIN_ADJUSTMENT'] &&
+            d.amount is number &&
+            d.note is string && d.note.size() <= 240 &&
+            d.createdAt is timestamp;
+        }
+
         allow get: if isValidId(userId) && isValidId(entryId) && (isOwner(userId) || isAdmin());
         allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
-        allow create: if isValidId(userId) && isValidId(entryId) && isVerified() &&
-          isValidWalletLedgerEntry(incoming()) &&
-          (isOwner(userId) || isAdmin()) &&
-          incoming().id == entryId &&
-          incoming().ownerId == userId &&
-          incoming().createdAt == request.time;
+        allow create: if isValidId(userId) && isValidId(entryId) && isAdmin() &&
+          isValidWalletLedgerEntry(request.resource.data) &&
+          request.resource.data.id == entryId &&
+          request.resource.data.ownerId == userId &&
+          request.resource.data.createdAt == request.time;
         allow update, delete: if false;
       }
     }
 
+    match /promotions/{promoId} {
+      function isValidPromotionCredit(d) {
+        return d.keys().hasAll([
+            'id', 'code', 'targetRole', 'targetUserId', 'discountType',
+            'value', 'titleAr', 'titleEn', 'status', 'validFrom', 'validTo',
+            'createdAt', 'updatedAt'
+          ]) &&
+          d.keys().hasOnly([
+            'id', 'code', 'targetRole', 'targetUserId', 'discountType',
+            'value', 'titleAr', 'titleEn', 'status', 'validFrom', 'validTo',
+            'createdAt', 'updatedAt'
+          ]) &&
+          isValidId(d.id) &&
+          d.code is string && d.code.size() >= 2 && d.code.size() <= 32 && d.code.matches('^[A-Z0-9_\\-]+$') &&
+          d.targetRole in ['CUSTOMER', 'PROVIDER'] &&
+          isValidId(d.targetUserId) &&
+          d.discountType in ['FIXED_EGP', 'FREE_MATCH'] &&
+          d.value is number && d.value >= 0 && d.value <= 10000 &&
+          d.titleAr is string && d.titleAr.size() >= 1 && d.titleAr.size() <= 140 &&
+          d.titleEn is string && d.titleEn.size() >= 1 && d.titleEn.size() <= 140 &&
+          d.status in ['ACTIVE', 'USED', 'EXPIRED', 'REVOKED'] &&
+          d.validFrom is timestamp &&
+          d.validTo is timestamp &&
+          d.createdAt is timestamp &&
+          d.updatedAt is timestamp;
+      }
+
+      allow get: if isValidId(promoId) && isSignedIn() && (
+        resource.data.targetUserId == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.targetUserId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isValidId(promoId) && isAdmin() && isValidPromotionCredit(request.resource.data) &&
+        request.resource.data.id == promoId &&
+        request.resource.data.status == 'ACTIVE' &&
+        request.resource.data.createdAt == request.time &&
+        request.resource.data.updatedAt == request.time;
+      allow update: if isValidId(promoId) && isAdmin() && isValidPromotionCredit(request.resource.data) &&
+        request.resource.data.id == resource.data.id &&
+        request.resource.data.targetUserId == resource.data.targetUserId &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        request.resource.data.updatedAt == request.time &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'validTo', 'updatedAt']);
+      allow delete: if false;
+    }
+
     match /reviews/{reviewId} {
+      function isValidMatchReview(d) {
+        return d.keys().hasAll(['id', 'matchId', 'customerId', 'providerId', 'rating', 'comment', 'isHidden', 'createdAt']) &&
+          d.keys().hasOnly(['id', 'matchId', 'customerId', 'providerId', 'rating', 'comment', 'isHidden', 'createdAt']) &&
+          isValidId(d.id) &&
+          isValidId(d.matchId) &&
+          isValidId(d.customerId) &&
+          isValidId(d.providerId) &&
+          d.rating is number && d.rating >= 1 && d.rating <= 5 &&
+          d.comment is string && d.comment.size() <= 600 &&
+          d.isHidden is bool &&
+          d.createdAt is timestamp;
+      }
+
+      function matchesVerifiedCustomer(d) {
+        let m = get(/databases/$(database)/documents/matches/$(d.matchId)).data;
+        return m.customerId == request.auth.uid && m.providerId == d.providerId;
+      }
+
       allow get: if isValidId(reviewId) && isSignedIn() && (
-        existing().isHidden == false ||
-        existing().customerId == request.auth.uid ||
-        existing().providerId == request.auth.uid ||
+        resource.data.isHidden == false ||
+        resource.data.customerId == request.auth.uid ||
+        resource.data.providerId == request.auth.uid ||
         isAdmin()
       );
       allow list: if isSignedIn() && (
         resource.data.isHidden == false ||
         resource.data.customerId == request.auth.uid ||
+        resource.data.providerId == request.auth.uid ||
         isAdmin()
       );
-      allow create: if isValidId(reviewId) && isVerified() && isValidMatchReview(incoming()) &&
-        incoming().id == reviewId &&
-        incoming().customerId == request.auth.uid &&
-        incoming().isHidden == false &&
-        incoming().createdAt == request.time &&
-        exists(/databases/$(database)/documents/matches/$(incoming().matchId));
-      allow update: if isValidId(reviewId) && isVerified() && isValidMatchReview(incoming()) &&
-        isAdmin() &&
-        incoming().id == existing().id &&
-        incoming().matchId == existing().matchId &&
-        incoming().customerId == existing().customerId &&
-        incoming().providerId == existing().providerId &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['isHidden']);
+      allow create: if isValidId(reviewId) && isVerified() && isValidMatchReview(request.resource.data) &&
+        request.resource.data.id == reviewId &&
+        reviewId == request.resource.data.matchId &&
+        request.resource.data.customerId == request.auth.uid &&
+        request.resource.data.isHidden == false &&
+        request.resource.data.createdAt == request.time &&
+        matchesVerifiedCustomer(request.resource.data);
+      allow update: if isValidId(reviewId) && isAdmin() && isValidMatchReview(request.resource.data) &&
+        request.resource.data.id == resource.data.id &&
+        request.resource.data.matchId == resource.data.matchId &&
+        request.resource.data.customerId == resource.data.customerId &&
+        request.resource.data.providerId == resource.data.providerId &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isHidden']);
       allow delete: if false;
     }
 
     match /platform_settings/{settingId} {
+      function isValidPlatformSettings(d) {
+        return d.keys().hasAll([
+            'jobOpenWindowMinutes', 'maxOpenWindowMinutes', 'communicationWindowHours',
+            'minTopUpEgp', 'defaultCustomerFeeEgp', 'defaultProviderFeeEgp', 'updatedAt'
+          ]) &&
+          d.keys().hasOnly([
+            'jobOpenWindowMinutes', 'maxOpenWindowMinutes', 'communicationWindowHours',
+            'minTopUpEgp', 'defaultCustomerFeeEgp', 'defaultProviderFeeEgp', 'updatedAt'
+          ]) &&
+          d.jobOpenWindowMinutes is number && d.jobOpenWindowMinutes >= 1 && d.jobOpenWindowMinutes <= 1440 &&
+          d.maxOpenWindowMinutes is number && d.maxOpenWindowMinutes >= 15 && d.maxOpenWindowMinutes <= 1440 &&
+          d.communicationWindowHours is number && d.communicationWindowHours >= 1 && d.communicationWindowHours <= 720 &&
+          d.minTopUpEgp is number && d.minTopUpEgp >= 1 && d.minTopUpEgp <= 100000 &&
+          d.defaultCustomerFeeEgp is number && d.defaultCustomerFeeEgp >= 0 && d.defaultCustomerFeeEgp <= 10000 &&
+          d.defaultProviderFeeEgp is number && d.defaultProviderFeeEgp >= 0 && d.defaultProviderFeeEgp <= 10000 &&
+          d.updatedAt is timestamp;
+      }
+
       allow get: if isValidId(settingId) && isSignedIn();
       allow list: if false;
-      allow create: if isValidId(settingId) && isVerified() &&
-        isValidPlatformSettings(incoming()) &&
-        isAdmin() &&
-        incoming().updatedAt == request.time;
-      allow update: if isValidId(settingId) && isVerified() &&
-        isValidPlatformSettings(incoming()) &&
-        isAdmin() &&
-        incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
+      allow create: if isValidId(settingId) && isAdmin() &&
+        isValidPlatformSettings(request.resource.data) &&
+        request.resource.data.updatedAt == request.time;
+      allow update: if isValidId(settingId) && isAdmin() &&
+        isValidPlatformSettings(request.resource.data) &&
+        request.resource.data.updatedAt == request.time &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'jobOpenWindowMinutes', 'maxOpenWindowMinutes', 'communicationWindowHours',
           'minTopUpEgp', 'defaultCustomerFeeEgp', 'defaultProviderFeeEgp', 'updatedAt'
         ]);
@@ -473,13 +506,24 @@ service cloud.firestore {
     }
 
     match /audit_logs/{logId} {
+      function isValidAuditLog(d) {
+        return d.keys().hasAll(['id', 'actorId', 'action', 'targetType', 'targetId', 'summary', 'createdAt']) &&
+          d.keys().hasOnly(['id', 'actorId', 'action', 'targetType', 'targetId', 'summary', 'createdAt']) &&
+          isValidId(d.id) &&
+          isValidId(d.actorId) &&
+          d.action is string && d.action.size() >= 2 && d.action.size() <= 80 &&
+          d.targetType is string && d.targetType.size() >= 2 && d.targetType.size() <= 60 &&
+          d.targetId is string && d.targetId.size() >= 1 && d.targetId.size() <= 128 &&
+          d.summary is string && d.summary.size() >= 2 && d.summary.size() <= 400 &&
+          d.createdAt is timestamp;
+      }
+
       allow get: if isValidId(logId) && isAdmin();
       allow list: if isAdmin();
-      allow create: if isValidId(logId) && isVerified() && isValidAuditLog(incoming()) &&
-        isAdmin() &&
-        incoming().id == logId &&
-        incoming().actorId == request.auth.uid &&
-        incoming().createdAt == request.time;
+      allow create: if isValidId(logId) && isAdmin() && isValidAuditLog(request.resource.data) &&
+        request.resource.data.id == logId &&
+        request.resource.data.actorId == request.auth.uid &&
+        request.resource.data.createdAt == request.time;
       allow update, delete: if false;
     }
   }
