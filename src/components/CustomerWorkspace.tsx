@@ -935,6 +935,9 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
           accountStatus={customer.accountStatus}
           locale={locale}
           nowMs={nowMs}
+          userFullName={customer.fullNameEn}
+          userEmail={customer.email}
+          userPhone={customer.phone}
           onTopUp={onTopUp}
         />
       )}

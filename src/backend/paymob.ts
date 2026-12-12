@@ -1,0 +1,1228 @@
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+
+/**
+ * Official Paymob Egypt Intention API (v1) Backend Service
+ *
+ * Security & Compliance Boundaries:
+ * - Server-side ONLY. Never import this file from client React/Vite bundles.
+ * - Reads all credentials strictly from server-side `process.env` (never hardcoded, never VITE_*).
+ * - Enforces Sandbox safety guard: blocks live keys (`*_sk_live_*` / `*_pk_live_*`) while
+ *   `PAYMOB_SANDBOX_MODE !== 'false'`.
+ * - Supports multiple `payment_methods` integration IDs (e.g., Card VPC + Mobile Wallet UIG),
+ *   activating each channel ONLY when explicitly marked eligible (`PAYMOB_WALLET_ENABLED=true`).
+ * - Enforces HTTPS allowlist for Paymob API hosts to prevent SSRF.
+ * - Verifies all Paymob POST webhooks and GET redirect callbacks using constant-time HMAC-SHA512.
+ * - Guarantees payment idempotency by both `paymobTransactionId` and `specialReference`.
+ * - Uses an adapter-ready persistence contract (`PaymobPersistenceAdapter`) so a user-owned
+ *   Blaze Firestore Admin SDK implementation can be attached without modifying business logic.
+ */
+
+export type PaymobPaymentStatus = 'PENDING' | 'PAID' | 'FAILED' | 'VOIDED' | 'REFUNDED';
+export type PaymobMode = 'SANDBOX' | 'LIVE';
+
+export interface PaymobChannelDescriptor {
+  kind: 'CARD' | 'WALLET' | 'CUSTOM';
+  id: number | string;
+  active: boolean;
+}
+
+export interface PaymobConfig {
+  secretKey: string;
+  publicKey: string;
+  hmacSecret: string;
+  /** Primary active integration ID (first active entry) */
+  integrationId: number | string;
+  /** All Paymob-eligible active integration IDs sent in `payment_methods` */
+  activeIntegrationIds: Array<number | string>;
+  /** All configured channels (including configured-but-inactive ones awaiting Paymob activation) */
+  channels: PaymobChannelDescriptor[];
+  sandboxMode: boolean;
+  baseUrl: string;
+  appUrl: string;
+}
+
+export interface PublicPaymobConfigStatus {
+  configured: boolean;
+  sandboxMode: boolean;
+  mode: PaymobMode;
+  secretKeyConfigured: boolean;
+  publicKeyConfigured: boolean;
+  hmacSecretConfigured: boolean;
+  integrationIdConfigured: boolean;
+  activeMethodCount: number;
+  channels: {
+    card: { configured: boolean; active: boolean };
+    wallet: { configured: boolean; active: boolean };
+  };
+  missingVars: string[];
+  baseUrl: string;
+  webhookUrl: string;
+  callbackUrl: string;
+}
+
+export interface PaymobBillingDataInput {
+  firstName?: string;
+  lastName?: string;
+  email?: string;
+  phoneNumber?: string;
+  city?: string;
+  street?: string;
+  building?: string;
+  floor?: string;
+  apartment?: string;
+  postalCode?: string;
+  state?: string;
+  country?: string;
+}
+
+export interface CreatePaymobIntentionInput {
+  userId: string;
+  amountEgp: number;
+  billing?: PaymobBillingDataInput;
+  description?: string;
+  /** Optional explicit override for testing; defaults to validated APP_URL endpoints */
+  notificationUrl?: string;
+  redirectionUrl?: string;
+}
+
+export interface PaymentTransactionRecord {
+  id: string;
+  userId: string;
+  provider: 'PAYMOB';
+  mode: PaymobMode;
+  amountEgp: number;
+  amountCents: number;
+  currency: 'EGP';
+  status: PaymobPaymentStatus;
+  specialReference: string;
+  intentionId?: string;
+  paymobOrderId?: string;
+  paymobTransactionId?: string;
+  integrationIdUsed?: string;
+  idempotencyKey: string;
+  ledgerEntryId?: string;
+  credited: boolean;
+  checkoutUrl?: string;
+  failureReason?: string;
+  sourceType?: string;
+  sourceSubType?: string;
+  sourcePanLast4?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ServerWalletCreditEntry {
+  id: string;
+  userId: string;
+  paymentId: string;
+  paymobTransactionId: string;
+  idempotencyKey: string;
+  amountEgp: number;
+  currency: 'EGP';
+  noteAr: string;
+  noteEn: string;
+  createdAt: string;
+}
+
+export interface PaymobPersistenceAdapter {
+  saveTransaction(tx: PaymentTransactionRecord): Promise<void>;
+  saveWalletCredit(credit: ServerWalletCreditEntry): Promise<void>;
+}
+
+export interface PaymobRawTransactionObj {
+  id: string | number;
+  amount_cents: number | string;
+  created_at: string;
+  currency: string;
+  error_occured: boolean | string;
+  has_parent_transaction: boolean | string;
+  integration_id: string | number;
+  is_3d_secure: boolean | string;
+  is_auth: boolean | string;
+  is_capture: boolean | string;
+  is_refunded: boolean | string;
+  is_standalone_payment: boolean | string;
+  is_voided: boolean | string;
+  order?: {
+    id?: string | number;
+    merchant_order_id?: string | null;
+  } | string | number;
+  owner: string | number;
+  pending: boolean | string;
+  source_data?: {
+    pan?: string;
+    sub_type?: string;
+    type?: string;
+  };
+  success: boolean | string;
+  payment_key_claims?: {
+    extra?: Record<string, unknown>;
+    billing_data?: Record<string, unknown>;
+  };
+  data?: {
+    message?: string;
+    txn_response_code?: string;
+  };
+}
+
+export interface PaymobWebhookEnvelope {
+  type?: string;
+  obj?: PaymobRawTransactionObj;
+  hmac?: string;
+}
+
+export type PaymobServiceErrorCode =
+  | 'PAYMOB_NOT_CONFIGURED'
+  | 'LIVE_KEY_BLOCKED_IN_SANDBOX_MODE'
+  | 'INVALID_BASE_URL'
+  | 'INVALID_INPUT'
+  | 'PAYMOB_UPSTREAM_ERROR'
+  | 'INVALID_WEBHOOK_SIGNATURE'
+  | 'UNSUPPORTED_CURRENCY'
+  | 'AMOUNT_MISMATCH'
+  | 'INTEGRATION_MISMATCH'
+  | 'MISSING_PAYMENT_REFERENCE';
+
+export type PaymobResult<T> =
+  | { ok: true; data: T }
+  | {
+      ok: false;
+      code: PaymobServiceErrorCode;
+      httpStatus: number;
+      messageEn: string;
+      messageAr: string;
+      details?: Record<string, unknown>;
+    };
+
+const ALLOWED_PAYMOB_HOSTS = new Set([
+  'accept.paymob.com',
+  'accept.paymobsolutions.com',
+  'ksa.paymob.com',
+  'uae.paymob.com',
+]);
+
+const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+const MIN_TOPUP_EGP = 20;
+const MAX_TOPUP_EGP = 50_000;
+
+export function parseBoolFlag(val: unknown): boolean {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'string') return val.trim().toLowerCase() === 'true';
+  return false;
+}
+
+function parseIntegrationIdToken(raw: string): number | string | null {
+  const cleaned = raw.trim().replace(/^["']|["']$/g, '').trim();
+  if (!cleaned) return null;
+  return /^\d+$/.test(cleaned) ? Number(cleaned) : cleaned;
+}
+
+function resolveConfiguredChannels(env: Record<string, string | undefined>): {
+  channels: PaymobChannelDescriptor[];
+  activeIntegrationIds: Array<number | string>;
+  cardConfigured: boolean;
+  cardActive: boolean;
+  walletConfigured: boolean;
+  walletActive: boolean;
+} {
+  const channels: PaymobChannelDescriptor[] = [];
+  const seenKey = new Set<string>();
+
+  const pushChannel = (kind: 'CARD' | 'WALLET' | 'CUSTOM', raw: string | undefined, active: boolean) => {
+    if (!raw) return false;
+    const parsed = parseIntegrationIdToken(raw);
+    if (parsed === null) return false;
+    const key = `${kind}:${String(parsed)}`;
+    if (seenKey.has(key)) return true;
+    seenKey.add(key);
+    channels.push({ kind, id: parsed, active });
+    return true;
+  };
+
+  // Explicit card integration channel (active by default when configured unless disabled)
+  const cardEnabled = (env.PAYMOB_CARD_ENABLED ?? 'true').trim().toLowerCase() !== 'false';
+  const cardConfigured = pushChannel('CARD', env.PAYMOB_CARD_INTEGRATION_ID, cardEnabled);
+
+  // Explicit mobile-wallet integration channel (configured, inactive by default until Paymob confirms eligibility)
+  const walletEnabled = (env.PAYMOB_WALLET_ENABLED ?? 'false').trim().toLowerCase() === 'true';
+  const walletConfigured = pushChannel('WALLET', env.PAYMOB_WALLET_INTEGRATION_ID, walletEnabled);
+
+  // Optional comma-separated list of explicitly eligible active integration IDs
+  const rawList = (env.PAYMOB_INTEGRATION_IDS ?? '').trim();
+  if (rawList) {
+    for (const part of rawList.split(',')) {
+      pushChannel('CUSTOM', part, true);
+    }
+  }
+
+  // Backward-compatible single PAYMOB_INTEGRATION_ID:
+  // If explicit card/list active IDs already exist, preserve PAYMOB_INTEGRATION_ID without
+  // overwriting or breaking it; otherwise treat PAYMOB_INTEGRATION_ID as active.
+  const singleRaw = (env.PAYMOB_INTEGRATION_ID ?? '').trim();
+  if (singleRaw) {
+    const singleParsed = parseIntegrationIdToken(singleRaw);
+    if (singleParsed !== null) {
+      const alreadyTracked = channels.some((c) => String(c.id) === String(singleParsed));
+      if (!alreadyTracked) {
+        const hasOtherActive = channels.some((c) => c.active);
+        pushChannel(hasOtherActive ? 'WALLET' : 'CUSTOM', singleRaw, !hasOtherActive);
+      }
+    }
+  }
+
+  const activeSet = new Map<string, number | string>();
+  for (const ch of channels) {
+    if (ch.active) {
+      activeSet.set(String(ch.id), ch.id);
+    }
+  }
+
+  const cardActive = channels.some((c) => c.kind === 'CARD' && c.active);
+  const walletActive = channels.some((c) => c.kind === 'WALLET' && c.active);
+
+  return {
+    channels,
+    activeIntegrationIds: Array.from(activeSet.values()),
+    cardConfigured: cardConfigured || channels.some((c) => c.kind === 'CARD'),
+    cardActive,
+    walletConfigured: walletConfigured || channels.some((c) => c.kind === 'WALLET'),
+    walletActive,
+  };
+}
+
+function sanitizeText(input: unknown, fallback: string, maxLen = 80): string {
+  if (typeof input !== 'string') return fallback;
+  const cleaned = input.replace(/[\r\n\t<>]/g, ' ').trim();
+  if (!cleaned) return fallback;
+  return cleaned.slice(0, maxLen);
+}
+
+function sanitizePhoneEgypt(input: unknown): string {
+  if (typeof input !== 'string') return '+201000000000';
+  const digits = input.replace(/[^\d+]/g, '').trim();
+  if (digits.startsWith('+20') && digits.length >= 12 && digits.length <= 15) {
+    return digits;
+  }
+  if (digits.startsWith('01') && digits.length === 11) {
+    return `+2${digits}`;
+  }
+  if (digits.startsWith('20') && digits.length >= 11 && digits.length <= 14) {
+    return `+${digits}`;
+  }
+  return '+201000000000';
+}
+
+function sanitizeEmail(input: unknown): string {
+  if (typeof input !== 'string') return 'sandbox.customer@sanayee.eg';
+  const trimmed = input.trim().slice(0, 120);
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) return trimmed;
+  return 'sandbox.customer@sanayee.eg';
+}
+
+function validatePaymobBaseUrl(rawUrl: string | undefined): string {
+  const candidate = (rawUrl && rawUrl.trim()) || 'https://accept.paymob.com';
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error('INVALID_BASE_URL');
+  }
+  if (parsed.protocol !== 'https:' || !ALLOWED_PAYMOB_HOSTS.has(parsed.hostname.toLowerCase())) {
+    throw new Error('INVALID_BASE_URL');
+  }
+  return `https://${parsed.hostname.toLowerCase()}`;
+}
+
+function validateAppUrl(rawUrl: string | undefined): string {
+  const fallback = 'http://localhost:3000';
+  if (!rawUrl || !rawUrl.trim()) return fallback;
+  const candidate = rawUrl.trim().replace(/\/+$/, '');
+  if (candidate === 'MY_APP_URL') return fallback;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return fallback;
+    }
+    return parsed.origin;
+  } catch {
+    return fallback;
+  }
+}
+
+export function isLivePaymobKey(key: string): boolean {
+  const lower = key.trim().toLowerCase();
+  return lower.includes('_sk_live_') || lower.includes('_pk_live_');
+}
+
+/**
+ * Returns non-secret readiness status safe to expose via GET /api/payments/paymob/config.
+ * NEVER returns secret keys, HMAC secrets, or raw credentials.
+ */
+export function getPublicPaymobConfigStatus(
+  env: Record<string, string | undefined> = process.env
+): PublicPaymobConfigStatus {
+  const secretKey = (env.PAYMOB_SECRET_KEY ?? '').trim();
+  const publicKey = (env.PAYMOB_PUBLIC_KEY ?? '').trim();
+  const hmacSecret = (env.PAYMOB_HMAC_SECRET ?? '').trim();
+  const sandboxMode = (env.PAYMOB_SANDBOX_MODE ?? 'true').trim().toLowerCase() !== 'false';
+  const resolved = resolveConfiguredChannels(env);
+
+  let baseUrl = 'https://accept.paymob.com';
+  try {
+    baseUrl = validatePaymobBaseUrl(env.PAYMOB_BASE_URL);
+  } catch {
+    baseUrl = 'https://accept.paymob.com';
+  }
+  const appUrl = validateAppUrl(env.APP_URL);
+
+  const missingVars: string[] = [];
+  if (!secretKey) missingVars.push('PAYMOB_SECRET_KEY');
+  if (!publicKey) missingVars.push('PAYMOB_PUBLIC_KEY');
+  if (!hmacSecret) missingVars.push('PAYMOB_HMAC_SECRET');
+  if (resolved.activeIntegrationIds.length === 0) {
+    missingVars.push('PAYMOB_INTEGRATION_ID');
+  }
+
+  return {
+    configured: missingVars.length === 0,
+    sandboxMode,
+    mode: sandboxMode ? 'SANDBOX' : 'LIVE',
+    secretKeyConfigured: Boolean(secretKey),
+    publicKeyConfigured: Boolean(publicKey),
+    hmacSecretConfigured: Boolean(hmacSecret),
+    integrationIdConfigured: resolved.activeIntegrationIds.length > 0,
+    activeMethodCount: resolved.activeIntegrationIds.length,
+    channels: {
+      card: { configured: resolved.cardConfigured, active: resolved.cardActive },
+      wallet: { configured: resolved.walletConfigured, active: resolved.walletActive },
+    },
+    missingVars,
+    baseUrl,
+    webhookUrl: `${appUrl}/api/payments/paymob/webhook`,
+    callbackUrl: `${appUrl}/api/payments/paymob/callback`,
+  };
+}
+
+/**
+ * Loads and validates full Paymob server configuration from process.env.
+ * Rejects live keys when sandboxMode is enabled.
+ */
+export function loadPaymobConfigFromEnv(
+  env: Record<string, string | undefined> = process.env
+): PaymobResult<PaymobConfig> {
+  const status = getPublicPaymobConfigStatus(env);
+  if (!status.configured) {
+    return {
+      ok: false,
+      code: 'PAYMOB_NOT_CONFIGURED',
+      httpStatus: 503,
+      messageEn: `Paymob Egypt credentials are not configured on the server. Missing: ${status.missingVars.join(', ')}.`,
+      messageAr: `بيانات اعتماد Paymob غير مضبوطة على الخادم. المتغيرات الناقصة: ${status.missingVars.join(', ')}.`,
+      details: { missingVars: status.missingVars },
+    };
+  }
+
+  let baseUrl: string;
+  try {
+    baseUrl = validatePaymobBaseUrl(env.PAYMOB_BASE_URL);
+  } catch {
+    return {
+      ok: false,
+      code: 'INVALID_BASE_URL',
+      httpStatus: 500,
+      messageEn: 'PAYMOB_BASE_URL must be an allowlisted HTTPS Paymob endpoint.',
+      messageAr: 'عنوان PAYMOB_BASE_URL غير مصرح به.',
+    };
+  }
+
+  const secretKey = env.PAYMOB_SECRET_KEY!.trim();
+  const publicKey = env.PAYMOB_PUBLIC_KEY!.trim();
+  const hmacSecret = env.PAYMOB_HMAC_SECRET!.trim();
+  const resolved = resolveConfiguredChannels(env);
+
+  if (status.sandboxMode && (isLivePaymobKey(secretKey) || isLivePaymobKey(publicKey))) {
+    return {
+      ok: false,
+      code: 'LIVE_KEY_BLOCKED_IN_SANDBOX_MODE',
+      httpStatus: 403,
+      messageEn: 'Live Paymob keys are blocked while PAYMOB_SANDBOX_MODE is enabled.',
+      messageAr: 'تم حظر مفاتيح Paymob الحقيقية أثناء تفعيل وضع التجربة (Sandbox).',
+    };
+  }
+
+  return {
+    ok: true,
+    data: {
+      secretKey,
+      publicKey,
+      hmacSecret,
+      integrationId: resolved.activeIntegrationIds[0],
+      activeIntegrationIds: resolved.activeIntegrationIds,
+      channels: resolved.channels,
+      sandboxMode: status.sandboxMode,
+      baseUrl,
+      appUrl: status.webhookUrl.replace(/\/api\/payments\/paymob\/webhook$/, ''),
+    },
+  };
+}
+
+/**
+ * Builds the canonical 20-field Paymob HMAC-SHA512 string from a POST webhook transaction object.
+ * Field order strictly follows Paymob Egypt's official specification.
+ */
+export function buildPaymobWebhookHmacString(obj: PaymobRawTransactionObj): string {
+  const orderId =
+    typeof obj.order === 'object' && obj.order !== null
+      ? obj.order.id ?? ''
+      : obj.order ?? '';
+
+  const values = [
+    obj.amount_cents ?? '',
+    obj.created_at ?? '',
+    obj.currency ?? '',
+    obj.error_occured ?? false,
+    obj.has_parent_transaction ?? false,
+    obj.id ?? '',
+    obj.integration_id ?? '',
+    obj.is_3d_secure ?? false,
+    obj.is_auth ?? false,
+    obj.is_capture ?? false,
+    obj.is_refunded ?? false,
+    obj.is_standalone_payment ?? false,
+    obj.is_voided ?? false,
+    orderId,
+    obj.owner ?? '',
+    obj.pending ?? false,
+    obj.source_data?.pan ?? '',
+    obj.source_data?.sub_type ?? '',
+    obj.source_data?.type ?? '',
+    obj.success ?? false,
+  ];
+  return values.map((v) => String(v)).join('');
+}
+
+/**
+ * Builds the canonical 20-field Paymob HMAC-SHA512 string from a GET redirect callback query object.
+ */
+export function buildPaymobRedirectHmacString(
+  query: Record<string, string | string[] | undefined>
+): string {
+  const pick = (key: string): string => {
+    const raw = query[key];
+    if (Array.isArray(raw)) return raw[0] ?? '';
+    return raw ?? '';
+  };
+
+  const fields = [
+    'amount_cents',
+    'created_at',
+    'currency',
+    'error_occured',
+    'has_parent_transaction',
+    'id',
+    'integration_id',
+    'is_3d_secure',
+    'is_auth',
+    'is_capture',
+    'is_refunded',
+    'is_standalone_payment',
+    'is_voided',
+    'order',
+    'owner',
+    'pending',
+    'source_data.pan',
+    'source_data.sub_type',
+    'source_data.type',
+    'success',
+  ];
+
+  return fields.map((k) => pick(k)).join('');
+}
+
+export function computeHmacSha512Hex(canonicalString: string, secret: string): string {
+  return createHmac('sha512', secret).update(canonicalString, 'utf8').digest('hex');
+}
+
+export function verifyHmacSha512Hex(
+  canonicalString: string,
+  receivedHmac: string,
+  secret: string
+): boolean {
+  if (!secret || secret.trim().length < 8) return false;
+  const cleaned = (receivedHmac ?? '').trim().toLowerCase();
+  if (!/^[a-f0-9]{128}$/.test(cleaned)) return false;
+
+  const expectedHex = computeHmacSha512Hex(canonicalString, secret);
+  const expectedBuf = Buffer.from(expectedHex, 'hex');
+  const receivedBuf = Buffer.from(cleaned, 'hex');
+  if (expectedBuf.length !== receivedBuf.length) return false;
+  return timingSafeEqual(expectedBuf, receivedBuf);
+}
+
+export function verifyPaymobWebhookSignature(
+  obj: PaymobRawTransactionObj,
+  receivedHmac: string,
+  hmacSecret: string
+): boolean {
+  return verifyHmacSha512Hex(buildPaymobWebhookHmacString(obj), receivedHmac, hmacSecret);
+}
+
+export function verifyPaymobRedirectCallbackSignature(
+  query: Record<string, string | string[] | undefined>,
+  hmacSecret: string
+): boolean {
+  const rawHmac = query.hmac;
+  const receivedHmac = Array.isArray(rawHmac) ? rawHmac[0] ?? '' : rawHmac ?? '';
+  return verifyHmacSha512Hex(buildPaymobRedirectHmacString(query), receivedHmac, hmacSecret);
+}
+
+export function buildUnifiedCheckoutUrl(
+  baseUrl: string,
+  publicKey: string,
+  clientSecret: string
+): string {
+  const url = new URL('/unifiedcheckout/', baseUrl);
+  url.searchParams.set('publicKey', publicKey);
+  url.searchParams.set('clientSecret', clientSecret);
+  return url.toString();
+}
+
+export function generatePaymentReference(): string {
+  return `pay_${Date.now().toString(36)}_${randomBytes(6).toString('hex')}`;
+}
+
+export function extractWebhookTransactionObj(
+  body: unknown
+): { obj: PaymobRawTransactionObj; bodyHmac?: string } | null {
+  if (!body || typeof body !== 'object') return null;
+  const record = body as PaymobWebhookEnvelope & PaymobRawTransactionObj;
+  if (record.obj && typeof record.obj === 'object') {
+    return {
+      obj: record.obj,
+      bodyHmac: typeof record.hmac === 'string' ? record.hmac : undefined,
+    };
+  }
+  if ('amount_cents' in record && 'id' in record && 'currency' in record) {
+    return {
+      obj: record as PaymobRawTransactionObj,
+      bodyHmac: typeof record.hmac === 'string' ? record.hmac : undefined,
+    };
+  }
+  return null;
+}
+
+/**
+ * Stateful, idempotent Paymob Egypt Intention & Webhook Service.
+ * Safe for Express server runtime and deterministic unit testing.
+ */
+export class PaymobPaymentService {
+  private readonly transactionsById = new Map<string, PaymentTransactionRecord>();
+  private readonly paymentIdBySpecialRef = new Map<string, string>();
+  private readonly paymentIdByPaymobTxId = new Map<string, string>();
+  private readonly walletCreditsByIdempotencyKey = new Map<string, ServerWalletCreditEntry>();
+  private readonly persistence?: PaymobPersistenceAdapter;
+  private readonly fetchImpl: typeof fetch;
+  private readonly envSource: () => Record<string, string | undefined>;
+
+  constructor(options?: {
+    persistence?: PaymobPersistenceAdapter;
+    fetchImpl?: typeof fetch;
+    envSource?: () => Record<string, string | undefined>;
+  }) {
+    this.persistence = options?.persistence;
+    this.fetchImpl = options?.fetchImpl ?? fetch;
+    this.envSource = options?.envSource ?? (() => process.env);
+  }
+
+  getPublicConfigStatus(): PublicPaymobConfigStatus {
+    return getPublicPaymobConfigStatus(this.envSource());
+  }
+
+  getTransaction(paymentId: string): PaymentTransactionRecord | undefined {
+    return this.transactionsById.get(paymentId);
+  }
+
+  getTransactionBySpecialRef(specialReference: string): PaymentTransactionRecord | undefined {
+    const id = this.paymentIdBySpecialRef.get(specialReference);
+    return id ? this.transactionsById.get(id) : undefined;
+  }
+
+  listUserTransactions(userId: string, limit = 25): PaymentTransactionRecord[] {
+    const bounded = Math.max(1, Math.min(limit, 50));
+    const list: PaymentTransactionRecord[] = [];
+    for (const tx of this.transactionsById.values()) {
+      if (tx.userId === userId) {
+        list.push(tx);
+      }
+    }
+    list.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
+    return list.slice(0, bounded);
+  }
+
+  listUserCredits(userId: string): ServerWalletCreditEntry[] {
+    const credits: ServerWalletCreditEntry[] = [];
+    for (const credit of this.walletCreditsByIdempotencyKey.values()) {
+      if (credit.userId === userId) {
+        credits.push(credit);
+      }
+    }
+    credits.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
+    return credits;
+  }
+
+  getCreditByPaymentId(paymentId: string): ServerWalletCreditEntry | undefined {
+    for (const credit of this.walletCreditsByIdempotencyKey.values()) {
+      if (credit.paymentId === paymentId) return credit;
+    }
+    return undefined;
+  }
+
+  /**
+   * Step 1 of official Paymob Egypt Intention API flow:
+   * Validates inputs, creates a PENDING transaction record with unique special_reference,
+   * calls POST https://accept.paymob.com/v1/intention/ with all eligible active `payment_methods`,
+   * and returns the Unified Checkout URL.
+   */
+  async createTopUpIntention(
+    input: CreatePaymobIntentionInput,
+    nowIso: string = new Date().toISOString()
+  ): Promise<
+    PaymobResult<{
+      transaction: PaymentTransactionRecord;
+      checkoutUrl: string;
+      sandboxMode: boolean;
+      activeIntegrationIds: Array<number | string>;
+    }>
+  > {
+    const configRes = loadPaymobConfigFromEnv(this.envSource());
+    if (!configRes.ok) return configRes;
+    const config = configRes.data;
+
+    if (!input.userId || !VALID_ID_REGEX.test(input.userId)) {
+      return {
+        ok: false,
+        code: 'INVALID_INPUT',
+        httpStatus: 400,
+        messageEn: 'Invalid userId format.',
+        messageAr: 'معرف المستخدم غير صالح.',
+      };
+    }
+
+    const amountEgp = Math.round(Number(input.amountEgp) * 100) / 100;
+    if (!Number.isFinite(amountEgp) || amountEgp < MIN_TOPUP_EGP || amountEgp > MAX_TOPUP_EGP) {
+      return {
+        ok: false,
+        code: 'INVALID_INPUT',
+        httpStatus: 400,
+        messageEn: `Top-up amount must be between ${MIN_TOPUP_EGP} and ${MAX_TOPUP_EGP} EGP.`,
+        messageAr: `يجب أن يكون مبلغ الشحن بين ${MIN_TOPUP_EGP} و ${MAX_TOPUP_EGP} ج.م.`,
+      };
+    }
+
+    const amountCents = Math.round(amountEgp * 100);
+    const paymentId = generatePaymentReference();
+    const specialReference = paymentId;
+
+    const billingData = {
+      apartment: sanitizeText(input.billing?.apartment, 'NA', 32),
+      first_name: sanitizeText(input.billing?.firstName, 'Sanayee', 50),
+      last_name: sanitizeText(input.billing?.lastName, 'Customer', 50),
+      street: sanitizeText(input.billing?.street, 'NA', 80),
+      building: sanitizeText(input.billing?.building, 'NA', 32),
+      phone_number: sanitizePhoneEgypt(input.billing?.phoneNumber),
+      city: sanitizeText(input.billing?.city, 'Cairo', 50),
+      country: sanitizeText(input.billing?.country, 'EG', 4).toUpperCase(),
+      email: sanitizeEmail(input.billing?.email),
+      floor: sanitizeText(input.billing?.floor, 'NA', 16),
+      state: sanitizeText(input.billing?.state, 'Cairo', 50),
+      postal_code: sanitizeText(input.billing?.postalCode, '11511', 16),
+    };
+
+    const payload: Record<string, unknown> = {
+      amount: amountCents,
+      currency: 'EGP',
+      payment_methods: config.activeIntegrationIds,
+      items: [
+        {
+          name: 'Sanayee Wallet Top-Up',
+          amount: amountCents,
+          description: sanitizeText(
+            input.description,
+            `Operational wallet top-up (${amountEgp} EGP)`,
+            120
+          ),
+          quantity: 1,
+        },
+      ],
+      billing_data: billingData,
+      customer: {
+        first_name: billingData.first_name,
+        last_name: billingData.last_name,
+        email: billingData.email,
+      },
+      extras: {
+        paymentId,
+        userId: input.userId,
+        mode: config.sandboxMode ? 'SANDBOX' : 'LIVE',
+      },
+      special_reference: specialReference,
+    };
+
+    const notificationUrl =
+      input.notificationUrl ??
+      (config.appUrl.startsWith('https://')
+        ? `${config.appUrl}/api/payments/paymob/webhook`
+        : undefined);
+    const redirectionUrl =
+      input.redirectionUrl ??
+      (config.appUrl.startsWith('https://')
+        ? `${config.appUrl}/api/payments/paymob/callback`
+        : undefined);
+
+    if (notificationUrl) payload.notification_url = notificationUrl;
+    if (redirectionUrl) payload.redirection_url = redirectionUrl;
+
+    let response: Response;
+    let responseBody: Record<string, unknown> = {};
+    try {
+      response = await this.fetchImpl(`${config.baseUrl}/v1/intention/`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Token ${config.secretKey}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify(payload),
+      });
+      const text = await response.text();
+      if (text) {
+        try {
+          responseBody = JSON.parse(text) as Record<string, unknown>;
+        } catch {
+          responseBody = { raw: text.slice(0, 240) };
+        }
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'PAYMOB_UPSTREAM_ERROR',
+        httpStatus: 502,
+        messageEn: `Failed to reach Paymob Intention API: ${
+          error instanceof Error ? error.message : 'network error'
+        }`,
+        messageAr: 'تعذر الاتصال بخادم Paymob لإنشاء نية الدفع.',
+      };
+    }
+
+    const clientSecret =
+      typeof responseBody.client_secret === 'string' ? responseBody.client_secret : '';
+
+    if (!response.ok || !clientSecret) {
+      const upstreamDetail =
+        typeof responseBody.detail === 'string'
+          ? responseBody.detail
+          : typeof responseBody.message === 'string'
+          ? responseBody.message
+          : `HTTP ${response.status}`;
+      return {
+        ok: false,
+        code: 'PAYMOB_UPSTREAM_ERROR',
+        httpStatus: 502,
+        messageEn: `Paymob Intention API rejected request (${response.status}): ${upstreamDetail}`,
+        messageAr: `رفضت بوابة Paymob طلب إنشاء الدفع (${response.status}).`,
+        details: { upstreamStatus: response.status },
+      };
+    }
+
+    const checkoutUrl = buildUnifiedCheckoutUrl(config.baseUrl, config.publicKey, clientSecret);
+    const intentionId =
+      typeof responseBody.id === 'string' || typeof responseBody.id === 'number'
+        ? String(responseBody.id)
+        : undefined;
+    const paymobOrderId =
+      typeof responseBody.intention_order_id === 'string' ||
+      typeof responseBody.intention_order_id === 'number'
+        ? String(responseBody.intention_order_id)
+        : undefined;
+
+    const txRecord: PaymentTransactionRecord = {
+      id: paymentId,
+      userId: input.userId,
+      provider: 'PAYMOB',
+      mode: config.sandboxMode ? 'SANDBOX' : 'LIVE',
+      amountEgp,
+      amountCents,
+      currency: 'EGP',
+      status: 'PENDING',
+      specialReference,
+      intentionId,
+      paymobOrderId,
+      integrationIdUsed: config.activeIntegrationIds.map(String).join(','),
+      idempotencyKey: `paymob_init_${paymentId}`,
+      credited: false,
+      checkoutUrl,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    this.transactionsById.set(paymentId, txRecord);
+    this.paymentIdBySpecialRef.set(specialReference, paymentId);
+
+    if (this.persistence) {
+      await this.persistence.saveTransaction(txRecord);
+    }
+
+    return {
+      ok: true,
+      data: {
+        transaction: txRecord,
+        checkoutUrl,
+        sandboxMode: config.sandboxMode,
+        activeIntegrationIds: config.activeIntegrationIds,
+      },
+    };
+  }
+
+  /**
+   * Step 2 of official Paymob Egypt flow:
+   * Handles server-to-server Transaction Processed Callback (POST webhook).
+   * - Verifies HMAC-SHA512 in constant time BEFORE mutating any state.
+   * - Validates currency, allowed integration IDs, and expected amount.
+   * - Enforces strict idempotency so duplicate webhook deliveries NEVER double-credit wallets.
+   */
+  async handleWebhook(params: {
+    body: unknown;
+    receivedHmac: string;
+    nowIso?: string;
+  }): Promise<
+    PaymobResult<{
+      paymentId: string;
+      paymobTransactionId: string;
+      status: PaymobPaymentStatus;
+      duplicate: boolean;
+      credited: boolean;
+      amountEgp: number;
+      ledgerEntry?: ServerWalletCreditEntry;
+    }>
+  > {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const configRes = loadPaymobConfigFromEnv(this.envSource());
+    if (!configRes.ok) return configRes;
+    const config = configRes.data;
+
+    const extracted = extractWebhookTransactionObj(params.body);
+    if (!extracted) {
+      return {
+        ok: false,
+        code: 'INVALID_INPUT',
+        httpStatus: 400,
+        messageEn: 'Malformed Paymob webhook payload.',
+        messageAr: 'تنسيق إشعار الدفع من Paymob غير صالح.',
+      };
+    }
+
+    const { obj, bodyHmac } = extracted;
+    const effectiveHmac = (params.receivedHmac || bodyHmac || '').trim();
+
+    if (!verifyPaymobWebhookSignature(obj, effectiveHmac, config.hmacSecret)) {
+      return {
+        ok: false,
+        code: 'INVALID_WEBHOOK_SIGNATURE',
+        httpStatus: 401,
+        messageEn: 'Invalid Paymob webhook HMAC-SHA512 signature.',
+        messageAr: 'توقيع HMAC-SHA512 لإشعار الدفع غير صالح.',
+      };
+    }
+
+    const currency = String(obj.currency ?? '').trim().toUpperCase();
+    if (currency !== 'EGP') {
+      return {
+        ok: false,
+        code: 'UNSUPPORTED_CURRENCY',
+        httpStatus: 400,
+        messageEn: `Unsupported currency: ${currency || 'UNKNOWN'}. Expected EGP.`,
+        messageAr: 'العملة غير مدعومة (المطلوب EGP).',
+      };
+    }
+
+    const allowedIntegrationSet = new Set(
+      config.channels.filter((c) => c.active).map((c) => String(c.id))
+    );
+    const incomingIntegration = String(obj.integration_id ?? '').trim();
+    if (
+      allowedIntegrationSet.size > 0 &&
+      incomingIntegration !== '' &&
+      !allowedIntegrationSet.has(incomingIntegration)
+    ) {
+      return {
+        ok: false,
+        code: 'INTEGRATION_MISMATCH',
+        httpStatus: 400,
+        messageEn: `Webhook integration_id (${incomingIntegration}) is not in active configured Paymob integrations.`,
+        messageAr: 'معرف التكامل في إشعار الدفع لا يطابق قنوات الدفع المفعّلة.',
+      };
+    }
+
+    const paymobTxId = String(obj.id ?? '').trim();
+    const amountCents = Math.round(Number(obj.amount_cents));
+    if (!paymobTxId || !Number.isFinite(amountCents) || amountCents <= 0) {
+      return {
+        ok: false,
+        code: 'INVALID_INPUT',
+        httpStatus: 400,
+        messageEn: 'Invalid Paymob transaction ID or amount_cents.',
+        messageAr: 'معرف المعاملة أو المبلغ غير صالح.',
+      };
+    }
+    const amountEgp = Math.round((amountCents / 100) * 100) / 100;
+
+    // Resolve internal payment record via special_reference / merchant_order_id / extras / txId
+    const extras = (obj.payment_key_claims?.extra ?? {}) as Record<string, unknown>;
+    const merchantOrderId =
+      typeof obj.order === 'object' && obj.order !== null && typeof obj.order.merchant_order_id === 'string'
+        ? obj.order.merchant_order_id.trim()
+        : '';
+    const extraPaymentId = typeof extras.paymentId === 'string' ? extras.paymentId.trim() : '';
+    const extraUserId = typeof extras.userId === 'string' ? extras.userId.trim() : '';
+
+    const specialRef = merchantOrderId || extraPaymentId;
+    let existing =
+      (specialRef ? this.getTransactionBySpecialRef(specialRef) : undefined) ??
+      (extraPaymentId ? this.transactionsById.get(extraPaymentId) : undefined) ??
+      (this.paymentIdByPaymobTxId.has(paymobTxId)
+        ? this.transactionsById.get(this.paymentIdByPaymobTxId.get(paymobTxId)!)
+        : undefined);
+
+    if (existing && existing.amountCents !== amountCents) {
+      return {
+        ok: false,
+        code: 'AMOUNT_MISMATCH',
+        httpStatus: 400,
+        messageEn: `Webhook amount (${amountCents} piastres) does not match intention amount (${existing.amountCents} piastres).`,
+        messageAr: 'قيمة المبلغ في إشعار الدفع لا تطابق قيمة نية الدفع الأصلية.',
+      };
+    }
+
+    if (!existing) {
+      if (!extraUserId || !VALID_ID_REGEX.test(extraUserId)) {
+        return {
+          ok: false,
+          code: 'MISSING_PAYMENT_REFERENCE',
+          httpStatus: 400,
+          messageEn: 'Cannot resolve payment record or target userId from verified webhook.',
+          messageAr: 'تعذر ربط إشعار الدفع بمعاملة أو حساب مستخدم صالح.',
+        };
+      }
+      const recoveredId =
+        specialRef && VALID_ID_REGEX.test(specialRef) ? specialRef : `pay_tx_${paymobTxId}`;
+      existing = {
+        id: recoveredId,
+        userId: extraUserId,
+        provider: 'PAYMOB',
+        mode: config.sandboxMode ? 'SANDBOX' : 'LIVE',
+        amountEgp,
+        amountCents,
+        currency: 'EGP',
+        status: 'PENDING',
+        specialReference: recoveredId,
+        paymobOrderId:
+          typeof obj.order === 'object' && obj.order !== null && obj.order.id !== undefined
+            ? String(obj.order.id)
+            : typeof obj.order === 'string' || typeof obj.order === 'number'
+            ? String(obj.order)
+            : undefined,
+        integrationIdUsed: incomingIntegration || undefined,
+        idempotencyKey: `paymob_tx_${paymobTxId}`,
+        credited: false,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+    }
+
+    const isSuccess = parseBoolFlag(obj.success);
+    const isPending = parseBoolFlag(obj.pending);
+    const isError = parseBoolFlag(obj.error_occured);
+    const isVoided = parseBoolFlag(obj.is_voided);
+    const isRefunded = parseBoolFlag(obj.is_refunded);
+
+    let nextStatus: PaymobPaymentStatus;
+    if (isRefunded) {
+      nextStatus = 'REFUNDED';
+    } else if (isVoided) {
+      nextStatus = 'VOIDED';
+    } else if (isPending) {
+      nextStatus = 'PENDING';
+    } else if (isSuccess && !isError) {
+      nextStatus = 'PAID';
+    } else {
+      nextStatus = 'FAILED';
+    }
+
+    const idempotencyKey = `paymob_tx_${paymobTxId}`;
+
+    if (
+      existing.credited &&
+      nextStatus === 'PAID' &&
+      (this.walletCreditsByIdempotencyKey.has(idempotencyKey) || existing.ledgerEntryId)
+    ) {
+      return {
+        ok: true,
+        data: {
+          paymentId: existing.id,
+          paymobTransactionId: paymobTxId,
+          status: existing.status,
+          duplicate: true,
+          credited: false,
+          amountEgp: existing.amountEgp,
+          ledgerEntry: this.walletCreditsByIdempotencyKey.get(idempotencyKey),
+        },
+      };
+    }
+
+    if (existing.status === 'PAID' && (nextStatus === 'PENDING' || nextStatus === 'FAILED')) {
+      return {
+        ok: true,
+        data: {
+          paymentId: existing.id,
+          paymobTransactionId: paymobTxId,
+          status: existing.status,
+          duplicate: true,
+          credited: false,
+          amountEgp: existing.amountEgp,
+          ledgerEntry: existing.ledgerEntryId
+            ? this.getCreditByPaymentId(existing.id)
+            : undefined,
+        },
+      };
+    }
+
+    let createdCredit: ServerWalletCreditEntry | undefined;
+    let newlyCredited = false;
+
+    if (nextStatus === 'PAID' && !existing.credited) {
+      const existingCredit = this.walletCreditsByIdempotencyKey.get(idempotencyKey);
+      if (existingCredit) {
+        createdCredit = existingCredit;
+      } else {
+        createdCredit = {
+          id: `led_paymob_${paymobTxId}`,
+          userId: existing.userId,
+          paymentId: existing.id,
+          paymobTransactionId: paymobTxId,
+          idempotencyKey,
+          amountEgp,
+          currency: 'EGP',
+          noteAr: `شحن المحفظة عبر Paymob (${existing.mode === 'SANDBOX' ? 'وضع التجربة' : 'مباشر'} · #${paymobTxId})`,
+          noteEn: `Paymob wallet top-up (${existing.mode} · tx #${paymobTxId})`,
+          createdAt: nowIso,
+        };
+        this.walletCreditsByIdempotencyKey.set(idempotencyKey, createdCredit);
+        newlyCredited = true;
+      }
+    }
+
+    const updatedRecord: PaymentTransactionRecord = {
+      ...existing,
+      status: nextStatus,
+      paymobTransactionId: paymobTxId,
+      paymobOrderId:
+        existing.paymobOrderId ??
+        (typeof obj.order === 'object' && obj.order !== null && obj.order.id !== undefined
+          ? String(obj.order.id)
+          : undefined),
+      integrationIdUsed: incomingIntegration || existing.integrationIdUsed,
+      idempotencyKey,
+      credited: existing.credited || newlyCredited,
+      ledgerEntryId: existing.ledgerEntryId ?? createdCredit?.id,
+      failureReason:
+        nextStatus === 'FAILED'
+          ? sanitizeText(obj.data?.message, 'Transaction declined by payment gateway', 160)
+          : undefined,
+      sourceType: obj.source_data?.type ? sanitizeText(obj.source_data.type, '', 32) : existing.sourceType,
+      sourceSubType: obj.source_data?.sub_type
+        ? sanitizeText(obj.source_data.sub_type, '', 32)
+        : existing.sourceSubType,
+      sourcePanLast4: obj.source_data?.pan
+        ? sanitizeText(obj.source_data.pan, '', 12)
+        : existing.sourcePanLast4,
+      updatedAt: nowIso,
+    };
+
+    this.transactionsById.set(updatedRecord.id, updatedRecord);
+    this.paymentIdBySpecialRef.set(updatedRecord.specialReference, updatedRecord.id);
+    this.paymentIdByPaymobTxId.set(paymobTxId, updatedRecord.id);
+
+    if (this.persistence) {
+      await this.persistence.saveTransaction(updatedRecord);
+      if (newlyCredited && createdCredit) {
+        await this.persistence.saveWalletCredit(createdCredit);
+      }
+    }
+
+    return {
+      ok: true,
+      data: {
+        paymentId: updatedRecord.id,
+        paymobTransactionId: paymobTxId,
+        status: updatedRecord.status,
+        duplicate: !newlyCredited && nextStatus === 'PAID',
+        credited: newlyCredited,
+        amountEgp: updatedRecord.amountEgp,
+        ledgerEntry: createdCredit,
+      },
+    };
+  }
+
+  /**
+   * Verifies the browser redirect callback (GET /api/payments/paymob/callback).
+   * SECURITY: NEVER credits wallet balance from the browser redirect — only the server-to-server
+   * POST webhook is authoritative for settlement.
+   */
+  verifyRedirectCallback(query: Record<string, string | string[] | undefined>): {
+    hmacValid: boolean;
+    status: 'PAID' | 'FAILED' | 'PENDING' | 'INVALID';
+    paymentId: string;
+    paymobTransactionId: string;
+  } {
+    const pick = (k: string): string => {
+      const v = query[k];
+      return Array.isArray(v) ? v[0] ?? '' : v ?? '';
+    };
+
+    const configRes = loadPaymobConfigFromEnv(this.envSource());
+    const merchantOrderId = pick('merchant_order_id').trim();
+    const paymobTxId = pick('id').trim();
+    const resolvedTx =
+      (merchantOrderId ? this.getTransactionBySpecialRef(merchantOrderId) : undefined) ??
+      (paymobTxId && this.paymentIdByPaymobTxId.has(paymobTxId)
+        ? this.transactionsById.get(this.paymentIdByPaymobTxId.get(paymobTxId)!)
+        : undefined);
+    const paymentId = resolvedTx?.id ?? (VALID_ID_REGEX.test(merchantOrderId) ? merchantOrderId : '');
+
+    if (!configRes.ok) {
+      return { hmacValid: false, status: 'INVALID', paymentId, paymobTransactionId: paymobTxId };
+    }
+
+    const hmacValid = verifyPaymobRedirectCallbackSignature(query, configRes.data.hmacSecret);
+    if (!hmacValid) {
+      return { hmacValid: false, status: 'INVALID', paymentId, paymobTransactionId: paymobTxId };
+    }
+
+    const success = parseBoolFlag(pick('success'));
+    const pending = parseBoolFlag(pick('pending'));
+    const errorOccured = parseBoolFlag(pick('error_occured'));
+
+    const status: 'PAID' | 'FAILED' | 'PENDING' = pending
+      ? 'PENDING'
+      : success && !errorOccured
+      ? 'PAID'
+      : 'FAILED';
+
+    return {
+      hmacValid: true,
+      status,
+      paymentId,
+      paymobTransactionId: paymobTxId,
+    };
+  }
+}

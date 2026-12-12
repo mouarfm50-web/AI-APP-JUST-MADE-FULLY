@@ -280,6 +280,46 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "PaymentTransaction": {
+      "title": "PaymentTransaction",
+      "description": "Server-managed Paymob Egypt payment intention and settlement record with idempotency tracking.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "provider": { "type": "string", "enum": ["PAYMOB"] },
+        "mode": { "type": "string", "enum": ["SANDBOX", "LIVE"] },
+        "amountEgp": { "type": "number" },
+        "amountCents": { "type": "integer" },
+        "currency": { "type": "string", "enum": ["EGP"] },
+        "status": { "type": "string", "enum": ["PENDING", "PAID", "FAILED", "VOIDED", "REFUNDED"] },
+        "specialReference": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "intentionId": { "type": "string", "maxLength": 128 },
+        "paymobOrderId": { "type": "string", "maxLength": 128 },
+        "paymobTransactionId": { "type": "string", "maxLength": 128 },
+        "idempotencyKey": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "ledgerEntryId": { "type": "string", "maxLength": 128 },
+        "credited": { "type": "boolean" },
+        "failureReason": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "userId",
+        "provider",
+        "mode",
+        "amountEgp",
+        "amountCents",
+        "currency",
+        "status",
+        "specialReference",
+        "idempotencyKey",
+        "credited",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -338,6 +378,10 @@
     "/audit_logs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLog" },
       "description": "Immutable audit trail for admin and financial actions."
+    },
+    "/payment_transactions/{paymentId}": {
+      "schema": { "$ref": "#/entities/PaymentTransaction" },
+      "description": "Server-managed Paymob payment intention and webhook settlement records."
     }
   }
 }

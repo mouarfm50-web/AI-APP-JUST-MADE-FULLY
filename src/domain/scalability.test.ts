@@ -647,7 +647,7 @@ test('firestore.indexes.json, firebase-blueprint.json, and firestore.rules stay 
   };
   const rulesText = readFileSync(resolve(root, 'firestore.rules'), 'utf8');
 
-  assert.equal(indexesJson.indexes.length, 22, 'Expected 22 verified composite indexes');
+  assert.equal(indexesJson.indexes.length, 24, 'Expected 24 verified composite indexes');
 
   // Every composite index must end with __name__ whose order matches the preceding sort field (or ASCENDING)
   const uniqueSignatures = new Set<string>();
@@ -676,9 +676,11 @@ test('firestore.indexes.json, firebase-blueprint.json, and firestore.rules stay 
     )
   );
 
-  // Blueprint and rules parity for new scalability entities & security invariants
+  // Blueprint and rules parity for new scalability & payment entities
   assert.ok('/users/{userId}/counter_shards/{shardId}' in blueprintJson.firestore);
+  assert.ok('/payment_transactions/{paymentId}' in blueprintJson.firestore);
   assert.ok(rulesText.includes('match /counter_shards/{shardId}'));
+  assert.ok(rulesText.includes('match /payment_transactions/{paymentId}'));
   assert.ok(rulesText.includes("d.geohash5.matches('^[0-9b-hjkmnp-z]{5}$')"));
   assert.ok(rulesText.includes('d.bookBalance == d.reservedBalance + d.availableBalance'));
   assert.ok(!rulesText.includes('allow read, write: if true'));

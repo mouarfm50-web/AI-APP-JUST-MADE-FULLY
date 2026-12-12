@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CreditCard, ExternalLink, RefreshCw } from 'lucide-react';
 import { computeWalletSummary } from '../domain/eligibility';
 import type { AccountStatus, LedgerEntryType, Locale, MarketplaceState } from '../domain/types';
 import {
@@ -9,6 +10,15 @@ import {
   labelReservationStatus,
   statusColorClass,
 } from '../i18n/translations';
+import {
+  createPaymobTopUpIntention,
+  fetchPaymobConfigStatus,
+  fetchPaymobPaymentStatus,
+  fetchUserPaymobTransactions,
+  type ClientPaymobConfig,
+  type ClientPaymobStatus,
+  type ClientPaymobTransaction,
+} from '../lib/paymobClient';
 
 interface WalletPanelProps {
   state: MarketplaceState;
@@ -16,7 +26,39 @@ interface WalletPanelProps {
   accountStatus: AccountStatus;
   locale: Locale;
   nowMs?: number;
+  userFullName?: string;
+  userEmail?: string;
+  userPhone?: string;
   onTopUp: (amountEgp: number, idempotencyKey: string) => void;
+}
+
+function labelPaymobStatus(status: ClientPaymobStatus, locale: Locale): string {
+  const isAr = locale === 'ar';
+  switch (status) {
+    case 'PENDING':
+      return isAr ? 'قيد الانتظار' : 'Pending';
+    case 'PAID':
+      return isAr ? 'تم الدفع' : 'Paid';
+    case 'FAILED':
+      return isAr ? 'فشل الدفع' : 'Failed';
+    case 'VOIDED':
+      return isAr ? 'ملغي' : 'Voided';
+    case 'REFUNDED':
+      return isAr ? 'مسترد' : 'Refunded';
+  }
+}
+
+function paymobStatusColor(status: ClientPaymobStatus): string {
+  switch (status) {
+    case 'PAID':
+      return 'text-[#15803D]';
+    case 'PENDING':
+      return 'text-[#B45309]';
+    case 'FAILED':
+    case 'VOIDED':
+    case 'REFUNDED':
+      return 'text-[#B91C1C]';
+  }
 }
 
 export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
@@ -25,20 +67,48 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
   accountStatus,
   locale,
   nowMs,
+  userFullName,
+  userEmail,
+  userPhone,
   onTopUp,
 }) => {
   const isAr = locale === 'ar';
   const [amountInput, setAmountInput] = useState<string>('100');
+  const [paymentRail, setPaymentRail] = useState<'PAYMOB_SANDBOX' | 'LOCAL_SIM'>('PAYMOB_SANDBOX');
   const [formError, setFormError] = useState<string | null>(null);
+  const [paymobConfig, setPaymobConfig] = useState<ClientPaymobConfig | null>(null);
+  const [paymobBusy, setPaymobBusy] = useState(false);
+  const [verifyingId, setVerifyingId] = useState<string | null>(null);
+  const [activeCheckout, setActiveCheckout] = useState<{
+    paymentId: string;
+    amountEgp: number;
+    checkoutUrl: string;
+    status: ClientPaymobStatus;
+    sandboxMode: boolean;
+  } | null>(null);
+  const [paymobNotice, setPaymobNotice] = useState<string | null>(null);
+  const [paymobTransactions, setPaymobTransactions] = useState<ClientPaymobTransaction[]>([]);
   const [ledgerFilter, setLedgerFilter] = useState<'ALL' | LedgerEntryType>('ALL');
   const [ledgerPageSize, setLedgerPageSize] = useState(25);
   const [creditPageSize, setCreditPageSize] = useState(25);
   const lastSubmitMsRef = useRef<number>(0);
 
+  const refreshPaymobTransactions = useCallback(async () => {
+    const txs = await fetchUserPaymobTransactions(userId);
+    setPaymobTransactions(txs);
+  }, [userId]);
+
   useEffect(() => {
     setLedgerPageSize(25);
     setCreditPageSize(25);
-  }, [userId]);
+    setActiveCheckout(null);
+    setPaymobNotice(null);
+    setFormError(null);
+    void fetchPaymobConfigStatus().then((cfg) => {
+      if (cfg) setPaymobConfig(cfg);
+    });
+    void refreshPaymobTransactions();
+  }, [userId, refreshPaymobTransactions]);
 
   const minuteBucketMs = Math.floor((nowMs ?? 0) / 60_000) * 60_000;
   const nowIso = useMemo(
@@ -85,9 +155,59 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
     [userCredits, creditPageSize]
   );
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleVerifyPayment = async (paymentId: string) => {
+    setVerifyingId(paymentId);
+    setFormError(null);
+    setPaymobNotice(null);
+    try {
+      const res = await fetchPaymobPaymentStatus(paymentId);
+      if (!res.ok || !res.transaction) {
+        setFormError(
+          isAr ? 'تعذر التحقق من حالة الدفع حالياً.' : res.error || 'Could not verify payment status.'
+        );
+        return;
+      }
+      const tx = res.transaction;
+      if (activeCheckout && activeCheckout.paymentId === tx.id) {
+        setActiveCheckout((prev) => (prev ? { ...prev, status: tx.status } : null));
+      }
+      await refreshPaymobTransactions();
+
+      if (tx.status === 'PAID' && tx.credited) {
+        const alreadyCreditedLocally = state.ledgers.some(
+          (l) => l.userId === userId && l.idempotencyKey === tx.idempotencyKey
+        );
+        if (!alreadyCreditedLocally) {
+          onTopUp(tx.amountEgp, tx.idempotencyKey);
+        } else {
+          setPaymobNotice(
+            isAr
+              ? 'تم تأكيد الدفع وإضافة الرصيد إلى محفظتك مسبقاً.'
+              : 'Payment confirmed and already credited to your wallet.'
+          );
+        }
+      } else if (tx.status === 'PENDING') {
+        setPaymobNotice(
+          isAr
+            ? 'المعاملة لا تزال قيد الانتظار — أتمم الدفع عبر رابط Paymob ثم تحقق مجدداً.'
+            : 'Transaction is still pending — complete checkout via Paymob, then verify again.'
+        );
+      } else {
+        setFormError(
+          isAr
+            ? `لم تكتمل عملية الدفع (${labelPaymobStatus(tx.status, locale)}).`
+            : `Payment did not succeed (${labelPaymobStatus(tx.status, locale)}).`
+        );
+      }
+    } finally {
+      setVerifyingId(null);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
+    setPaymobNotice(null);
 
     const now = Date.now();
     if (now - lastSubmitMsRef.current < 400) {
@@ -112,8 +232,39 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
       return;
     }
     lastSubmitMsRef.current = now;
-    const idempotencyKey = `topup_${userId}_${now}`;
-    onTopUp(parsed, idempotencyKey);
+
+    if (paymentRail === 'LOCAL_SIM') {
+      const idempotencyKey = `topup_${userId}_${now}`;
+      onTopUp(parsed, idempotencyKey);
+      return;
+    }
+
+    setPaymobBusy(true);
+    try {
+      const result = await createPaymobTopUpIntention({
+        userId,
+        amountEgp: parsed,
+        fullName: userFullName,
+        email: userEmail,
+        phoneNumber: userPhone,
+      });
+
+      if (!result.ok) {
+        setFormError(isAr ? result.messageAr || result.messageEn : result.messageEn);
+        return;
+      }
+
+      setActiveCheckout({
+        paymentId: result.paymentId,
+        amountEgp: result.amountEgp,
+        checkoutUrl: result.checkoutUrl,
+        status: result.status,
+        sandboxMode: result.sandboxMode,
+      });
+      await refreshPaymobTransactions();
+    } finally {
+      setPaymobBusy(false);
+    }
   };
 
   return (
@@ -175,18 +326,59 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
       {/* Top-Up Rail + Active Promotion Credits */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <section className="lg:col-span-5 bg-white border border-stone-200 rounded-xl p-5 space-y-4">
-          <div>
-            <h2 className="text-base font-bold text-[#14171A]">
-              {isAr ? 'شحن المحفظة التشغيلية' : 'Operational Wallet Top-Up'}
-            </h2>
-            <p className="text-xs text-stone-500 mt-1 leading-relaxed">
-              {isAr
-                ? `محاكاة شحن محلي بمفتاح منع التكرار (الحد الأدنى ${state.settings.minTopUpEgp} ج.م). الشحن الحقيقي بـ Paymob يتطلب خادم webhooks معتمد.`
-                : `Simulated local top-up with idempotency key (min ${state.settings.minTopUpEgp} EGP). Live Paymob settlement requires a trusted server webhook.`}
-            </p>
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h2 className="text-base font-bold text-[#14171A]">
+                {isAr ? 'شحن المحفظة التشغيلية' : 'Operational Wallet Top-Up'}
+              </h2>
+              <p className="text-xs text-stone-500 mt-1 leading-relaxed">
+                {paymentRail === 'PAYMOB_SANDBOX'
+                  ? isAr
+                    ? `بوابة Paymob مصر (وضع التجربة · الحد الأدنى ${state.settings.minTopUpEgp} ج.م). يُعتمد الشحن بعد التحقق من توقيع Webhook.`
+                    : `Paymob Egypt Intention API (Sandbox · min ${state.settings.minTopUpEgp} EGP). Credited strictly after HMAC-SHA512 webhook confirmation.`
+                  : isAr
+                  ? `محاكاة شحن محلي بمفتاح منع التكرار (الحد الأدنى ${state.settings.minTopUpEgp} ج.م) لاختبار تدفق المطابقات.`
+                  : `Local simulated top-up with idempotency key (min ${state.settings.minTopUpEgp} EGP) for offline workflow testing.`}
+              </p>
+            </div>
           </div>
 
-          <form onSubmit={handleSubmit} className="space-y-4">
+          {/* Payment Rail Switcher */}
+          <div className="grid grid-cols-2 gap-1.5 p-1 bg-stone-100 rounded-lg">
+            <button
+              type="button"
+              data-testid="wallet-rail-paymob"
+              onClick={() => {
+                setPaymentRail('PAYMOB_SANDBOX');
+                setFormError(null);
+              }}
+              className={`min-h-[34px] px-2.5 py-1.5 text-xs font-semibold rounded-md inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                paymentRail === 'PAYMOB_SANDBOX'
+                  ? 'bg-white text-[#14171A] shadow-xs'
+                  : 'text-stone-600 hover:text-[#14171A]'
+              }`}
+            >
+              <CreditCard className="w-3.5 h-3.5 text-[#0F766E] shrink-0" />
+              <span>{isAr ? 'Paymob (تجريبي)' : 'Paymob (Sandbox)'}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="wallet-rail-local"
+              onClick={() => {
+                setPaymentRail('LOCAL_SIM');
+                setFormError(null);
+              }}
+              className={`min-h-[34px] px-2.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+                paymentRail === 'LOCAL_SIM'
+                  ? 'bg-white text-[#14171A] shadow-xs'
+                  : 'text-stone-600 hover:text-[#14171A]'
+              }`}
+            >
+              {isAr ? 'شحن محلي تجريبي' : 'Local Demo Top-Up'}
+            </button>
+          </div>
+
+          <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
             <div>
               <label
                 htmlFor={`topup-amount-${userId}`}
@@ -203,7 +395,7 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
                 step="5"
                 value={amountInput}
                 onChange={(e) => setAmountInput(e.target.value)}
-                disabled={accountStatus !== 'ACTIVE'}
+                disabled={accountStatus !== 'ACTIVE' || paymobBusy}
                 className="w-full min-h-[40px] px-3 py-2 text-sm font-mono-num bg-white border border-stone-300 rounded-lg disabled:bg-stone-100 disabled:text-stone-400"
               />
             </div>
@@ -213,7 +405,7 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
                 <button
                   key={preset}
                   type="button"
-                  disabled={accountStatus !== 'ACTIVE'}
+                  disabled={accountStatus !== 'ACTIVE' || paymobBusy}
                   onClick={() => {
                     setAmountInput(String(preset));
                     setFormError(null);
@@ -229,9 +421,23 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
               ))}
             </div>
 
+            {paymentRail === 'PAYMOB_SANDBOX' && paymobConfig && !paymobConfig.configured && (
+              <p className="text-xs text-[#B45309] bg-amber-50/80 border border-amber-200 rounded-lg px-3 py-2">
+                {isAr
+                  ? 'لم يتم ضبط مفاتيح Paymob التجريبية في أسرار الخادم بعد. أضف PAYMOB_SECRET_KEY و PAYMOB_PUBLIC_KEY و PAYMOB_HMAC_SECRET و PAYMOB_INTEGRATION_ID لتفعيل الدفع التجريبي، أو استخدم الشحن المحلي.'
+                  : 'Paymob Sandbox credentials are not set in server secrets yet. Configure PAYMOB_SECRET_KEY, PAYMOB_PUBLIC_KEY, PAYMOB_HMAC_SECRET, and PAYMOB_INTEGRATION_ID, or switch to Local Demo Top-Up.'}
+              </p>
+            )}
+
             {formError && (
               <p className="text-xs text-[#B91C1C]" role="alert">
                 {formError}
+              </p>
+            )}
+
+            {paymobNotice && (
+              <p className="text-xs text-[#0F766E]" role="status">
+                {paymobNotice}
               </p>
             )}
 
@@ -245,12 +451,114 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
 
             <button
               type="submit"
-              disabled={accountStatus !== 'ACTIVE'}
+              data-testid="wallet-topup-submit"
+              disabled={accountStatus !== 'ACTIVE' || paymobBusy}
               className="w-full min-h-[42px] py-2.5 px-4 text-sm font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
             >
-              {isAr ? 'تأكيد شحن المحفظة' : 'Confirm Wallet Top-Up'}
+              {paymobBusy
+                ? isAr
+                  ? 'جاري تجهيز صفحة Paymob...'
+                  : 'Preparing Paymob Checkout...'
+                : paymentRail === 'PAYMOB_SANDBOX'
+                ? isAr
+                  ? 'المتابعة للدفع عبر Paymob (تجريبي)'
+                  : 'Proceed to Paymob Checkout (Sandbox)'
+                : isAr
+                ? 'تأكيد الشحن المحلي'
+                : 'Confirm Local Top-Up'}
             </button>
           </form>
+
+          {/* Active Paymob Unified Checkout Card */}
+          {activeCheckout && (
+            <div
+              data-testid="paymob-active-checkout"
+              className="pt-3 border-t border-stone-200 space-y-2.5"
+            >
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-[#14171A]">
+                  {isAr ? 'طلب دفع Paymob جاهز' : 'Paymob Checkout Ready'}
+                </span>
+                <span className={`font-semibold ${paymobStatusColor(activeCheckout.status)}`}>
+                  {labelPaymobStatus(activeCheckout.status, locale)}
+                </span>
+              </div>
+              <div className="text-xs text-stone-500 flex items-center justify-between gap-2 font-mono-num">
+                <span className="truncate">{activeCheckout.paymentId}</span>
+                <span className="font-semibold text-[#14171A] shrink-0">
+                  {formatEgp(activeCheckout.amountEgp, locale)}
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {activeCheckout.status === 'PENDING' && (
+                  <a
+                    href={activeCheckout.checkoutUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-testid="paymob-checkout-link"
+                    className="flex-1 min-h-[38px] px-3 py-2 text-xs font-semibold text-white bg-[#14171A] hover:bg-stone-800 rounded-lg inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+                  >
+                    <span>{isAr ? 'فتح صفحة الدفع الآمنة' : 'Open Paymob Checkout'}</span>
+                    <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                  </a>
+                )}
+                <button
+                  type="button"
+                  disabled={verifyingId === activeCheckout.paymentId}
+                  onClick={() => void handleVerifyPayment(activeCheckout.paymentId)}
+                  className="min-h-[38px] px-3 py-2 text-xs font-semibold text-stone-700 bg-stone-100 hover:bg-stone-200 rounded-lg inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      verifyingId === activeCheckout.paymentId ? 'animate-spin' : ''
+                    }`}
+                  />
+                  <span>{isAr ? 'التحقق من الحالة' : 'Verify Status'}</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Recent Paymob Attempts */}
+          {paymobTransactions.length > 0 && (
+            <div className="pt-3 border-t border-stone-200 space-y-2">
+              <h3 className="text-xs font-semibold text-stone-600">
+                {isAr ? 'آخر معاملات Paymob' : 'Recent Paymob Transactions'}
+              </h3>
+              <div className="divide-y divide-stone-100 max-h-40 overflow-y-auto">
+                {paymobTransactions.slice(0, 5).map((tx) => (
+                  <div
+                    key={tx.id}
+                    className="py-2 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-mono-num text-[#14171A] font-medium truncate">
+                        {formatEgp(tx.amountEgp, locale)} · {tx.id}
+                      </p>
+                      <p className="text-[11px] text-stone-500">
+                        {formatDateTime(tx.createdAt, locale)}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className={`font-semibold ${paymobStatusColor(tx.status)}`}>
+                        {labelPaymobStatus(tx.status, locale)}
+                      </span>
+                      {tx.status === 'PENDING' && (
+                        <button
+                          type="button"
+                          disabled={verifyingId === tx.id}
+                          onClick={() => void handleVerifyPayment(tx.id)}
+                          className="px-2 py-1 text-[11px] font-semibold text-[#0F766E] border border-teal-200 hover:bg-teal-50 rounded-md"
+                        >
+                          {isAr ? 'تحقق' : 'Check'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </section>
 
         <section className="lg:col-span-7 bg-white border border-stone-200 rounded-xl p-5 space-y-4">

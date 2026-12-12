@@ -1301,6 +1301,9 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
           accountStatus={provider.accountStatus}
           locale={locale}
           nowMs={nowMs}
+          userFullName={provider.fullNameEn}
+          userEmail={provider.email}
+          userPhone={provider.phone}
           onTopUp={onTopUp}
         />
       )}

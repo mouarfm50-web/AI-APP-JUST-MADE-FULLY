@@ -67,6 +67,7 @@ import { computeWalletSummary } from './domain/eligibility';
 import { backfillGeohashesInState } from './domain/geohash';
 import { marketplaceListenerManager } from './lib/realtimeStore';
 import { labelKycStatus } from './i18n/translations';
+import { fetchPaymobPaymentStatus } from './lib/paymobClient';
 import type { CustomerTab } from './components/CustomerWorkspace';
 import type { ProviderTab } from './components/ProviderWorkspace';
 import type { AdminTab } from './components/AdminWorkspace';
@@ -200,6 +201,87 @@ export default function App() {
     const t = window.setTimeout(() => setToast(null), 4500);
     return () => window.clearTimeout(t);
   }, [toast]);
+
+  // Handle Paymob redirect return strictly by verifying server-side payment status
+  // (NEVER trusting browser query parameters alone to credit wallet balance)
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('payment_provider') !== 'paymob') return;
+
+    const paymentId = params.get('payment_id') ?? '';
+    const hmacValid = params.get('hmac_valid') === 'true';
+    const redirectStatus = params.get('payment_status') ?? '';
+
+    window.history.replaceState({}, '', window.location.pathname);
+
+    if (!hmacValid) {
+      setToast({
+        kind: 'error',
+        text: isAr
+          ? 'فشل التحقق من توقيع عودة الدفع من Paymob.'
+          : 'Paymob payment callback signature verification failed.',
+      });
+      return;
+    }
+
+    if (!paymentId) {
+      setToast({
+        kind: redirectStatus === 'PAID' ? 'success' : 'error',
+        text:
+          redirectStatus === 'PAID'
+            ? isAr
+              ? 'تمت عملية الدفع بنجاح بانتظار تأكيد إشعار الخادم.'
+              : 'Payment submitted — awaiting server webhook confirmation.'
+            : isAr
+            ? 'لم تكتمل عملية الدفع عبر Paymob.'
+            : 'Paymob payment was not completed.',
+      });
+      return;
+    }
+
+    void fetchPaymobPaymentStatus(paymentId).then((res) => {
+      if (!res.ok || !res.transaction) {
+        setToast({
+          kind: 'error',
+          text: isAr
+            ? 'تعذر التحقق من سجل الدفع على الخادم.'
+            : 'Could not verify payment record on the server.',
+        });
+        return;
+      }
+      const tx = res.transaction;
+      if (tx.status === 'PAID' && tx.credited) {
+        setState((prev) => {
+          const topUpRes = topUpWallet(prev, {
+            userId: tx.userId,
+            amountEgp: tx.amountEgp,
+            idempotencyKey: tx.idempotencyKey,
+          });
+          return topUpRes.ok ? topUpRes.state : prev;
+        });
+        setToast({
+          kind: 'success',
+          text: isAr
+            ? `تم تأكيد شحن المحفظة عبر Paymob بمبلغ ${tx.amountEgp} ج.م.`
+            : `Paymob wallet top-up of ${tx.amountEgp} EGP verified and credited.`,
+        });
+      } else if (tx.status === 'PENDING') {
+        setToast({
+          kind: 'success',
+          text: isAr
+            ? 'عملية Paymob قيد المعالجة — سيُضاف الرصيد فور وصول تأكيد الخادم.'
+            : 'Paymob payment is pending server webhook confirmation.',
+        });
+      } else {
+        setToast({
+          kind: 'error',
+          text: isAr
+            ? 'لم تكتمل عملية الدفع عبر Paymob.'
+            : 'Paymob payment did not succeed.',
+        });
+      }
+    });
+  }, []);
 
   const activeCustomer =
     state.customers.find((c) => c.id === activeCustomerId) ?? state.customers[0];

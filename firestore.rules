@@ -592,5 +592,78 @@ service cloud.firestore {
         request.resource.data.createdAt == request.time;
       allow update, delete: if false;
     }
+
+    // Paymob Payment Transactions — owner/admin read, strictly admin/trusted backend writes
+    match /payment_transactions/{paymentId} {
+      function isValidPaymentTransaction(d) {
+        return d.keys().hasAll([
+            'id', 'userId', 'provider', 'mode', 'amountEgp', 'amountCents',
+            'currency', 'status', 'specialReference', 'idempotencyKey',
+            'credited', 'createdAt', 'updatedAt'
+          ]) &&
+          d.keys().hasOnly([
+            'id', 'userId', 'provider', 'mode', 'amountEgp', 'amountCents',
+            'currency', 'status', 'specialReference', 'intentionId',
+            'paymobOrderId', 'paymobTransactionId', 'idempotencyKey',
+            'ledgerEntryId', 'credited', 'failureReason', 'createdAt', 'updatedAt'
+          ]) &&
+          isValidId(d.id) &&
+          isValidId(d.userId) &&
+          d.provider == 'PAYMOB' &&
+          d.mode in ['SANDBOX', 'LIVE'] &&
+          d.amountEgp is number && d.amountEgp >= 1 && d.amountEgp <= 50000 &&
+          d.amountCents is int && d.amountCents >= 100 && d.amountCents <= 5000000 &&
+          d.currency == 'EGP' &&
+          d.status in ['PENDING', 'PAID', 'FAILED', 'VOIDED', 'REFUNDED'] &&
+          isValidId(d.specialReference) &&
+          (!('intentionId' in d) || (d.intentionId is string && d.intentionId.size() <= 128)) &&
+          (!('paymobOrderId' in d) || (d.paymobOrderId is string && d.paymobOrderId.size() <= 128)) &&
+          (!('paymobTransactionId' in d) || (d.paymobTransactionId is string && d.paymobTransactionId.size() <= 128)) &&
+          d.idempotencyKey is string && d.idempotencyKey.size() >= 3 && d.idempotencyKey.size() <= 128 &&
+          (!('ledgerEntryId' in d) || (d.ledgerEntryId is string && d.ledgerEntryId.size() <= 128)) &&
+          d.credited is bool &&
+          (!('failureReason' in d) || (d.failureReason is string && d.failureReason.size() <= 200)) &&
+          d.createdAt is timestamp &&
+          d.updatedAt is timestamp;
+      }
+
+      allow get: if isValidId(paymentId) && isSignedIn() && (
+        resource.data.userId == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.userId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isValidId(paymentId) && isAdmin() &&
+        isValidPaymentTransaction(request.resource.data) &&
+        request.resource.data.id == paymentId &&
+        request.resource.data.status == 'PENDING' &&
+        request.resource.data.credited == false &&
+        request.resource.data.createdAt == request.time &&
+        request.resource.data.updatedAt == request.time;
+      allow update: if isValidId(paymentId) && isAdmin() &&
+        isValidPaymentTransaction(request.resource.data) &&
+        request.resource.data.id == resource.data.id &&
+        request.resource.data.userId == resource.data.userId &&
+        request.resource.data.provider == resource.data.provider &&
+        request.resource.data.mode == resource.data.mode &&
+        request.resource.data.amountEgp == resource.data.amountEgp &&
+        request.resource.data.amountCents == resource.data.amountCents &&
+        request.resource.data.currency == resource.data.currency &&
+        request.resource.data.specialReference == resource.data.specialReference &&
+        request.resource.data.createdAt == resource.data.createdAt &&
+        request.resource.data.updatedAt == request.time &&
+        (
+          (resource.data.status == 'PENDING' && request.resource.data.status in ['PENDING', 'PAID', 'FAILED', 'VOIDED']) ||
+          (resource.data.status == 'PAID' && request.resource.data.status in ['VOIDED', 'REFUNDED'])
+        ) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status', 'intentionId', 'paymobOrderId', 'paymobTransactionId',
+          'idempotencyKey', 'ledgerEntryId', 'credited', 'failureReason', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
   }
 }
+
