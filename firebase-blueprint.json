@@ -25,10 +25,27 @@
         "activityType": { "type": "string", "enum": ["SERVICES", "PRODUCTS_AND_GOODS", "BOTH"] },
         "isAvailable": { "type": "boolean" },
         "customMatchRadiusMeters": { "type": "number" },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "geohash5": { "type": "string", "minLength": 5, "maxLength": 5, "pattern": "^[0-9b-hjkmnp-z]{5}$" },
+        "geohash6": { "type": "string", "minLength": 6, "maxLength": 6, "pattern": "^[0-9b-hjkmnp-z]{6}$" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "displayName", "role", "accountStatus", "createdAt", "updatedAt"]
+    },
+    "ProviderCounterShard": {
+      "title": "ProviderCounterShard",
+      "description": "Distributed counter shard under users/{userId}/counter_shards/{shardId} preventing single-document hot-spot contention on completed match and rating aggregates.",
+      "type": "object",
+      "properties": {
+        "shardId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "completedMatchesCount": { "type": "integer" },
+        "ratingSum": { "type": "number" },
+        "ratingCount": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["shardId", "completedMatchesCount", "ratingSum", "ratingCount", "updatedAt"]
     },
     "UserPrivateInfo": {
       "title": "UserPrivateInfo",
@@ -71,6 +88,10 @@
         "craftId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "activityType": { "type": "string", "enum": ["SERVICES", "PRODUCTS_AND_GOODS"] },
         "regionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "geohash5": { "type": "string", "minLength": 5, "maxLength": 5, "pattern": "^[0-9b-hjkmnp-z]{5}$" },
+        "geohash6": { "type": "string", "minLength": 6, "maxLength": 6, "pattern": "^[0-9b-hjkmnp-z]{6}$" },
         "title": { "type": "string", "minLength": 3, "maxLength": 140 },
         "description": { "type": "string", "minLength": 5, "maxLength": 1500 },
         "budgetText": { "type": "string", "maxLength": 80 },
@@ -165,6 +186,7 @@
           "enum": ["TOP_UP", "MATCH_FEE", "PROMOTION_COVERAGE", "TECHNICAL_REFUND", "ADMIN_ADJUSTMENT"]
         },
         "amount": { "type": "number" },
+        "idempotencyKey": { "type": "string", "minLength": 3, "maxLength": 128 },
         "note": { "type": "string", "maxLength": 240 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
@@ -272,6 +294,10 @@
     "/users/{userId}/private/{docId}": {
       "schema": { "$ref": "#/entities/UserPrivateInfo" },
       "description": "Owner/admin isolated PII records."
+    },
+    "/users/{userId}/counter_shards/{shardId}": {
+      "schema": { "$ref": "#/entities/ProviderCounterShard" },
+      "description": "Distributed counter shards for provider completed matches and rating aggregates."
     },
     "/categories/{categoryId}": {
       "schema": { "$ref": "#/entities/ServiceCategory" },

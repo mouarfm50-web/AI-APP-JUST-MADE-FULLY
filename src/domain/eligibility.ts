@@ -1,4 +1,10 @@
 import { selectBestPromotionCredit } from './fees';
+import {
+  queryGeoSpatialJobIndex,
+  queryGeoSpatialProviderIndex,
+  type GeoSpatialJobIndex,
+  type GeoSpatialProviderIndex,
+} from './geohash';
 import type {
   ActivityType,
   CustomerReservation,
@@ -12,6 +18,10 @@ import type {
 } from './types';
 
 const EARTH_RADIUS_METERS = 6_371_000;
+const MAX_MATCH_RADIUS_METERS = 5000;
+// Conservative WGS84 bounding-box margin for 5 km (covers latitudes up to ~60 deg without false negatives)
+const BOUNDING_BOX_LAT_DEG = 0.055;
+const BOUNDING_BOX_LNG_DEG = 0.09;
 
 /**
  * Pure Haversine geodesic distance in meters between two WGS84 coordinates.
@@ -47,39 +57,124 @@ export function isActivityCompatible(
   return providerActivity === jobActivity;
 }
 
+/**
+ * Single-pass O(L + R + C) financial index keyed by userId.
+ * Eliminates O(P * (L + R + C)) quadratic scans during matching, broadcasts, and UI feeds.
+ */
+export interface FinancialIndex {
+  bookByUser: Map<string, number>;
+  reservedByUser: Map<string, number>;
+  activeResCountByUser: Map<string, number>;
+  activeCreditsByUser: Map<string, PromotionCredit[]>;
+  nowMs: number;
+}
+
+export function buildFinancialIndex(params: {
+  ledgers: WalletLedgerEntry[];
+  reservations: CustomerReservation[];
+  promotionCredits: PromotionCredit[];
+  nowIso: string;
+  targetUserIds?: Set<string>;
+}): FinancialIndex {
+  const { ledgers, reservations, promotionCredits, nowIso, targetUserIds } = params;
+  const nowMs = Date.parse(nowIso);
+  const bookByUser = new Map<string, number>();
+  const reservedByUser = new Map<string, number>();
+  const activeResCountByUser = new Map<string, number>();
+  const activeCreditsByUser = new Map<string, PromotionCredit[]>();
+
+  for (let i = 0; i < ledgers.length; i += 1) {
+    const l = ledgers[i];
+    if (targetUserIds && !targetUserIds.has(l.userId)) continue;
+    bookByUser.set(l.userId, (bookByUser.get(l.userId) ?? 0) + l.amountEgp);
+  }
+
+  for (let i = 0; i < reservations.length; i += 1) {
+    const r = reservations[i];
+    if (r.status !== 'ACTIVE') continue;
+    if (targetUserIds && !targetUserIds.has(r.customerId)) continue;
+    reservedByUser.set(r.customerId, (reservedByUser.get(r.customerId) ?? 0) + r.reservedAmountEgp);
+    activeResCountByUser.set(r.customerId, (activeResCountByUser.get(r.customerId) ?? 0) + 1);
+  }
+
+  for (let i = 0; i < promotionCredits.length; i += 1) {
+    const c = promotionCredits[i];
+    if (c.status !== 'ACTIVE') continue;
+    if (targetUserIds && !targetUserIds.has(c.userId)) continue;
+    if (!(Date.parse(c.expiresAt) > nowMs)) continue;
+    const list = activeCreditsByUser.get(c.userId);
+    if (list) {
+      list.push(c);
+    } else {
+      activeCreditsByUser.set(c.userId, [c]);
+    }
+  }
+
+  return {
+    bookByUser,
+    reservedByUser,
+    activeResCountByUser,
+    activeCreditsByUser,
+    nowMs,
+  };
+}
+
 export function computeWalletSummary(params: {
   userId: string;
   ledgers: WalletLedgerEntry[];
   reservations: CustomerReservation[];
   promotionCredits: PromotionCredit[];
   nowIso: string;
+  financialIndex?: FinancialIndex;
 }): WalletSummary {
-  const { userId, ledgers, reservations, promotionCredits, nowIso } = params;
-  const bookBalanceEgp = ledgers
-    .filter((l) => l.userId === userId)
-    .reduce((sum, entry) => sum + entry.amountEgp, 0);
+  const { userId, ledgers, reservations, promotionCredits, nowIso, financialIndex } = params;
 
-  const activeReservations = reservations.filter(
-    (r) => r.customerId === userId && r.status === 'ACTIVE'
-  );
-  const reservedBalanceEgp = activeReservations.reduce(
-    (sum, r) => sum + r.reservedAmountEgp,
-    0
-  );
+  if (financialIndex) {
+    const bookBalanceEgp = financialIndex.bookByUser.get(userId) ?? 0;
+    const reservedBalanceEgp = financialIndex.reservedByUser.get(userId) ?? 0;
+    const activeReservationsCount = financialIndex.activeResCountByUser.get(userId) ?? 0;
+    const activePromotionCreditsCount = financialIndex.activeCreditsByUser.get(userId)?.length ?? 0;
+
+    return {
+      bookBalanceEgp: Math.round(bookBalanceEgp * 100) / 100,
+      reservedBalanceEgp: Math.round(reservedBalanceEgp * 100) / 100,
+      availableBalanceEgp: Math.max(0, Math.round((bookBalanceEgp - reservedBalanceEgp) * 100) / 100),
+      activeReservationsCount,
+      activePromotionCreditsCount,
+    };
+  }
+
+  let bookBalanceEgp = 0;
+  for (let i = 0; i < ledgers.length; i += 1) {
+    if (ledgers[i].userId === userId) {
+      bookBalanceEgp += ledgers[i].amountEgp;
+    }
+  }
+
+  let reservedBalanceEgp = 0;
+  let activeReservationsCount = 0;
+  for (let i = 0; i < reservations.length; i += 1) {
+    const r = reservations[i];
+    if (r.customerId === userId && r.status === 'ACTIVE') {
+      reservedBalanceEgp += r.reservedAmountEgp;
+      activeReservationsCount += 1;
+    }
+  }
 
   const nowMs = Date.parse(nowIso);
-  const activePromotionCreditsCount = promotionCredits.filter(
-    (c) =>
-      c.userId === userId &&
-      c.status === 'ACTIVE' &&
-      Date.parse(c.expiresAt) > nowMs
-  ).length;
+  let activePromotionCreditsCount = 0;
+  for (let i = 0; i < promotionCredits.length; i += 1) {
+    const c = promotionCredits[i];
+    if (c.userId === userId && c.status === 'ACTIVE' && Date.parse(c.expiresAt) > nowMs) {
+      activePromotionCreditsCount += 1;
+    }
+  }
 
   return {
     bookBalanceEgp: Math.round(bookBalanceEgp * 100) / 100,
     reservedBalanceEgp: Math.round(reservedBalanceEgp * 100) / 100,
     availableBalanceEgp: Math.max(0, Math.round((bookBalanceEgp - reservedBalanceEgp) * 100) / 100),
-    activeReservationsCount: activeReservations.length,
+    activeReservationsCount,
     activePromotionCreditsCount,
   };
 }
@@ -95,15 +190,10 @@ export interface EligibleProviderMatch {
 }
 
 /**
- * Evaluates canonical provider eligibility for a job card:
- * - ACTIVE account (not suspended)
- * - KYC APPROVED
- * - isAvailable == true
- * - Approved primary or secondary category matches job.craftId
- * - Activity compatibility (provider.activityType covers job.activityType)
- * - Work area includes job.regionId
- * - Distance <= provider.customMatchRadiusMeters (clamped 300..5000m)
- * - Financial eligibility: available_balance + best-fit provider credit >= providerGrossFee
+ * Evaluates canonical provider eligibility for a job card in O(P + L + R + C)
+ * using two-stage filtering:
+ *   Stage 1: Cheap status/category/activity/region/bounding-box/Haversine filters
+ *   Stage 2: Single-pass financial index over geo-eligible providers ONLY (0 scans if none qualify)
  * Returned sorted nearest-first, capped at broadcastFanoutLimit.
  */
 export function findEligibleProvidersForJob(params: {
@@ -115,6 +205,8 @@ export function findEligibleProvidersForJob(params: {
   promotionCredits: PromotionCredit[];
   broadcastFanoutLimit: number;
   nowIso: string;
+  financialIndex?: FinancialIndex;
+  geoProviderIndex?: GeoSpatialProviderIndex;
 }): EligibleProviderMatch[] {
   const {
     job,
@@ -125,39 +217,85 @@ export function findEligibleProvidersForJob(params: {
     promotionCredits,
     broadcastFanoutLimit,
     nowIso,
+    financialIndex,
+    geoProviderIndex,
   } = params;
 
-  const eligible: EligibleProviderMatch[] = [];
+  const candidatePool = geoProviderIndex
+    ? queryGeoSpatialProviderIndex(geoProviderIndex, job.location, MAX_MATCH_RADIUS_METERS)
+    : providers;
 
-  for (const provider of providers) {
+  const geoCandidates: Array<{ provider: ProviderProfile; distanceMeters: number }> = [];
+  const candidateIds = new Set<string>();
+
+  for (let i = 0; i < candidatePool.length; i += 1) {
+    const provider = candidatePool[i];
     if (provider.accountStatus !== 'ACTIVE') continue;
     if (provider.kycStatus !== 'APPROVED') continue;
     if (!provider.isAvailable) continue;
 
-    const approvedCategories = [provider.primaryCategoryId, ...provider.secondaryCategoryIds];
-    if (!approvedCategories.includes(job.craftId)) continue;
+    if (
+      provider.primaryCategoryId !== job.craftId &&
+      !provider.secondaryCategoryIds.includes(job.craftId)
+    ) {
+      continue;
+    }
 
     if (!isActivityCompatible(provider.activityType, job.activityType)) continue;
     if (!provider.workRegionIds.includes(job.regionId)) continue;
 
+    // Fast lat/lng bounding box pre-reject before trig Haversine
+    if (
+      Math.abs(provider.baseLocation.lat - job.location.lat) > BOUNDING_BOX_LAT_DEG ||
+      Math.abs(provider.baseLocation.lng - job.location.lng) > BOUNDING_BOX_LNG_DEG
+    ) {
+      continue;
+    }
+
     const distanceMeters = calculateDistanceMeters(provider.baseLocation, job.location);
-    const radiusMeters = Math.max(300, Math.min(5000, provider.customMatchRadiusMeters));
+    const radiusMeters = Math.max(300, Math.min(MAX_MATCH_RADIUS_METERS, provider.customMatchRadiusMeters));
     if (distanceMeters > radiusMeters) continue;
 
+    geoCandidates.push({ provider, distanceMeters });
+    candidateIds.add(provider.id);
+  }
+
+  if (geoCandidates.length === 0) {
+    return [];
+  }
+
+  const index =
+    financialIndex ??
+    buildFinancialIndex({
+      ledgers,
+      reservations,
+      promotionCredits,
+      nowIso,
+      targetUserIds: candidateIds,
+    });
+
+  const eligible: EligibleProviderMatch[] = [];
+
+  for (let i = 0; i < geoCandidates.length; i += 1) {
+    const { provider, distanceMeters } = geoCandidates[i];
     const wallet = computeWalletSummary({
       userId: provider.id,
       ledgers,
       reservations,
       promotionCredits,
       nowIso,
+      financialIndex: index,
     });
 
+    const userCredits = index.activeCreditsByUser.get(provider.id) ?? [];
     const promo = selectBestPromotionCredit({
       credits: promotionCredits,
       userId: provider.id,
       side: 'PROVIDER',
       grossFeeEgp: providerGrossFeeEgp,
       nowIso,
+      userCredits,
+      nowMs: index.nowMs,
     });
 
     if (wallet.availableBalanceEgp < promo.netDueEgp) continue;
@@ -173,6 +311,124 @@ export function findEligibleProvidersForJob(params: {
     });
   }
 
-  eligible.sort((a, b) => a.distanceMeters - b.distanceMeters);
+  eligible.sort((a, b) =>
+    a.distanceMeters !== b.distanceMeters
+      ? a.distanceMeters - b.distanceMeters
+      : a.provider.id.localeCompare(b.provider.id)
+  );
   return eligible.slice(0, Math.max(1, broadcastFanoutLimit));
+}
+
+export interface EligibleJobFeedItem {
+  job: JobRequest;
+  distanceBucketMeters: number;
+  grossFeeEgp: number;
+  promotionCoverageEgp: number;
+  netFeeEgp: number;
+}
+
+/**
+ * Single-pass O(J + L + R + C) provider feed resolver replacing per-job
+ * findEligibleProvidersForJob calls in ProviderWorkspace.
+ */
+export function findEligibleJobsForProvider(params: {
+  provider: ProviderProfile;
+  jobs: JobRequest[];
+  ledgers: WalletLedgerEntry[];
+  reservations: CustomerReservation[];
+  promotionCredits: PromotionCredit[];
+  nowIso: string;
+  nowMs?: number;
+  walletSummary?: WalletSummary;
+  geoJobIndex?: GeoSpatialJobIndex;
+}): EligibleJobFeedItem[] {
+  const { provider, jobs, ledgers, reservations, promotionCredits, nowIso, geoJobIndex } = params;
+  if (
+    provider.accountStatus !== 'ACTIVE' ||
+    provider.kycStatus !== 'APPROVED' ||
+    !provider.isAvailable
+  ) {
+    return [];
+  }
+
+  const nowMs = params.nowMs ?? Date.parse(nowIso);
+  const wallet =
+    params.walletSummary ??
+    computeWalletSummary({
+      userId: provider.id,
+      ledgers,
+      reservations,
+      promotionCredits,
+      nowIso,
+    });
+
+  const approvedCats = new Set([provider.primaryCategoryId, ...provider.secondaryCategoryIds]);
+  const workRegions = new Set(provider.workRegionIds);
+  const radiusMeters = Math.max(300, Math.min(MAX_MATCH_RADIUS_METERS, provider.customMatchRadiusMeters));
+
+  const candidateJobs = geoJobIndex
+    ? queryGeoSpatialJobIndex(geoJobIndex, provider.baseLocation, radiusMeters)
+    : jobs;
+
+  const providerActiveCredits = promotionCredits.filter(
+    (c) =>
+      c.userId === provider.id &&
+      c.status === 'ACTIVE' &&
+      (c.targetRole === 'PROVIDER' || c.targetRole === 'BOTH') &&
+      Date.parse(c.expiresAt) > nowMs
+  );
+
+  const feePromoCache = new Map<
+    number,
+    { coverageEgp: number; netDueEgp: number }
+  >();
+
+  const items: EligibleJobFeedItem[] = [];
+
+  for (let i = 0; i < candidateJobs.length; i += 1) {
+    const job = candidateJobs[i];
+    if (job.status !== 'OPEN' || !job.snapshot) continue;
+    if (job.expiresAt && !(Date.parse(job.expiresAt) > nowMs)) continue;
+    if (!approvedCats.has(job.craftId)) continue;
+    if (!isActivityCompatible(provider.activityType, job.activityType)) continue;
+    if (!workRegions.has(job.regionId)) continue;
+
+    if (
+      Math.abs(provider.baseLocation.lat - job.location.lat) > BOUNDING_BOX_LAT_DEG ||
+      Math.abs(provider.baseLocation.lng - job.location.lng) > BOUNDING_BOX_LNG_DEG
+    ) {
+      continue;
+    }
+
+    const distanceMeters = calculateDistanceMeters(provider.baseLocation, job.location);
+    if (distanceMeters > radiusMeters) continue;
+
+    const grossFee = job.snapshot.providerGrossFeeEgp;
+    let cachedPromo = feePromoCache.get(grossFee);
+    if (!cachedPromo) {
+      const promo = selectBestPromotionCredit({
+        credits: promotionCredits,
+        userId: provider.id,
+        side: 'PROVIDER',
+        grossFeeEgp: grossFee,
+        nowIso,
+        userCredits: providerActiveCredits,
+        nowMs,
+      });
+      cachedPromo = { coverageEgp: promo.coverageEgp, netDueEgp: promo.netDueEgp };
+      feePromoCache.set(grossFee, cachedPromo);
+    }
+
+    if (wallet.availableBalanceEgp < cachedPromo.netDueEgp) continue;
+
+    items.push({
+      job,
+      distanceBucketMeters: formatDistanceBucketMeters(distanceMeters),
+      grossFeeEgp: grossFee,
+      promotionCoverageEgp: cachedPromo.coverageEgp,
+      netFeeEgp: cachedPromo.netDueEgp,
+    });
+  }
+
+  return items;
 }

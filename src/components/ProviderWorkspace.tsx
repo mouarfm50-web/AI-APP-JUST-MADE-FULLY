@@ -2,8 +2,9 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, MapPin, MessageSquare, ShieldAlert, Star } from 'lucide-react';
 import {
   computeWalletSummary,
-  findEligibleProvidersForJob,
+  findEligibleJobsForProvider,
 } from '../domain/eligibility';
+import { buildGeoSpatialJobIndex } from '../domain/geohash';
 import type {
   ActivityType,
   CategoryRequestType,
@@ -118,6 +119,8 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
   const [storefrontUrl, setStorefrontUrl] = useState(provider.storefrontPhotoUrl ?? '');
   const [reclassReason, setReclassReason] = useState('');
   const [reclassError, setReclassError] = useState<string | null>(null);
+  const [feedPageSize, setFeedPageSize] = useState(24);
+  const [matchesPageSize, setMatchesPageSize] = useState(25);
 
   useEffect(() => {
     setCorrAddress(provider.baseLocationAddress);
@@ -189,46 +192,63 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
     [state.reclassificationRequests, provider.id]
   );
 
-  // Live Broadcast Discovery Feed evaluated through canonical eligibility engine
-  const feedItems = useMemo(() => {
-    const openJobs = state.jobs.filter(
-      (j) => j.status === 'OPEN' && j.snapshot && (!j.expiresAt || Date.parse(j.expiresAt) > nowMs)
-    );
-    const items: Array<{
-      job: (typeof openJobs)[number];
-      distanceBucketMeters: number;
-      grossFeeEgp: number;
-      promotionCoverageEgp: number;
-      netFeeEgp: number;
-    }> = [];
+  const geoJobIndex = useMemo(() => buildGeoSpatialJobIndex(state.jobs), [state.jobs]);
 
-    for (const job of openJobs) {
-      const eligible = findEligibleProvidersForJob({
-        job,
-        providerGrossFeeEgp: job.snapshot!.providerGrossFeeEgp,
-        providers: [provider],
+  // Spatial-partitioned O(local_cells) Live Broadcast Discovery Feed reusing computed wallet
+  const feedItems = useMemo(
+    () =>
+      findEligibleJobsForProvider({
+        provider,
+        jobs: state.jobs,
         ledgers: state.ledgers,
         reservations: state.reservations,
         promotionCredits: state.promotionCredits,
-        broadcastFanoutLimit: 10,
         nowIso,
-      });
-      if (eligible.length > 0) {
-        items.push({
-          job,
-          distanceBucketMeters: eligible[0].distanceBucketMeters,
-          grossFeeEgp: eligible[0].grossFeeEgp,
-          promotionCoverageEgp: eligible[0].promotionCoverageEgp,
-          netFeeEgp: eligible[0].netFeeEgp,
-        });
-      }
+        nowMs,
+        walletSummary: wallet,
+        geoJobIndex,
+      }),
+    [provider, state.jobs, state.ledgers, state.reservations, state.promotionCredits, nowIso, nowMs, wallet, geoJobIndex]
+  );
+
+  const visibleFeedItems = useMemo(
+    () => feedItems.slice(0, feedPageSize),
+    [feedItems, feedPageSize]
+  );
+
+  const categoryMap = useMemo(
+    () => new Map(state.categories.map((c) => [c.id, c])),
+    [state.categories]
+  );
+  const regionMap = useMemo(
+    () => new Map(state.regions.map((r) => [r.id, r])),
+    [state.regions]
+  );
+  const jobMap = useMemo(
+    () => new Map(state.jobs.map((j) => [j.id, j])),
+    [state.jobs]
+  );
+  const customerMap = useMemo(
+    () => new Map(state.customers.map((c) => [c.id, c])),
+    [state.customers]
+  );
+  const msgCountByMatch = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (let i = 0; i < state.chatMessages.length; i += 1) {
+      const mId = state.chatMessages[i].matchId;
+      counts.set(mId, (counts.get(mId) ?? 0) + 1);
     }
-    return items;
-  }, [state.jobs, state.ledgers, state.reservations, state.promotionCredits, provider, nowIso, nowMs]);
+    return counts;
+  }, [state.chatMessages]);
 
   const myMatches = useMemo(
     () => state.matches.filter((m) => m.providerId === provider.id),
     [state.matches, provider.id]
+  );
+
+  const visibleMatches = useMemo(
+    () => myMatches.slice(0, matchesPageSize),
+    [myMatches, matchesPageSize]
   );
 
   const myServices = useMemo(
@@ -247,7 +267,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
   );
 
   const isSuspended = provider.accountStatus !== 'ACTIVE';
-  const primaryCat = state.categories.find((c) => c.id === provider.primaryCategoryId);
+  const primaryCat = categoryMap.get(provider.primaryCategoryId);
 
   const handleToggleRegion = (regionId: string) => {
     const has = provider.workRegionIds.includes(regionId);
@@ -659,81 +679,96 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
               </p>
             </div>
           ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              {feedItems.map(({ job, distanceBucketMeters, grossFeeEgp, promotionCoverageEgp, netFeeEgp }) => {
-                const cat = state.categories.find((c) => c.id === job.craftId);
-                const reg = state.regions.find((r) => r.id === job.regionId);
-                return (
-                  <article
-                    key={job.id}
-                    data-testid={`provider-feed-job-${job.id}`}
-                    className="bg-white border border-stone-200 rounded-xl p-5 flex flex-col justify-between gap-4"
-                  >
-                    <div className="space-y-2">
-                      <div className="flex items-start justify-between gap-3">
-                        <h3 className="text-base font-bold text-[#14171A]">{job.title}</h3>
-                        <span className="text-xs font-mono-num font-semibold text-[#B45309] shrink-0">
-                          {formatRemainingMinutes(job.expiresAt, nowMs, locale)}
-                        </span>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500">
-                        <span>{isAr ? cat?.nameAr : cat?.nameEn}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>{labelActivityType(job.activityType, locale)}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="inline-flex items-center gap-1">
-                          <MapPin className="w-3.5 h-3.5" />
-                          {isAr ? reg?.nameAr : reg?.nameEn}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono-num text-stone-700 font-semibold">
-                          ~{distanceBucketMeters}m
-                        </span>
-                      </div>
-
-                      <p className="text-sm text-stone-600 leading-relaxed">{job.description}</p>
-                      {job.budgetText && (
-                        <p className="text-xs text-stone-500">
-                          {isAr ? 'الميزانية التقديرية' : 'Customer budget'}:{' '}
-                          <span className="font-mono-num text-stone-800">{job.budgetText}</span>
-                        </p>
-                      )}
-                    </div>
-
-                    <div className="pt-3 border-t border-stone-100 flex flex-wrap items-center justify-between gap-3">
-                      <div className="text-xs text-stone-600 space-y-0.5">
-                        <div>
-                          {isAr ? 'رسوم المطابقة' : 'Match Fee'}:{' '}
-                          <strong className="font-mono-num text-[#14171A]">
-                            {formatEgp(netFeeEgp, locale)}
-                          </strong>
-                          {promotionCoverageEgp > 0 && (
-                            <span className="text-[#15803D] ms-1.5">
-                              ({isAr ? 'بعد خصم' : 'after'} {formatEgp(promotionCoverageEgp, locale)}{' '}
-                              {isAr ? 'من' : 'off'} {formatEgp(grossFeeEgp, locale)})
-                            </span>
-                          )}
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                {visibleFeedItems.map(({ job, distanceBucketMeters, grossFeeEgp, promotionCoverageEgp, netFeeEgp }) => {
+                  const cat = categoryMap.get(job.craftId);
+                  const reg = regionMap.get(job.regionId);
+                  return (
+                    <article
+                      key={job.id}
+                      data-testid={`provider-feed-job-${job.id}`}
+                      className="bg-white border border-stone-200 rounded-xl p-5 flex flex-col justify-between gap-4"
+                    >
+                      <div className="space-y-2">
+                        <div className="flex items-start justify-between gap-3">
+                          <h3 className="text-base font-bold text-[#14171A]">{job.title}</h3>
+                          <span className="text-xs font-mono-num font-semibold text-[#B45309] shrink-0">
+                            {formatRemainingMinutes(job.expiresAt, nowMs, locale)}
+                          </span>
                         </div>
-                        <p className="text-[11px] text-stone-400">
-                          {isAr
-                            ? 'أول قبول مؤهل يفوز بالمطابقة فوراً — غير الفائزين يدفعون 0 ج.م'
-                            : 'First valid acceptance wins atomically — others pay 0 EGP'}
-                        </p>
+
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500">
+                          <span>{isAr ? cat?.nameAr : cat?.nameEn}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{labelActivityType(job.activityType, locale)}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="inline-flex items-center gap-1">
+                            <MapPin className="w-3.5 h-3.5" />
+                            {isAr ? reg?.nameAr : reg?.nameEn}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono-num text-stone-700 font-semibold">
+                            ~{distanceBucketMeters}m
+                          </span>
+                        </div>
+
+                        <p className="text-sm text-stone-600 leading-relaxed">{job.description}</p>
+                        {job.budgetText && (
+                          <p className="text-xs text-stone-500">
+                            {isAr ? 'الميزانية التقديرية' : 'Customer budget'}:{' '}
+                            <span className="font-mono-num text-stone-800">{job.budgetText}</span>
+                          </p>
+                        )}
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={() => onAcceptJob(job.id)}
-                        className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                      >
-                        <CheckCircle2 className="w-4 h-4" />
-                        <span>{isAr ? 'قبول الطلب الآن' : 'Accept Job'}</span>
-                      </button>
-                    </div>
-                  </article>
-                );
-              })}
+                      <div className="pt-3 border-t border-stone-100 flex flex-wrap items-center justify-between gap-3">
+                        <div className="text-xs text-stone-600 space-y-0.5">
+                          <div>
+                            {isAr ? 'رسوم المطابقة' : 'Match Fee'}:{' '}
+                            <strong className="font-mono-num text-[#14171A]">
+                              {formatEgp(netFeeEgp, locale)}
+                            </strong>
+                            {promotionCoverageEgp > 0 && (
+                              <span className="text-[#15803D] ms-1.5">
+                                ({isAr ? 'بعد خصم' : 'after'} {formatEgp(promotionCoverageEgp, locale)}{' '}
+                                {isAr ? 'من' : 'off'} {formatEgp(grossFeeEgp, locale)})
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-stone-400">
+                            {isAr
+                              ? 'أول قبول مؤهل يفوز بالمطابقة فوراً — غير الفائزين يدفعون 0 ج.م'
+                              : 'First valid acceptance wins atomically — others pay 0 EGP'}
+                          </p>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => onAcceptJob(job.id)}
+                          className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                        >
+                          <CheckCircle2 className="w-4 h-4" />
+                          <span>{isAr ? 'قبول الطلب الآن' : 'Accept Job'}</span>
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+              {feedItems.length > visibleFeedItems.length && (
+                <div className="flex justify-center pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setFeedPageSize((n) => n + 24)}
+                    className="min-h-[38px] px-5 py-2 text-xs font-semibold text-[#0F766E] bg-white border border-stone-300 hover:bg-stone-50 rounded-lg"
+                  >
+                    {isAr
+                      ? `عرض المزيد (${feedItems.length - visibleFeedItems.length} متبقي)`
+                      : `Load More (${feedItems.length - visibleFeedItems.length} remaining)`}
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -747,44 +782,59 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
               {isAr ? 'لا توجد مطابقات نشطة أو سابقة بعد.' : 'No matches yet.'}
             </div>
           ) : (
-            myMatches.map((match) => {
-              const job = state.jobs.find((j) => j.id === match.jobId);
-              const customer = state.customers.find((c) => c.id === match.customerId);
-              const msgCount = state.chatMessages.filter((m) => m.matchId === match.id).length;
-              return (
-                <article
-                  key={match.id}
-                  className="bg-white border border-stone-200 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-                >
-                  <div className="space-y-1">
-                    <h3 className="text-base font-bold text-[#14171A]">{job?.title}</h3>
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500">
-                      <span>{isAr ? customer?.fullNameAr : customer?.fullNameEn}</span>
-                      <span aria-hidden="true">·</span>
-                      <span dir="ltr" className="font-mono-num text-[#0F766E] font-semibold">
-                        {match.customerPhoneRevealed}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono-num">
-                        {isAr ? 'صافي الرسوم' : 'Net fee'}: {formatEgp(match.providerNetPaidEgp, locale)}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono-num">{formatDateTime(match.createdAt, locale)}</span>
+            <>
+              {visibleMatches.map((match) => {
+                const job = jobMap.get(match.jobId);
+                const customer = customerMap.get(match.customerId);
+                const msgCount = msgCountByMatch.get(match.id) ?? 0;
+                return (
+                  <article
+                    key={match.id}
+                    className="bg-white border border-stone-200 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                  >
+                    <div className="space-y-1">
+                      <h3 className="text-base font-bold text-[#14171A]">{job?.title}</h3>
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500">
+                        <span>{isAr ? customer?.fullNameAr : customer?.fullNameEn}</span>
+                        <span aria-hidden="true">·</span>
+                        <span dir="ltr" className="font-mono-num text-[#0F766E] font-semibold">
+                          {match.customerPhoneRevealed}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono-num">
+                          {isAr ? 'صافي الرسوم' : 'Net fee'}: {formatEgp(match.providerNetPaidEgp, locale)}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono-num">{formatDateTime(match.createdAt, locale)}</span>
+                      </div>
                     </div>
-                  </div>
+                    <button
+                      type="button"
+                      onClick={() => onOpenMatch(match)}
+                      className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    >
+                      <MessageSquare className="w-4 h-4" />
+                      <span>
+                        {isAr ? 'فتح المحادثة' : 'Open Chat'} ({msgCount})
+                      </span>
+                    </button>
+                  </article>
+                );
+              })}
+              {myMatches.length > visibleMatches.length && (
+                <div className="flex justify-center pt-2">
                   <button
                     type="button"
-                    onClick={() => onOpenMatch(match)}
-                    className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    onClick={() => setMatchesPageSize((n) => n + 25)}
+                    className="min-h-[38px] px-5 py-2 text-xs font-semibold text-[#0F766E] bg-white border border-stone-300 hover:bg-stone-50 rounded-lg"
                   >
-                    <MessageSquare className="w-4 h-4" />
-                    <span>
-                      {isAr ? 'فتح المحادثة' : 'Open Chat'} ({msgCount})
-                    </span>
+                    {isAr
+                      ? `عرض المزيد (${myMatches.length - visibleMatches.length} متبقي)`
+                      : `Load More (${myMatches.length - visibleMatches.length} remaining)`}
                   </button>
-                </article>
-              );
-            })
+                </div>
+              )}
+            </>
           )}
         </div>
       )}
@@ -1250,6 +1300,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
           userId={provider.id}
           accountStatus={provider.accountStatus}
           locale={locale}
+          nowMs={nowMs}
           onTopUp={onTopUp}
         />
       )}

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   Bell,
@@ -51,6 +51,7 @@ import { createInitialMarketplaceState } from './domain/seed';
 import type { Locale, MarketplaceState, MatchRecord, UserRole } from './domain/types';
 import {
   checkIsVerifiedAdmin,
+  deleteDraftJobFromFirestore,
   signInWithGoogle,
   signOutUser,
   subscribeToAuth,
@@ -63,13 +64,29 @@ import {
   testFirestoreConnection,
 } from './lib/firebase';
 import { computeWalletSummary } from './domain/eligibility';
+import { backfillGeohashesInState } from './domain/geohash';
+import { marketplaceListenerManager } from './lib/realtimeStore';
 import { labelKycStatus } from './i18n/translations';
-import { CustomerWorkspace, type CustomerTab } from './components/CustomerWorkspace';
-import { ProviderWorkspace, type ProviderTab } from './components/ProviderWorkspace';
-import { AdminWorkspace, type AdminTab } from './components/AdminWorkspace';
-import { MatchChatModal } from './components/MatchChatModal';
-import { NotificationsPanel } from './components/NotificationsPanel';
+import type { CustomerTab } from './components/CustomerWorkspace';
+import type { ProviderTab } from './components/ProviderWorkspace';
+import type { AdminTab } from './components/AdminWorkspace';
 import { ConfirmDialog } from './components/ConfirmDialog';
+
+const CustomerWorkspace = lazy(() =>
+  import('./components/CustomerWorkspace').then((m) => ({ default: m.CustomerWorkspace }))
+);
+const ProviderWorkspace = lazy(() =>
+  import('./components/ProviderWorkspace').then((m) => ({ default: m.ProviderWorkspace }))
+);
+const AdminWorkspace = lazy(() =>
+  import('./components/AdminWorkspace').then((m) => ({ default: m.AdminWorkspace }))
+);
+const MatchChatModal = lazy(() =>
+  import('./components/MatchChatModal').then((m) => ({ default: m.MatchChatModal }))
+);
+const NotificationsPanel = lazy(() =>
+  import('./components/NotificationsPanel').then((m) => ({ default: m.NotificationsPanel }))
+);
 
 const STORAGE_KEY = 'sanayee_marketplace_state_v1';
 
@@ -84,7 +101,7 @@ function loadPersistedState(): MarketplaceState {
     if (raw) {
       const parsed = JSON.parse(raw) as MarketplaceState;
       if (parsed && Array.isArray(parsed.categories) && Array.isArray(parsed.providers)) {
-        return parsed;
+        return backfillGeohashesInState(parsed).state;
       }
     }
   } catch {
@@ -121,23 +138,31 @@ export default function App() {
     document.documentElement.dir = locale === 'ar' ? 'rtl' : 'ltr';
   }, [locale]);
 
-  // Close mobile drawer on Escape
+  // Close mobile drawer on Escape and lock background body scroll while open
   useEffect(() => {
     if (!mobileMenuOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setMobileMenuOpen(false);
     };
     window.addEventListener('keydown', handleKey);
-    return () => window.removeEventListener('keydown', handleKey);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', handleKey);
+    };
   }, [mobileMenuOpen]);
 
-  // Persist marketplace state locally
+  // Debounce local persistence so high-volume state mutations never block main-thread frames
   useEffect(() => {
-    try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    } catch {
-      // Ignore storage quota errors
-    }
+    const timer = window.setTimeout(() => {
+      try {
+        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      } catch {
+        // Ignore storage quota errors cleanly
+      }
+    }, 350);
+    return () => window.clearTimeout(timer);
   }, [state]);
 
   // Live countdown ticker (every 10 seconds to keep UI light and deterministic)
@@ -146,9 +171,13 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, []);
 
-  // Firebase Auth listener + startup Firestore reachability check
+  // Firebase Auth listener + startup Firestore reachability check + scoped listener cleanup
   useEffect(() => {
     void testFirestoreConnection();
+    const handleOnline = () => marketplaceListenerManager.setOnlineStatus(true);
+    const handleOffline = () => marketplaceListenerManager.setOnlineStatus(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
     const unsub = subscribeToAuth((user) => {
       setFirebaseUser(user);
       if (user) {
@@ -157,7 +186,12 @@ export default function App() {
         setIsCloudAdmin(false);
       }
     });
-    return unsub;
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      marketplaceListenerManager.cleanupAll();
+      unsub();
+    };
   }, []);
 
   // Auto-dismiss toast
@@ -254,12 +288,28 @@ export default function App() {
 
   const handleTopUp = (userId: string, amountEgp: number, idempotencyKey: string) => {
     const res = topUpWallet(state, { userId, amountEgp, idempotencyKey });
+    if (!res.ok) {
+      setToast({
+        kind: 'error',
+        text: isAr ? res.messageAr : res.messageEn,
+      });
+      return;
+    }
+    if (res.data.duplicate) {
+      setToast({
+        kind: 'error',
+        text: isAr
+          ? 'تمت معالجة عملية الشحن هذه مسبقاً دون تكرار.'
+          : 'Duplicate top-up request ignored — already processed.',
+      });
+      return;
+    }
     const data = applyResult(
       res,
       `تم شحن المحفظة بمبلغ ${amountEgp} ج.م بنجاح.`,
       `Wallet topped up with ${amountEgp} EGP.`
     );
-    if (data && res.ok && firebaseUser?.emailVerified && isCloudAdmin) {
+    if (data && firebaseUser?.emailVerified && isCloudAdmin) {
       const summary = computeWalletSummary({
         userId,
         ledgers: res.state.ledgers,
@@ -272,6 +322,7 @@ export default function App() {
         entryId: data.ledgerEntryId,
         entryType: 'TOP_UP',
         amount: amountEgp,
+        idempotencyKey,
         note: `Top-up ${amountEgp} EGP`,
         bookBalance: summary.bookBalanceEgp,
         reservedBalance: summary.reservedBalanceEgp,
@@ -421,7 +472,7 @@ export default function App() {
               onChange={(e) => setActiveCustomerId(e.target.value)}
               className="w-full min-h-[38px] px-3 py-2 text-xs font-semibold bg-stone-50 border border-stone-200 rounded-lg text-[#14171A]"
             >
-              {state.customers.map((c) => (
+              {state.customers.slice(0, 100).map((c) => (
                 <option key={c.id} value={c.id}>
                   {isAr ? c.fullNameAr : c.fullNameEn}
                   {c.accountStatus === 'SUSPENDED'
@@ -449,7 +500,7 @@ export default function App() {
               onChange={(e) => setActiveProviderId(e.target.value)}
               className="w-full min-h-[38px] px-3 py-2 text-xs font-semibold bg-stone-50 border border-stone-200 rounded-lg text-[#14171A]"
             >
-              {state.providers.map((p) => (
+              {state.providers.slice(0, 100).map((p) => (
                 <option key={p.id} value={p.id}>
                   {isAr ? p.fullNameAr : p.fullNameEn} — {labelKycStatus(p.kycStatus, locale)}
                 </option>
@@ -541,8 +592,8 @@ export default function App() {
 
       {/* Mobile Drawer */}
       {mobileMenuOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div className="w-72 max-w-[85vw] h-full">{sidebarContent}</div>
+        <div className="fixed inset-0 z-50 lg:hidden flex h-[100dvh] overscroll-contain">
+          <div className="w-72 max-w-[85vw] h-full overscroll-contain">{sidebarContent}</div>
           <button
             type="button"
             aria-label={isAr ? 'إغلاق القائمة الجانبية' : 'Close sidebar overlay'}
@@ -626,6 +677,13 @@ export default function App() {
 
         {/* Active Workspace Viewport */}
         <main className="flex-1 p-4 lg:p-8 max-w-6xl w-full mx-auto">
+          <Suspense
+            fallback={
+              <div className="bg-white border border-stone-200 rounded-xl p-8 text-center text-xs text-stone-500">
+                {isAr ? 'جاري تحميل مساحة العمل...' : 'Loading workspace...'}
+              </div>
+            }
+          >
           {activeRole === 'CUSTOMER' && (
             <CustomerWorkspace
               state={state}
@@ -666,6 +724,8 @@ export default function App() {
                     craftId: data.job.craftId,
                     activityType: data.job.activityType,
                     regionId: data.job.regionId,
+                    lat: data.job.location.lat,
+                    lng: data.job.location.lng,
                     title: data.job.title,
                     description: data.job.description,
                     budgetText: data.job.budgetText,
@@ -683,8 +743,12 @@ export default function App() {
                 });
                 const data = applyResult(
                   res,
-                  'تم نشر المسودة وحجز رسوم المطابقة بنجاح.',
-                  'Draft published and fee reserved.'
+                  res.ok && res.data.eligibleCount === 0
+                    ? 'لم يتوفر مقدمو خدمة مؤهلون — انتهى الطلب وفُك الحجز المالي تلقائياً.'
+                    : 'تم نشر المسودة وحجز رسوم المطابقة بنجاح.',
+                  res.ok && res.data.eligibleCount === 0
+                    ? 'No eligible providers found — job expired and hold released.'
+                    : 'Draft published and fee reserved.'
                 );
                 if (data && data.job.snapshot && firebaseUser?.emailVerified) {
                   void syncPublishedJobToFirestore({
@@ -692,6 +756,8 @@ export default function App() {
                     craftId: data.job.craftId,
                     activityType: data.job.activityType,
                     regionId: data.job.regionId,
+                    lat: data.job.location.lat,
+                    lng: data.job.location.lng,
                     title: data.job.title,
                     description: data.job.description,
                     budgetText: data.job.budgetText,
@@ -721,7 +787,10 @@ export default function App() {
                   jobId,
                   customerId: activeCustomer.id,
                 });
-                applyResult(res, 'تم حذف المسودة بنجاح.', 'Draft request deleted.');
+                const data = applyResult(res, 'تم حذف المسودة بنجاح.', 'Draft request deleted.');
+                if (data && firebaseUser?.emailVerified) {
+                  void deleteDraftJobFromFirestore(jobId);
+                }
               }}
               onTopUp={(amount, idemKey) => handleTopUp(activeCustomer.id, amount, idemKey)}
               onOpenMatch={(match) => setOpenMatchId(match.id)}
@@ -983,10 +1052,16 @@ export default function App() {
               onGrantBulkPromo={(payload) => {
                 const res = adminGrantBulkPromotionCredit(state, payload);
                 const count = res.ok ? res.data.grantedCount : 0;
+                const skipped = res.ok ? res.data.skippedDuplicateCount : 0;
+                const exposure = res.ok ? res.data.maxExposureEgp : 0;
+                const skippedAr =
+                  skipped > 0 ? ` (تم تخطي ${skipped} حساب لامتلاكه الكود بالفعل)` : '';
+                const skippedEn =
+                  skipped > 0 ? ` (${skipped} duplicate account(s) skipped)` : '';
                 const data = applyResult(
                   res,
-                  `تم منح الرصيد المنصي (${payload.code}) لعدد ${count} حساب بنجاح وإرسال الإشعارات.`,
-                  `Issued platform credit (${payload.code}) to ${count} accounts with notifications.`
+                  `تم منح الرصيد المنصي (${payload.code}) لعدد ${count} حساب بإجمالي أقصى ${exposure} ج.م${skippedAr}.`,
+                  `Issued platform credit (${payload.code}) to ${count} account(s) (max exposure ${exposure} EGP)${skippedEn}.`
                 );
                 if (data && res.ok && isCloudAdmin) {
                   const idSet = new Set(data.creditIds);
@@ -1041,57 +1116,60 @@ export default function App() {
               }}
             />
           )}
+          </Suspense>
         </main>
       </div>
 
       {/* Match Chat & Post-Match Review Drawer */}
-      {openMatch && (activeRole === 'CUSTOMER' || activeRole === 'PROVIDER') && (
-        <MatchChatModal
-          state={state}
-          match={openMatch}
-          viewerRole={activeRole}
-          viewerId={activeRole === 'CUSTOMER' ? activeCustomer.id : activeProvider.id}
-          viewerAccountStatus={
-            activeRole === 'CUSTOMER'
-              ? activeCustomer.accountStatus
-              : activeProvider.accountStatus
-          }
-          locale={locale}
-          nowMs={nowMs}
-          onClose={() => setOpenMatchId(null)}
-          onSendMessage={(matchId, body) => {
-            const res = sendMatchChatMessage(state, {
-              matchId,
-              senderId: activeRole === 'CUSTOMER' ? activeCustomer.id : activeProvider.id,
-              body,
-            });
-            applyResult(res, 'تم إرسال الرسالة.', 'Message sent.');
-          }}
-          onSubmitReview={
-            activeRole === 'CUSTOMER'
-              ? (matchId, rating, comment) => {
-                  const res = submitMatchReview(state, {
-                    matchId,
-                    customerId: activeCustomer.id,
-                    rating,
-                    comment,
-                  });
-                  applyResult(res, 'تم إرسال التقييم بنجاح.', 'Review submitted.');
-                }
-              : undefined
-          }
-        />
-      )}
+      <Suspense fallback={null}>
+        {openMatch && (activeRole === 'CUSTOMER' || activeRole === 'PROVIDER') && (
+          <MatchChatModal
+            state={state}
+            match={openMatch}
+            viewerRole={activeRole}
+            viewerId={activeRole === 'CUSTOMER' ? activeCustomer.id : activeProvider.id}
+            viewerAccountStatus={
+              activeRole === 'CUSTOMER'
+                ? activeCustomer.accountStatus
+                : activeProvider.accountStatus
+            }
+            locale={locale}
+            nowMs={nowMs}
+            onClose={() => setOpenMatchId(null)}
+            onSendMessage={(matchId, body) => {
+              const res = sendMatchChatMessage(state, {
+                matchId,
+                senderId: activeRole === 'CUSTOMER' ? activeCustomer.id : activeProvider.id,
+                body,
+              });
+              applyResult(res, 'تم إرسال الرسالة.', 'Message sent.');
+            }}
+            onSubmitReview={
+              activeRole === 'CUSTOMER'
+                ? (matchId, rating, comment) => {
+                    const res = submitMatchReview(state, {
+                      matchId,
+                      customerId: activeCustomer.id,
+                      rating,
+                      comment,
+                    });
+                    applyResult(res, 'تم إرسال التقييم بنجاح.', 'Review submitted.');
+                  }
+                : undefined
+            }
+          />
+        )}
 
-      {/* Notifications Drawer */}
-      {showNotifications && (
-        <NotificationsPanel
-          notifications={actorNotifications}
-          locale={locale}
-          onClose={() => setShowNotifications(false)}
-          onMarkAllRead={handleMarkNotificationsRead}
-        />
-      )}
+        {/* Notifications Drawer */}
+        {showNotifications && (
+          <NotificationsPanel
+            notifications={actorNotifications}
+            locale={locale}
+            onClose={() => setShowNotifications(false)}
+            onMarkAllRead={handleMarkNotificationsRead}
+          />
+        )}
+      </Suspense>
 
       {/* Reset Demo Data Confirmation */}
       <ConfirmDialog

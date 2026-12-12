@@ -142,6 +142,8 @@ type PendingConfirm =
       kind: 'BULK_PROMO';
       scope: BulkPromoScope;
       recipientCount: number;
+      skippedDuplicateCount: number;
+      maxExposureEgp: number;
       code: string;
       discountType: 'FREE_MATCH' | 'FIXED_EGP';
       valueEgp: number;
@@ -240,8 +242,38 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   // Audit search
   const [auditQuery, setAuditQuery] = useState('');
 
+  // Bounded client pagination limits
+  const [kycPageSize, setKycPageSize] = useState(25);
+  const [acpPageSize, setAcpPageSize] = useState(25);
+  const [catReqPageSize, setCatReqPageSize] = useState(25);
+  const [reclassPageSize, setReclassPageSize] = useState(25);
+  const [reviewsPageSize, setReviewsPageSize] = useState(25);
+  const [auditPageSize, setAuditPageSize] = useState(50);
+
   // Unified confirmation modal
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
+
+  const providerMap = useMemo(
+    () => new Map(state.providers.map((p) => [p.id, p])),
+    [state.providers]
+  );
+  const customerMap = useMemo(
+    () => new Map(state.customers.map((c) => [c.id, c])),
+    [state.customers]
+  );
+  const categoryMap = useMemo(
+    () => new Map(state.categories.map((c) => [c.id, c])),
+    [state.categories]
+  );
+  const openKycTaskByProviderId = useMemo(() => {
+    const map = new Map<string, (typeof state.kycTasks)[number]>();
+    for (const t of state.kycTasks) {
+      if (t.status === 'OPEN' && !map.has(t.providerId)) {
+        map.set(t.providerId, t);
+      }
+    }
+    return map;
+  }, [state.kycTasks]);
 
   const filteredProviders = useMemo(() => {
     const q = kycSearch.trim().toLowerCase();
@@ -259,10 +291,14 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   }, [state.providers, kycSearch, kycStatusFilter]);
 
   const selectedProvider =
-    filteredProviders.find((p) => p.id === selectedProviderId) ??
-    state.providers.find((p) => p.id === selectedProviderId) ??
+    providerMap.get(selectedProviderId) ??
     filteredProviders[0] ??
     state.providers[0];
+
+  const visibleProviders = useMemo(
+    () => filteredProviders.slice(0, kycPageSize),
+    [filteredProviders, kycPageSize]
+  );
 
   const allAccounts = useMemo(
     () => [
@@ -297,19 +333,95 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
       });
   }, [allAccounts, acpSearch, acpRoleFilter, acpStatusFilter]);
 
-  const bulkRecipientCounts = useMemo(() => {
-    const custCount = state.customers.filter((c) =>
-      promoOnlyActive ? c.accountStatus === 'ACTIVE' : true
-    ).length;
-    const provCount = state.providers.filter((p) =>
-      promoOnlyActive ? p.accountStatus === 'ACTIVE' : true
-    ).length;
+  const visibleAccounts = useMemo(
+    () => filteredAccounts.slice(0, acpPageSize),
+    [filteredAccounts, acpPageSize]
+  );
+
+  const bulkPreview = useMemo(() => {
+    const normalizedCode = promoCode.trim().toUpperCase();
+    const nowMsVal = Date.now();
+    const activeCodeHolderIds = new Set<string>();
+    if (normalizedCode.length >= 2) {
+      for (const c of state.promotionCredits) {
+        if (
+          c.status === 'ACTIVE' &&
+          c.code.trim().toUpperCase() === normalizedCode &&
+          Date.parse(c.expiresAt) > nowMsVal
+        ) {
+          activeCodeHolderIds.add(c.userId);
+        }
+      }
+    }
+
+    let custTotal = 0;
+    let custEligible = 0;
+    for (const c of state.customers) {
+      if (promoOnlyActive && c.accountStatus !== 'ACTIVE') continue;
+      custTotal++;
+      if (!activeCodeHolderIds.has(c.id)) custEligible++;
+    }
+
+    let provTotal = 0;
+    let provEligible = 0;
+    for (const p of state.providers) {
+      if (promoOnlyActive && p.accountStatus !== 'ACTIVE') continue;
+      provTotal++;
+      if (!activeCodeHolderIds.has(p.id)) provEligible++;
+    }
+
+    let maxCustomerFee = 0;
+    let maxProviderFee = 0;
+    for (const f of state.feeConfigs) {
+      if (f.side === 'CUSTOMER' && f.amountEgp > maxCustomerFee) maxCustomerFee = f.amountEgp;
+      if (f.side === 'PROVIDER' && f.amountEgp > maxProviderFee) maxProviderFee = f.amountEgp;
+    }
+
+    const parsedVal = Number(promoValue);
+    const unitVal = Number.isFinite(parsedVal) && parsedVal > 0 ? parsedVal : 0;
+
+    const custExposure =
+      promoDiscountType === 'FREE_MATCH'
+        ? custEligible * maxCustomerFee
+        : custEligible * unitVal;
+    const provExposure =
+      promoDiscountType === 'FREE_MATCH'
+        ? provEligible * maxProviderFee
+        : provEligible * unitVal;
+
+    const custSkipped = custTotal - custEligible;
+    const provSkipped = provTotal - provEligible;
+
     return {
-      ALL_CUSTOMERS: custCount,
-      ALL_PROVIDERS: provCount,
-      ALL_USERS: custCount + provCount,
+      ALL_CUSTOMERS: {
+        eligible: custEligible,
+        skipped: custSkipped,
+        total: custTotal,
+        maxExposureEgp: Math.round(custExposure * 100) / 100,
+      },
+      ALL_PROVIDERS: {
+        eligible: provEligible,
+        skipped: provSkipped,
+        total: provTotal,
+        maxExposureEgp: Math.round(provExposure * 100) / 100,
+      },
+      ALL_USERS: {
+        eligible: custEligible + provEligible,
+        skipped: custSkipped + provSkipped,
+        total: custTotal + provTotal,
+        maxExposureEgp: Math.round((custExposure + provExposure) * 100) / 100,
+      },
     };
-  }, [state.customers, state.providers, promoOnlyActive]);
+  }, [
+    state.customers,
+    state.providers,
+    state.promotionCredits,
+    state.feeConfigs,
+    promoOnlyActive,
+    promoCode,
+    promoDiscountType,
+    promoValue,
+  ]);
 
   const kpis = useMemo(() => {
     const openJobs = state.jobs.filter((j) => j.status === 'OPEN').length;
@@ -332,6 +444,11 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
         log.targetId.toLowerCase().includes(q)
     );
   }, [state.auditLogs, auditQuery]);
+
+  const visibleAudit = useMemo(
+    () => filteredAudit.slice(0, auditPageSize),
+    [filteredAudit, auditPageSize]
+  );
 
   const handleRequestCorrection = () => {
     if (!selectedProvider) return;
@@ -444,8 +561,8 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   const triggerBulkPromo = (scope: BulkPromoScope) => {
     const validated = validatePromoInputs();
     if (!validated) return;
-    const count = bulkRecipientCounts[scope];
-    if (count === 0) {
+    const preview = bulkPreview[scope];
+    if (preview.total === 0) {
       setPromoError(
         isAr
           ? 'لا توجد حسابات مؤهلة في الفئة المختارة حالياً.'
@@ -453,10 +570,20 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
       );
       return;
     }
+    if (preview.eligible === 0) {
+      setPromoError(
+        isAr
+          ? `جميع الحسابات المؤهلة (${preview.skipped}) تمتلك بالفعل رصيداً نشطاً بالكود ${validated.cleanCode}. استخدم كود حملة جديداً لمنع التكرار.`
+          : `All eligible accounts (${preview.skipped}) already hold an active credit with code ${validated.cleanCode}. Use a new code to prevent duplicates.`
+      );
+      return;
+    }
     setPendingConfirm({
       kind: 'BULK_PROMO',
       scope,
-      recipientCount: count,
+      recipientCount: preview.eligible,
+      skippedDuplicateCount: preview.skipped,
+      maxExposureEgp: preview.maxExposureEgp,
       code: validated.cleanCode,
       discountType: promoDiscountType,
       valueEgp: validated.valueEgp,
@@ -470,7 +597,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   const handleSinglePromoGrant = () => {
     const validated = validatePromoInputs();
     if (!validated) return;
-    const isCustomer = state.customers.some((c) => c.id === promoUserId);
+    const isCustomer = customerMap.has(promoUserId);
     onGrantPromo({
       userId: promoUserId,
       code: validated.cleanCode,
@@ -609,7 +736,10 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                   <input
                     type="search"
                     value={kycSearch}
-                    onChange={(e) => setKycSearch(e.target.value)}
+                    onChange={(e) => {
+                      setKycSearch(e.target.value);
+                      setKycPageSize(25);
+                    }}
                     placeholder={isAr ? 'بحث بالاسم أو الهاتف...' : 'Search name or phone...'}
                     aria-label={isAr ? 'بحث في مقدمي الخدمة' : 'Search providers'}
                     className="w-full min-h-[34px] ps-8 pe-2.5 py-1 text-xs border border-stone-300 rounded-lg"
@@ -618,7 +748,10 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                 <select
                   aria-label={isAr ? 'تصفية حسب حالة التوثيق' : 'Filter by KYC status'}
                   value={kycStatusFilter}
-                  onChange={(e) => setKycStatusFilter(e.target.value as 'ALL' | KycStatus)}
+                  onChange={(e) => {
+                    setKycStatusFilter(e.target.value as 'ALL' | KycStatus);
+                    setKycPageSize(25);
+                  }}
                   className="min-h-[34px] px-2.5 py-1 text-xs bg-white border border-stone-300 rounded-lg"
                 >
                   <option value="ALL">{isAr ? 'كل الحالات' : 'All Statuses'}</option>
@@ -635,49 +768,63 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                   {isAr ? 'لا توجد حسابات مطابقة للبحث.' : 'No providers match your filter.'}
                 </p>
               ) : (
-                filteredProviders.map((prov) => {
-                  const isSelected = prov.id === selectedProvider?.id;
-                  const openTask = state.kycTasks.find(
-                    (t) => t.providerId === prov.id && t.status === 'OPEN'
-                  );
-                  return (
-                    <button
-                      key={prov.id}
-                      type="button"
-                      onClick={() => {
-                        setSelectedProviderId(prov.id);
-                        setKycInlineError(null);
-                      }}
-                      className={`w-full text-start px-4 py-3.5 hover:bg-stone-50 ${
-                        isSelected ? 'bg-teal-50/50' : 'bg-white'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-sm font-bold text-[#14171A]">
-                          {isAr ? prov.fullNameAr : prov.fullNameEn}
-                        </span>
-                        <span className={`text-xs font-semibold ${statusColorClass(prov.kycStatus)}`}>
-                          {labelKycStatus(prov.kycStatus, locale)}
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500 mt-1">
-                        <span>{labelProviderType(prov.providerType, locale)}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono-num">
-                          {isAr ? `الجولة ${prov.reviewRound}` : `Round ${prov.reviewRound}`}
-                        </span>
-                        {openTask && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="text-[#B45309] font-semibold">
-                              {isAr ? 'بانتظار التصحيح' : 'Correction Open'}
-                            </span>
-                          </>
-                        )}
-                      </div>
-                    </button>
-                  );
-                })
+                <>
+                  {visibleProviders.map((prov) => {
+                    const isSelected = prov.id === selectedProvider?.id;
+                    const openTask = openKycTaskByProviderId.get(prov.id);
+                    return (
+                      <button
+                        key={prov.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedProviderId(prov.id);
+                          setKycInlineError(null);
+                        }}
+                        className={`w-full text-start px-4 py-3.5 hover:bg-stone-50 ${
+                          isSelected ? 'bg-teal-50/50' : 'bg-white'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-sm font-bold text-[#14171A]">
+                            {isAr ? prov.fullNameAr : prov.fullNameEn}
+                          </span>
+                          <span className={`text-xs font-semibold ${statusColorClass(prov.kycStatus)}`}>
+                            {labelKycStatus(prov.kycStatus, locale)}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500 mt-1">
+                          <span>{labelProviderType(prov.providerType, locale)}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono-num">
+                            {isAr ? `الجولة ${prov.reviewRound}` : `Round ${prov.reviewRound}`}
+                          </span>
+                          {openTask && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-[#B45309] font-semibold">
+                                {isAr ? 'بانتظار التصحيح' : 'Correction Open'}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+                  {filteredProviders.length > visibleProviders.length && (
+                    <div className="p-3 flex justify-center">
+                      <button
+                        type="button"
+                        data-testid="admin-kyc-load-more"
+                        onClick={() => setKycPageSize((n) => n + 25)}
+                        className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg"
+                      >
+                        {isAr
+                          ? `عرض المزيد (${visibleProviders.length} / ${filteredProviders.length})`
+                          : `Load More (${visibleProviders.length} / ${filteredProviders.length})`}
+                      </button>
+                    </div>
+                  )}
+                </>
               )}
             </div>
           </section>
@@ -943,7 +1090,10 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                   <input
                     type="search"
                     value={acpSearch}
-                    onChange={(e) => setAcpSearch(e.target.value)}
+                    onChange={(e) => {
+                      setAcpSearch(e.target.value);
+                      setAcpPageSize(25);
+                    }}
                     placeholder={isAr ? 'بحث بالاسم أو البريد...' : 'Search account...'}
                     aria-label={isAr ? 'بحث في الحسابات' : 'Search accounts'}
                     className="min-h-[34px] ps-8 pe-2.5 py-1 text-xs border border-stone-300 rounded-lg w-44"
@@ -952,7 +1102,10 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                 <select
                   aria-label={isAr ? 'تصفية بالدور' : 'Filter by role'}
                   value={acpRoleFilter}
-                  onChange={(e) => setAcpRoleFilter(e.target.value as 'ALL' | 'CUSTOMER' | 'PROVIDER')}
+                  onChange={(e) => {
+                    setAcpRoleFilter(e.target.value as 'ALL' | 'CUSTOMER' | 'PROVIDER');
+                    setAcpPageSize(25);
+                  }}
                   className="min-h-[34px] px-2.5 py-1 text-xs bg-white border border-stone-300 rounded-lg"
                 >
                   <option value="ALL">{isAr ? 'كل الأدوار' : 'All Roles'}</option>
@@ -962,7 +1115,10 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                 <select
                   aria-label={isAr ? 'تصفية بالحالة' : 'Filter by status'}
                   value={acpStatusFilter}
-                  onChange={(e) => setAcpStatusFilter(e.target.value as 'ALL' | AccountStatus)}
+                  onChange={(e) => {
+                    setAcpStatusFilter(e.target.value as 'ALL' | AccountStatus);
+                    setAcpPageSize(25);
+                  }}
                   className="min-h-[34px] px-2.5 py-1 text-xs bg-white border border-stone-300 rounded-lg"
                 >
                   <option value="ALL">{isAr ? 'كل الحالات' : 'All Statuses'}</option>
@@ -990,7 +1146,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                       </td>
                     </tr>
                   ) : (
-                    filteredAccounts.map((acc) => (
+                    visibleAccounts.map((acc) => (
                       <tr key={acc.id} className="hover:bg-stone-50/60">
                         <td className="py-3 px-4">
                           <p className="font-semibold text-[#14171A]">{acc.name}</p>
@@ -1040,6 +1196,20 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                 </tbody>
               </table>
             </div>
+            {filteredAccounts.length > visibleAccounts.length && (
+              <div className="px-5 py-3 border-t border-stone-100 flex justify-center">
+                <button
+                  type="button"
+                  data-testid="admin-accounts-load-more"
+                  onClick={() => setAcpPageSize((n) => n + 25)}
+                  className="min-h-[36px] px-4 py-1.5 text-xs font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg"
+                >
+                  {isAr
+                    ? `عرض المزيد (${visibleAccounts.length} / ${filteredAccounts.length})`
+                    : `Load More (${visibleAccounts.length} / ${filteredAccounts.length})`}
+                </button>
+              </div>
+            )}
           </section>
         </div>
       )}
@@ -1147,6 +1317,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                   <input
                     id="fee-amount-input"
                     type="number"
+                    inputMode="decimal"
                     min={0}
                     max={10000}
                     value={feeAmount}
@@ -1178,7 +1349,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                 <div className="divide-y divide-stone-100 text-xs">
                   {state.feeConfigs.map((cfg) => {
                     const cat = cfg.categoryId
-                      ? state.categories.find((c) => c.id === cfg.categoryId)
+                      ? categoryMap.get(cfg.categoryId) ?? null
                       : null;
                     return (
                       <div key={cfg.id} className="py-2 flex items-center justify-between gap-2">
@@ -1219,6 +1390,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                   <input
                     id="set-open-win"
                     type="number"
+                    inputMode="numeric"
                     min={1}
                     max={1440}
                     value={openWinInput}
@@ -1233,6 +1405,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                   <input
                     id="set-max-win"
                     type="number"
+                    inputMode="numeric"
                     min={15}
                     max={1440}
                     value={maxWinInput}
@@ -1247,6 +1420,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                   <input
                     id="set-comm-win"
                     type="number"
+                    inputMode="numeric"
                     min={1}
                     max={720}
                     value={commWinInput}
@@ -1261,6 +1435,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                   <input
                     id="set-min-topup"
                     type="number"
+                    inputMode="decimal"
                     min={1}
                     value={minTopUpInput}
                     onChange={(e) => setMinTopUpInput(e.target.value)}
@@ -1472,6 +1647,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                 <input
                   id="promo-value-input"
                   type="number"
+                  inputMode="decimal"
                   min={1}
                   max={10000}
                   disabled={promoDiscountType === 'FREE_MATCH'}
@@ -1491,6 +1667,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                 <input
                   id="promo-days-input"
                   type="number"
+                  inputMode="numeric"
                   min={1}
                   max={365}
                   value={promoValidDays}
@@ -1542,52 +1719,61 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
 
             {/* Bulk Grant Action Bar */}
             <div className="p-4 rounded-xl bg-stone-50 border border-stone-200 space-y-3">
-              <p className="text-xs font-bold text-[#14171A]">
-                {isAr ? 'منح جماعي بضغطة واحدة' : 'One-Click Bulk Platform Credit Grant'}
-              </p>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs font-bold text-[#14171A]">
+                  {isAr ? 'منح جماعي بضغطة واحدة (مع منع التكرار)' : 'One-Click Bulk Platform Credit Grant (Duplicate-Safe)'}
+                </p>
+                {bulkPreview.ALL_USERS.skipped > 0 && (
+                  <span className="text-[11px] font-medium text-[#B45309]">
+                    {isAr
+                      ? `${bulkPreview.ALL_USERS.skipped} حساب يمتلك الكود ${promoCode.trim().toUpperCase()} بالفعل وسيتم تخطيه`
+                      : `${bulkPreview.ALL_USERS.skipped} account(s) already hold ${promoCode.trim().toUpperCase()} and will be skipped`}
+                  </span>
+                )}
+              </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 <button
                   type="button"
                   data-testid="bulk-grant-customers-btn"
-                  disabled={bulkRecipientCounts.ALL_CUSTOMERS === 0}
+                  disabled={bulkPreview.ALL_CUSTOMERS.total === 0}
                   onClick={() => triggerBulkPromo('ALL_CUSTOMERS')}
                   className="min-h-[42px] px-4 py-2.5 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 inline-flex items-center justify-center gap-2 whitespace-nowrap"
                 >
                   <Users className="w-4 h-4 shrink-0" />
                   <span>
                     {isAr
-                      ? `منح جميع العملاء (${bulkRecipientCounts.ALL_CUSTOMERS})`
-                      : `Grant All Customers (${bulkRecipientCounts.ALL_CUSTOMERS})`}
+                      ? `منح جميع العملاء (${bulkPreview.ALL_CUSTOMERS.eligible}/${bulkPreview.ALL_CUSTOMERS.total})`
+                      : `Grant All Customers (${bulkPreview.ALL_CUSTOMERS.eligible}/${bulkPreview.ALL_CUSTOMERS.total})`}
                   </span>
                 </button>
 
                 <button
                   type="button"
                   data-testid="bulk-grant-providers-btn"
-                  disabled={bulkRecipientCounts.ALL_PROVIDERS === 0}
+                  disabled={bulkPreview.ALL_PROVIDERS.total === 0}
                   onClick={() => triggerBulkPromo('ALL_PROVIDERS')}
                   className="min-h-[42px] px-4 py-2.5 text-xs font-semibold text-white bg-[#14171A] hover:bg-stone-800 rounded-lg disabled:opacity-40 inline-flex items-center justify-center gap-2 whitespace-nowrap"
                 >
                   <Briefcase className="w-4 h-4 shrink-0" />
                   <span>
                     {isAr
-                      ? `منح جميع مقدمي الخدمة (${bulkRecipientCounts.ALL_PROVIDERS})`
-                      : `Grant All Providers (${bulkRecipientCounts.ALL_PROVIDERS})`}
+                      ? `منح جميع مقدمي الخدمة (${bulkPreview.ALL_PROVIDERS.eligible}/${bulkPreview.ALL_PROVIDERS.total})`
+                      : `Grant All Providers (${bulkPreview.ALL_PROVIDERS.eligible}/${bulkPreview.ALL_PROVIDERS.total})`}
                   </span>
                 </button>
 
                 <button
                   type="button"
                   data-testid="bulk-grant-all-btn"
-                  disabled={bulkRecipientCounts.ALL_USERS === 0}
+                  disabled={bulkPreview.ALL_USERS.total === 0}
                   onClick={() => triggerBulkPromo('ALL_USERS')}
                   className="min-h-[42px] px-4 py-2.5 text-xs font-semibold text-[#0F766E] bg-white border border-[#0F766E] hover:bg-teal-50 rounded-lg disabled:opacity-40 inline-flex items-center justify-center gap-2 whitespace-nowrap"
                 >
                   <Gift className="w-4 h-4 shrink-0" />
                   <span>
                     {isAr
-                      ? `منح الجميع معاً (${bulkRecipientCounts.ALL_USERS})`
-                      : `Grant Everyone (${bulkRecipientCounts.ALL_USERS})`}
+                      ? `منح الجميع معاً (${bulkPreview.ALL_USERS.eligible}/${bulkPreview.ALL_USERS.total})`
+                      : `Grant Everyone (${bulkPreview.ALL_USERS.eligible}/${bulkPreview.ALL_USERS.total})`}
                   </span>
                 </button>
               </div>
@@ -1606,14 +1792,14 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                   className="w-full min-h-[38px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
                 >
                   <optgroup label={isAr ? 'العملاء' : 'Customers'}>
-                    {state.customers.map((c) => (
+                    {state.customers.slice(0, 100).map((c) => (
                       <option key={c.id} value={c.id}>
                         {isAr ? c.fullNameAr : c.fullNameEn}
                       </option>
                     ))}
                   </optgroup>
                   <optgroup label={isAr ? 'مقدمو الخدمة' : 'Providers'}>
-                    {state.providers.map((p) => (
+                    {state.providers.slice(0, 100).map((p) => (
                       <option key={p.id} value={p.id}>
                         {isAr ? p.fullNameAr : p.fullNameEn}
                       </option>
@@ -1663,9 +1849,9 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                 <p className="text-xs text-stone-500">{isAr ? 'لا توجد طلبات.' : 'No requests.'}</p>
               ) : (
                 <div className="divide-y divide-stone-100">
-                  {state.categoryRequests.map((req) => {
-                    const prov = state.providers.find((p) => p.id === req.providerId);
-                    const targetCat = state.categories.find((c) => c.id === req.targetCategoryId);
+                  {state.categoryRequests.slice(0, catReqPageSize).map((req) => {
+                    const prov = providerMap.get(req.providerId);
+                    const targetCat = categoryMap.get(req.targetCategoryId);
                     const noteVal = catDecisionNotes[req.id] ?? '';
                     return (
                       <div key={req.id} className="py-3 space-y-2">
@@ -1725,6 +1911,19 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                       </div>
                     );
                   })}
+                  {state.categoryRequests.length > catReqPageSize && (
+                    <div className="pt-2.5 flex justify-center">
+                      <button
+                        type="button"
+                        onClick={() => setCatReqPageSize((n) => n + 25)}
+                        className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg"
+                      >
+                        {isAr
+                          ? `عرض المزيد (${Math.min(catReqPageSize, state.categoryRequests.length)} / ${state.categoryRequests.length})`
+                          : `Load More (${Math.min(catReqPageSize, state.categoryRequests.length)} / ${state.categoryRequests.length})`}
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </section>
@@ -1762,7 +1961,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                       onChange={(e) => setProposeProviderId(e.target.value)}
                       className="min-h-[34px] px-2.5 py-1 text-xs bg-white border border-stone-300 rounded-lg"
                     >
-                      {state.providers.map((p) => (
+                      {state.providers.slice(0, 100).map((p) => (
                         <option key={p.id} value={p.id}>
                           {isAr ? p.fullNameAr : p.fullNameEn}
                         </option>
@@ -1827,8 +2026,8 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                 </p>
               ) : (
                 <div className="divide-y divide-stone-100">
-                  {state.reclassificationRequests.map((req) => {
-                    const prov = state.providers.find((p) => p.id === req.providerId);
+                  {state.reclassificationRequests.slice(0, reclassPageSize).map((req) => {
+                    const prov = providerMap.get(req.providerId);
                     const noteVal = reclassDecisionNotes[req.id] ?? '';
                     return (
                       <div key={req.id} className="py-3 space-y-2">
@@ -1891,6 +2090,19 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                       </div>
                     );
                   })}
+                  {state.reclassificationRequests.length > reclassPageSize && (
+                    <div className="pt-2.5 flex justify-center">
+                      <button
+                        type="button"
+                        onClick={() => setReclassPageSize((n) => n + 25)}
+                        className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg"
+                      >
+                        {isAr
+                          ? `عرض المزيد (${Math.min(reclassPageSize, state.reclassificationRequests.length)} / ${state.reclassificationRequests.length})`
+                          : `Load More (${Math.min(reclassPageSize, state.reclassificationRequests.length)} / ${state.reclassificationRequests.length})`}
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </section>
@@ -1907,9 +2119,9 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
               </p>
             ) : (
               <div className="divide-y divide-stone-100">
-                {state.reviews.map((rev) => {
-                  const prov = state.providers.find((p) => p.id === rev.providerId);
-                  const cust = state.customers.find((c) => c.id === rev.customerId);
+                {state.reviews.slice(0, reviewsPageSize).map((rev) => {
+                  const prov = providerMap.get(rev.providerId);
+                  const cust = customerMap.get(rev.customerId);
                   return (
                     <div key={rev.id} className="py-2.5 flex items-start justify-between gap-3 text-xs">
                       <div className="space-y-0.5">
@@ -1951,6 +2163,19 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                     </div>
                   );
                 })}
+                {state.reviews.length > reviewsPageSize && (
+                  <div className="pt-2.5 flex justify-center">
+                    <button
+                      type="button"
+                      onClick={() => setReviewsPageSize((n) => n + 25)}
+                      className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg"
+                    >
+                      {isAr
+                        ? `عرض المزيد (${Math.min(reviewsPageSize, state.reviews.length)} / ${state.reviews.length})`
+                        : `Load More (${Math.min(reviewsPageSize, state.reviews.length)} / ${state.reviews.length})`}
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </section>
@@ -1980,7 +2205,10 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                 id="audit-search-input"
                 type="search"
                 value={auditQuery}
-                onChange={(e) => setAuditQuery(e.target.value)}
+                onChange={(e) => {
+                  setAuditQuery(e.target.value);
+                  setAuditPageSize(50);
+                }}
                 placeholder={isAr ? 'بحث بالإجراء أو المعرف...' : 'Filter by action or ID...'}
                 className="min-h-[36px] ps-8 pe-3 py-1.5 text-xs border border-stone-300 rounded-lg w-full sm:w-60"
               />
@@ -1998,7 +2226,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-stone-100">
-                {filteredAudit.map((entry) => (
+                {visibleAudit.map((entry) => (
                   <tr key={entry.id} className="hover:bg-stone-50/60">
                     <td className="py-2.5 px-4 font-mono-num font-semibold text-[#14171A] whitespace-nowrap">
                       {entry.action}
@@ -2017,6 +2245,20 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
               </tbody>
             </table>
           </div>
+          {filteredAudit.length > visibleAudit.length && (
+            <div className="px-5 py-3 border-t border-stone-100 flex justify-center">
+              <button
+                type="button"
+                data-testid="admin-audit-load-more"
+                onClick={() => setAuditPageSize((n) => n + 50)}
+                className="min-h-[36px] px-4 py-1.5 text-xs font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg"
+              >
+                {isAr
+                  ? `عرض المزيد (${visibleAudit.length} / ${filteredAudit.length})`
+                  : `Load More (${visibleAudit.length} / ${filteredAudit.length})`}
+              </button>
+            </div>
+          )}
         </section>
       )}
 
@@ -2069,14 +2311,21 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
             : pendingConfirm?.kind === 'BULK_PROMO'
             ? [
                 `${isAr ? 'الفئة المستهدفة:' : 'Target Group:'} ${labelBulkPromoScope(pendingConfirm.scope, locale)}`,
-                `${isAr ? 'عدد المستفيدين:' : 'Recipients:'} ${pendingConfirm.recipientCount}`,
+                `${isAr ? 'المستفيدون الجدد:' : 'New Recipients:'} ${pendingConfirm.recipientCount}${
+                  pendingConfirm.skippedDuplicateCount > 0
+                    ? isAr
+                      ? ` (سيتم تخطي ${pendingConfirm.skippedDuplicateCount} حساب مكرر)`
+                      : ` (${pendingConfirm.skippedDuplicateCount} duplicate account(s) skipped)`
+                    : ''
+                }`,
                 `${isAr ? 'الكود والقيمة:' : 'Code & Value:'} ${pendingConfirm.code} — ${
                   pendingConfirm.discountType === 'FREE_MATCH'
-                    ? isAr
-                      ? 'مطابقة مجانية كاملة'
-                      : 'Full Free Match'
+                    ? `${isAr ? 'مطابقة مجانية كاملة' : 'Full Free Match'} (${isAr ? 'الحد الأقصى للتعرض المالي' : 'Max exposure'}: ${formatEgp(
+                        pendingConfirm.maxExposureEgp,
+                        locale
+                      )})`
                     : `${formatEgp(pendingConfirm.valueEgp, locale)} (${isAr ? 'إجمالي أقصى' : 'Max exposure'}: ${formatEgp(
-                        pendingConfirm.valueEgp * pendingConfirm.recipientCount,
+                        pendingConfirm.maxExposureEgp,
                         locale
                       )})`
                 }`,

@@ -33,6 +33,18 @@ service cloud.firestore {
       );
     }
 
+    function isActiveAccount() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.accountStatus == 'ACTIVE';
+    }
+
+    function isApprovedProvider() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'PROVIDER' &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.kycStatus == 'APPROVED' &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.accountStatus == 'ACTIVE';
+    }
+
     // -------------------------------------------------------------------------
     // Collection Match Blocks (Exhaustive to firebase-blueprint.json)
     // -------------------------------------------------------------------------
@@ -62,6 +74,7 @@ service cloud.firestore {
           d.keys().hasOnly([
             'uid', 'displayName', 'role', 'accountStatus', 'kycStatus',
             'providerType', 'activityType', 'isAvailable', 'customMatchRadiusMeters',
+            'lat', 'lng', 'geohash5', 'geohash6',
             'createdAt', 'updatedAt'
           ]) &&
           isValidId(d.uid) &&
@@ -73,6 +86,10 @@ service cloud.firestore {
           (!('activityType' in d) || d.activityType in ['SERVICES', 'PRODUCTS_AND_GOODS', 'BOTH']) &&
           (!('isAvailable' in d) || d.isAvailable is bool) &&
           (!('customMatchRadiusMeters' in d) || (d.customMatchRadiusMeters is number && d.customMatchRadiusMeters >= 300 && d.customMatchRadiusMeters <= 5000)) &&
+          (!('lat' in d) || (d.lat is number && d.lat >= -90 && d.lat <= 90)) &&
+          (!('lng' in d) || (d.lng is number && d.lng >= -180 && d.lng <= 180)) &&
+          (!('geohash5' in d) || (d.geohash5 is string && d.geohash5.matches('^[0-9b-hjkmnp-z]{5}$'))) &&
+          (!('geohash6' in d) || (d.geohash6 is string && d.geohash6.matches('^[0-9b-hjkmnp-z]{6}$'))) &&
           d.createdAt is timestamp &&
           d.updatedAt is timestamp;
       }
@@ -136,6 +153,34 @@ service cloud.firestore {
           ]);
         allow delete: if false;
       }
+
+      // Distributed Counter Shards (admin/trusted backend writes only)
+      match /counter_shards/{shardId} {
+        function isValidCounterShard(d) {
+          return d.keys().hasAll(['shardId', 'completedMatchesCount', 'ratingSum', 'ratingCount', 'updatedAt']) &&
+            d.keys().hasOnly(['shardId', 'completedMatchesCount', 'ratingSum', 'ratingCount', 'updatedAt']) &&
+            isValidId(d.shardId) &&
+            d.completedMatchesCount is int && d.completedMatchesCount >= 0 && d.completedMatchesCount <= 10000000 &&
+            d.ratingSum is number && d.ratingSum >= 0 && d.ratingSum <= 50000000 &&
+            d.ratingCount is int && d.ratingCount >= 0 && d.ratingCount <= 10000000 &&
+            d.updatedAt is timestamp;
+        }
+
+        allow get: if isValidId(userId) && isValidId(shardId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create: if isValidId(userId) && isValidId(shardId) && isAdmin() &&
+          isValidCounterShard(request.resource.data) &&
+          request.resource.data.shardId == shardId &&
+          request.resource.data.updatedAt == request.time;
+        allow update: if isValidId(userId) && isValidId(shardId) && isAdmin() &&
+          isValidCounterShard(request.resource.data) &&
+          request.resource.data.shardId == resource.data.shardId &&
+          request.resource.data.updatedAt == request.time &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'completedMatchesCount', 'ratingSum', 'ratingCount', 'updatedAt'
+          ]);
+        allow delete: if false;
+      }
     }
 
     match /categories/{categoryId} {
@@ -174,6 +219,7 @@ service cloud.firestore {
           ]) &&
           d.keys().hasOnly([
             'id', 'customerId', 'craftId', 'activityType', 'regionId',
+            'lat', 'lng', 'geohash5', 'geohash6',
             'title', 'description', 'budgetText', 'status', 'customerGrossFee',
             'providerGrossFee', 'openWindowMinutes', 'createdAt', 'updatedAt'
           ]) &&
@@ -182,6 +228,10 @@ service cloud.firestore {
           isValidId(d.craftId) &&
           d.activityType in ['SERVICES', 'PRODUCTS_AND_GOODS'] &&
           isValidId(d.regionId) &&
+          (!('lat' in d) || (d.lat is number && d.lat >= -90 && d.lat <= 90)) &&
+          (!('lng' in d) || (d.lng is number && d.lng >= -180 && d.lng <= 180)) &&
+          (!('geohash5' in d) || (d.geohash5 is string && d.geohash5.matches('^[0-9b-hjkmnp-z]{5}$'))) &&
+          (!('geohash6' in d) || (d.geohash6 is string && d.geohash6.matches('^[0-9b-hjkmnp-z]{6}$'))) &&
           d.title is string && d.title.size() >= 3 && d.title.size() <= 140 &&
           d.description is string && d.description.size() >= 5 && d.description.size() <= 1500 &&
           (!('budgetText' in d) || (d.budgetText is string && d.budgetText.size() <= 80)) &&
@@ -203,7 +253,8 @@ service cloud.firestore {
         resource.data.status == 'OPEN' ||
         isAdmin()
       );
-      allow create: if isValidId(jobId) && isVerified() && isValidJobRequest(request.resource.data) &&
+      allow create: if isValidId(jobId) && isVerified() && (isActiveAccount() || isAdmin()) &&
+        isValidJobRequest(request.resource.data) &&
         request.resource.data.id == jobId &&
         request.resource.data.customerId == request.auth.uid &&
         request.resource.data.status in ['DRAFT', 'OPEN'] &&
@@ -216,28 +267,36 @@ service cloud.firestore {
         request.resource.data.updatedAt == request.time && (
           isAdmin() ||
           (
+            isActiveAccount() &&
             resource.data.status == 'DRAFT' &&
             resource.data.customerId == request.auth.uid &&
             request.resource.data.status in ['DRAFT', 'OPEN'] &&
             request.resource.data.diff(resource.data).affectedKeys().hasOnly([
               'title', 'description', 'budgetText', 'status',
+              'lat', 'lng', 'geohash5', 'geohash6',
               'customerGrossFee', 'providerGrossFee', 'openWindowMinutes', 'updatedAt'
             ])
           ) ||
           (
+            isApprovedProvider() &&
             resource.data.status == 'OPEN' &&
             resource.data.customerId != request.auth.uid &&
             request.resource.data.status == 'MATCHED' &&
-            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+            existsAfter(/databases/$(database)/documents/matches/$(jobId))
           ) ||
           (
+            isActiveAccount() &&
             resource.data.status == 'OPEN' &&
             resource.data.customerId == request.auth.uid &&
             request.resource.data.status == 'EXPIRED' &&
             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
           )
         );
-      allow delete: if false;
+      allow delete: if isValidId(jobId) && isVerified() && resource.data.status == 'DRAFT' && (
+        (resource.data.customerId == request.auth.uid && isActiveAccount()) ||
+        isAdmin()
+      );
     }
 
     match /matches/{matchId} {
@@ -284,8 +343,10 @@ service cloud.firestore {
         resource.data.providerId == request.auth.uid ||
         isAdmin()
       );
-      allow create: if isValidId(matchId) && isVerified() && isValidMatchRecord(request.resource.data) &&
+      allow create: if isValidId(matchId) && isVerified() && isApprovedProvider() &&
+        isValidMatchRecord(request.resource.data) &&
         request.resource.data.id == matchId &&
+        matchId == request.resource.data.jobId &&
         request.resource.data.providerId == request.auth.uid &&
         request.resource.data.customerId != request.auth.uid &&
         request.resource.data.createdAt == request.time &&
@@ -313,6 +374,7 @@ service cloud.firestore {
         allow get: if isValidId(matchId) && isValidId(messageId) && isSignedIn() && (isMatchParticipant() || isAdmin());
         allow list: if isValidId(matchId) && isSignedIn() && (isMatchParticipant() || isAdmin());
         allow create: if isValidId(matchId) && isValidId(messageId) && isVerified() &&
+          (isActiveAccount() || isAdmin()) &&
           isValidChatMessage(request.resource.data) &&
           request.resource.data.id == messageId &&
           request.resource.data.matchId == matchId &&
@@ -354,11 +416,12 @@ service cloud.firestore {
       match /ledgers/{entryId} {
         function isValidWalletLedgerEntry(d) {
           return d.keys().hasAll(['id', 'ownerId', 'entryType', 'amount', 'note', 'createdAt']) &&
-            d.keys().hasOnly(['id', 'ownerId', 'entryType', 'amount', 'note', 'createdAt']) &&
+            d.keys().hasOnly(['id', 'ownerId', 'entryType', 'amount', 'idempotencyKey', 'note', 'createdAt']) &&
             isValidId(d.id) &&
             isValidId(d.ownerId) &&
             d.entryType in ['TOP_UP', 'MATCH_FEE', 'PROMOTION_COVERAGE', 'TECHNICAL_REFUND', 'ADMIN_ADJUSTMENT'] &&
-            d.amount is number &&
+            d.amount is number && d.amount >= -100000 && d.amount <= 100000 &&
+            (!('idempotencyKey' in d) || (d.idempotencyKey is string && d.idempotencyKey.size() >= 3 && d.idempotencyKey.size() <= 128)) &&
             d.note is string && d.note.size() <= 240 &&
             d.createdAt is timestamp;
         }
@@ -392,11 +455,13 @@ service cloud.firestore {
           isValidId(d.targetUserId) &&
           d.discountType in ['FIXED_EGP', 'FREE_MATCH'] &&
           d.value is number && d.value >= 0 && d.value <= 10000 &&
+          (d.discountType == 'FREE_MATCH' || d.value > 0) &&
           d.titleAr is string && d.titleAr.size() >= 1 && d.titleAr.size() <= 140 &&
           d.titleEn is string && d.titleEn.size() >= 1 && d.titleEn.size() <= 140 &&
           d.status in ['ACTIVE', 'USED', 'EXPIRED', 'REVOKED'] &&
           d.validFrom is timestamp &&
           d.validTo is timestamp &&
+          d.validTo > d.validFrom &&
           d.createdAt is timestamp &&
           d.updatedAt is timestamp;
       }
@@ -431,7 +496,7 @@ service cloud.firestore {
           isValidId(d.matchId) &&
           isValidId(d.customerId) &&
           isValidId(d.providerId) &&
-          d.rating is number && d.rating >= 1 && d.rating <= 5 &&
+          d.rating is int && d.rating >= 1 && d.rating <= 5 &&
           d.comment is string && d.comment.size() <= 600 &&
           d.isHidden is bool &&
           d.createdAt is timestamp;
@@ -454,7 +519,8 @@ service cloud.firestore {
         resource.data.providerId == request.auth.uid ||
         isAdmin()
       );
-      allow create: if isValidId(reviewId) && isVerified() && isValidMatchReview(request.resource.data) &&
+      allow create: if isValidId(reviewId) && isVerified() && (isActiveAccount() || isAdmin()) &&
+        isValidMatchReview(request.resource.data) &&
         request.resource.data.id == reviewId &&
         reviewId == request.resource.data.matchId &&
         request.resource.data.customerId == request.auth.uid &&

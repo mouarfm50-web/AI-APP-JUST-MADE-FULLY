@@ -6,8 +6,10 @@ import {
 } from '../domain/eligibility';
 import {
   createJobCommercialSnapshot,
+  getEarmarkedPromotionCreditIds,
   selectBestPromotionCredit,
 } from '../domain/fees';
+import { buildGeoSpatialProviderIndex } from '../domain/geohash';
 import type {
   CustomerProfile,
   JobActivityType,
@@ -86,6 +88,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
   const [budgetText, setBudgetText] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | JobStatus>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
+  const [jobsPageSize, setJobsPageSize] = useState(25);
   const [formError, setFormError] = useState<string | null>(null);
   const [pendingAction, setPendingAction] = useState<
     | { type: 'cancel'; jobId: string; title: string; reservedAmountEgp: number }
@@ -93,16 +96,36 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
     | null
   >(null);
 
+  const categoryMap = useMemo(
+    () => new Map(state.categories.map((c) => [c.id, c])),
+    [state.categories]
+  );
+  const regionMap = useMemo(
+    () => new Map(state.regions.map((r) => [r.id, r])),
+    [state.regions]
+  );
+  const providerMap = useMemo(
+    () => new Map(state.providers.map((p) => [p.id, p])),
+    [state.providers]
+  );
+  const matchByJobId = useMemo(
+    () => new Map(state.matches.map((m) => [m.jobId, m])),
+    [state.matches]
+  );
+  const reservationByJobId = useMemo(
+    () => new Map(state.reservations.map((r) => [r.jobId, r])),
+    [state.reservations]
+  );
+
   // Sync default region when switching active customer persona
   useEffect(() => {
     setRegionId(customer.regionId || 'reg_maadi');
+    setJobsPageSize(25);
     setFormError(null);
   }, [customer.id, customer.regionId]);
 
-  const selectedCategory =
-    state.categories.find((c) => c.id === craftId) ?? activeCategories[0];
-  const selectedRegion =
-    state.regions.find((r) => r.id === regionId) ?? state.regions[0];
+  const selectedCategory = categoryMap.get(craftId) ?? activeCategories[0];
+  const selectedRegion = regionMap.get(regionId) ?? state.regions[0];
 
   const effectiveActivity: JobActivityType =
     selectedCategory?.activityApplicability === 'PRODUCTS_AND_GOODS'
@@ -128,7 +151,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
   const previewSnapshot = useMemo(() => {
     if (!selectedCategory) return null;
     const parent = selectedCategory.parentId
-      ? state.categories.find((c) => c.id === selectedCategory.parentId) ?? null
+      ? categoryMap.get(selectedCategory.parentId) ?? null
       : null;
     return createJobCommercialSnapshot({
       jobId: 'preview',
@@ -139,18 +162,25 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
       settings: state.settings,
       nowIso,
     });
-  }, [selectedCategory, effectiveActivity, state.categories, state.feeConfigs, state.settings, nowIso]);
+  }, [selectedCategory, effectiveActivity, categoryMap, state.feeConfigs, state.settings, nowIso]);
 
   const promoPreview = useMemo(() => {
     if (!previewSnapshot) return { credit: null, coverageEgp: 0, netDueEgp: 0 };
+    const excludeCreditIds = getEarmarkedPromotionCreditIds(state.reservations, customer.id);
     return selectBestPromotionCredit({
       credits: state.promotionCredits,
       userId: customer.id,
       side: 'CUSTOMER',
       grossFeeEgp: previewSnapshot.customerGrossFeeEgp,
       nowIso,
+      excludeCreditIds,
     });
-  }, [previewSnapshot, state.promotionCredits, customer.id, nowIso]);
+  }, [previewSnapshot, state.promotionCredits, state.reservations, customer.id, nowIso]);
+
+  const geoProviderIndex = useMemo(
+    () => buildGeoSpatialProviderIndex(state.providers),
+    [state.providers]
+  );
 
   const eligibleProvidersPreview = useMemo(() => {
     if (!previewSnapshot || !selectedCategory || !selectedRegion) return [];
@@ -168,6 +198,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
       promotionCredits: state.promotionCredits,
       broadcastFanoutLimit: state.settings.broadcastFanoutLimit,
       nowIso,
+      geoProviderIndex,
     });
   }, [
     previewSnapshot,
@@ -180,6 +211,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
     state.promotionCredits,
     state.settings.broadcastFanoutLimit,
     nowIso,
+    geoProviderIndex,
   ]);
 
   const allMyJobs = useMemo(
@@ -193,8 +225,8 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
       .filter((j) => (statusFilter === 'ALL' ? true : j.status === statusFilter))
       .filter((j) => {
         if (!q) return true;
-        const cat = state.categories.find((c) => c.id === j.craftId);
-        const reg = state.regions.find((r) => r.id === j.regionId);
+        const cat = categoryMap.get(j.craftId);
+        const reg = regionMap.get(j.regionId);
         return (
           j.title.toLowerCase().includes(q) ||
           j.description.toLowerCase().includes(q) ||
@@ -202,7 +234,12 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
           (reg && (reg.nameAr.toLowerCase().includes(q) || reg.nameEn.toLowerCase().includes(q)))
         );
       });
-  }, [allMyJobs, statusFilter, searchQuery, state.categories, state.regions]);
+  }, [allMyJobs, statusFilter, searchQuery, categoryMap, regionMap]);
+
+  const visibleMyJobs = useMemo(
+    () => myJobs.slice(0, jobsPageSize),
+    [myJobs, jobsPageSize]
+  );
 
   const handleSubmit = (publishImmediately: boolean) => {
     setFormError(null);
@@ -659,7 +696,10 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                 <input
                   type="search"
                   value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    setJobsPageSize(25);
+                  }}
                   placeholder={isAr ? 'بحث في طلباتي...' : 'Search my jobs...'}
                   aria-label={isAr ? 'بحث في طلباتي' : 'Search my jobs'}
                   className="w-full min-h-[36px] ps-8 pe-3 py-1.5 text-xs bg-white border border-stone-300 rounded-lg"
@@ -670,7 +710,10 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                   <button
                     key={st}
                     type="button"
-                    onClick={() => setStatusFilter(st)}
+                    onClick={() => {
+                      setStatusFilter(st);
+                      setJobsPageSize(25);
+                    }}
                     className={`min-h-[32px] px-2.5 py-1 text-xs font-semibold rounded-md whitespace-nowrap ${
                       statusFilter === st
                         ? 'bg-white text-[#14171A] shadow-xs'
@@ -703,14 +746,14 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
             </div>
           ) : (
             <div className="space-y-3">
-              {myJobs.map((job) => {
-                const cat = state.categories.find((c) => c.id === job.craftId);
-                const reg = state.regions.find((r) => r.id === job.regionId);
-                const match = state.matches.find((m) => m.jobId === job.id);
+              {visibleMyJobs.map((job) => {
+                const cat = categoryMap.get(job.craftId);
+                const reg = regionMap.get(job.regionId);
+                const match = matchByJobId.get(job.id);
                 const matchedProvider = match
-                  ? state.providers.find((p) => p.id === match.providerId)
+                  ? providerMap.get(match.providerId) ?? null
                   : null;
-                const reservation = state.reservations.find((r) => r.jobId === job.id);
+                const reservation = reservationByJobId.get(job.id);
 
                 return (
                   <article
@@ -865,6 +908,20 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                   </article>
                 );
               })}
+              {myJobs.length > visibleMyJobs.length && (
+                <div className="pt-2 flex items-center justify-center">
+                  <button
+                    type="button"
+                    data-testid="customer-jobs-load-more"
+                    onClick={() => setJobsPageSize((n) => n + 25)}
+                    className="min-h-[38px] px-4 py-2 text-xs font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg"
+                  >
+                    {isAr
+                      ? `عرض المزيد (${visibleMyJobs.length} / ${myJobs.length})`
+                      : `Load More (${visibleMyJobs.length} / ${myJobs.length})`}
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -877,6 +934,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
           userId={customer.id}
           accountStatus={customer.accountStatus}
           locale={locale}
+          nowMs={nowMs}
           onTopUp={onTopUp}
         />
       )}

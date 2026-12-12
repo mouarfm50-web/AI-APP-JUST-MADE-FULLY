@@ -189,6 +189,8 @@ export interface ProviderProfile {
   secondaryCategoryIds: string[];
   workRegionIds: string[];
   baseLocation: GeoPoint;
+  geohash5?: string;
+  geohash6?: string;
   baseLocationAddress: string;
   customMatchRadiusMeters: number; // 300 - 5000
   isAvailable: boolean;
@@ -270,6 +272,8 @@ export interface JobRequest {
   activityType: JobActivityType;
   regionId: string;
   location: GeoPoint;
+  geohash5?: string;
+  geohash6?: string;
   addressDetails: string;
   title: string;
   description: string;

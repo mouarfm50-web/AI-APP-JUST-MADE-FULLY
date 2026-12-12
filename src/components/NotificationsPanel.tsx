@@ -19,23 +19,28 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
   const isAr = locale === 'ar';
 
   useEffect(() => {
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', handleKey);
-    return () => window.removeEventListener('keydown', handleKey);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', handleKey);
+    };
   }, [onClose]);
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-stone-950/35 flex justify-end"
+      className="fixed inset-0 z-50 bg-stone-950/35 flex justify-end h-[100dvh] overscroll-contain"
       role="dialog"
       aria-modal="true"
       aria-label={isAr ? 'الإشعارات' : 'Notifications'}
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md bg-white h-full flex flex-col border-s border-stone-200"
+        className="w-full max-w-md bg-white h-[100dvh] flex flex-col border-s border-stone-200 overscroll-contain"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-5 py-4 border-b border-stone-200 flex items-center justify-between gap-3">
@@ -64,7 +69,7 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
           </div>
         </div>
 
-        <div className="flex-1 overflow-y-auto divide-y divide-stone-100">
+        <div className="flex-1 overflow-y-auto divide-y divide-stone-100 pb-[max(1rem,env(safe-area-inset-bottom))]">
           {notifications.length === 0 ? (
             <p className="py-12 text-center text-sm text-stone-500">
               {isAr ? 'لا توجد إشعارات لهذا الحساب بعد.' : 'No notifications for this account yet.'}

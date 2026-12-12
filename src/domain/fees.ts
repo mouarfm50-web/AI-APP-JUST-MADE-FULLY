@@ -153,8 +153,26 @@ export function createJobCommercialSnapshot(params: {
 }
 
 /**
+ * Returns IDs of promotion credits already earmarked by an ACTIVE customer reservation
+ * so a single credit cannot be double-committed across concurrent open jobs.
+ */
+export function getEarmarkedPromotionCreditIds(
+  reservations: Array<{ customerId: string; status: string; promotionCreditId: string | null }>,
+  customerId: string
+): Set<string> {
+  const earmarked = new Set<string>();
+  for (const r of reservations) {
+    if (r.customerId === customerId && r.status === 'ACTIVE' && r.promotionCreditId) {
+      earmarked.add(r.promotionCreditId);
+    }
+  }
+  return earmarked;
+}
+
+/**
  * Selects the best-fit ACTIVE, non-expired promotion credit for a user & role.
  * Prefers highest coverage value (capped at grossFeeEgp), breaking ties by earliest expiry.
+ * Optionally excludes credit IDs already earmarked on active open-job reservations.
  */
 export function selectBestPromotionCredit(params: {
   credits: PromotionCredit[];
@@ -162,39 +180,51 @@ export function selectBestPromotionCredit(params: {
   side: FeeSide;
   grossFeeEgp: number;
   nowIso: string;
+  excludeCreditIds?: Set<string>;
+  userCredits?: PromotionCredit[];
+  nowMs?: number;
 }): { credit: PromotionCredit | null; coverageEgp: number; netDueEgp: number } {
-  const { credits, userId, side, grossFeeEgp, nowIso } = params;
-  const nowMs = Date.parse(nowIso);
+  const { credits, userId, side, grossFeeEgp, nowIso, excludeCreditIds, userCredits } = params;
+  const nowMs = params.nowMs ?? Date.parse(nowIso);
+  const source = userCredits ?? credits;
 
-  const eligible = credits
-    .filter(
-      (c) =>
-        c.userId === userId &&
-        c.status === 'ACTIVE' &&
-        (c.targetRole === side || c.targetRole === 'BOTH') &&
-        Date.parse(c.expiresAt) > nowMs
-    )
-    .map((credit) => {
-      const coverageEgp =
-        credit.discountType === 'FREE_MATCH'
-          ? grossFeeEgp
-          : Math.min(grossFeeEgp, Math.max(0, credit.valueEgp));
-      return { credit, coverageEgp };
-    })
-    .filter((item) => item.coverageEgp > 0)
-    .sort((a, b) => {
-      if (b.coverageEgp !== a.coverageEgp) return b.coverageEgp - a.coverageEgp;
-      return Date.parse(a.credit.expiresAt) - Date.parse(b.credit.expiresAt);
-    });
+  let bestCredit: PromotionCredit | null = null;
+  let bestCoverage = 0;
+  let bestExpiryMs = Number.POSITIVE_INFINITY;
 
-  if (eligible.length === 0) {
+  for (let i = 0; i < source.length; i += 1) {
+    const c = source[i];
+    if (!userCredits && c.userId !== userId) continue;
+    if (c.status !== 'ACTIVE') continue;
+    if (c.targetRole !== side && c.targetRole !== 'BOTH') continue;
+    const expMs = Date.parse(c.expiresAt);
+    if (!(expMs > nowMs)) continue;
+    if (excludeCreditIds && excludeCreditIds.has(c.id)) continue;
+
+    const coverageEgp =
+      c.discountType === 'FREE_MATCH'
+        ? grossFeeEgp
+        : Math.min(grossFeeEgp, Math.max(0, c.valueEgp));
+    if (!(coverageEgp > 0)) continue;
+
+    if (
+      coverageEgp > bestCoverage ||
+      (coverageEgp === bestCoverage && expMs < bestExpiryMs)
+    ) {
+      bestCredit = c;
+      bestCoverage = coverageEgp;
+      bestExpiryMs = expMs;
+    }
+  }
+
+  if (!bestCredit) {
     return { credit: null, coverageEgp: 0, netDueEgp: grossFeeEgp };
   }
 
-  const best = eligible[0];
+  const roundedCoverage = Math.round(bestCoverage * 100) / 100;
   return {
-    credit: best.credit,
-    coverageEgp: best.coverageEgp,
-    netDueEgp: Math.max(0, grossFeeEgp - best.coverageEgp),
+    credit: bestCredit,
+    coverageEgp: roundedCoverage,
+    netDueEgp: Math.max(0, Math.round((grossFeeEgp - bestCoverage) * 100) / 100),
   };
 }

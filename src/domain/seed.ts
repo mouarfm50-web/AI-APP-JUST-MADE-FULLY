@@ -1,3 +1,4 @@
+import { computeGeoFields } from './geohash';
 import type {
   AdminRegion,
   MarketplaceState,
@@ -299,6 +300,7 @@ export function createInitialMarketplaceState(nowIso: string = new Date().toISOS
         secondaryCategoryIds: ['cat_plumbing_leak', 'cat_appliance'],
         workRegionIds: ['reg_maadi', 'reg_dokki'],
         baseLocation: { lat: 29.9632, lng: 31.2601 },
+        ...computeGeoFields({ lat: 29.9632, lng: 31.2601 }),
         baseLocationAddress: 'شارع 9، بجوار محطة مترو المعادي، القاهرة',
         customMatchRadiusMeters: 3000,
         isAvailable: true,
@@ -330,6 +332,7 @@ export function createInitialMarketplaceState(nowIso: string = new Date().toISOS
         secondaryCategoryIds: ['cat_ac', 'cat_electrical_supplies'],
         workRegionIds: ['reg_maadi', 'reg_nasr_city', 'reg_heliopolis'],
         baseLocation: { lat: 29.9615, lng: 31.2588 },
+        ...computeGeoFields({ lat: 29.9615, lng: 31.2588 }),
         baseLocationAddress: 'شارع النصر، المعادي الجديدة، القاهرة',
         customMatchRadiusMeters: 4500,
         isAvailable: true,
@@ -361,6 +364,7 @@ export function createInitialMarketplaceState(nowIso: string = new Date().toISOS
         secondaryCategoryIds: [],
         workRegionIds: ['reg_nasr_city', 'reg_heliopolis'],
         baseLocation: { lat: 30.0528, lng: 31.3632 },
+        ...computeGeoFields({ lat: 30.0528, lng: 31.3632 }),
         baseLocationAddress: 'عباس العقاد، مدينة نصر',
         customMatchRadiusMeters: 2500,
         isAvailable: false,
@@ -566,6 +570,7 @@ export function createInitialMarketplaceState(nowIso: string = new Date().toISOS
         activityType: 'SERVICES',
         regionId: 'reg_maadi',
         location: { lat: 29.9611, lng: 31.2579 },
+        ...computeGeoFields({ lat: 29.9611, lng: 31.2579 }),
         addressDetails: 'عمارة 14 شارع 105، المعادي، الدور الثالث',
         title: 'تغيير محبس مياه رئيسي وإصلاح تسريب حوض المطبخ',
         description:
@@ -597,6 +602,7 @@ export function createInitialMarketplaceState(nowIso: string = new Date().toISOS
         activityType: 'SERVICES',
         regionId: 'reg_maadi',
         location: { lat: 29.9606, lng: 31.2572 },
+        ...computeGeoFields({ lat: 29.9606, lng: 31.2572 }),
         addressDetails: 'شارع 9، المعادي، شقة 12',
         title: 'صيانة وتنظيف تكييف كاريير 2.25 حصان',
         description: 'التكييف لا يبرد بالكفاءة المعتادة ويحتاج فحص ضغط الفريون وغسيل الوحدة الخارجية.',

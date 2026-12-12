@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { computeWalletSummary } from '../domain/eligibility';
 import type { AccountStatus, LedgerEntryType, Locale, MarketplaceState } from '../domain/types';
 import {
@@ -15,38 +15,75 @@ interface WalletPanelProps {
   userId: string;
   accountStatus: AccountStatus;
   locale: Locale;
+  nowMs?: number;
   onTopUp: (amountEgp: number, idempotencyKey: string) => void;
 }
 
-export const WalletPanel: React.FC<WalletPanelProps> = ({
+export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
   state,
   userId,
   accountStatus,
   locale,
+  nowMs,
   onTopUp,
 }) => {
   const isAr = locale === 'ar';
   const [amountInput, setAmountInput] = useState<string>('100');
   const [formError, setFormError] = useState<string | null>(null);
   const [ledgerFilter, setLedgerFilter] = useState<'ALL' | LedgerEntryType>('ALL');
+  const [ledgerPageSize, setLedgerPageSize] = useState(25);
+  const [creditPageSize, setCreditPageSize] = useState(25);
   const lastSubmitMsRef = useRef<number>(0);
 
-  const nowIso = new Date().toISOString();
-  const summary = computeWalletSummary({
-    userId,
-    ledgers: state.ledgers,
-    reservations: state.reservations,
-    promotionCredits: state.promotionCredits,
-    nowIso,
-  });
+  useEffect(() => {
+    setLedgerPageSize(25);
+    setCreditPageSize(25);
+  }, [userId]);
 
-  const allUserLedgers = state.ledgers.filter((l) => l.userId === userId);
-  const userLedgers =
-    ledgerFilter === 'ALL'
-      ? allUserLedgers
-      : allUserLedgers.filter((l) => l.entryType === ledgerFilter);
-  const userReservations = state.reservations.filter((r) => r.customerId === userId);
-  const userCredits = state.promotionCredits.filter((c) => c.userId === userId);
+  const minuteBucketMs = Math.floor((nowMs ?? 0) / 60_000) * 60_000;
+  const nowIso = useMemo(
+    () => new Date(minuteBucketMs > 0 ? minuteBucketMs : Date.now()).toISOString(),
+    [minuteBucketMs]
+  );
+  const summary = useMemo(
+    () =>
+      computeWalletSummary({
+        userId,
+        ledgers: state.ledgers,
+        reservations: state.reservations,
+        promotionCredits: state.promotionCredits,
+        nowIso,
+      }),
+    [userId, state.ledgers, state.reservations, state.promotionCredits, nowIso]
+  );
+
+  const userLedgers = useMemo(() => {
+    const res = [];
+    for (const l of state.ledgers) {
+      if (l.userId !== userId) continue;
+      if (ledgerFilter !== 'ALL' && l.entryType !== ledgerFilter) continue;
+      res.push(l);
+    }
+    return res;
+  }, [state.ledgers, userId, ledgerFilter]);
+
+  const visibleLedgers = useMemo(
+    () => userLedgers.slice(0, ledgerPageSize),
+    [userLedgers, ledgerPageSize]
+  );
+
+  const userReservations = useMemo(
+    () => state.reservations.filter((r) => r.customerId === userId),
+    [state.reservations, userId]
+  );
+  const userCredits = useMemo(
+    () => state.promotionCredits.filter((c) => c.userId === userId),
+    [state.promotionCredits, userId]
+  );
+  const visibleCredits = useMemo(
+    () => userCredits.slice(0, creditPageSize),
+    [userCredits, creditPageSize]
+  );
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -160,6 +197,7 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
               <input
                 id={`topup-amount-${userId}`}
                 type="number"
+                inputMode="decimal"
                 min={state.settings.minTopUpEgp}
                 max={50000}
                 step="5"
@@ -233,7 +271,7 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
             </p>
           ) : (
             <div className="divide-y divide-stone-100 max-h-72 overflow-y-auto">
-              {userCredits.map((credit) => (
+              {visibleCredits.map((credit) => (
                 <div
                   key={credit.id}
                   data-testid={`promo-credit-${credit.code}`}
@@ -270,6 +308,20 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
                   </span>
                 </div>
               ))}
+              {userCredits.length > visibleCredits.length && (
+                <div className="pt-2.5 flex justify-center">
+                  <button
+                    type="button"
+                    data-testid="wallet-credits-load-more"
+                    onClick={() => setCreditPageSize((n) => n + 25)}
+                    className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg"
+                  >
+                    {isAr
+                      ? `عرض المزيد (${visibleCredits.length} / ${userCredits.length})`
+                      : `Load More (${visibleCredits.length} / ${userCredits.length})`}
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
@@ -338,7 +390,10 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
                 <button
                   key={ft}
                   type="button"
-                  onClick={() => setLedgerFilter(ft)}
+                  onClick={() => {
+                    setLedgerFilter(ft);
+                    setLedgerPageSize(25);
+                  }}
                   className={`px-2.5 py-1 text-xs font-semibold rounded-md whitespace-nowrap ${
                     ledgerFilter === ft
                       ? 'bg-white text-[#14171A] shadow-xs'
@@ -381,7 +436,7 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
                   </td>
                 </tr>
               ) : (
-                userLedgers.map((entry) => (
+                visibleLedgers.map((entry) => (
                   <tr key={entry.id} className="hover:bg-stone-50/60">
                     <td className="py-2.5 px-4 whitespace-nowrap font-medium text-[#14171A]">
                       {labelLedgerType(entry.entryType, locale)}
@@ -406,7 +461,22 @@ export const WalletPanel: React.FC<WalletPanelProps> = ({
             </tbody>
           </table>
         </div>
+        {userLedgers.length > visibleLedgers.length && (
+          <div className="px-5 py-3 border-t border-stone-100 flex justify-center">
+            <button
+              type="button"
+              data-testid="wallet-ledgers-load-more"
+              onClick={() => setLedgerPageSize((n) => n + 25)}
+              className="min-h-[36px] px-4 py-1.5 text-xs font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg"
+            >
+              {isAr
+                ? `عرض المزيد (${visibleLedgers.length} / ${userLedgers.length})`
+                : `Load More (${visibleLedgers.length} / ${userLedgers.length})`}
+            </button>
+          </div>
+        )}
       </section>
     </div>
   );
-};
+});
+WalletPanel.displayName = 'WalletPanel';

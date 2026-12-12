@@ -6,8 +6,10 @@ import {
 } from './eligibility';
 import {
   createJobCommercialSnapshot,
+  getEarmarkedPromotionCreditIds,
   selectBestPromotionCredit,
 } from './fees';
+import { computeGeoFields } from './geohash';
 import type {
   AccountStatus,
   ActivityType,
@@ -60,6 +62,7 @@ function appendNotifications(
   items: Array<Omit<AppNotification, 'id' | 'read' | 'createdAt'>>,
   nowIso: string
 ): AppNotification[] {
+  if (items.length === 0) return state.notifications;
   const created = items.map((item) => ({
     ...item,
     id: nextId('notif'),
@@ -117,8 +120,27 @@ export function topUpWallet(
     };
   }
 
+  if (params.amountEgp > 50_000) {
+    return {
+      ok: false,
+      code: 'ABOVE_MAX_TOPUP',
+      messageAr: 'الحد الأقصى للعملية الواحدة هو 50,000 ج.م.',
+      messageEn: 'Maximum single top-up is 50,000 EGP.',
+    };
+  }
+
+  const idemKey = params.idempotencyKey.trim();
+  if (idemKey.length < 3) {
+    return {
+      ok: false,
+      code: 'INVALID_IDEMPOTENCY_KEY',
+      messageAr: 'مفتاح منع التكرار غير صالح.',
+      messageEn: 'Invalid idempotency key.',
+    };
+  }
+
   const existing = state.ledgers.find(
-    (l) => l.userId === params.userId && l.idempotencyKey === params.idempotencyKey
+    (l) => l.userId === params.userId && l.idempotencyKey === idemKey
   );
   if (existing) {
     return {
@@ -225,6 +247,7 @@ export function createAndOptionallyPublishJob(
   }
 
   const jobId = nextId('job');
+  const geo = computeGeoFields(params.location);
   const draftJob: JobRequest = {
     id: jobId,
     customerId: customer.id,
@@ -232,6 +255,8 @@ export function createAndOptionallyPublishJob(
     activityType: params.activityType,
     regionId: params.regionId,
     location: params.location,
+    geohash5: geo.geohash5,
+    geohash6: geo.geohash6,
     addressDetails,
     title,
     description,
@@ -324,12 +349,14 @@ export function publishDraftJob(
     nowIso,
   });
 
+  const earmarkedPromoIds = getEarmarkedPromotionCreditIds(state.reservations, customer.id);
   const promo = selectBestPromotionCredit({
     credits: state.promotionCredits,
     userId: customer.id,
     side: 'CUSTOMER',
     grossFeeEgp: snapshot.customerGrossFeeEgp,
     nowIso,
+    excludeCreditIds: earmarkedPromoIds,
   });
 
   const wallet = computeWalletSummary({
@@ -651,9 +678,11 @@ export function acceptJobMatch(
     };
   }
 
-  const approvedCats = [provider.primaryCategoryId, ...provider.secondaryCategoryIds];
+  const hasCategory =
+    provider.primaryCategoryId === job.craftId ||
+    provider.secondaryCategoryIds.includes(job.craftId);
   if (
-    !approvedCats.includes(job.craftId) ||
+    !hasCategory ||
     !isActivityCompatible(provider.activityType, job.activityType) ||
     !provider.workRegionIds.includes(job.regionId)
   ) {
@@ -724,7 +753,29 @@ export function acceptJobMatch(
     : null;
   const customerGrossFee = job.snapshot.customerGrossFeeEgp;
   const customerCoverage = customerPromoCredit ? activeReservation.promotionCoverageEgp : 0;
-  const customerNetPaid = Math.max(0, customerGrossFee - customerCoverage);
+  const customerNetPaid = Math.max(0, Math.round((customerGrossFee - customerCoverage) * 100) / 100);
+
+  // Enforce financial solvency invariant: customer must cover customerNetPaid from
+  // their reserved hold + unreserved available balance so bookBalance never goes negative.
+  const customerWallet = computeWalletSummary({
+    userId: customer.id,
+    ledgers: state.ledgers,
+    reservations: state.reservations,
+    promotionCredits: state.promotionCredits,
+    nowIso,
+  });
+  const customerSpendableForJob =
+    Math.round((customerWallet.availableBalanceEgp + activeReservation.reservedAmountEgp) * 100) / 100;
+  if (customerSpendableForJob < customerNetPaid) {
+    return {
+      ok: false,
+      code: 'CUSTOMER_INSUFFICIENT_BALANCE',
+      messageAr:
+        'انتهت صلاحية الرصيد الترويجي للعميل ولم يعد رصيده كافياً لتغطية رسوم المطابقة (لم يتم خصم أي رسوم).',
+      messageEn:
+        'Customer promotion credit is no longer active and available funds cannot cover the match fee (0 EGP charged).',
+    };
+  }
 
   const matchId = nextId('match');
   const communicationWindowUntil = new Date(
@@ -977,6 +1028,16 @@ export function submitMatchReview(
     };
   }
 
+  const customer = state.customers.find((c) => c.id === params.customerId);
+  if (!customer || customer.accountStatus !== 'ACTIVE') {
+    return {
+      ok: false,
+      code: 'ACCOUNT_SUSPENDED',
+      messageAr: 'لا يمكن إرسال تقييم أثناء تعليق الحساب.',
+      messageEn: 'Cannot submit a review while account is suspended.',
+    };
+  }
+
   const alreadyReviewed = state.reviews.some((r) => r.matchId === match.id);
   if (alreadyReviewed) {
     return {
@@ -988,7 +1049,7 @@ export function submitMatchReview(
   }
 
   const rating = Math.round(params.rating);
-  if (rating < 1 || rating > 5) {
+  if (!Number.isFinite(params.rating) || rating < 1 || rating > 5) {
     return {
       ok: false,
       code: 'INVALID_RATING',
@@ -1012,24 +1073,23 @@ export function submitMatchReview(
   };
 
   const nextReviews = [newReview, ...state.reviews];
-  const visibleProviderReviews = nextReviews.filter(
-    (r) => r.providerId === match.providerId && !r.isHidden
-  );
-  const avg =
-    visibleProviderReviews.length > 0
-      ? Math.round(
-          (visibleProviderReviews.reduce((s, r) => s + r.rating, 0) /
-            visibleProviderReviews.length) *
-            10
-        ) / 10
-      : 0;
+  let ratingSum = 0;
+  let visibleCount = 0;
+  for (let i = 0; i < nextReviews.length; i += 1) {
+    const r = nextReviews[i];
+    if (r.providerId === match.providerId && !r.isHidden) {
+      ratingSum += r.rating;
+      visibleCount += 1;
+    }
+  }
+  const avg = visibleCount > 0 ? Math.round((ratingSum / visibleCount) * 10) / 10 : 0;
 
   const nextState: MarketplaceState = {
     ...state,
     reviews: nextReviews,
     providers: state.providers.map((p) =>
       p.id === match.providerId
-        ? { ...p, ratingAverage: avg, ratingCount: visibleProviderReviews.length }
+        ? { ...p, ratingAverage: avg, ratingCount: visibleCount }
         : p
     ),
   };
@@ -1404,6 +1464,9 @@ export function providerHandleCorrection(
       };
     }
     nextProvider.baseLocation = { lat, lng };
+    const geo = computeGeoFields({ lat, lng });
+    nextProvider.geohash5 = geo.geohash5;
+    nextProvider.geohash6 = geo.geohash6;
   }
   if (
     typeof params.updates.baseLocationAddress === 'string' &&
@@ -2517,6 +2580,23 @@ export function adminGrantPromotionCredit(
     };
   }
 
+  const nowMs = Date.parse(nowIso);
+  const hasDuplicateActive = state.promotionCredits.some(
+    (c) =>
+      c.userId === params.userId &&
+      c.code === validation.code &&
+      c.status === 'ACTIVE' &&
+      Date.parse(c.expiresAt) > nowMs
+  );
+  if (hasDuplicateActive) {
+    return {
+      ok: false,
+      code: 'DUPLICATE_ACTIVE_PROMO',
+      messageAr: `هذا المستخدم لديه بالفعل رصيد نشط بنفس الكود (${validation.code}). استخدم كوداً مختلفاً لمنع التكرار.`,
+      messageEn: `This user already holds an active credit with code ${validation.code}. Use a distinct code to prevent duplicate grants.`,
+    };
+  }
+
   const recipientNameAr = customer?.fullNameAr ?? provider!.fullNameAr;
   const recipientNameEn = customer?.fullNameEn ?? provider!.fullNameEn;
   const resolvedRole: PromotionTargetRole =
@@ -2599,7 +2679,8 @@ export function adminGrantPromotionCredit(
 /**
  * Bulk Platform Credit Grant:
  * Grants platform promotional credit to ALL customers, ALL providers, or ALL users at once
- * in a single atomic operation with per-recipient credits, user notifications, and a unified audit entry.
+ * in a single atomic operation with duplicate-code prevention, financial exposure calculation,
+ * per-recipient notifications, and a unified audit entry.
  */
 export function adminGrantBulkPromotionCredit(
   state: MarketplaceState,
@@ -2614,7 +2695,13 @@ export function adminGrantBulkPromotionCredit(
     validDays: number;
     nowIso?: string;
   }
-): EngineResult<{ grantedCount: number; recipientIds: string[]; creditIds: string[] }> {
+): EngineResult<{
+  grantedCount: number;
+  skippedDuplicateCount: number;
+  maxExposureEgp: number;
+  recipientIds: string[];
+  creditIds: string[];
+}> {
   const nowIso = params.nowIso ?? new Date().toISOString();
   const validation = validatePromotionInput(params);
   if (!validation.ok) return validation;
@@ -2635,9 +2722,9 @@ export function adminGrantBulkPromotionCredit(
           .map((p) => ({ userId: p.id, role: 'PROVIDER' as const }))
       : [];
 
-  const recipients = [...customerRecipients, ...providerRecipients];
+  const candidateRecipients = [...customerRecipients, ...providerRecipients];
 
-  if (recipients.length === 0) {
+  if (candidateRecipients.length === 0) {
     return {
       ok: false,
       code: 'NO_ELIGIBLE_RECIPIENTS',
@@ -2645,6 +2732,54 @@ export function adminGrantBulkPromotionCredit(
       messageEn: 'No eligible recipients found in the selected group.',
     };
   }
+
+  // Duplicate prevention: skip users who already hold an ACTIVE unexpired credit with this exact code
+  const nowMs = Date.parse(nowIso);
+  const existingHolders = new Set(
+    state.promotionCredits
+      .filter(
+        (c) =>
+          c.code === validation.code &&
+          c.status === 'ACTIVE' &&
+          Date.parse(c.expiresAt) > nowMs
+      )
+      .map((c) => c.userId)
+  );
+
+  const recipients = candidateRecipients.filter((r) => !existingHolders.has(r.userId));
+  const skippedDuplicateCount = candidateRecipients.length - recipients.length;
+
+  if (recipients.length === 0) {
+    return {
+      ok: false,
+      code: 'ALL_RECIPIENTS_ALREADY_HAVE_CODE',
+      messageAr: `جميع الحسابات المؤهلة (${candidateRecipients.length}) تمتلك بالفعل رصيداً نشطاً بالكود ${validation.code}. استخدم كود حملة جديد.`,
+      messageEn: `All ${candidateRecipients.length} eligible accounts already hold an active credit for code ${validation.code}. Use a new campaign code.`,
+    };
+  }
+
+  // Calculate maximum financial exposure (exact for FIXED_EGP; max configured fee per role for FREE_MATCH)
+  const maxCustomerFee = Math.max(
+    state.settings.defaultCustomerFeeEgp,
+    ...state.feeConfigs.filter((f) => f.side === 'CUSTOMER').map((f) => f.amountEgp)
+  );
+  const maxProviderFee = Math.max(
+    state.settings.defaultProviderFeeEgp,
+    ...state.feeConfigs.filter((f) => f.side === 'PROVIDER').map((f) => f.amountEgp)
+  );
+  const maxExposureEgp =
+    Math.round(
+      recipients.reduce(
+        (sum, r) =>
+          sum +
+          (params.discountType === 'FREE_MATCH'
+            ? r.role === 'CUSTOMER'
+              ? maxCustomerFee
+              : maxProviderFee
+            : validation.valueEgp),
+        0
+      ) * 100
+    ) / 100;
 
   const expiresAt = new Date(
     Date.parse(nowIso) + validation.validDays * 86_400_000
@@ -2715,6 +2850,9 @@ export function adminGrantBulkPromotionCredit(
   const valueTextEn =
     params.discountType === 'FREE_MATCH' ? 'Free Match' : `${validation.valueEgp} EGP`;
 
+  const skipSuffixAr = skippedDuplicateCount > 0 ? `، تخطي ${skippedDuplicateCount} مكرر` : '';
+  const skipSuffixEn = skippedDuplicateCount > 0 ? `, ${skippedDuplicateCount} duplicate(s) skipped` : '';
+
   const nextState: MarketplaceState = {
     ...state,
     promotionCredits: [...newCredits, ...state.promotionCredits],
@@ -2727,8 +2865,8 @@ export function adminGrantBulkPromotionCredit(
         action: 'PROMOTION_BULK_GRANTED',
         targetType: params.scope,
         targetId: validation.code,
-        summaryAr: `منح رصيد منصي جماعي (${validation.code} — ${valueTextAr}) إلى ${scopeLabelAr} (${recipients.length} حساب)`,
-        summaryEn: `Bulk granted platform credit (${validation.code} — ${valueTextEn}) to ${scopeLabelEn} (${recipients.length} accounts)`,
+        summaryAr: `منح رصيد منصي جماعي (${validation.code} — ${valueTextAr}) إلى ${scopeLabelAr} (${recipients.length} حساب${skipSuffixAr}، أقصى تعرض ${maxExposureEgp} ج.م)`,
+        summaryEn: `Bulk granted platform credit (${validation.code} — ${valueTextEn}) to ${scopeLabelEn} (${recipients.length} accounts${skipSuffixEn}, max exposure ${maxExposureEgp} EGP)`,
       },
       nowIso
     ),
@@ -2739,6 +2877,8 @@ export function adminGrantBulkPromotionCredit(
     state: nextState,
     data: {
       grantedCount: recipients.length,
+      skippedDuplicateCount,
+      maxExposureEgp,
       recipientIds: recipients.map((r) => r.userId),
       creditIds: newCredits.map((c) => c.id),
     },
@@ -2766,18 +2906,23 @@ export function adminToggleReviewVisibility(
       : r
   );
 
-  const visible = nextReviews.filter((r) => r.providerId === target.providerId && !r.isHidden);
-  const avg =
-    visible.length > 0
-      ? Math.round((visible.reduce((s, r) => s + r.rating, 0) / visible.length) * 10) / 10
-      : 0;
+  let ratingSum = 0;
+  let visibleCount = 0;
+  for (let i = 0; i < nextReviews.length; i += 1) {
+    const r = nextReviews[i];
+    if (r.providerId === target.providerId && !r.isHidden) {
+      ratingSum += r.rating;
+      visibleCount += 1;
+    }
+  }
+  const avg = visibleCount > 0 ? Math.round((ratingSum / visibleCount) * 10) / 10 : 0;
 
   const nextState: MarketplaceState = {
     ...state,
     reviews: nextReviews,
     providers: state.providers.map((p) =>
       p.id === target.providerId
-        ? { ...p, ratingAverage: avg, ratingCount: visible.length }
+        ? { ...p, ratingAverage: avg, ratingCount: visibleCount }
         : p
     ),
     auditLogs: appendAudit(

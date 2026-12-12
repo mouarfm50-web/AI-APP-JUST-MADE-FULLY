@@ -35,11 +35,16 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
   const [reviewError, setReviewError] = useState<string | null>(null);
 
   useEffect(() => {
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', handleKey);
-    return () => window.removeEventListener('keydown', handleKey);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', handleKey);
+    };
   }, [onClose]);
 
   const job = state.jobs.find((j) => j.id === match.jobId);
@@ -85,14 +90,14 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-stone-950/40 flex justify-end"
+      className="fixed inset-0 z-50 bg-stone-950/40 flex justify-end h-[100dvh] overscroll-contain"
       role="dialog"
       aria-modal="true"
       aria-label={isAr ? 'تفاصيل ومحادثة المطابقة' : 'Match Details & Chat'}
       onClick={onClose}
     >
       <div
-        className="w-full max-w-xl bg-white h-full flex flex-col border-s border-stone-200"
+        className="w-full max-w-xl bg-white h-[100dvh] flex flex-col border-s border-stone-200 overscroll-contain"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -231,7 +236,11 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
         {/* Chat Composer */}
         <form
           onSubmit={handleSend}
-          className="px-5 py-3 border-t border-stone-200 bg-white space-y-2"
+          className={`px-5 py-3 border-t border-stone-200 bg-white space-y-2 ${
+            viewerRole === 'CUSTOMER' && onSubmitReview
+              ? ''
+              : 'pb-[max(0.75rem,env(safe-area-inset-bottom))]'
+          }`}
         >
           {!canSend && (
             <p className="text-xs text-[#B91C1C]">
@@ -272,7 +281,7 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
 
         {/* Post-Match Review Section (Customer) */}
         {viewerRole === 'CUSTOMER' && onSubmitReview && (
-          <div className="px-5 py-4 border-t border-stone-200 bg-stone-50 space-y-3">
+          <div className="px-5 pt-4 pb-[max(1rem,env(safe-area-inset-bottom))] border-t border-stone-200 bg-stone-50 space-y-3">
             <h3 className="text-xs font-bold text-[#14171A]">
               {isAr ? 'تقييم الخدمة بعد المطابقة' : 'Post-Match Service Review'}
             </h3>
@@ -289,6 +298,12 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
                 </div>
                 <p className="text-stone-600">{existingReview.comment}</p>
               </div>
+            ) : viewerAccountStatus !== 'ACTIVE' ? (
+              <p className="text-xs text-[#B91C1C]">
+                {isAr
+                  ? 'الحساب معلق — لا يمكن إرسال تقييم جديد أثناء التعليق.'
+                  : 'Account suspended — submitting new reviews is disabled.'}
+              </p>
             ) : (
               <form onSubmit={handleReview} className="space-y-2.5">
                 <div className="flex items-center gap-2">
@@ -302,7 +317,7 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
                         type="button"
                         aria-label={`${star} ${isAr ? 'نجوم' : 'stars'}`}
                         onClick={() => setRating(star)}
-                        className={`p-1 rounded ${
+                        className={`p-1.5 rounded ${
                           star <= rating ? 'text-[#B45309]' : 'text-stone-300'
                         }`}
                       >

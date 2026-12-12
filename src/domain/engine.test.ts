@@ -7,8 +7,11 @@ import {
   createJobCommercialSnapshot,
 } from './fees';
 import {
+  buildFinancialIndex,
   calculateDistanceMeters,
   computeWalletSummary,
+  findEligibleJobsForProvider,
+  findEligibleProvidersForJob,
   formatDistanceBucketMeters,
 } from './eligibility';
 import {
@@ -810,4 +813,497 @@ test('Hardened validations reject bad coordinates, incomplete resubmits, and saf
   assert.equal(clamped.state.settings.communicationWindowHours, state.settings.communicationWindowHours);
   assert.equal(clamped.state.settings.minTopUpEgp, 1);
 });
+
+test('Independent Financial Invariant: bookBalance === reservedBalance + availableBalance across full lifecycle & no promo double-earmark', () => {
+  let state = createInitialMarketplaceState(BASE_NOW_ISO);
+
+  const assertWalletInvariant = (label: string, userId: string, nowIso = BASE_NOW_ISO) => {
+    const w = computeWalletSummary({
+      userId,
+      ledgers: state.ledgers,
+      reservations: state.reservations,
+      promotionCredits: state.promotionCredits,
+      nowIso,
+    });
+    assert.ok(w.bookBalanceEgp >= 0, `${label}: bookBalance went negative (${w.bookBalanceEgp})`);
+    assert.ok(w.reservedBalanceEgp >= 0, `${label}: reservedBalance went negative`);
+    assert.ok(w.availableBalanceEgp >= 0, `${label}: availableBalance went negative`);
+    assert.equal(
+      Math.round((w.reservedBalanceEgp + w.availableBalanceEgp) * 100) / 100,
+      w.bookBalanceEgp,
+      `${label}: book (${w.bookBalanceEgp}) !== reserved (${w.reservedBalanceEgp}) + available (${w.availableBalanceEgp})`
+    );
+    return w;
+  };
+
+  assertWalletInvariant('seed cust_nour', 'cust_nour');
+  assertWalletInvariant('seed prov_hassan', 'prov_hassan');
+
+  // 1. Nour has WELCOME10 (10 EGP) and 1 seeded open job (reserved 20 EGP, no promo earmarked).
+  // Publish Job A -> earmarked WELCOME10 (coverage 10, reserved 10).
+  const pubA = createAndOptionallyPublishJob(state, {
+    customerId: 'cust_nour',
+    craftId: 'cat_plumbing',
+    activityType: 'SERVICES',
+    regionId: 'reg_maadi',
+    location: { lat: 29.961, lng: 31.258 },
+    addressDetails: 'Maadi St 9, Bldg 10',
+    title: 'إصلاح تسريب مطبخ - طلب أول',
+    description: 'تسريب مياه أسفل الحوض ويحتاج تغيير سيفون.',
+    publishImmediately: true,
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(pubA.ok, true);
+  if (!pubA.ok) return;
+  state = pubA.state;
+  const resvA = state.reservations.find((r) => r.jobId === pubA.data.job.id)!;
+  assert.equal(resvA.promotionCoverageEgp, 10);
+  assert.equal(resvA.reservedAmountEgp, 10);
+  assertWalletInvariant('after pubA', 'cust_nour');
+
+  // 2. Publish Job B concurrently while Job A is STILL OPEN -> MUST NOT double-earmark WELCOME10!
+  const pubB = createAndOptionallyPublishJob(state, {
+    customerId: 'cust_nour',
+    craftId: 'cat_plumbing',
+    activityType: 'SERVICES',
+    regionId: 'reg_maadi',
+    location: { lat: 29.961, lng: 31.258 },
+    addressDetails: 'Maadi St 9, Bldg 10',
+    title: 'تركيب خلاط حمام - طلب ثاني',
+    description: 'تغيير خلاط الحمام وفحص محبس الزاوية.',
+    publishImmediately: true,
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(pubB.ok, true);
+  if (!pubB.ok) return;
+  state = pubB.state;
+  const resvB = state.reservations.find((r) => r.jobId === pubB.data.job.id)!;
+  assert.equal(resvB.promotionCreditId, null);
+  assert.equal(resvB.promotionCoverageEgp, 0);
+  assert.equal(resvB.reservedAmountEgp, 20);
+  assertWalletInvariant('after pubB (no double earmark)', 'cust_nour');
+
+  // 3. Cancel Job B -> restores exact 20 EGP reservation
+  const cancelB = customerCancelOpenJob(state, {
+    jobId: pubB.data.job.id,
+    customerId: 'cust_nour',
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(cancelB.ok, true);
+  if (!cancelB.ok) return;
+  state = cancelB.state;
+  assertWalletInvariant('after cancelB', 'cust_nour');
+
+  // 4. Provider Hassan accepts Job A -> both wallets preserve invariant
+  const matchA = acceptJobMatch(state, {
+    jobId: pubA.data.job.id,
+    providerId: 'prov_hassan',
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(matchA.ok, true);
+  if (!matchA.ok) return;
+  state = matchA.state;
+  assertWalletInvariant('after matchA cust_nour', 'cust_nour');
+  assertWalletInvariant('after matchA prov_hassan', 'prov_hassan');
+});
+
+test('Independent Financial Safety: Mid-window promo expiry blocks negative overdraft on acceptJobMatch', () => {
+  let state = createInitialMarketplaceState(BASE_NOW_ISO);
+
+  // Give Salma a short-lived 20 EGP promo credit, drain Salma's book balance to 0 EGP via synthetic test state
+  state = {
+    ...state,
+    ledgers: state.ledgers.filter((l) => l.userId !== 'cust_salma'),
+    promotionCredits: [
+      ...state.promotionCredits,
+      {
+        id: 'promo_short_salma',
+        userId: 'cust_salma',
+        code: 'FLASH20',
+        titleAr: 'خصم سريع',
+        titleEn: 'Flash 20',
+        targetRole: 'CUSTOMER',
+        discountType: 'FIXED_EGP',
+        valueEgp: 20,
+        status: 'ACTIVE',
+        expiresAt: new Date(Date.parse(BASE_NOW_ISO) + 2 * 60_000).toISOString(),
+        usedAt: null,
+        matchId: null,
+      },
+    ],
+  };
+
+  // Salma publishes plumbing job (20 EGP gross covered by FLASH20 -> 0 EGP cash reserved)
+  const pub = createAndOptionallyPublishJob(state, {
+    customerId: 'cust_salma',
+    craftId: 'cat_plumbing',
+    activityType: 'SERVICES',
+    regionId: 'reg_maadi',
+    location: { lat: 29.961, lng: 31.258 },
+    addressDetails: 'Maadi St 9, Bldg 5',
+    title: 'صيانة سيفون الحمام',
+    description: 'فحص وتغيير عوامة السيفون بالكامل.',
+    publishImmediately: true,
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(pub.ok, true);
+  if (!pub.ok) return;
+  state = pub.state;
+
+  // 3 minutes later: FLASH20 expired, job window (15 min) is still open, Salma has 0 EGP cash!
+  const laterIso = new Date(Date.parse(BASE_NOW_ISO) + 3 * 60_000).toISOString();
+  const acceptAttempt = acceptJobMatch(state, {
+    jobId: pub.data.job.id,
+    providerId: 'prov_hassan',
+    nowIso: laterIso,
+  });
+  assert.equal(acceptAttempt.ok, false);
+  if (!acceptAttempt.ok) {
+    assert.equal(acceptAttempt.code, 'CUSTOMER_INSUFFICIENT_BALANCE');
+  }
+
+  // Verify 0 EGP charged to either party and no negative book balance
+  const salmaAfter = computeWalletSummary({
+    userId: 'cust_salma',
+    ledgers: state.ledgers,
+    reservations: state.reservations,
+    promotionCredits: state.promotionCredits,
+    nowIso: laterIso,
+  });
+  assert.equal(salmaAfter.bookBalanceEgp, 0);
+  assert.equal(salmaAfter.availableBalanceEgp, 0);
+});
+
+test('Independent Promo Duplicate Prevention & Exposure Calculation (Bulk + Single)', () => {
+  let state = createInitialMarketplaceState(BASE_NOW_ISO);
+
+  // 1. Grant BONUS20 to cust_nour individually
+  const single1 = adminGrantPromotionCredit(state, {
+    userId: 'cust_nour',
+    code: 'BONUS20',
+    titleAr: 'بونص 20',
+    titleEn: 'Bonus 20',
+    targetRole: 'CUSTOMER',
+    discountType: 'FIXED_EGP',
+    valueEgp: 20,
+    validDays: 14,
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(single1.ok, true);
+  if (!single1.ok) return;
+  state = single1.state;
+
+  // 2. Duplicate single grant with same code -> rejected with DUPLICATE_ACTIVE_PROMO
+  const singleDup = adminGrantPromotionCredit(state, {
+    userId: 'cust_nour',
+    code: 'bonus20',
+    titleAr: 'بونص مكرر',
+    titleEn: 'Dup Bonus',
+    targetRole: 'CUSTOMER',
+    discountType: 'FIXED_EGP',
+    valueEgp: 20,
+    validDays: 14,
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(singleDup.ok, false);
+  if (!singleDup.ok) assert.equal(singleDup.code, 'DUPLICATE_ACTIVE_PROMO');
+
+  // 3. Bulk grant BONUS20 to ALL_CUSTOMERS -> skips cust_nour, grants only cust_salma (exposure = 20 EGP)
+  const bulkPartial = adminGrantBulkPromotionCredit(state, {
+    scope: 'ALL_CUSTOMERS',
+    code: 'BONUS20',
+    titleAr: 'بونص للعملاء',
+    titleEn: 'Customer Bonus',
+    discountType: 'FIXED_EGP',
+    valueEgp: 20,
+    validDays: 14,
+    onlyActiveAccounts: true,
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(bulkPartial.ok, true);
+  if (!bulkPartial.ok) return;
+  assert.equal(bulkPartial.data.grantedCount, 1);
+  assert.equal(bulkPartial.data.skippedDuplicateCount, 1);
+  assert.equal(bulkPartial.data.maxExposureEgp, 20);
+  assert.deepEqual(bulkPartial.data.recipientIds, ['cust_salma']);
+  state = bulkPartial.state;
+
+  // 4. Repeat same bulk grant BONUS20 to ALL_CUSTOMERS -> 0 fresh recipients -> rejected!
+  const bulkRepeat = adminGrantBulkPromotionCredit(state, {
+    scope: 'ALL_CUSTOMERS',
+    code: 'BONUS20',
+    titleAr: 'بونص مكرر',
+    titleEn: 'Repeat Customer Bonus',
+    discountType: 'FIXED_EGP',
+    valueEgp: 20,
+    validDays: 14,
+    onlyActiveAccounts: true,
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(bulkRepeat.ok, false);
+  if (!bulkRepeat.ok) assert.equal(bulkRepeat.code, 'ALL_RECIPIENTS_ALREADY_HAVE_CODE');
+
+  // 5. Bulk FREE_MATCH exposure uses max configured provider fee (30 EGP * 3 providers = 90 EGP)
+  const bulkFreeProv = adminGrantBulkPromotionCredit(state, {
+    scope: 'ALL_PROVIDERS',
+    code: 'FREE_PRO_WEEK',
+    titleAr: 'مطابقة مجانية',
+    titleEn: 'Free Match Week',
+    discountType: 'FREE_MATCH',
+    valueEgp: 0,
+    validDays: 7,
+    onlyActiveAccounts: true,
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(bulkFreeProv.ok, true);
+  if (!bulkFreeProv.ok) return;
+  assert.equal(bulkFreeProv.data.grantedCount, 3);
+  assert.equal(bulkFreeProv.data.maxExposureEgp, 90);
+});
+
+test('Independent Security Validations: Suspended review blocked, top-up upper cap & idempotency key enforced', () => {
+  let state = createInitialMarketplaceState(BASE_NOW_ISO);
+
+  // Top-up above 50,000 EGP cap rejected
+  const hugeTopUp = topUpWallet(state, {
+    userId: 'cust_nour',
+    amountEgp: 50001,
+    idempotencyKey: 'idem_huge_1',
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(hugeTopUp.ok, false);
+  if (!hugeTopUp.ok) assert.equal(hugeTopUp.code, 'ABOVE_MAX_TOPUP');
+
+  // Blank idempotency key rejected
+  const badKey = topUpWallet(state, {
+    userId: 'cust_nour',
+    amountEgp: 100,
+    idempotencyKey: '  ',
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(badKey.ok, false);
+  if (!badKey.ok) assert.equal(badKey.code, 'INVALID_IDEMPOTENCY_KEY');
+
+  // Suspended customer cannot submit post-match review
+  const susp = adminSetAccountStatus(state, {
+    targetRole: 'CUSTOMER',
+    userId: 'cust_nour',
+    nextStatus: 'SUSPENDED',
+    visibleReason: 'مراجعة أمنية',
+    internalNote: 'Audit check',
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(susp.ok, true);
+  if (!susp.ok) return;
+  state = susp.state;
+
+  const revBlocked = submitMatchReview(state, {
+    matchId: 'match_seed_1',
+    customerId: 'cust_nour',
+    rating: 5,
+    comment: 'محاولة تقييم أثناء التعليق',
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(revBlocked.ok, false);
+  if (!revBlocked.ok) assert.equal(revBlocked.code, 'ACCOUNT_SUSPENDED');
+});
+
+test('FinancialIndex parity: indexed computeWalletSummary matches unindexed across all customers and providers', () => {
+  const state = createInitialMarketplaceState(BASE_NOW_ISO);
+  const index = buildFinancialIndex({
+    ledgers: state.ledgers,
+    reservations: state.reservations,
+    promotionCredits: state.promotionCredits,
+    nowIso: BASE_NOW_ISO,
+  });
+
+  for (const cust of state.customers) {
+    const direct = computeWalletSummary({
+      userId: cust.id,
+      ledgers: state.ledgers,
+      reservations: state.reservations,
+      promotionCredits: state.promotionCredits,
+      nowIso: BASE_NOW_ISO,
+    });
+    const indexed = computeWalletSummary({
+      userId: cust.id,
+      ledgers: state.ledgers,
+      reservations: state.reservations,
+      promotionCredits: state.promotionCredits,
+      nowIso: BASE_NOW_ISO,
+      financialIndex: index,
+    });
+    assert.deepEqual(indexed, direct, `Customer ${cust.id} indexed wallet mismatch`);
+  }
+
+  for (const prov of state.providers) {
+    const direct = computeWalletSummary({
+      userId: prov.id,
+      ledgers: state.ledgers,
+      reservations: state.reservations,
+      promotionCredits: state.promotionCredits,
+      nowIso: BASE_NOW_ISO,
+    });
+    const indexed = computeWalletSummary({
+      userId: prov.id,
+      ledgers: state.ledgers,
+      reservations: state.reservations,
+      promotionCredits: state.promotionCredits,
+      nowIso: BASE_NOW_ISO,
+      financialIndex: index,
+    });
+    assert.deepEqual(indexed, direct, `Provider ${prov.id} indexed wallet mismatch`);
+  }
+});
+
+test('findEligibleJobsForProvider produces exact parity with per-job findEligibleProvidersForJob', () => {
+  let state = createInitialMarketplaceState(BASE_NOW_ISO);
+  // Publish an additional job so multiple OPEN jobs exist across categories
+  const pub = createAndOptionallyPublishJob(state, {
+    customerId: 'cust_nour',
+    craftId: 'cat_plumbing_leak',
+    activityType: 'SERVICES',
+    regionId: 'reg_maadi',
+    location: { lat: 29.9615, lng: 31.2585 },
+    addressDetails: 'Maadi St 10, Bldg 8',
+    title: 'كشف تسريب مواسير الحمام',
+    description: 'فحص دقيق لتسريب مخفي في مواسير الحمام.',
+    publishImmediately: true,
+    nowIso: BASE_NOW_ISO,
+  });
+  assert.equal(pub.ok, true);
+  if (!pub.ok) return;
+  state = pub.state;
+
+  const openJobs = state.jobs.filter((j) => j.status === 'OPEN' && j.snapshot);
+  for (const prov of state.providers) {
+    const fastItems = findEligibleJobsForProvider({
+      provider: prov,
+      jobs: openJobs,
+      ledgers: state.ledgers,
+      reservations: state.reservations,
+      promotionCredits: state.promotionCredits,
+      nowIso: BASE_NOW_ISO,
+    });
+
+    const referenceItems = openJobs
+      .map((job) => {
+        const matches = findEligibleProvidersForJob({
+          job,
+          providerGrossFeeEgp: job.snapshot!.providerGrossFeeEgp,
+          providers: [prov],
+          ledgers: state.ledgers,
+          reservations: state.reservations,
+          promotionCredits: state.promotionCredits,
+          broadcastFanoutLimit: state.settings.broadcastFanoutLimit,
+          nowIso: BASE_NOW_ISO,
+        });
+        if (matches.length === 0) return null;
+        return {
+          jobId: job.id,
+          distanceBucketMeters: matches[0].distanceBucketMeters,
+          grossFeeEgp: matches[0].grossFeeEgp,
+          promotionCoverageEgp: matches[0].promotionCoverageEgp,
+          netFeeEgp: matches[0].netFeeEgp,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    assert.deepEqual(
+      fastItems.map((x) => ({
+        jobId: x.job.id,
+        distanceBucketMeters: x.distanceBucketMeters,
+        grossFeeEgp: x.grossFeeEgp,
+        promotionCoverageEgp: x.promotionCoverageEgp,
+        netFeeEgp: x.netFeeEgp,
+      })),
+      referenceItems,
+      `Provider ${prov.id} feed parity mismatch`
+    );
+  }
+});
+
+test('100-way First-Valid-Accept stampede yields exactly 1 winner, 99 ALREADY_MATCHED, and 0 invariant violations', () => {
+  let state = createInitialMarketplaceState(BASE_NOW_ISO);
+  const nowIso = BASE_NOW_ISO;
+  const provTemplate = state.providers.find((p) => p.id === 'prov_hassan')!;
+
+  // Spawn 100 eligible providers in Maadi with 100 EGP each
+  const extraProviders = [];
+  const extraLedgers = [];
+  for (let i = 0; i < 100; i += 1) {
+    const id = `prov_stampede_${i}`;
+    extraProviders.push({
+      ...provTemplate,
+      id,
+      fullNameAr: `فني سباق ${i}`,
+      fullNameEn: `Stampede Tech ${i}`,
+      email: `stampede${i}@sanayee.local`,
+      phone: `+20109900${String(i).padStart(4, '0')}`,
+    });
+    extraLedgers.push({
+      id: `led_stampede_${i}`,
+      userId: id,
+      entryType: 'TOP_UP' as const,
+      amountEgp: 100,
+      referenceId: null,
+      idempotencyKey: `idem_stampede_${i}`,
+      noteAr: 'شحن اختباري',
+      noteEn: 'Benchmark top-up',
+      createdAt: nowIso,
+    });
+  }
+  state = {
+    ...state,
+    providers: [...state.providers, ...extraProviders],
+    ledgers: [...state.ledgers, ...extraLedgers],
+  };
+
+  let winners = 0;
+  let alreadyMatched = 0;
+  for (let i = 0; i < 100; i += 1) {
+    const res = acceptJobMatch(state, {
+      jobId: 'job_open_plumbing_1',
+      providerId: `prov_stampede_${i}`,
+      nowIso,
+    });
+    if (res.ok) {
+      winners += 1;
+      state = res.state;
+    } else if (res.code === 'ALREADY_MATCHED') {
+      alreadyMatched += 1;
+    }
+  }
+
+  assert.equal(winners, 1);
+  assert.equal(alreadyMatched, 99);
+
+  // Winner charged exactly 20 EGP, all 99 losers still hold 100 EGP
+  const index = buildFinancialIndex({
+    ledgers: state.ledgers,
+    reservations: state.reservations,
+    promotionCredits: state.promotionCredits,
+    nowIso,
+  });
+  let chargedCount = 0;
+  for (let i = 0; i < 100; i += 1) {
+    const w = computeWalletSummary({
+      userId: `prov_stampede_${i}`,
+      ledgers: state.ledgers,
+      reservations: state.reservations,
+      promotionCredits: state.promotionCredits,
+      nowIso,
+      financialIndex: index,
+    });
+    assert.equal(
+      Math.round((w.reservedBalanceEgp + w.availableBalanceEgp) * 100) / 100,
+      w.bookBalanceEgp
+    );
+    if (w.bookBalanceEgp === 80) chargedCount += 1;
+    else assert.equal(w.bookBalanceEgp, 100);
+  }
+  assert.equal(chargedCount, 1);
+});
+
+
 
