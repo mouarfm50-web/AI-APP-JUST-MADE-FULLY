@@ -1,0 +1,15 @@
+{
+  "anon_role_schema_selection_rejected": true,
+  "api_schemas": [
+    "public",
+    "graphql_public"
+  ],
+  "database_write_attempted": false,
+  "extensions_schema_exposed": false,
+  "hosted_api_accessed": false,
+  "postgrest_error_code": "PGRST106",
+  "postgrest_http_status": 406,
+  "postgrest_message": "Invalid schema: extensions",
+  "request_method": "GET",
+  "status": "R21_EXTENSIONS_SCHEMA_NOT_EXPOSED_TO_DATA_API_PASS"
+}

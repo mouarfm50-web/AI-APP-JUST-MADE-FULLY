@@ -1,0 +1,173 @@
+{
+  "artifact": "P0_MAKERS_MIGRATION_LEDGER_STATEMENT_RECOVERY_CANDIDATES",
+  "source_dump_filename": "dump-postgres-202612022301.sql",
+  "source_dump_bytes": 78730496,
+  "source_dump_sha256": "1bf5eb4333b54fd273b588fc2b25761bb5bbb58c12c296e23c169ea4bdfea1d4",
+  "source_scope": "supabase_migrations.schema_migrations COPY block only; application row data not exported",
+  "migration_count": 8,
+  "disposition": "RECOVERY_CANDIDATES_ONLY_NOT_CANONICAL_MIGRATIONS",
+  "migrations": [
+    {
+      "version": "20261001113245",
+      "name": "broadcast_discovery_alignment_v3_14_1",
+      "file": "20261001113245_broadcast_discovery_alignment_v3_14_1_LEDGER_RECOVERED_CANDIDATE.sql",
+      "ledger_statement_count": 51,
+      "reconstructed_statement_count": 51,
+      "statement_content_pair_matches_after_outer_whitespace_trim": 51,
+      "reconstruction_method": "STATEMENTS_REJOINED_WITH_TOP_LEVEL_SEMICOLONS",
+      "reconstructed_bytes": 117595,
+      "reconstructed_sha256": "a6af5b0044770575df47c09740b3ab844e8600e278b9a48118cc45f2850187b0",
+      "ledger_statement_array_sha256": "a2dab54618b563e9c25a61548bf09cedc671c61c742af57b53a97f3a8f04fe73",
+      "created_by_present": false,
+      "idempotency_key_present": false
+    },
+    {
+      "version": "20261002010000",
+      "name": "admin_kyc_review_lifecycle_v3_15_8_PRODUCTION_READY",
+      "file": "20261002010000_admin_kyc_review_lifecycle_v3_15_8_PRODUCTION_READY_LEDGER_RECOVERED_CANDIDATE.sql",
+      "ledger_statement_count": 15,
+      "reconstructed_statement_count": 15,
+      "statement_content_pair_matches_after_outer_whitespace_trim": 15,
+      "reconstruction_method": "STATEMENTS_REJOINED_WITH_TOP_LEVEL_SEMICOLONS",
+      "reconstructed_bytes": 52083,
+      "reconstructed_sha256": "9c242b56f420e3d3da70d8498a706a02e44134b35923fc7b56017db51daa5462",
+      "ledger_statement_array_sha256": "c82f0adb7d3672b9bf0dc842875c5aee32d988b2ceea56d7b9fd00479b75c932",
+      "created_by_present": false,
+      "idempotency_key_present": false
+    },
+    {
+      "version": "20261002020000",
+      "name": "craftsman_correction_workflow_v1_9_1_PRODUCTION_CANDIDATE",
+      "file": "20261002020000_craftsman_correction_workflow_v1_9_1_PRODUCTION_CANDIDATE_LEDGER_RECOVERED_CANDIDATE.sql",
+      "ledger_statement_count": 23,
+      "reconstructed_statement_count": 23,
+      "statement_content_pair_matches_after_outer_whitespace_trim": 23,
+      "reconstruction_method": "STATEMENTS_REJOINED_WITH_TOP_LEVEL_SEMICOLONS",
+      "reconstructed_bytes": 92828,
+      "reconstructed_sha256": "aa71d71f871940415855672b80040d9913c21bfd2f6ed6b3ffbcaec017170b13",
+      "ledger_statement_array_sha256": "12629a41282ea4d69c9ed815b24aca9aee06d8a7b0ea86ebe2e0ae18a7b4c5f9",
+      "created_by_present": false,
+      "idempotency_key_present": false
+    },
+    {
+      "version": "20261005080000",
+      "name": "FIXED_P0_CRLF_HARDENED_PROPOSED_LAB_CANDIDATE_REVIEWED",
+      "file": "20261005080000_FIXED_P0_CRLF_HARDENED_PROPOSED_LAB_CANDIDATE_REVIEWED_LEDGER_RECOVERED_CANDIDATE.sql",
+      "ledger_statement_count": 20,
+      "reconstructed_statement_count": 20,
+      "statement_content_pair_matches_after_outer_whitespace_trim": 20,
+      "reconstruction_method": "STATEMENTS_REJOINED_WITH_TOP_LEVEL_SEMICOLONS",
+      "reconstructed_bytes": 59754,
+      "reconstructed_sha256": "2c39a77b3e4b3703c1abd28ea0ae36df3cfaee96407d89f1d41f9988c8dce62d",
+      "ledger_statement_array_sha256": "bd55bade87d1e35e2f20c6a280deb1929bc094e6549bc84adffdd2a118dd3dc8",
+      "created_by_present": false,
+      "idempotency_key_present": false
+    },
+    {
+      "version": "20261018105548",
+      "name": "admin_identity_bridge_v1_2_3",
+      "file": "20261018105548_admin_identity_bridge_v1_2_3_LEDGER_RECOVERED_CANDIDATE.sql",
+      "ledger_statement_count": 25,
+      "reconstructed_statement_count": 25,
+      "statement_content_pair_matches_after_outer_whitespace_trim": 25,
+      "reconstruction_method": "STATEMENTS_REJOINED_WITH_TOP_LEVEL_SEMICOLONS",
+      "reconstructed_bytes": 47638,
+      "reconstructed_sha256": "ece3b644e080df20bf84e6f1e377cd14a21fbde0096cd0f8e707b53e2364893a",
+      "ledger_statement_array_sha256": "b294fc93d9eb1c4a8a2cfa92f546f6f0a01cc710d1040507054cdf0d77ba7402",
+      "created_by_present": false,
+      "idempotency_key_present": false
+    },
+    {
+      "version": "20261028183513",
+      "name": "acp_v1_3_6_account_status_acl_hardened_review",
+      "file": "20261028183513_acp_v1_3_6_account_status_acl_hardened_review_LEDGER_RECOVERED_CANDIDATE.sql",
+      "ledger_statement_count": 52,
+      "reconstructed_statement_count": 52,
+      "statement_content_pair_matches_after_outer_whitespace_trim": 52,
+      "reconstruction_method": "STATEMENTS_REJOINED_WITH_TOP_LEVEL_SEMICOLONS",
+      "reconstructed_bytes": 164768,
+      "reconstructed_sha256": "15f6a0b662ce35fce9cad49e6e1bccd677b9600b48a918b5e627776b509d1bce",
+      "ledger_statement_array_sha256": "8f92c963bb89501bd74a9fbd0196172c3b2c4d4103adc3fce71239b143334b26",
+      "created_by_present": false,
+      "idempotency_key_present": false
+    },
+    {
+      "version": "20261127130157",
+      "name": "sec_hardening_r1_public_reviews_acl",
+      "file": "20261127130157_sec_hardening_r1_public_reviews_acl_LEDGER_RECOVERED_CANDIDATE.sql",
+      "ledger_statement_count": 7,
+      "reconstructed_statement_count": 7,
+      "statement_content_pair_matches_after_outer_whitespace_trim": 7,
+      "reconstruction_method": "STATEMENTS_REJOINED_WITH_TOP_LEVEL_SEMICOLONS",
+      "reconstructed_bytes": 7635,
+      "reconstructed_sha256": "680c31bb405adc184811258c8296e7a6671e9bcb2666a0ca318e4d44c18a185b",
+      "ledger_statement_array_sha256": "d8708f2dbeafbdcea7c6e26adc68fd436195cf29aa20bf9423a70db14f490054",
+      "created_by_present": false,
+      "idempotency_key_present": false
+    },
+    {
+      "version": "20261202204609",
+      "name": "kyc_trigger_function_execute_acl_hardening",
+      "file": "20261202204609_kyc_trigger_function_execute_acl_hardening_LEDGER_RECOVERED_CANDIDATE.sql",
+      "ledger_statement_count": 1,
+      "reconstructed_statement_count": 3,
+      "statement_content_pair_matches_after_outer_whitespace_trim": null,
+      "reconstruction_method": "SINGLE_STORED_SCRIPT",
+      "reconstructed_bytes": 9414,
+      "reconstructed_sha256": "961104b7ee7f1c3485fdba7cf99752912dfd7bd70180213e7de31f7081461ac7",
+      "ledger_statement_array_sha256": "b82d965c25acb9f53834dcd3b04c6e23471fdd1f22ecd0ccb39ce8f67add6f7c",
+      "created_by_present": true,
+      "idempotency_key_present": false
+    }
+  ],
+  "migration_source_comparison": {
+    "20261001113245": {
+      "source_file": "20261001113245_broadcast_discovery_alignment_v3_14_1.sql",
+      "source_bytes": 117678,
+      "source_sha256": "9082e7829bce7d56c0446f913c2eb0bed6c18ab30008397e336c2e305024575e",
+      "ledger_statement_comparison": "ARCHIVED FILE IS SERIALIZED; 51/51 LEDGER STATEMENTS RECONSTRUCTED IN ORDER; NOT SOURCE-BYTE IDENTICAL"
+    },
+    "20261002010000": {
+      "source_file": "20261002010000_admin_kyc_review_lifecycle_v3_15_8_PRODUCTION_READY.sql",
+      "source_bytes": 52101,
+      "source_sha256": "60588cb9e3733add2cc33124693f62e33915b05a25f71c7ec2eea44bedc1aa95",
+      "ledger_statement_comparison": "15/15 STATEMENTS MATCH ARCHIVED SOURCE AFTER OUTER-WHITESPACE TRIM"
+    },
+    "20261002020000": {
+      "source_file": "20261002020000_craftsman_correction_workflow_v1_9_1_PRODUCTION_CANDIDATE.sql",
+      "source_bytes": 92852,
+      "source_sha256": "c9de0de854c8ed1d98ccf0ef93cec9256e969da599c3ce1554e38296283e859d",
+      "ledger_statement_comparison": "23/23 STATEMENTS MATCH ARCHIVED SOURCE AFTER OUTER-WHITESPACE TRIM"
+    },
+    "20261005080000": {
+      "source_file": "20261005080000_FIXED_P0_CRLF_HARDENED_PROPOSED_LAB_CANDIDATE_REVIEWED.sql",
+      "source_bytes": 59774,
+      "source_sha256": "a4e414089fe65535e658bbed9e033860a6f23ff7d4c84c2a55d0431b74ada845",
+      "ledger_statement_comparison": "20/20 STATEMENTS MATCH ARCHIVED SOURCE AFTER OUTER-WHITESPACE TRIM"
+    },
+    "20261018105548": {
+      "source_file": "20261018105548_admin_identity_bridge_v1_2_3.sql",
+      "source_bytes": 47661,
+      "source_sha256": "5a53dbb0078bdbfc615664d35cfba24001366c49a1ff62ca371ae44c74b923df",
+      "ledger_statement_comparison": "25/25 STATEMENTS MATCH ARCHIVED SOURCE AFTER OUTER-WHITESPACE TRIM"
+    },
+    "20261028183513": {
+      "source_file": "20261028183513_acp_v1_3_6_account_status_acl_hardened_review.sql",
+      "source_bytes": 164819,
+      "source_sha256": "91ba4beccaa771a99d0bb30e7bac322db3aad3e1a25e722aee90b357f7d26da6",
+      "ledger_statement_comparison": "52/52 STATEMENTS MATCH ARCHIVED SOURCE AFTER OUTER-WHITESPACE TRIM"
+    },
+    "20261127130157": {
+      "source_file": "20261127130157_sec_hardening_r1_public_reviews_acl.sql",
+      "source_bytes": 7641,
+      "source_sha256": "5ba0a432b9e5445cadcfd85c68a2f5ce7e269783814d12c4f3d5398769eb11aa",
+      "ledger_statement_comparison": "7/7 LEDGER STATEMENTS RECONSTRUCTED IN ORDER; SOURCE FILE HAS A SEPARATE EXACT APPLY RECEIPT; RECONSTRUCTED FILE IS NOT BYTE-IDENTICAL"
+    },
+    "20261202204609": {
+      "source_file": "20261202204609_kyc_trigger_function_execute_acl_hardening.sql",
+      "source_bytes": 9414,
+      "source_sha256": "961104b7ee7f1c3485fdba7cf99752912dfd7bd70180213e7de31f7081461ac7",
+      "ledger_statement_comparison": "EXACT BYTE SHA-256 MATCH TO THE CANONICAL APPLIED MIGRATION FILE"
+    }
+  }
+}

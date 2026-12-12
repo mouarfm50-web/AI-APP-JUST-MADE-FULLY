@@ -1,0 +1,78 @@
+{
+  "candidate_bytes": 82608,
+  "candidate_sha256": "483ff8c9ee331f4b9766154cb099487d0ac0100373040ecad6f84937dca9fcd3",
+  "container": "supabase_db_craftsmen-r21-48874806872-1",
+  "functions": [
+    {
+      "acl_preserved": true,
+      "identity": "private.accept_job_match_core(uuid,text)",
+      "owner": "postgres",
+      "search_path": [
+        "search_path=\"\""
+      ],
+      "security_definer": true,
+      "source_md5_after": "c2bcdc7962ed577eceda0ee751fc0ba6",
+      "source_md5_before": "c2bcdc7962ed577eceda0ee751fc0ba6"
+    },
+    {
+      "acl_preserved": true,
+      "identity": "private.get_broadcast_eligible_craftsmen(uuid[],uuid,boolean,boolean)",
+      "owner": "postgres",
+      "search_path": [
+        "search_path=\"\""
+      ],
+      "security_definer": true,
+      "source_md5_after": "f4abe3f5faa9c0c5de44d891d6bb3083",
+      "source_md5_before": "c2712cc1bd85ac8025d75ceb5215241e"
+    },
+    {
+      "acl_preserved": true,
+      "identity": "private.guard_craftsman_client_update()",
+      "owner": "postgres",
+      "search_path": [
+        "search_path=\"\""
+      ],
+      "security_definer": true,
+      "source_md5_after": "92e6840ad74089b8de13e13e34864979",
+      "source_md5_before": "92e6840ad74089b8de13e13e34864979"
+    },
+    {
+      "acl_preserved": true,
+      "identity": "resubmit_craftsman_correction(uuid)",
+      "owner": "postgres",
+      "search_path": [
+        "search_path=\"\""
+      ],
+      "security_definer": true,
+      "source_md5_after": "8b7386fa44eac8a09c3c1a606e0d16bd",
+      "source_md5_before": "8b7386fa44eac8a09c3c1a606e0d16bd"
+    },
+    {
+      "acl_preserved": true,
+      "identity": "save_craftsman_correction(uuid,jsonb)",
+      "owner": "postgres",
+      "search_path": [
+        "search_path=\"\""
+      ],
+      "security_definer": true,
+      "source_md5_after": "adb7e4943066acfd96ac7a6e8e504aca",
+      "source_md5_before": "4d30de571d8e02f3411047df04fd4808"
+    }
+  ],
+  "functions_checked": 5,
+  "hosted_drop_create": "NOT_RUN",
+  "makers_accessed": false,
+  "postgis": {
+    "schema": "extensions",
+    "version": "3.3.7"
+  },
+  "production_accessed": false,
+  "project_id": "craftsmen-r21-48874806872-1",
+  "rollback_database_state": "EXACT_MATCH",
+  "rollback_function_fingerprint": "EXACT_MATCH",
+  "runtime_smoke_sha256": "f3a98e8d233b5f81de5c511c18ad2835cc476864eff9b9a0f6fe93d98ec2095b",
+  "spatial_runtime_smoke": "PASS",
+  "status": "R21_CURRENT14_POSTGIS_FUNCTION_FOLLOWUP_DISPOSABLE_PASS",
+  "table_row_policy_index_state": "EXACT_MATCH",
+  "transaction_rollback_injection": "PASS"
+}

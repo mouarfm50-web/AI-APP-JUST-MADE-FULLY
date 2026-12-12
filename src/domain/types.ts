@@ -1,0 +1,411 @@
+export type Locale = 'ar' | 'en';
+
+export type UserRole = 'CUSTOMER' | 'PROVIDER' | 'ADMIN';
+
+export type AccountStatus = 'ACTIVE' | 'SUSPENDED';
+
+export type KycStatus =
+  | 'DRAFT'
+  | 'PENDING_REVIEW'
+  | 'APPROVED'
+  | 'REJECTED'
+  | 'SUSPENDED';
+
+export type ProviderType =
+  | 'CRAFTSMAN'
+  | 'SHOP_STORE'
+  | 'TRADER_MERCHANT'
+  | 'SERVICE_PROVIDER'
+  | 'HYBRID';
+
+export type ActivityType = 'SERVICES' | 'PRODUCTS_AND_GOODS' | 'BOTH';
+
+export type JobActivityType = 'SERVICES' | 'PRODUCTS_AND_GOODS';
+
+export type JobStatus = 'DRAFT' | 'OPEN' | 'MATCHED' | 'EXPIRED';
+
+export type ReservationStatus = 'ACTIVE' | 'CONSUMED' | 'RELEASED';
+
+export type FeeSide = 'CUSTOMER' | 'PROVIDER';
+
+export type FeeResolverScope =
+  | 'CATEGORY_OVERRIDE'
+  | 'PARENT_OVERRIDE'
+  | 'ACTIVITY_DEFAULT'
+  | 'GENERAL_DEFAULT';
+
+export type LedgerEntryType =
+  | 'TOP_UP'
+  | 'MATCH_FEE'
+  | 'PROMOTION_COVERAGE'
+  | 'TECHNICAL_REFUND'
+  | 'ADMIN_ADJUSTMENT';
+
+export type PromotionTargetRole = 'CUSTOMER' | 'PROVIDER' | 'BOTH';
+
+export type PromotionCreditStatus = 'ACTIVE' | 'USED' | 'EXPIRED' | 'REVOKED';
+
+export type CorrectionFieldKey =
+  | 'base_location'
+  | 'base_location_address'
+  | 'national_id_front_url'
+  | 'national_id_back_url';
+
+export type AdminKycAction =
+  | 'APPROVE'
+  | 'REJECT'
+  | 'REQUEST_CORRECTION'
+  | 'SET_DELAY_REASON'
+  | 'SUSPEND';
+
+export type CategoryRequestType =
+  | 'ADD_SECONDARY'
+  | 'REMOVE_SECONDARY'
+  | 'CHANGE_PRIMARY';
+
+export type WorkflowRequestStatus =
+  | 'PENDING_REVIEW'
+  | 'AWAITING_PROVIDER_CONFIRMATION'
+  | 'APPROVED'
+  | 'REJECTED'
+  | 'DECLINED';
+
+export type NotificationType =
+  | 'JOB_AVAILABLE'
+  | 'MATCH_CREATED'
+  | 'JOB_EXPIRED'
+  | 'KYC_APPROVED'
+  | 'KYC_REJECTED'
+  | 'CORRECTION_REQUIRED'
+  | 'KYC_RESUBMITTED'
+  | 'ACCOUNT_SUSPENDED'
+  | 'ACCOUNT_REACTIVATED'
+  | 'CATEGORY_UPDATED'
+  | 'RECLASSIFICATION_UPDATED';
+
+export interface GeoPoint {
+  lat: number;
+  lng: number;
+}
+
+export interface AdminRegion {
+  id: string;
+  nameAr: string;
+  nameEn: string;
+  governorateAr: string;
+  governorateEn: string;
+  center: GeoPoint;
+  isActive: boolean;
+}
+
+export interface ServiceCategory {
+  id: string;
+  slug: string;
+  nameAr: string;
+  nameEn: string;
+  parentId: string | null;
+  activityApplicability: ActivityType;
+  isActive: boolean;
+  /** Optional category-level open window override in minutes */
+  openWindowMinutes: number | null;
+}
+
+export interface MatchFeeConfig {
+  id: string;
+  side: FeeSide;
+  scope: FeeResolverScope;
+  categoryId: string | null;
+  activityType: JobActivityType | null;
+  amountEgp: number;
+  updatedAt: string;
+}
+
+export interface PlatformSettings {
+  jobOpenWindowMinutes: number;
+  maxOpenWindowMinutes: number;
+  communicationWindowHours: number;
+  minTopUpEgp: number;
+  chatRateLimitPerMinute: number;
+  broadcastFanoutLimit: number;
+  defaultCustomerFeeEgp: number;
+  defaultProviderFeeEgp: number;
+}
+
+export interface CustomerProfile {
+  id: string;
+  role: 'CUSTOMER';
+  fullNameAr: string;
+  fullNameEn: string;
+  phone: string;
+  email: string;
+  regionId: string;
+  accountStatus: AccountStatus;
+  suspensionReasonVisible: string | null;
+  suspensionNoteInternal: string | null;
+  createdAt: string;
+}
+
+export interface ProviderServiceListing {
+  id: string;
+  providerId: string;
+  categoryId: string;
+  titleAr: string;
+  titleEn: string;
+  activityType: JobActivityType;
+  isActive: boolean;
+}
+
+export interface KycReviewTask {
+  id: string;
+  providerId: string;
+  reviewRound: number;
+  status: 'OPEN' | 'RESOLVED';
+  requestedFields: Partial<Record<CorrectionFieldKey, string>>;
+  adminNote: string;
+  createdAt: string;
+  resolvedAt: string | null;
+}
+
+export interface ProviderProfile {
+  id: string;
+  role: 'PROVIDER';
+  fullNameAr: string;
+  fullNameEn: string;
+  phone: string;
+  email: string;
+  accountStatus: AccountStatus;
+  suspensionReasonVisible: string | null;
+  suspensionNoteInternal: string | null;
+  kycStatus: KycStatus;
+  kycRejectionReason: string | null;
+  kycDelayReason: string | null;
+  reviewRound: number;
+  providerType: ProviderType;
+  activityType: ActivityType;
+  primaryCategoryId: string;
+  secondaryCategoryIds: string[];
+  workRegionIds: string[];
+  baseLocation: GeoPoint;
+  baseLocationAddress: string;
+  customMatchRadiusMeters: number; // 300 - 5000
+  isAvailable: boolean;
+  nationalIdFrontUrl: string;
+  nationalIdBackUrl: string;
+  storefrontPhotoUrl: string | null;
+  ratingAverage: number;
+  ratingCount: number;
+  completedMatchesCount: number;
+  createdAt: string;
+}
+
+export interface AdminUser {
+  id: string;
+  role: 'ADMIN';
+  fullNameAr: string;
+  fullNameEn: string;
+  email: string;
+  titleAr: string;
+  titleEn: string;
+}
+
+export interface WalletLedgerEntry {
+  id: string;
+  userId: string;
+  entryType: LedgerEntryType;
+  amountEgp: number; // positive credit or negative debit
+  referenceId: string | null;
+  idempotencyKey: string | null;
+  noteAr: string;
+  noteEn: string;
+  createdAt: string;
+}
+
+export interface CustomerReservation {
+  id: string;
+  jobId: string;
+  customerId: string;
+  grossFeeEgp: number;
+  promotionCreditId: string | null;
+  promotionCoverageEgp: number;
+  reservedAmountEgp: number;
+  status: ReservationStatus;
+  createdAt: string;
+  resolvedAt: string | null;
+}
+
+export interface PromotionCredit {
+  id: string;
+  userId: string;
+  code: string;
+  titleAr: string;
+  titleEn: string;
+  targetRole: PromotionTargetRole;
+  discountType: 'FREE_MATCH' | 'FIXED_EGP';
+  valueEgp: number; // if FREE_MATCH, covers full match fee
+  status: PromotionCreditStatus;
+  expiresAt: string;
+  usedAt: string | null;
+  matchId: string | null;
+}
+
+export interface JobCommercialSnapshot {
+  jobId: string;
+  currency: 'EGP';
+  customerGrossFeeEgp: number;
+  customerResolverScope: FeeResolverScope;
+  providerGrossFeeEgp: number;
+  providerResolverScope: FeeResolverScope;
+  openWindowMinutes: number;
+  openWindowSource: 'CATEGORY_OVERRIDE' | 'PARENT_OVERRIDE' | 'GLOBAL_DEFAULT';
+  capturedAt: string;
+}
+
+export interface JobRequest {
+  id: string;
+  customerId: string;
+  craftId: string;
+  activityType: JobActivityType;
+  regionId: string;
+  location: GeoPoint;
+  addressDetails: string;
+  title: string;
+  description: string;
+  budgetText: string;
+  status: JobStatus;
+  snapshot: JobCommercialSnapshot | null;
+  publishedAt: string | null;
+  expiresAt: string | null;
+  expiredReason: string | null;
+  eligibleProviderCountAtPublish: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MatchRecord {
+  id: string;
+  jobId: string;
+  customerId: string;
+  providerId: string;
+  craftId: string;
+  activityType: JobActivityType;
+  customerGrossFeeEgp: number;
+  customerPromotionCoverageEgp: number;
+  customerNetPaidEgp: number;
+  providerGrossFeeEgp: number;
+  providerPromotionCoverageEgp: number;
+  providerNetPaidEgp: number;
+  customerPhoneRevealed: string;
+  providerPhoneRevealed: string;
+  communicationWindowUntil: string;
+  createdAt: string;
+}
+
+export interface MatchChatMessage {
+  id: string;
+  matchId: string;
+  senderId: string;
+  senderRole: 'CUSTOMER' | 'PROVIDER';
+  body: string;
+  createdAt: string;
+}
+
+export interface MatchReview {
+  id: string;
+  matchId: string;
+  jobId: string;
+  customerId: string;
+  providerId: string;
+  rating: number; // 1..5
+  comment: string;
+  isHidden: boolean;
+  moderationNote: string | null;
+  createdAt: string;
+}
+
+export interface CategoryChangeRequest {
+  id: string;
+  providerId: string;
+  requestType: CategoryRequestType;
+  targetCategoryId: string;
+  retainOldPrimaryAsSecondary: boolean;
+  reconciliationPlan: Array<{
+    serviceId: string;
+    action: 'REMAP' | 'WITHDRAW';
+    newCategoryId?: string;
+  }>;
+  status: WorkflowRequestStatus;
+  reason: string;
+  adminNote: string | null;
+  createdAt: string;
+  decidedAt: string | null;
+}
+
+export interface ProviderReclassificationRequest {
+  id: string;
+  providerId: string;
+  initiatedBy: 'PROVIDER' | 'ADMIN';
+  targetProviderType: ProviderType;
+  targetActivityType: ActivityType;
+  storefrontPhotoUrl: string | null;
+  status: WorkflowRequestStatus;
+  reason: string;
+  adminNote: string | null;
+  createdAt: string;
+  decidedAt: string | null;
+}
+
+export interface AppNotification {
+  id: string;
+  userId: string;
+  type: NotificationType;
+  titleAr: string;
+  titleEn: string;
+  bodyAr: string;
+  bodyEn: string;
+  read: boolean;
+  referenceId: string | null;
+  createdAt: string;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  actorId: string;
+  actorName: string;
+  action: string;
+  targetType: string;
+  targetId: string;
+  summaryAr: string;
+  summaryEn: string;
+  createdAt: string;
+}
+
+export interface MarketplaceState {
+  settings: PlatformSettings;
+  regions: AdminRegion[];
+  categories: ServiceCategory[];
+  feeConfigs: MatchFeeConfig[];
+  customers: CustomerProfile[];
+  providers: ProviderProfile[];
+  providerServices: ProviderServiceListing[];
+  admin: AdminUser;
+  ledgers: WalletLedgerEntry[];
+  reservations: CustomerReservation[];
+  promotionCredits: PromotionCredit[];
+  jobs: JobRequest[];
+  matches: MatchRecord[];
+  chatMessages: MatchChatMessage[];
+  reviews: MatchReview[];
+  kycTasks: KycReviewTask[];
+  categoryRequests: CategoryChangeRequest[];
+  reclassificationRequests: ProviderReclassificationRequest[];
+  notifications: AppNotification[];
+  auditLogs: AuditLogEntry[];
+}
+
+export interface WalletSummary {
+  bookBalanceEgp: number;
+  reservedBalanceEgp: number;
+  availableBalanceEgp: number;
+  activeReservationsCount: number;
+  activePromotionCreditsCount: number;
+}

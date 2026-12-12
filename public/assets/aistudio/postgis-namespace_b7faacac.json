@@ -1,0 +1,38 @@
+{
+  "target": "fresh GitHub Actions Supabase local disposable database",
+  "hosted_project_linked": false,
+  "probe": {
+    "installed": false,
+    "installed_schema": null,
+    "installed_version": null,
+    "installed_relocatable": null,
+    "available": true,
+    "default_version": "3.3.7",
+    "reinstall_version_available": true,
+    "geometry_type_schemas": [],
+    "external_object_dependency_count": 0,
+    "dependent_extensions": [],
+    "user_spatial_column_count": 0,
+    "public_geometry_present": false,
+    "public_geography_present": false,
+    "public_st_dwithin_geometry_present": false,
+    "public_st_dwithin_geography_present": false
+  },
+  "decision": {
+    "action": "CREATE_IN_PUBLIC",
+    "reason": "POSTGIS_NOT_INSTALLED_AND_NO_EXTERNAL_DEPENDENCIES",
+    "version": "3.3.7",
+    "drop_existing": false
+  },
+  "execution": "CREATED_IN_PUBLIC",
+  "bootstrap_sql": "BEGIN;\nCREATE EXTENSION postgis WITH SCHEMA public VERSION '3.3.7';\nCOMMIT;",
+  "postcondition": {
+    "installed": true,
+    "schema": "public",
+    "geometry": true,
+    "geography": true,
+    "st_dwithin_geometry": true,
+    "st_dwithin_geography": true
+  },
+  "status": "POSTGIS_PUBLIC_NAMESPACE_READY"
+}

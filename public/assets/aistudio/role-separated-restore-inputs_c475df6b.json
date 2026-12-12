@@ -1,0 +1,8 @@
+{
+  "postgres_restore_sha256": "2aa2bde303331be4d523721c88d9046cb0e4a312870808d9b8320232b2c7b642",
+  "source_immutable": true,
+  "source_order_and_bytes_reconstructed": true,
+  "source_sha256": "a8fcdabae64b18bb3d7618255bc84ff8816c526f3eb44191b993a4c8c508aff8",
+  "supabase_admin_default_acl_sha256": "945896729ab49a524994a2026f089858420a034bfa92005cc1d2d23f4bf1e483",
+  "supabase_admin_default_acl_statement_count": 12
+}

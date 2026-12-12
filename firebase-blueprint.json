@@ -1,0 +1,278 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Authorized platform administrator identity record.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "grantedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "grantedAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Public/account-level user profile without sensitive PII.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["CUSTOMER", "PROVIDER", "ADMIN"] },
+        "accountStatus": { "type": "string", "enum": ["ACTIVE", "SUSPENDED"] },
+        "kycStatus": { "type": "string", "enum": ["DRAFT", "PENDING_REVIEW", "APPROVED", "REJECTED", "SUSPENDED"] },
+        "providerType": { "type": "string", "enum": ["CRAFTSMAN", "SHOP_STORE", "TRADER_MERCHANT", "SERVICE_PROVIDER", "HYBRID"] },
+        "activityType": { "type": "string", "enum": ["SERVICES", "PRODUCTS_AND_GOODS", "BOTH"] },
+        "isAvailable": { "type": "boolean" },
+        "customMatchRadiusMeters": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "role", "accountStatus", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII document for a user (phone, email, address, KYC document references).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "baseAddress": { "type": "string", "maxLength": 300 },
+        "nationalIdFrontUrl": { "type": "string", "maxLength": 500 },
+        "nationalIdBackUrl": { "type": "string", "maxLength": 500 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "updatedAt"]
+    },
+    "ServiceCategory": {
+      "title": "ServiceCategory",
+      "description": "Marketplace trade or service category with activity applicability and optional open-window override.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "nameAr": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "nameEn": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "parentId": { "type": "string", "maxLength": 128 },
+        "activityApplicability": { "type": "string", "enum": ["SERVICES", "PRODUCTS_AND_GOODS", "BOTH"] },
+        "isActive": { "type": "boolean" },
+        "openWindowMinutes": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "nameAr", "nameEn", "activityApplicability", "isActive", "updatedAt"]
+    },
+    "JobRequest": {
+      "title": "JobRequest",
+      "description": "Customer service or product request card with immutable commercial fee snapshot once published.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "craftId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "activityType": { "type": "string", "enum": ["SERVICES", "PRODUCTS_AND_GOODS"] },
+        "regionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "description": { "type": "string", "minLength": 5, "maxLength": 1500 },
+        "budgetText": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["DRAFT", "OPEN", "MATCHED", "EXPIRED"] },
+        "customerGrossFee": { "type": "number" },
+        "providerGrossFee": { "type": "number" },
+        "openWindowMinutes": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "customerId",
+        "craftId",
+        "activityType",
+        "regionId",
+        "title",
+        "description",
+        "status",
+        "customerGrossFee",
+        "providerGrossFee",
+        "openWindowMinutes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MatchRecord": {
+      "title": "MatchRecord",
+      "description": "Immutable match record created on First-Valid-Accept.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "jobId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "providerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerFee": { "type": "number" },
+        "providerFee": { "type": "number" },
+        "customerCoverage": { "type": "number" },
+        "providerCoverage": { "type": "number" },
+        "communicationWindowHours": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "jobId",
+        "customerId",
+        "providerId",
+        "customerFee",
+        "providerFee",
+        "customerCoverage",
+        "providerCoverage",
+        "communicationWindowHours",
+        "createdAt"
+      ]
+    },
+    "MatchChatMessage": {
+      "title": "MatchChatMessage",
+      "description": "Message exchanged between matched customer and provider within the communication window.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "matchId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "body": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "matchId", "senderId", "body", "createdAt"]
+    },
+    "WalletAccount": {
+      "title": "WalletAccount",
+      "description": "Operational wallet balance summary in EGP.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "currency": { "type": "string", "enum": ["EGP"] },
+        "bookBalance": { "type": "number" },
+        "reservedBalance": { "type": "number" },
+        "availableBalance": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "currency", "bookBalance", "reservedBalance", "availableBalance", "updatedAt"]
+    },
+    "WalletLedgerEntry": {
+      "title": "WalletLedgerEntry",
+      "description": "Append-only operational wallet transaction entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "entryType": {
+          "type": "string",
+          "enum": ["TOP_UP", "MATCH_FEE", "PROMOTION_COVERAGE", "TECHNICAL_REFUND", "ADMIN_ADJUSTMENT"]
+        },
+        "amount": { "type": "number" },
+        "note": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "entryType", "amount", "note", "createdAt"]
+    },
+    "MatchReview": {
+      "title": "MatchReview",
+      "description": "Post-match review written by the customer for the matched provider.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "matchId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "providerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "rating": { "type": "number" },
+        "comment": { "type": "string", "maxLength": 600 },
+        "isHidden": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "matchId", "customerId", "providerId", "rating", "comment", "isHidden", "createdAt"]
+    },
+    "PlatformSettings": {
+      "title": "PlatformSettings",
+      "description": "Global marketplace runtime configuration parameters.",
+      "type": "object",
+      "properties": {
+        "jobOpenWindowMinutes": { "type": "number" },
+        "maxOpenWindowMinutes": { "type": "number" },
+        "communicationWindowHours": { "type": "number" },
+        "minTopUpEgp": { "type": "number" },
+        "defaultCustomerFeeEgp": { "type": "number" },
+        "defaultProviderFeeEgp": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "jobOpenWindowMinutes",
+        "maxOpenWindowMinutes",
+        "communicationWindowHours",
+        "minTopUpEgp",
+        "defaultCustomerFeeEgp",
+        "defaultProviderFeeEgp",
+        "updatedAt"
+      ]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable operational and administrative audit log entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "targetType": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "summary": { "type": "string", "minLength": 2, "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "actorId", "action", "targetType", "targetId", "summary", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Admin role membership lookup documents."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Public/account profile metadata without PII."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Owner/admin isolated PII records."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/ServiceCategory" },
+      "description": "Adopted service and trade taxonomy."
+    },
+    "/jobs/{jobId}": {
+      "schema": { "$ref": "#/entities/JobRequest" },
+      "description": "Job request cards with immutable publish-time commercial snapshots."
+    },
+    "/matches/{matchId}": {
+      "schema": { "$ref": "#/entities/MatchRecord" },
+      "description": "Immutable match records created on provider acceptance."
+    },
+    "/matches/{matchId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/MatchChatMessage" },
+      "description": "Participant-only match communication messages."
+    },
+    "/wallets/{userId}": {
+      "schema": { "$ref": "#/entities/WalletAccount" },
+      "description": "Operational EGP wallet summaries."
+    },
+    "/wallets/{userId}/ledgers/{entryId}": {
+      "schema": { "$ref": "#/entities/WalletLedgerEntry" },
+      "description": "Append-only operational wallet ledger entries."
+    },
+    "/reviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/MatchReview" },
+      "description": "Post-match reviews submitted by customers."
+    },
+    "/platform_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/PlatformSettings" },
+      "description": "Global platform configuration."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable audit trail for admin and financial actions."
+    }
+  }
+}

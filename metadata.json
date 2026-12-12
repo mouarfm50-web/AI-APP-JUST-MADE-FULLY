@@ -1,0 +1,8 @@
+{
+  "name": "Remix Sanayee — Craftsmen Marketplace",
+  "description": "Bilingual Egyptian Craftsmen \u0026 Local Services Marketplace with atomic match fees, operational wallets, KYC review lifecycle, and admin operations console.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

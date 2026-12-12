@@ -1,0 +1,2556 @@
+{
+  "status": "R21_FINANCIAL_MAINTENANCE_SCHEMA_CONTRACT_PASS",
+  "run_id": "48903642561_1",
+  "database": "postgres",
+  "tables": [
+    "audit_logs",
+    "category_activity_types",
+    "craftsman_profiles",
+    "craftsman_work_areas",
+    "customer_reservations",
+    "financial_operations",
+    "job_commercial_snapshots",
+    "jobs",
+    "platform_settings",
+    "profiles",
+    "promotion_credits",
+    "promotions",
+    "provider_category_assignments",
+    "service_categories",
+    "wallet_ledgers",
+    "wallets"
+  ],
+  "schema": {
+    "columns": [
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "audit_logs",
+        "udt_schema": "pg_catalog",
+        "column_name": "id",
+        "is_nullable": "NO",
+        "column_default": "uuid_generate_v4()",
+        "ordinal_position": 1
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "audit_logs",
+        "udt_schema": "pg_catalog",
+        "column_name": "actor_id",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 2
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "audit_logs",
+        "udt_schema": "pg_catalog",
+        "column_name": "action",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 3
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "audit_logs",
+        "udt_schema": "pg_catalog",
+        "column_name": "entity_type",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 4
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "audit_logs",
+        "udt_schema": "pg_catalog",
+        "column_name": "entity_id",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 5
+      },
+      {
+        "udt_name": "jsonb",
+        "data_type": "jsonb",
+        "table_name": "audit_logs",
+        "udt_schema": "pg_catalog",
+        "column_name": "payload",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 6
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "audit_logs",
+        "udt_schema": "pg_catalog",
+        "column_name": "reason",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 7
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "audit_logs",
+        "udt_schema": "pg_catalog",
+        "column_name": "provider_reference",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 8
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "audit_logs",
+        "udt_schema": "pg_catalog",
+        "column_name": "created_at",
+        "is_nullable": "NO",
+        "column_default": "now()",
+        "ordinal_position": 9
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "category_activity_types",
+        "udt_schema": "pg_catalog",
+        "column_name": "category_id",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 1
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "category_activity_types",
+        "udt_schema": "pg_catalog",
+        "column_name": "activity_type",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 2
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "category_activity_types",
+        "udt_schema": "pg_catalog",
+        "column_name": "created_at",
+        "is_nullable": "NO",
+        "column_default": "now()",
+        "ordinal_position": 3
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "craftsman_profiles",
+        "udt_schema": "pg_catalog",
+        "column_name": "id",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 1
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "craftsman_profiles",
+        "udt_schema": "pg_catalog",
+        "column_name": "primary_craft_id",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 2
+      },
+      {
+        "udt_name": "kyc_status",
+        "data_type": "USER-DEFINED",
+        "table_name": "craftsman_profiles",
+        "udt_schema": "public",
+        "column_name": "kyc_status",
+        "is_nullable": "NO",
+        "column_default": "'DRAFT'::kyc_status",
+        "ordinal_position": 3
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "craftsman_profiles",
+        "udt_schema": "pg_catalog",
+        "column_name": "rejection_reason",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 4
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "craftsman_profiles",
+        "udt_schema": "pg_catalog",
+        "column_name": "suspension_reason",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 5
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "craftsman_profiles",
+        "udt_schema": "pg_catalog",
+        "column_name": "delay_reason",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 6
+      },
+      {
+        "udt_name": "int4",
+        "data_type": "integer",
+        "table_name": "craftsman_profiles",
+        "udt_schema": "pg_catalog",
+        "column_name": "review_round",
+        "is_nullable": "NO",
+        "column_default": "1",
+        "ordinal_position": 7
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "craftsman_profiles",
+        "udt_schema": "pg_catalog",
+        "column_name": "national_id_front_url",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 8
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "craftsman_profiles",
+        "udt_schema": "pg_catalog",
+        "column_name": "national_id_back_url",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 9
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "craftsman_profiles",
+        "udt_schema": "pg_catalog",
+        "column_name": "base_location_address",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 11
+      },
+      {
+        "udt_name": "bool",
+        "data_type": "boolean",
+        "table_name": "craftsman_profiles",
+        "udt_schema": "pg_catalog",
+        "column_name": "is_available",
+        "is_nullable": "NO",
+        "column_default": "false",
+        "ordinal_position": 12
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "craftsman_profiles",
+        "udt_schema": "pg_catalog",
+        "column_name": "created_at",
+        "is_nullable": "NO",
+        "column_default": "now()",
+        "ordinal_position": 13
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "craftsman_profiles",
+        "udt_schema": "pg_catalog",
+        "column_name": "updated_at",
+        "is_nullable": "NO",
+        "column_default": "now()",
+        "ordinal_position": 14
+      },
+      {
+        "udt_name": "numeric",
+        "data_type": "numeric",
+        "table_name": "craftsman_profiles",
+        "udt_schema": "pg_catalog",
+        "column_name": "custom_match_radius_meters",
+        "is_nullable": "NO",
+        "column_default": "5000.00",
+        "ordinal_position": 15
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "craftsman_profiles",
+        "udt_schema": "pg_catalog",
+        "column_name": "provider_type",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 16
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "craftsman_profiles",
+        "udt_schema": "pg_catalog",
+        "column_name": "activity_type",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 17
+      },
+      {
+        "udt_name": "geometry",
+        "data_type": "USER-DEFINED",
+        "table_name": "craftsman_profiles",
+        "udt_schema": "extensions",
+        "column_name": "base_location",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 19
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "craftsman_work_areas",
+        "udt_schema": "pg_catalog",
+        "column_name": "craftsman_id",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 1
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "craftsman_work_areas",
+        "udt_schema": "pg_catalog",
+        "column_name": "region_id",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 2
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "craftsman_work_areas",
+        "udt_schema": "pg_catalog",
+        "column_name": "created_at",
+        "is_nullable": "NO",
+        "column_default": "now()",
+        "ordinal_position": 3
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "customer_reservations",
+        "udt_schema": "pg_catalog",
+        "column_name": "id",
+        "is_nullable": "NO",
+        "column_default": "uuid_generate_v4()",
+        "ordinal_position": 1
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "customer_reservations",
+        "udt_schema": "pg_catalog",
+        "column_name": "customer_id",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 2
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "customer_reservations",
+        "udt_schema": "pg_catalog",
+        "column_name": "wallet_id",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 3
+      },
+      {
+        "udt_name": "numeric",
+        "data_type": "numeric",
+        "table_name": "customer_reservations",
+        "udt_schema": "pg_catalog",
+        "column_name": "amount",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 4
+      },
+      {
+        "udt_name": "reservation_status",
+        "data_type": "USER-DEFINED",
+        "table_name": "customer_reservations",
+        "udt_schema": "public",
+        "column_name": "status",
+        "is_nullable": "NO",
+        "column_default": "'ACTIVE'::reservation_status",
+        "ordinal_position": 5
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "customer_reservations",
+        "udt_schema": "pg_catalog",
+        "column_name": "created_at",
+        "is_nullable": "NO",
+        "column_default": "now()",
+        "ordinal_position": 6
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "customer_reservations",
+        "udt_schema": "pg_catalog",
+        "column_name": "consumed_at",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 7
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "customer_reservations",
+        "udt_schema": "pg_catalog",
+        "column_name": "released_at",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 8
+      },
+      {
+        "udt_name": "numeric",
+        "data_type": "numeric",
+        "table_name": "customer_reservations",
+        "udt_schema": "pg_catalog",
+        "column_name": "gross_amount",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 9
+      },
+      {
+        "udt_name": "numeric",
+        "data_type": "numeric",
+        "table_name": "customer_reservations",
+        "udt_schema": "pg_catalog",
+        "column_name": "promotion_coverage_amount",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 10
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "customer_reservations",
+        "udt_schema": "pg_catalog",
+        "column_name": "promotion_credit_id",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 11
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "customer_reservations",
+        "udt_schema": "pg_catalog",
+        "column_name": "commercial_snapshot_id",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 12
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "financial_operations",
+        "udt_schema": "pg_catalog",
+        "column_name": "id",
+        "is_nullable": "NO",
+        "column_default": "uuid_generate_v4()",
+        "ordinal_position": 1
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "financial_operations",
+        "udt_schema": "pg_catalog",
+        "column_name": "idempotency_key",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 2
+      },
+      {
+        "udt_name": "financial_operation_type",
+        "data_type": "USER-DEFINED",
+        "table_name": "financial_operations",
+        "udt_schema": "public",
+        "column_name": "operation_type",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 3
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "financial_operations",
+        "udt_schema": "pg_catalog",
+        "column_name": "job_id",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 4
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "financial_operations",
+        "udt_schema": "pg_catalog",
+        "column_name": "match_id",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 5
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "financial_operations",
+        "udt_schema": "pg_catalog",
+        "column_name": "reservation_id",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 6
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "financial_operations",
+        "udt_schema": "pg_catalog",
+        "column_name": "provider_reference",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 7
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "financial_operations",
+        "udt_schema": "pg_catalog",
+        "column_name": "created_at",
+        "is_nullable": "NO",
+        "column_default": "now()",
+        "ordinal_position": 8
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "job_commercial_snapshots",
+        "udt_schema": "pg_catalog",
+        "column_name": "id",
+        "is_nullable": "NO",
+        "column_default": "gen_random_uuid()",
+        "ordinal_position": 1
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "job_commercial_snapshots",
+        "udt_schema": "pg_catalog",
+        "column_name": "job_id",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 2
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "job_commercial_snapshots",
+        "udt_schema": "pg_catalog",
+        "column_name": "category_id",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 3
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "job_commercial_snapshots",
+        "udt_schema": "pg_catalog",
+        "column_name": "activity_type",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 4
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "job_commercial_snapshots",
+        "udt_schema": "pg_catalog",
+        "column_name": "currency",
+        "is_nullable": "NO",
+        "column_default": "'EGP'::text",
+        "ordinal_position": 5
+      },
+      {
+        "udt_name": "int4",
+        "data_type": "integer",
+        "table_name": "job_commercial_snapshots",
+        "udt_schema": "pg_catalog",
+        "column_name": "resolver_version",
+        "is_nullable": "NO",
+        "column_default": "1",
+        "ordinal_position": 6
+      },
+      {
+        "udt_name": "numeric",
+        "data_type": "numeric",
+        "table_name": "job_commercial_snapshots",
+        "udt_schema": "pg_catalog",
+        "column_name": "customer_gross_fee",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 7
+      },
+      {
+        "udt_name": "numeric",
+        "data_type": "numeric",
+        "table_name": "job_commercial_snapshots",
+        "udt_schema": "pg_catalog",
+        "column_name": "provider_gross_fee",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 8
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "job_commercial_snapshots",
+        "udt_schema": "pg_catalog",
+        "column_name": "customer_configuration_id",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 9
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "job_commercial_snapshots",
+        "udt_schema": "pg_catalog",
+        "column_name": "customer_source_scope",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 10
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "job_commercial_snapshots",
+        "udt_schema": "pg_catalog",
+        "column_name": "customer_source_category_id",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 11
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "job_commercial_snapshots",
+        "udt_schema": "pg_catalog",
+        "column_name": "provider_configuration_id",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 12
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "job_commercial_snapshots",
+        "udt_schema": "pg_catalog",
+        "column_name": "provider_source_scope",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 13
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "job_commercial_snapshots",
+        "udt_schema": "pg_catalog",
+        "column_name": "provider_source_category_id",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 14
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "job_commercial_snapshots",
+        "udt_schema": "pg_catalog",
+        "column_name": "captured_at",
+        "is_nullable": "NO",
+        "column_default": "clock_timestamp()",
+        "ordinal_position": 15
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "jobs",
+        "udt_schema": "pg_catalog",
+        "column_name": "id",
+        "is_nullable": "NO",
+        "column_default": "uuid_generate_v4()",
+        "ordinal_position": 1
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "jobs",
+        "udt_schema": "pg_catalog",
+        "column_name": "customer_id",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 2
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "jobs",
+        "udt_schema": "pg_catalog",
+        "column_name": "craft_id",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 3
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "jobs",
+        "udt_schema": "pg_catalog",
+        "column_name": "region_id",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 4
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "jobs",
+        "udt_schema": "pg_catalog",
+        "column_name": "description",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 5
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "jobs",
+        "udt_schema": "pg_catalog",
+        "column_name": "budget_text",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 6
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "jobs",
+        "udt_schema": "pg_catalog",
+        "column_name": "address_details",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 8
+      },
+      {
+        "udt_name": "job_status",
+        "data_type": "USER-DEFINED",
+        "table_name": "jobs",
+        "udt_schema": "public",
+        "column_name": "status",
+        "is_nullable": "NO",
+        "column_default": "'DRAFT'::job_status",
+        "ordinal_position": 9
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "jobs",
+        "udt_schema": "pg_catalog",
+        "column_name": "reservation_id",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 10
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "jobs",
+        "udt_schema": "pg_catalog",
+        "column_name": "published_at",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 11
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "jobs",
+        "udt_schema": "pg_catalog",
+        "column_name": "expires_at",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 12
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "jobs",
+        "udt_schema": "pg_catalog",
+        "column_name": "created_at",
+        "is_nullable": "NO",
+        "column_default": "now()",
+        "ordinal_position": 13
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "jobs",
+        "udt_schema": "pg_catalog",
+        "column_name": "activity_type",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 14
+      },
+      {
+        "udt_name": "geometry",
+        "data_type": "USER-DEFINED",
+        "table_name": "jobs",
+        "udt_schema": "extensions",
+        "column_name": "location",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 16
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "platform_settings",
+        "udt_schema": "pg_catalog",
+        "column_name": "key",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 1
+      },
+      {
+        "udt_name": "jsonb",
+        "data_type": "jsonb",
+        "table_name": "platform_settings",
+        "udt_schema": "pg_catalog",
+        "column_name": "value",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 2
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "platform_settings",
+        "udt_schema": "pg_catalog",
+        "column_name": "description",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 3
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "platform_settings",
+        "udt_schema": "pg_catalog",
+        "column_name": "updated_by",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 4
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "platform_settings",
+        "udt_schema": "pg_catalog",
+        "column_name": "updated_at",
+        "is_nullable": "NO",
+        "column_default": "now()",
+        "ordinal_position": 5
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "profiles",
+        "udt_schema": "pg_catalog",
+        "column_name": "id",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 1
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "profiles",
+        "udt_schema": "pg_catalog",
+        "column_name": "phone",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 2
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "profiles",
+        "udt_schema": "pg_catalog",
+        "column_name": "first_name",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 3
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "profiles",
+        "udt_schema": "pg_catalog",
+        "column_name": "last_name",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 4
+      },
+      {
+        "udt_name": "user_role",
+        "data_type": "USER-DEFINED",
+        "table_name": "profiles",
+        "udt_schema": "public",
+        "column_name": "role",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 5
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "profiles",
+        "udt_schema": "pg_catalog",
+        "column_name": "base_region_id",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 6
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "profiles",
+        "udt_schema": "pg_catalog",
+        "column_name": "created_at",
+        "is_nullable": "NO",
+        "column_default": "now()",
+        "ordinal_position": 8
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "profiles",
+        "udt_schema": "pg_catalog",
+        "column_name": "updated_at",
+        "is_nullable": "NO",
+        "column_default": "now()",
+        "ordinal_position": 9
+      },
+      {
+        "udt_name": "account_status",
+        "data_type": "USER-DEFINED",
+        "table_name": "profiles",
+        "udt_schema": "public",
+        "column_name": "account_status",
+        "is_nullable": "NO",
+        "column_default": "'ACTIVE'::account_status",
+        "ordinal_position": 10
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "profiles",
+        "udt_schema": "pg_catalog",
+        "column_name": "suspension_reason",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 11
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "profiles",
+        "udt_schema": "pg_catalog",
+        "column_name": "suspended_at",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 12
+      },
+      {
+        "udt_name": "geometry",
+        "data_type": "USER-DEFINED",
+        "table_name": "profiles",
+        "udt_schema": "extensions",
+        "column_name": "base_location",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 14
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "promotion_credits",
+        "udt_schema": "pg_catalog",
+        "column_name": "id",
+        "is_nullable": "NO",
+        "column_default": "uuid_generate_v4()",
+        "ordinal_position": 1
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "promotion_credits",
+        "udt_schema": "pg_catalog",
+        "column_name": "promotion_id",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 2
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "promotion_credits",
+        "udt_schema": "pg_catalog",
+        "column_name": "user_id",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 3
+      },
+      {
+        "udt_name": "numeric",
+        "data_type": "numeric",
+        "table_name": "promotion_credits",
+        "udt_schema": "pg_catalog",
+        "column_name": "amount",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 4
+      },
+      {
+        "udt_name": "credit_status",
+        "data_type": "USER-DEFINED",
+        "table_name": "promotion_credits",
+        "udt_schema": "public",
+        "column_name": "status",
+        "is_nullable": "NO",
+        "column_default": "'ACTIVE'::credit_status",
+        "ordinal_position": 5
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "promotion_credits",
+        "udt_schema": "pg_catalog",
+        "column_name": "expires_at",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 6
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "promotion_credits",
+        "udt_schema": "pg_catalog",
+        "column_name": "match_id",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 7
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "promotion_credits",
+        "udt_schema": "pg_catalog",
+        "column_name": "used_at",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 8
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "promotion_credits",
+        "udt_schema": "pg_catalog",
+        "column_name": "created_at",
+        "is_nullable": "NO",
+        "column_default": "now()",
+        "ordinal_position": 9
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "promotions",
+        "udt_schema": "pg_catalog",
+        "column_name": "id",
+        "is_nullable": "NO",
+        "column_default": "uuid_generate_v4()",
+        "ordinal_position": 1
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "promotions",
+        "udt_schema": "pg_catalog",
+        "column_name": "code",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 2
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "promotions",
+        "udt_schema": "pg_catalog",
+        "column_name": "title",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 3
+      },
+      {
+        "udt_name": "promotion_applies_to",
+        "data_type": "USER-DEFINED",
+        "table_name": "promotions",
+        "udt_schema": "public",
+        "column_name": "applies_to",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 4
+      },
+      {
+        "udt_name": "promotion_audience",
+        "data_type": "USER-DEFINED",
+        "table_name": "promotions",
+        "udt_schema": "public",
+        "column_name": "audience",
+        "is_nullable": "NO",
+        "column_default": "'ALL'::promotion_audience",
+        "ordinal_position": 5
+      },
+      {
+        "udt_name": "numeric",
+        "data_type": "numeric",
+        "table_name": "promotions",
+        "udt_schema": "pg_catalog",
+        "column_name": "amount",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 6
+      },
+      {
+        "udt_name": "int4",
+        "data_type": "integer",
+        "table_name": "promotions",
+        "udt_schema": "pg_catalog",
+        "column_name": "quantity",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 7
+      },
+      {
+        "udt_name": "int4",
+        "data_type": "integer",
+        "table_name": "promotions",
+        "udt_schema": "pg_catalog",
+        "column_name": "per_user_limit",
+        "is_nullable": "NO",
+        "column_default": "1",
+        "ordinal_position": 8
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "promotions",
+        "udt_schema": "pg_catalog",
+        "column_name": "starts_at",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 9
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "promotions",
+        "udt_schema": "pg_catalog",
+        "column_name": "ends_at",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 10
+      },
+      {
+        "udt_name": "promotion_status",
+        "data_type": "USER-DEFINED",
+        "table_name": "promotions",
+        "udt_schema": "public",
+        "column_name": "status",
+        "is_nullable": "NO",
+        "column_default": "'DRAFT'::promotion_status",
+        "ordinal_position": 11
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "promotions",
+        "udt_schema": "pg_catalog",
+        "column_name": "created_at",
+        "is_nullable": "NO",
+        "column_default": "now()",
+        "ordinal_position": 12
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "promotions",
+        "udt_schema": "pg_catalog",
+        "column_name": "updated_at",
+        "is_nullable": "NO",
+        "column_default": "now()",
+        "ordinal_position": 13
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "provider_category_assignments",
+        "udt_schema": "pg_catalog",
+        "column_name": "id",
+        "is_nullable": "NO",
+        "column_default": "gen_random_uuid()",
+        "ordinal_position": 1
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "provider_category_assignments",
+        "udt_schema": "pg_catalog",
+        "column_name": "provider_id",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 2
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "provider_category_assignments",
+        "udt_schema": "pg_catalog",
+        "column_name": "category_id",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 3
+      },
+      {
+        "udt_name": "bool",
+        "data_type": "boolean",
+        "table_name": "provider_category_assignments",
+        "udt_schema": "pg_catalog",
+        "column_name": "is_primary",
+        "is_nullable": "NO",
+        "column_default": "false",
+        "ordinal_position": 4
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "provider_category_assignments",
+        "udt_schema": "pg_catalog",
+        "column_name": "status",
+        "is_nullable": "NO",
+        "column_default": "'PENDING'::text",
+        "ordinal_position": 5
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "provider_category_assignments",
+        "udt_schema": "pg_catalog",
+        "column_name": "requested_at",
+        "is_nullable": "NO",
+        "column_default": "now()",
+        "ordinal_position": 6
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "provider_category_assignments",
+        "udt_schema": "pg_catalog",
+        "column_name": "reviewed_at",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 7
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "provider_category_assignments",
+        "udt_schema": "pg_catalog",
+        "column_name": "reviewed_by",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 8
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "provider_category_assignments",
+        "udt_schema": "pg_catalog",
+        "column_name": "withdrawn_at",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 9
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "provider_category_assignments",
+        "udt_schema": "pg_catalog",
+        "column_name": "withdrawn_by",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 10
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "provider_category_assignments",
+        "udt_schema": "pg_catalog",
+        "column_name": "withdrawal_reason",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 11
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "service_categories",
+        "udt_schema": "pg_catalog",
+        "column_name": "id",
+        "is_nullable": "NO",
+        "column_default": "uuid_generate_v4()",
+        "ordinal_position": 1
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "service_categories",
+        "udt_schema": "pg_catalog",
+        "column_name": "name_ar",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 2
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "service_categories",
+        "udt_schema": "pg_catalog",
+        "column_name": "name_en",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 3
+      },
+      {
+        "udt_name": "bool",
+        "data_type": "boolean",
+        "table_name": "service_categories",
+        "udt_schema": "pg_catalog",
+        "column_name": "is_active",
+        "is_nullable": "NO",
+        "column_default": "true",
+        "ordinal_position": 4
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "service_categories",
+        "udt_schema": "pg_catalog",
+        "column_name": "created_at",
+        "is_nullable": "NO",
+        "column_default": "now()",
+        "ordinal_position": 5
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "service_categories",
+        "udt_schema": "pg_catalog",
+        "column_name": "updated_at",
+        "is_nullable": "NO",
+        "column_default": "now()",
+        "ordinal_position": 6
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "service_categories",
+        "udt_schema": "pg_catalog",
+        "column_name": "parent_id",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 7
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "wallet_ledgers",
+        "udt_schema": "pg_catalog",
+        "column_name": "id",
+        "is_nullable": "NO",
+        "column_default": "uuid_generate_v4()",
+        "ordinal_position": 1
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "wallet_ledgers",
+        "udt_schema": "pg_catalog",
+        "column_name": "wallet_id",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 2
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "wallet_ledgers",
+        "udt_schema": "pg_catalog",
+        "column_name": "operation_id",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 3
+      },
+      {
+        "udt_name": "ledger_entry_type",
+        "data_type": "USER-DEFINED",
+        "table_name": "wallet_ledgers",
+        "udt_schema": "public",
+        "column_name": "entry_type",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 4
+      },
+      {
+        "udt_name": "numeric",
+        "data_type": "numeric",
+        "table_name": "wallet_ledgers",
+        "udt_schema": "pg_catalog",
+        "column_name": "amount",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 5
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "wallet_ledgers",
+        "udt_schema": "pg_catalog",
+        "column_name": "job_id",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 6
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "wallet_ledgers",
+        "udt_schema": "pg_catalog",
+        "column_name": "match_id",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 7
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "wallet_ledgers",
+        "udt_schema": "pg_catalog",
+        "column_name": "reservation_id",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 8
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "wallet_ledgers",
+        "udt_schema": "pg_catalog",
+        "column_name": "provider_reference",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 9
+      },
+      {
+        "udt_name": "text",
+        "data_type": "text",
+        "table_name": "wallet_ledgers",
+        "udt_schema": "pg_catalog",
+        "column_name": "notes",
+        "is_nullable": "YES",
+        "column_default": null,
+        "ordinal_position": 10
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "wallet_ledgers",
+        "udt_schema": "pg_catalog",
+        "column_name": "created_at",
+        "is_nullable": "NO",
+        "column_default": "now()",
+        "ordinal_position": 11
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "wallets",
+        "udt_schema": "pg_catalog",
+        "column_name": "id",
+        "is_nullable": "NO",
+        "column_default": "uuid_generate_v4()",
+        "ordinal_position": 1
+      },
+      {
+        "udt_name": "uuid",
+        "data_type": "uuid",
+        "table_name": "wallets",
+        "udt_schema": "pg_catalog",
+        "column_name": "user_id",
+        "is_nullable": "NO",
+        "column_default": null,
+        "ordinal_position": 2
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "wallets",
+        "udt_schema": "pg_catalog",
+        "column_name": "created_at",
+        "is_nullable": "NO",
+        "column_default": "now()",
+        "ordinal_position": 3
+      },
+      {
+        "udt_name": "timestamptz",
+        "data_type": "timestamp with time zone",
+        "table_name": "wallets",
+        "udt_schema": "pg_catalog",
+        "column_name": "updated_at",
+        "is_nullable": "NO",
+        "column_default": "now()",
+        "ordinal_position": 4
+      }
+    ],
+    "triggers": [
+      {
+        "name": "notify_job_broadcast_after_publish_audit",
+        "definition": "CREATE TRIGGER notify_job_broadcast_after_publish_audit AFTER INSERT ON audit_logs FOR EACH ROW WHEN (new.action = 'PUBLISH_JOB_RESERVED'::text AND new.entity_type = 'job'::text AND new.entity_id IS NOT NULL) EXECUTE FUNCTION private.notify_job_broadcast()",
+        "table_name": "audit_logs"
+      },
+      {
+        "name": "trg_audit_logs_immutable",
+        "definition": "CREATE TRIGGER trg_audit_logs_immutable BEFORE DELETE OR UPDATE ON audit_logs FOR EACH ROW EXECUTE FUNCTION prevent_mutation()",
+        "table_name": "audit_logs"
+      },
+      {
+        "name": "notify_craftsman_status_after_update",
+        "definition": "CREATE TRIGGER notify_craftsman_status_after_update AFTER UPDATE OF kyc_status ON craftsman_profiles FOR EACH ROW EXECUTE FUNCTION private.notify_craftsman_status_change()",
+        "table_name": "craftsman_profiles"
+      },
+      {
+        "name": "trg_admin_kyc_write_fence",
+        "definition": "CREATE TRIGGER trg_admin_kyc_write_fence BEFORE UPDATE ON craftsman_profiles FOR EACH ROW EXECUTE FUNCTION private.enforce_admin_kyc_write_fence()",
+        "table_name": "craftsman_profiles"
+      },
+      {
+        "name": "trg_audit_craftsman_radius_change",
+        "definition": "CREATE TRIGGER trg_audit_craftsman_radius_change AFTER UPDATE OF custom_match_radius_meters ON craftsman_profiles FOR EACH ROW WHEN (old.custom_match_radius_meters IS DISTINCT FROM new.custom_match_radius_meters) EXECUTE FUNCTION private.audit_craftsman_radius_change()",
+        "table_name": "craftsman_profiles"
+      },
+      {
+        "name": "trg_craftsman_profiles_client_update_guard",
+        "definition": "CREATE TRIGGER trg_craftsman_profiles_client_update_guard BEFORE UPDATE ON craftsman_profiles FOR EACH ROW EXECUTE FUNCTION private.guard_craftsman_client_update()",
+        "table_name": "craftsman_profiles"
+      },
+      {
+        "name": "trg_craftsman_profiles_set_updated_at",
+        "definition": "CREATE TRIGGER trg_craftsman_profiles_set_updated_at BEFORE UPDATE ON craftsman_profiles FOR EACH ROW EXECUTE FUNCTION set_updated_at()",
+        "table_name": "craftsman_profiles"
+      },
+      {
+        "name": "trg_guard_craftsman_primary_craft",
+        "definition": "CREATE TRIGGER trg_guard_craftsman_primary_craft BEFORE UPDATE OF primary_craft_id ON craftsman_profiles FOR EACH ROW EXECUTE FUNCTION guard_craftsman_primary_craft()",
+        "table_name": "craftsman_profiles"
+      },
+      {
+        "name": "trg_provider_reclassification_classification_fence",
+        "definition": "CREATE TRIGGER trg_provider_reclassification_classification_fence BEFORE UPDATE OF provider_type, activity_type ON craftsman_profiles FOR EACH ROW EXECUTE FUNCTION private.enforce_provider_reclassification_write_fence()",
+        "table_name": "craftsman_profiles"
+      },
+      {
+        "name": "trg_validate_craftsman_profile_role",
+        "definition": "CREATE TRIGGER trg_validate_craftsman_profile_role BEFORE INSERT OR UPDATE OF id ON craftsman_profiles FOR EACH ROW EXECUTE FUNCTION validate_craftsman_profile_role()",
+        "table_name": "craftsman_profiles"
+      },
+      {
+        "name": "trg_reservations_lifecycle_guard",
+        "definition": "CREATE TRIGGER trg_reservations_lifecycle_guard BEFORE INSERT OR UPDATE ON customer_reservations FOR EACH ROW EXECUTE FUNCTION guard_reservations_lifecycle()",
+        "table_name": "customer_reservations"
+      },
+      {
+        "name": "trg_validate_reservation_wallet_owner",
+        "definition": "CREATE TRIGGER trg_validate_reservation_wallet_owner BEFORE INSERT OR UPDATE OF wallet_id, customer_id ON customer_reservations FOR EACH ROW EXECUTE FUNCTION validate_reservation_wallet_owner()",
+        "table_name": "customer_reservations"
+      },
+      {
+        "name": "trg_financial_operations_immutable",
+        "definition": "CREATE TRIGGER trg_financial_operations_immutable BEFORE DELETE OR UPDATE ON financial_operations FOR EACH ROW EXECUTE FUNCTION prevent_mutation()",
+        "table_name": "financial_operations"
+      },
+      {
+        "name": "trg_job_commercial_snapshots_immutable",
+        "definition": "CREATE TRIGGER trg_job_commercial_snapshots_immutable BEFORE DELETE OR UPDATE ON job_commercial_snapshots FOR EACH ROW EXECUTE FUNCTION private.guard_job_commercial_snapshot_immutable()",
+        "table_name": "job_commercial_snapshots"
+      },
+      {
+        "name": "trg_job_commercial_snapshots_validate_insert",
+        "definition": "CREATE TRIGGER trg_job_commercial_snapshots_validate_insert BEFORE INSERT ON job_commercial_snapshots FOR EACH ROW EXECUTE FUNCTION private.guard_job_commercial_snapshot_insert()",
+        "table_name": "job_commercial_snapshots"
+      },
+      {
+        "name": "notify_job_expired_after_status_change",
+        "definition": "CREATE TRIGGER notify_job_expired_after_status_change AFTER UPDATE OF status ON jobs FOR EACH ROW EXECUTE FUNCTION private.notify_job_expired()",
+        "table_name": "jobs"
+      },
+      {
+        "name": "trg_jobs_active_customer_insert_fence",
+        "definition": "CREATE TRIGGER trg_jobs_active_customer_insert_fence BEFORE INSERT ON jobs FOR EACH ROW EXECUTE FUNCTION private.enforce_active_customer_job_insert()",
+        "table_name": "jobs"
+      },
+      {
+        "name": "trg_jobs_lifecycle_guard",
+        "definition": "CREATE TRIGGER trg_jobs_lifecycle_guard BEFORE INSERT OR UPDATE ON jobs FOR EACH ROW EXECUTE FUNCTION guard_jobs_lifecycle()",
+        "table_name": "jobs"
+      },
+      {
+        "name": "trg_validate_job_customer_role",
+        "definition": "CREATE TRIGGER trg_validate_job_customer_role BEFORE INSERT ON jobs FOR EACH ROW EXECUTE FUNCTION validate_job_customer_role()",
+        "table_name": "jobs"
+      },
+      {
+        "name": "trg_validate_job_reservation_owner",
+        "definition": "CREATE TRIGGER trg_validate_job_reservation_owner BEFORE INSERT OR UPDATE OF reservation_id, customer_id ON jobs FOR EACH ROW EXECUTE FUNCTION validate_job_reservation_owner()",
+        "table_name": "jobs"
+      },
+      {
+        "name": "trg_platform_settings_set_updated_at",
+        "definition": "CREATE TRIGGER trg_platform_settings_set_updated_at BEFORE UPDATE ON platform_settings FOR EACH ROW EXECUTE FUNCTION set_updated_at()",
+        "table_name": "platform_settings"
+      },
+      {
+        "name": "trg_profiles_account_status_insert_fence",
+        "definition": "CREATE TRIGGER trg_profiles_account_status_insert_fence BEFORE INSERT ON profiles FOR EACH ROW EXECUTE FUNCTION private.enforce_account_status_insert_fence()",
+        "table_name": "profiles"
+      },
+      {
+        "name": "trg_profiles_account_status_write_fence",
+        "definition": "CREATE TRIGGER trg_profiles_account_status_write_fence BEFORE UPDATE ON profiles FOR EACH ROW EXECUTE FUNCTION private.enforce_account_status_write_fence()",
+        "table_name": "profiles"
+      },
+      {
+        "name": "trg_profiles_block_admin_identity_insert",
+        "definition": "CREATE TRIGGER trg_profiles_block_admin_identity_insert BEFORE INSERT ON profiles FOR EACH ROW EXECUTE FUNCTION private.block_admin_profile_insert()",
+        "table_name": "profiles"
+      },
+      {
+        "name": "trg_profiles_client_update_guard",
+        "definition": "CREATE TRIGGER trg_profiles_client_update_guard BEFORE UPDATE ON profiles FOR EACH ROW EXECUTE FUNCTION private.guard_profiles_client_update()",
+        "table_name": "profiles"
+      },
+      {
+        "name": "trg_profiles_create_wallet",
+        "definition": "CREATE TRIGGER trg_profiles_create_wallet AFTER INSERT ON profiles FOR EACH ROW EXECUTE FUNCTION private.handle_new_profile()",
+        "table_name": "profiles"
+      },
+      {
+        "name": "trg_profiles_role_immutable",
+        "definition": "CREATE TRIGGER trg_profiles_role_immutable BEFORE UPDATE OF role ON profiles FOR EACH ROW EXECUTE FUNCTION prevent_profile_role_change()",
+        "table_name": "profiles"
+      },
+      {
+        "name": "trg_profiles_set_updated_at",
+        "definition": "CREATE TRIGGER trg_profiles_set_updated_at BEFORE UPDATE ON profiles FOR EACH ROW EXECUTE FUNCTION set_updated_at()",
+        "table_name": "profiles"
+      },
+      {
+        "name": "trg_promotion_credits_guard",
+        "definition": "CREATE TRIGGER trg_promotion_credits_guard BEFORE INSERT OR UPDATE ON promotion_credits FOR EACH ROW EXECUTE FUNCTION guard_promotion_credits()",
+        "table_name": "promotion_credits"
+      },
+      {
+        "name": "trg_promotions_set_updated_at",
+        "definition": "CREATE TRIGGER trg_promotions_set_updated_at BEFORE UPDATE ON promotions FOR EACH ROW EXECUTE FUNCTION set_updated_at()",
+        "table_name": "promotions"
+      },
+      {
+        "name": "trg_provider_category_activity_applicability",
+        "definition": "CREATE TRIGGER trg_provider_category_activity_applicability BEFORE INSERT OR UPDATE OF provider_id, category_id, status ON provider_category_assignments FOR EACH ROW EXECUTE FUNCTION private.guard_provider_category_activity_applicability()",
+        "table_name": "provider_category_assignments"
+      },
+      {
+        "name": "trg_p1a_guard_category_parent_cycle",
+        "definition": "CREATE TRIGGER trg_p1a_guard_category_parent_cycle BEFORE INSERT OR UPDATE OF parent_id ON service_categories FOR EACH ROW EXECUTE FUNCTION p1a_guard_category_parent_cycle()",
+        "table_name": "service_categories"
+      },
+      {
+        "name": "trg_service_categories_set_updated_at",
+        "definition": "CREATE TRIGGER trg_service_categories_set_updated_at BEFORE UPDATE ON service_categories FOR EACH ROW EXECUTE FUNCTION set_updated_at()",
+        "table_name": "service_categories"
+      },
+      {
+        "name": "trg_validate_wallet_ledger_operation_alignment",
+        "definition": "CREATE TRIGGER trg_validate_wallet_ledger_operation_alignment BEFORE INSERT ON wallet_ledgers FOR EACH ROW EXECUTE FUNCTION validate_wallet_ledger_operation_alignment()",
+        "table_name": "wallet_ledgers"
+      },
+      {
+        "name": "trg_wallet_ledgers_immutable",
+        "definition": "CREATE TRIGGER trg_wallet_ledgers_immutable BEFORE DELETE OR UPDATE ON wallet_ledgers FOR EACH ROW EXECUTE FUNCTION prevent_mutation()",
+        "table_name": "wallet_ledgers"
+      },
+      {
+        "name": "trg_validate_wallet_owner_role",
+        "definition": "CREATE TRIGGER trg_validate_wallet_owner_role BEFORE INSERT OR UPDATE OF user_id ON wallets FOR EACH ROW EXECUTE FUNCTION validate_wallet_owner_role()",
+        "table_name": "wallets"
+      },
+      {
+        "name": "trg_wallets_set_updated_at",
+        "definition": "CREATE TRIGGER trg_wallets_set_updated_at BEFORE UPDATE ON wallets FOR EACH ROW EXECUTE FUNCTION set_updated_at()",
+        "table_name": "wallets"
+      }
+    ],
+    "constraints": [
+      {
+        "name": "audit_logs_action_not_blank",
+        "type": "c",
+        "definition": "CHECK (btrim(action) <> ''::text)",
+        "table_name": "audit_logs"
+      },
+      {
+        "name": "audit_logs_actor_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (actor_id) REFERENCES auth.users(id) ON DELETE SET NULL",
+        "table_name": "audit_logs"
+      },
+      {
+        "name": "audit_logs_entity_type_not_blank",
+        "type": "c",
+        "definition": "CHECK (btrim(entity_type) <> ''::text)",
+        "table_name": "audit_logs"
+      },
+      {
+        "name": "audit_logs_pkey",
+        "type": "p",
+        "definition": "PRIMARY KEY (id)",
+        "table_name": "audit_logs"
+      },
+      {
+        "name": "audit_logs_reason_not_blank",
+        "type": "c",
+        "definition": "CHECK (reason IS NULL OR btrim(reason) <> ''::text)",
+        "table_name": "audit_logs"
+      },
+      {
+        "name": "category_activity_types_activity_p1a_ck",
+        "type": "c",
+        "definition": "CHECK (activity_type = ANY (ARRAY['SERVICES'::text, 'PRODUCTS_AND_GOODS'::text]))",
+        "table_name": "category_activity_types"
+      },
+      {
+        "name": "category_activity_types_category_p1a_fk",
+        "type": "f",
+        "definition": "FOREIGN KEY (category_id) REFERENCES service_categories(id) ON DELETE RESTRICT",
+        "table_name": "category_activity_types"
+      },
+      {
+        "name": "category_activity_types_pkey",
+        "type": "p",
+        "definition": "PRIMARY KEY (category_id, activity_type)",
+        "table_name": "category_activity_types"
+      },
+      {
+        "name": "craftsman_availability_requires_approval",
+        "type": "c",
+        "definition": "CHECK (NOT is_available OR kyc_status = 'APPROVED'::kyc_status)",
+        "table_name": "craftsman_profiles"
+      },
+      {
+        "name": "craftsman_base_address_not_blank",
+        "type": "c",
+        "definition": "CHECK (base_location_address IS NULL OR btrim(base_location_address) <> ''::text)",
+        "table_name": "craftsman_profiles"
+      },
+      {
+        "name": "craftsman_custom_match_radius_bounds",
+        "type": "c",
+        "definition": "CHECK (custom_match_radius_meters >= 300.00 AND custom_match_radius_meters <= 5000.00)",
+        "table_name": "craftsman_profiles"
+      },
+      {
+        "name": "craftsman_delay_reason_scope",
+        "type": "c",
+        "definition": "CHECK (delay_reason IS NULL OR kyc_status = 'PENDING_REVIEW'::kyc_status)",
+        "table_name": "craftsman_profiles"
+      },
+      {
+        "name": "craftsman_id_back_url_not_blank",
+        "type": "c",
+        "definition": "CHECK (national_id_back_url IS NULL OR btrim(national_id_back_url) <> ''::text)",
+        "table_name": "craftsman_profiles"
+      },
+      {
+        "name": "craftsman_id_front_url_not_blank",
+        "type": "c",
+        "definition": "CHECK (national_id_front_url IS NULL OR btrim(national_id_front_url) <> ''::text)",
+        "table_name": "craftsman_profiles"
+      },
+      {
+        "name": "craftsman_profiles_activity_type_p1a_ck",
+        "type": "c",
+        "definition": "CHECK (activity_type IS NULL OR (activity_type = ANY (ARRAY['SERVICES'::text, 'PRODUCTS_AND_GOODS'::text, 'BOTH'::text]))) NOT VALID",
+        "table_name": "craftsman_profiles"
+      },
+      {
+        "name": "craftsman_profiles_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (id) REFERENCES profiles(id) ON DELETE CASCADE",
+        "table_name": "craftsman_profiles"
+      },
+      {
+        "name": "craftsman_profiles_pkey",
+        "type": "p",
+        "definition": "PRIMARY KEY (id)",
+        "table_name": "craftsman_profiles"
+      },
+      {
+        "name": "craftsman_profiles_primary_craft_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (primary_craft_id) REFERENCES service_categories(id) ON DELETE RESTRICT",
+        "table_name": "craftsman_profiles"
+      },
+      {
+        "name": "craftsman_profiles_provider_type_p1a_ck",
+        "type": "c",
+        "definition": "CHECK (provider_type IS NULL OR (provider_type = ANY (ARRAY['CRAFTSMAN'::text, 'SHOP_STORE'::text, 'TRADER_MERCHANT'::text, 'SERVICE_PROVIDER'::text, 'HYBRID'::text]))) NOT VALID",
+        "table_name": "craftsman_profiles"
+      },
+      {
+        "name": "craftsman_rejection_reason_required",
+        "type": "c",
+        "definition": "CHECK (kyc_status = 'REJECTED'::kyc_status AND rejection_reason IS NOT NULL AND btrim(rejection_reason) <> ''::text OR kyc_status <> 'REJECTED'::kyc_status AND rejection_reason IS NULL)",
+        "table_name": "craftsman_profiles"
+      },
+      {
+        "name": "craftsman_review_round_positive",
+        "type": "c",
+        "definition": "CHECK (review_round >= 1)",
+        "table_name": "craftsman_profiles"
+      },
+      {
+        "name": "craftsman_submission_readiness",
+        "type": "c",
+        "definition": "CHECK (kyc_status = 'DRAFT'::kyc_status OR base_location IS NOT NULL AND national_id_front_url IS NOT NULL AND national_id_back_url IS NOT NULL)",
+        "table_name": "craftsman_profiles"
+      },
+      {
+        "name": "craftsman_suspension_reason_required",
+        "type": "c",
+        "definition": "CHECK (kyc_status = 'SUSPENDED'::kyc_status AND suspension_reason IS NOT NULL AND btrim(suspension_reason) <> ''::text OR kyc_status <> 'SUSPENDED'::kyc_status AND suspension_reason IS NULL)",
+        "table_name": "craftsman_profiles"
+      },
+      {
+        "name": "craftsman_work_areas_craftsman_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (craftsman_id) REFERENCES craftsman_profiles(id) ON DELETE CASCADE",
+        "table_name": "craftsman_work_areas"
+      },
+      {
+        "name": "craftsman_work_areas_pkey",
+        "type": "p",
+        "definition": "PRIMARY KEY (craftsman_id, region_id)",
+        "table_name": "craftsman_work_areas"
+      },
+      {
+        "name": "craftsman_work_areas_region_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (region_id) REFERENCES admin_regions(id) ON DELETE RESTRICT",
+        "table_name": "craftsman_work_areas"
+      },
+      {
+        "name": "customer_reservation_amount_matches_gross_net",
+        "type": "c",
+        "definition": "CHECK (amount = (gross_amount - promotion_coverage_amount))",
+        "table_name": "customer_reservations"
+      },
+      {
+        "name": "customer_reservation_amount_non_negative",
+        "type": "c",
+        "definition": "CHECK (amount >= 0::numeric)",
+        "table_name": "customer_reservations"
+      },
+      {
+        "name": "customer_reservation_gross_amount_non_negative",
+        "type": "c",
+        "definition": "CHECK (gross_amount >= 0::numeric)",
+        "table_name": "customer_reservations"
+      },
+      {
+        "name": "customer_reservation_promotion_coverage_non_negative",
+        "type": "c",
+        "definition": "CHECK (promotion_coverage_amount >= 0::numeric)",
+        "table_name": "customer_reservations"
+      },
+      {
+        "name": "customer_reservation_promotion_coverage_not_above_gross",
+        "type": "c",
+        "definition": "CHECK (promotion_coverage_amount <= gross_amount)",
+        "table_name": "customer_reservations"
+      },
+      {
+        "name": "customer_reservation_promotion_link_consistency",
+        "type": "c",
+        "definition": "CHECK (promotion_credit_id IS NULL AND promotion_coverage_amount = 0::numeric OR promotion_credit_id IS NOT NULL AND promotion_coverage_amount > 0::numeric)",
+        "table_name": "customer_reservations"
+      },
+      {
+        "name": "customer_reservation_state_timestamps",
+        "type": "c",
+        "definition": "CHECK (status = 'ACTIVE'::reservation_status AND consumed_at IS NULL AND released_at IS NULL OR status = 'CONSUMED'::reservation_status AND consumed_at IS NOT NULL AND released_at IS NULL OR status = 'RELEASED'::reservation_status AND consumed_at IS NULL AND released_at IS NOT NULL)",
+        "table_name": "customer_reservations"
+      },
+      {
+        "name": "customer_reservations_commercial_snapshot_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (commercial_snapshot_id) REFERENCES job_commercial_snapshots(id) ON DELETE RESTRICT",
+        "table_name": "customer_reservations"
+      },
+      {
+        "name": "customer_reservations_customer_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (customer_id) REFERENCES profiles(id) ON DELETE RESTRICT",
+        "table_name": "customer_reservations"
+      },
+      {
+        "name": "customer_reservations_pkey",
+        "type": "p",
+        "definition": "PRIMARY KEY (id)",
+        "table_name": "customer_reservations"
+      },
+      {
+        "name": "customer_reservations_promotion_credit_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (promotion_credit_id) REFERENCES promotion_credits(id) ON DELETE RESTRICT",
+        "table_name": "customer_reservations"
+      },
+      {
+        "name": "customer_reservations_wallet_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (wallet_id) REFERENCES wallets(id) ON DELETE RESTRICT",
+        "table_name": "customer_reservations"
+      },
+      {
+        "name": "financial_operation_idempotency_key_shape",
+        "type": "c",
+        "definition": "CHECK (btrim(idempotency_key) <> ''::text AND char_length(idempotency_key) <= 255)",
+        "table_name": "financial_operations"
+      },
+      {
+        "name": "financial_operation_reference_shape",
+        "type": "c",
+        "definition": "CHECK (operation_type = 'TOP_UP'::financial_operation_type AND job_id IS NULL AND match_id IS NULL AND reservation_id IS NULL AND provider_reference IS NOT NULL OR (operation_type = ANY (ARRAY['RESERVATION'::financial_operation_type, 'RELEASE'::financial_operation_type])) AND job_id IS NOT NULL AND reservation_id IS NOT NULL AND match_id IS NULL AND provider_reference IS NULL OR operation_type = 'MATCH'::financial_operation_type AND job_id IS NOT NULL AND match_id IS NOT NULL AND reservation_id IS NOT NULL AND provider_reference IS NULL OR operation_type = 'DEDUCTION'::financial_operation_type AND match_id IS NOT NULL AND provider_reference IS NULL OR operation_type = 'TECHNICAL_REFUND'::financial_operation_type OR operation_type = 'ADMIN_ADJUSTMENT'::financial_operation_type)",
+        "table_name": "financial_operations"
+      },
+      {
+        "name": "financial_operations_job_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE RESTRICT",
+        "table_name": "financial_operations"
+      },
+      {
+        "name": "financial_operations_match_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (match_id) REFERENCES matches(id) ON DELETE RESTRICT",
+        "table_name": "financial_operations"
+      },
+      {
+        "name": "financial_operations_pkey",
+        "type": "p",
+        "definition": "PRIMARY KEY (id)",
+        "table_name": "financial_operations"
+      },
+      {
+        "name": "financial_operations_reservation_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (reservation_id) REFERENCES customer_reservations(id) ON DELETE RESTRICT",
+        "table_name": "financial_operations"
+      },
+      {
+        "name": "job_commercial_snapshots_activity_ck",
+        "type": "c",
+        "definition": "CHECK (activity_type = ANY (ARRAY['SERVICES'::text, 'PRODUCTS_AND_GOODS'::text]))",
+        "table_name": "job_commercial_snapshots"
+      },
+      {
+        "name": "job_commercial_snapshots_category_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (category_id) REFERENCES service_categories(id) ON DELETE RESTRICT",
+        "table_name": "job_commercial_snapshots"
+      },
+      {
+        "name": "job_commercial_snapshots_currency_ck",
+        "type": "c",
+        "definition": "CHECK (currency = 'EGP'::text)",
+        "table_name": "job_commercial_snapshots"
+      },
+      {
+        "name": "job_commercial_snapshots_customer_configuration_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (customer_configuration_id) REFERENCES private.match_fee_configurations(id) ON DELETE RESTRICT",
+        "table_name": "job_commercial_snapshots"
+      },
+      {
+        "name": "job_commercial_snapshots_customer_fee_ck",
+        "type": "c",
+        "definition": "CHECK (customer_gross_fee >= 0::numeric)",
+        "table_name": "job_commercial_snapshots"
+      },
+      {
+        "name": "job_commercial_snapshots_customer_source_category_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (customer_source_category_id) REFERENCES service_categories(id) ON DELETE RESTRICT",
+        "table_name": "job_commercial_snapshots"
+      },
+      {
+        "name": "job_commercial_snapshots_customer_source_ck",
+        "type": "c",
+        "definition": "CHECK (customer_source_scope = ANY (ARRAY['CATEGORY_OVERRIDE'::text, 'PARENT_OVERRIDE'::text, 'ACTIVITY_DEFAULT'::text, 'GENERAL_DEFAULT'::text]))",
+        "table_name": "job_commercial_snapshots"
+      },
+      {
+        "name": "job_commercial_snapshots_job_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE RESTRICT",
+        "table_name": "job_commercial_snapshots"
+      },
+      {
+        "name": "job_commercial_snapshots_job_id_key",
+        "type": "u",
+        "definition": "UNIQUE (job_id)",
+        "table_name": "job_commercial_snapshots"
+      },
+      {
+        "name": "job_commercial_snapshots_pkey",
+        "type": "p",
+        "definition": "PRIMARY KEY (id)",
+        "table_name": "job_commercial_snapshots"
+      },
+      {
+        "name": "job_commercial_snapshots_provider_configuration_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (provider_configuration_id) REFERENCES private.match_fee_configurations(id) ON DELETE RESTRICT",
+        "table_name": "job_commercial_snapshots"
+      },
+      {
+        "name": "job_commercial_snapshots_provider_fee_ck",
+        "type": "c",
+        "definition": "CHECK (provider_gross_fee >= 0::numeric)",
+        "table_name": "job_commercial_snapshots"
+      },
+      {
+        "name": "job_commercial_snapshots_provider_source_category_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (provider_source_category_id) REFERENCES service_categories(id) ON DELETE RESTRICT",
+        "table_name": "job_commercial_snapshots"
+      },
+      {
+        "name": "job_commercial_snapshots_provider_source_ck",
+        "type": "c",
+        "definition": "CHECK (provider_source_scope = ANY (ARRAY['CATEGORY_OVERRIDE'::text, 'PARENT_OVERRIDE'::text, 'ACTIVITY_DEFAULT'::text, 'GENERAL_DEFAULT'::text]))",
+        "table_name": "job_commercial_snapshots"
+      },
+      {
+        "name": "job_commercial_snapshots_resolver_version_ck",
+        "type": "c",
+        "definition": "CHECK (resolver_version > 0)",
+        "table_name": "job_commercial_snapshots"
+      },
+      {
+        "name": "jobs_activity_type_p1a_ck",
+        "type": "c",
+        "definition": "CHECK (activity_type IS NULL OR (activity_type = ANY (ARRAY['SERVICES'::text, 'PRODUCTS_AND_GOODS'::text]))) NOT VALID",
+        "table_name": "jobs"
+      },
+      {
+        "name": "jobs_address_details_not_blank",
+        "type": "c",
+        "definition": "CHECK (btrim(address_details) <> ''::text)",
+        "table_name": "jobs"
+      },
+      {
+        "name": "jobs_budget_text_not_blank",
+        "type": "c",
+        "definition": "CHECK (budget_text IS NULL OR btrim(budget_text) <> ''::text)",
+        "table_name": "jobs"
+      },
+      {
+        "name": "jobs_craft_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (craft_id) REFERENCES service_categories(id) ON DELETE RESTRICT",
+        "table_name": "jobs"
+      },
+      {
+        "name": "jobs_customer_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (customer_id) REFERENCES profiles(id) ON DELETE RESTRICT",
+        "table_name": "jobs"
+      },
+      {
+        "name": "jobs_description_not_blank",
+        "type": "c",
+        "definition": "CHECK (btrim(description) <> ''::text)",
+        "table_name": "jobs"
+      },
+      {
+        "name": "jobs_lifecycle_consistency",
+        "type": "c",
+        "definition": "CHECK ((status = ANY (ARRAY['DRAFT'::job_status, 'PAYMENT_PENDING'::job_status])) AND published_at IS NULL AND expires_at IS NULL AND reservation_id IS NULL OR (status = ANY (ARRAY['OPEN'::job_status, 'MATCHED'::job_status, 'EXPIRED'::job_status])) AND published_at IS NOT NULL AND expires_at IS NOT NULL AND reservation_id IS NOT NULL AND expires_at > published_at)",
+        "table_name": "jobs"
+      },
+      {
+        "name": "jobs_pkey",
+        "type": "p",
+        "definition": "PRIMARY KEY (id)",
+        "table_name": "jobs"
+      },
+      {
+        "name": "jobs_published_not_before_created",
+        "type": "c",
+        "definition": "CHECK (published_at IS NULL OR published_at >= created_at)",
+        "table_name": "jobs"
+      },
+      {
+        "name": "jobs_region_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (region_id) REFERENCES admin_regions(id) ON DELETE RESTRICT",
+        "table_name": "jobs"
+      },
+      {
+        "name": "jobs_reservation_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (reservation_id) REFERENCES customer_reservations(id) ON DELETE RESTRICT",
+        "table_name": "jobs"
+      },
+      {
+        "name": "platform_settings_description_not_blank",
+        "type": "c",
+        "definition": "CHECK (description IS NULL OR btrim(description) <> ''::text)",
+        "table_name": "platform_settings"
+      },
+      {
+        "name": "platform_settings_key_format",
+        "type": "c",
+        "definition": "CHECK (key ~ '^[a-z0-9_]+([.][a-z0-9_]+)*$'::text)",
+        "table_name": "platform_settings"
+      },
+      {
+        "name": "platform_settings_pkey",
+        "type": "p",
+        "definition": "PRIMARY KEY (key)",
+        "table_name": "platform_settings"
+      },
+      {
+        "name": "platform_settings_updated_by_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (updated_by) REFERENCES auth.users(id) ON DELETE SET NULL",
+        "table_name": "platform_settings"
+      },
+      {
+        "name": "profiles_base_region_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (base_region_id) REFERENCES admin_regions(id) ON DELETE RESTRICT",
+        "table_name": "profiles"
+      },
+      {
+        "name": "profiles_first_name_not_blank",
+        "type": "c",
+        "definition": "CHECK (first_name IS NULL OR btrim(first_name) <> ''::text)",
+        "table_name": "profiles"
+      },
+      {
+        "name": "profiles_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (id) REFERENCES auth.users(id) ON DELETE CASCADE",
+        "table_name": "profiles"
+      },
+      {
+        "name": "profiles_last_name_not_blank",
+        "type": "c",
+        "definition": "CHECK (last_name IS NULL OR btrim(last_name) <> ''::text)",
+        "table_name": "profiles"
+      },
+      {
+        "name": "profiles_phone_format",
+        "type": "c",
+        "definition": "CHECK (phone ~ '^\\+?[0-9]{6,15}$'::text)",
+        "table_name": "profiles"
+      },
+      {
+        "name": "profiles_phone_key",
+        "type": "u",
+        "definition": "UNIQUE (phone)",
+        "table_name": "profiles"
+      },
+      {
+        "name": "profiles_phone_trimmed",
+        "type": "c",
+        "definition": "CHECK (btrim(phone) = phone)",
+        "table_name": "profiles"
+      },
+      {
+        "name": "profiles_pkey",
+        "type": "p",
+        "definition": "PRIMARY KEY (id)",
+        "table_name": "profiles"
+      },
+      {
+        "name": "profiles_suspension_state_consistency",
+        "type": "c",
+        "definition": "CHECK (account_status = 'SUSPENDED'::account_status AND suspension_reason IS NOT NULL AND btrim(suspension_reason) <> ''::text AND suspended_at IS NOT NULL OR account_status = 'ACTIVE'::account_status AND suspension_reason IS NULL AND suspended_at IS NULL)",
+        "table_name": "profiles"
+      },
+      {
+        "name": "promotion_credit_amount_positive",
+        "type": "c",
+        "definition": "CHECK (amount > 0::numeric)",
+        "table_name": "promotion_credits"
+      },
+      {
+        "name": "promotion_credit_state_consistency",
+        "type": "c",
+        "definition": "CHECK (status = 'ACTIVE'::credit_status AND used_at IS NULL AND match_id IS NULL OR status = 'USED'::credit_status AND used_at IS NOT NULL AND match_id IS NOT NULL OR status = 'EXPIRED'::credit_status AND used_at IS NULL AND match_id IS NULL)",
+        "table_name": "promotion_credits"
+      },
+      {
+        "name": "promotion_credits_match_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (match_id) REFERENCES matches(id) ON DELETE RESTRICT",
+        "table_name": "promotion_credits"
+      },
+      {
+        "name": "promotion_credits_pkey",
+        "type": "p",
+        "definition": "PRIMARY KEY (id)",
+        "table_name": "promotion_credits"
+      },
+      {
+        "name": "promotion_credits_promotion_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (promotion_id) REFERENCES promotions(id) ON DELETE RESTRICT",
+        "table_name": "promotion_credits"
+      },
+      {
+        "name": "promotion_credits_user_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (user_id) REFERENCES profiles(id) ON DELETE RESTRICT",
+        "table_name": "promotion_credits"
+      },
+      {
+        "name": "promotions_amount_positive",
+        "type": "c",
+        "definition": "CHECK (amount > 0::numeric)",
+        "table_name": "promotions"
+      },
+      {
+        "name": "promotions_code_key",
+        "type": "u",
+        "definition": "UNIQUE (code)",
+        "table_name": "promotions"
+      },
+      {
+        "name": "promotions_code_not_blank",
+        "type": "c",
+        "definition": "CHECK (btrim(code) <> ''::text)",
+        "table_name": "promotions"
+      },
+      {
+        "name": "promotions_per_user_limit_positive",
+        "type": "c",
+        "definition": "CHECK (per_user_limit >= 1)",
+        "table_name": "promotions"
+      },
+      {
+        "name": "promotions_pkey",
+        "type": "p",
+        "definition": "PRIMARY KEY (id)",
+        "table_name": "promotions"
+      },
+      {
+        "name": "promotions_quantity_positive",
+        "type": "c",
+        "definition": "CHECK (quantity IS NULL OR quantity > 0)",
+        "table_name": "promotions"
+      },
+      {
+        "name": "promotions_title_not_blank",
+        "type": "c",
+        "definition": "CHECK (btrim(title) <> ''::text)",
+        "table_name": "promotions"
+      },
+      {
+        "name": "promotions_window_valid",
+        "type": "c",
+        "definition": "CHECK (ends_at IS NULL OR ends_at > starts_at)",
+        "table_name": "promotions"
+      },
+      {
+        "name": "provider_category_assignments_category_p1a_fk",
+        "type": "f",
+        "definition": "FOREIGN KEY (category_id) REFERENCES service_categories(id) ON DELETE RESTRICT",
+        "table_name": "provider_category_assignments"
+      },
+      {
+        "name": "provider_category_assignments_pkey",
+        "type": "p",
+        "definition": "PRIMARY KEY (id)",
+        "table_name": "provider_category_assignments"
+      },
+      {
+        "name": "provider_category_assignments_provider_p1a_fk",
+        "type": "f",
+        "definition": "FOREIGN KEY (provider_id) REFERENCES craftsman_profiles(id) ON DELETE RESTRICT",
+        "table_name": "provider_category_assignments"
+      },
+      {
+        "name": "provider_category_assignments_review_state_p1a_ck",
+        "type": "c",
+        "definition": "CHECK (status = 'PENDING'::text AND reviewed_at IS NULL AND reviewed_by IS NULL AND withdrawn_at IS NULL AND withdrawn_by IS NULL AND withdrawal_reason IS NULL OR (status = ANY (ARRAY['APPROVED'::text, 'REJECTED'::text])) AND reviewed_at IS NOT NULL AND reviewed_by IS NOT NULL AND withdrawn_at IS NULL AND withdrawn_by IS NULL AND withdrawal_reason IS NULL OR status = 'WITHDRAWN'::text AND is_primary = false AND reviewed_at IS NOT NULL AND reviewed_by IS NOT NULL AND withdrawn_at IS NOT NULL AND withdrawn_by IS NOT NULL AND withdrawal_reason IS NOT NULL AND btrim(withdrawal_reason) <> ''::text)",
+        "table_name": "provider_category_assignments"
+      },
+      {
+        "name": "provider_category_assignments_reviewer_p1a_fk",
+        "type": "f",
+        "definition": "FOREIGN KEY (reviewed_by) REFERENCES auth.users(id) ON DELETE RESTRICT",
+        "table_name": "provider_category_assignments"
+      },
+      {
+        "name": "provider_category_assignments_status_p1a_ck",
+        "type": "c",
+        "definition": "CHECK (status = ANY (ARRAY['PENDING'::text, 'APPROVED'::text, 'REJECTED'::text, 'WITHDRAWN'::text]))",
+        "table_name": "provider_category_assignments"
+      },
+      {
+        "name": "provider_category_assignments_unique_pair_p1a_uq",
+        "type": "u",
+        "definition": "UNIQUE (provider_id, category_id)",
+        "table_name": "provider_category_assignments"
+      },
+      {
+        "name": "provider_category_assignments_withdrawn_by_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (withdrawn_by) REFERENCES auth.users(id) ON DELETE RESTRICT",
+        "table_name": "provider_category_assignments"
+      },
+      {
+        "name": "service_categories_name_ar_not_blank",
+        "type": "c",
+        "definition": "CHECK (btrim(name_ar) <> ''::text)",
+        "table_name": "service_categories"
+      },
+      {
+        "name": "service_categories_name_en_not_blank",
+        "type": "c",
+        "definition": "CHECK (btrim(name_en) <> ''::text)",
+        "table_name": "service_categories"
+      },
+      {
+        "name": "service_categories_not_own_parent_p1a_ck",
+        "type": "c",
+        "definition": "CHECK (parent_id IS NULL OR parent_id <> id) NOT VALID",
+        "table_name": "service_categories"
+      },
+      {
+        "name": "service_categories_parent_p1a_fk",
+        "type": "f",
+        "definition": "FOREIGN KEY (parent_id) REFERENCES service_categories(id) ON DELETE RESTRICT NOT VALID",
+        "table_name": "service_categories"
+      },
+      {
+        "name": "service_categories_pkey",
+        "type": "p",
+        "definition": "PRIMARY KEY (id)",
+        "table_name": "service_categories"
+      },
+      {
+        "name": "wallet_ledger_amount_non_zero",
+        "type": "c",
+        "definition": "CHECK (amount <> 0::numeric)",
+        "table_name": "wallet_ledgers"
+      },
+      {
+        "name": "wallet_ledger_amount_sign",
+        "type": "c",
+        "definition": "CHECK (entry_type = 'TOP_UP'::ledger_entry_type AND amount > 0::numeric OR entry_type = 'MATCH_FEE'::ledger_entry_type AND amount < 0::numeric OR entry_type = 'PROMOTION_COVERAGE'::ledger_entry_type AND amount > 0::numeric OR entry_type = 'TECHNICAL_REFUND'::ledger_entry_type AND amount > 0::numeric OR entry_type = 'ADMIN_ADJUSTMENT'::ledger_entry_type)",
+        "table_name": "wallet_ledgers"
+      },
+      {
+        "name": "wallet_ledger_notes_not_blank",
+        "type": "c",
+        "definition": "CHECK (notes IS NULL OR btrim(notes) <> ''::text)",
+        "table_name": "wallet_ledgers"
+      },
+      {
+        "name": "wallet_ledgers_job_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE RESTRICT",
+        "table_name": "wallet_ledgers"
+      },
+      {
+        "name": "wallet_ledgers_match_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (match_id) REFERENCES matches(id) ON DELETE RESTRICT",
+        "table_name": "wallet_ledgers"
+      },
+      {
+        "name": "wallet_ledgers_operation_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (operation_id) REFERENCES financial_operations(id) ON DELETE RESTRICT",
+        "table_name": "wallet_ledgers"
+      },
+      {
+        "name": "wallet_ledgers_pkey",
+        "type": "p",
+        "definition": "PRIMARY KEY (id)",
+        "table_name": "wallet_ledgers"
+      },
+      {
+        "name": "wallet_ledgers_reservation_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (reservation_id) REFERENCES customer_reservations(id) ON DELETE RESTRICT",
+        "table_name": "wallet_ledgers"
+      },
+      {
+        "name": "wallet_ledgers_wallet_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (wallet_id) REFERENCES wallets(id) ON DELETE RESTRICT",
+        "table_name": "wallet_ledgers"
+      },
+      {
+        "name": "wallets_pkey",
+        "type": "p",
+        "definition": "PRIMARY KEY (id)",
+        "table_name": "wallets"
+      },
+      {
+        "name": "wallets_user_id_fkey",
+        "type": "f",
+        "definition": "FOREIGN KEY (user_id) REFERENCES profiles(id) ON DELETE CASCADE",
+        "table_name": "wallets"
+      },
+      {
+        "name": "wallets_user_id_key",
+        "type": "u",
+        "definition": "UNIQUE (user_id)",
+        "table_name": "wallets"
+      }
+    ],
+    "enum_labels": [
+      {
+        "labels": [
+          "ACTIVE",
+          "USED",
+          "EXPIRED"
+        ],
+        "type_name": "public.credit_status"
+      },
+      {
+        "labels": [
+          "TOP_UP",
+          "RESERVATION",
+          "MATCH",
+          "DEDUCTION",
+          "RELEASE",
+          "TECHNICAL_REFUND",
+          "ADMIN_ADJUSTMENT"
+        ],
+        "type_name": "public.financial_operation_type"
+      },
+      {
+        "labels": [
+          "DRAFT",
+          "PAYMENT_PENDING",
+          "OPEN",
+          "MATCHED",
+          "EXPIRED"
+        ],
+        "type_name": "public.job_status"
+      },
+      {
+        "labels": [
+          "TOP_UP",
+          "MATCH_FEE",
+          "PROMOTION_COVERAGE",
+          "TECHNICAL_REFUND",
+          "ADMIN_ADJUSTMENT"
+        ],
+        "type_name": "public.ledger_entry_type"
+      },
+      {
+        "labels": [
+          "CUSTOMER",
+          "CRAFTSMAN",
+          "BOTH"
+        ],
+        "type_name": "public.promotion_applies_to"
+      },
+      {
+        "labels": [
+          "ALL",
+          "FIRST_MATCHERS"
+        ],
+        "type_name": "public.promotion_audience"
+      },
+      {
+        "labels": [
+          "DRAFT",
+          "ACTIVE",
+          "PAUSED",
+          "EXPIRED"
+        ],
+        "type_name": "public.promotion_status"
+      },
+      {
+        "labels": [
+          "ACTIVE",
+          "CONSUMED",
+          "RELEASED"
+        ],
+        "type_name": "public.reservation_status"
+      }
+    ]
+  },
+  "read_only_catalog_capture": true,
+  "database_mutation_attempted": false,
+  "hosted_makers_accessed": false,
+  "production_accessed": false
+}

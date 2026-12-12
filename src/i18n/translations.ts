@@ -1,0 +1,154 @@
+import type {
+  AccountStatus,
+  ActivityType,
+  CorrectionFieldKey,
+  FeeResolverScope,
+  JobStatus,
+  KycStatus,
+  LedgerEntryType,
+  Locale,
+  ProviderType,
+} from '../domain/types';
+
+export function formatEgp(amount: number, locale: Locale): string {
+  const formatted = new Intl.NumberFormat('en-EG', {
+    minimumFractionDigits: amount % 1 === 0 ? 0 : 2,
+    maximumFractionDigits: 2,
+  }).format(amount);
+  return locale === 'ar' ? `${formatted} ج.م` : `${formatted} EGP`;
+}
+
+export function formatDateTime(iso: string | null, locale: Locale): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return new Intl.DateTimeFormat(locale === 'ar' ? 'ar-EG' : 'en-GB', {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(d);
+}
+
+export function formatRemainingMinutes(expiresAt: string | null, nowMs: number, locale: Locale): string {
+  if (!expiresAt) return '—';
+  const diffMs = Date.parse(expiresAt) - nowMs;
+  if (diffMs <= 0) return locale === 'ar' ? 'منتهي' : 'Expired';
+  const totalSec = Math.floor(diffMs / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins >= 60) {
+    const hrs = Math.floor(mins / 60);
+    const remM = mins % 60;
+    return locale === 'ar' ? `${hrs} س ${remM} د` : `${hrs}h ${remM}m`;
+  }
+  return locale === 'ar'
+    ? `${mins} د ${secs.toString().padStart(2, '0')} ث`
+    : `${mins}m ${secs.toString().padStart(2, '0')}s`;
+}
+
+export function labelJobStatus(status: JobStatus, locale: Locale): string {
+  const map: Record<JobStatus, { ar: string; en: string }> = {
+    DRAFT: { ar: 'مسودة', en: 'Draft' },
+    OPEN: { ar: 'مفتوح للعروض', en: 'Open' },
+    MATCHED: { ar: 'تمت المطابقة', en: 'Matched' },
+    EXPIRED: { ar: 'منتهي', en: 'Expired' },
+  };
+  return map[status][locale];
+}
+
+export function labelKycStatus(status: KycStatus, locale: Locale): string {
+  const map: Record<KycStatus, { ar: string; en: string }> = {
+    DRAFT: { ar: 'مسودة توثيق', en: 'KYC Draft' },
+    PENDING_REVIEW: { ar: 'قيد المراجعة', en: 'Pending Review' },
+    APPROVED: { ar: 'معتمد', en: 'Approved' },
+    REJECTED: { ar: 'مرفوض', en: 'Rejected' },
+    SUSPENDED: { ar: 'توثيق معلق', en: 'KYC Suspended' },
+  };
+  return map[status][locale];
+}
+
+export function labelAccountStatus(status: AccountStatus, locale: Locale): string {
+  return status === 'ACTIVE'
+    ? locale === 'ar'
+      ? 'نشط'
+      : 'Active'
+    : locale === 'ar'
+    ? 'معلق'
+    : 'Suspended';
+}
+
+export function labelActivityType(type: ActivityType, locale: Locale): string {
+  const map: Record<ActivityType, { ar: string; en: string }> = {
+    SERVICES: { ar: 'خدمات ومصنعية', en: 'Services' },
+    PRODUCTS_AND_GOODS: { ar: 'منتجات وبضائع', en: 'Products & Goods' },
+    BOTH: { ar: 'خدمات ومنتجات', en: 'Services & Goods' },
+  };
+  return map[type][locale];
+}
+
+export function labelProviderType(type: ProviderType, locale: Locale): string {
+  const map: Record<ProviderType, { ar: string; en: string }> = {
+    CRAFTSMAN: { ar: 'صنايعي / حرفي', en: 'Craftsman' },
+    SHOP_STORE: { ar: 'محل / متجر', en: 'Shop / Store' },
+    TRADER_MERCHANT: { ar: 'تاجر / موزع', en: 'Trader / Merchant' },
+    SERVICE_PROVIDER: { ar: 'مقدم خدمة', en: 'Service Provider' },
+    HYBRID: { ar: 'هجين (خدمة + تجارة)', en: 'Hybrid' },
+  };
+  return map[type][locale];
+}
+
+export function labelFeeScope(scope: FeeResolverScope, locale: Locale): string {
+  const map: Record<FeeResolverScope, { ar: string; en: string }> = {
+    CATEGORY_OVERRIDE: { ar: 'تخصيص الفئة', en: 'Category override' },
+    PARENT_OVERRIDE: { ar: 'تخصيص الفئة الأم', en: 'Parent override' },
+    ACTIVITY_DEFAULT: { ar: 'افتراضي النشاط', en: 'Activity default' },
+    GENERAL_DEFAULT: { ar: 'الافتراضي العام', en: 'General default' },
+  };
+  return map[scope][locale];
+}
+
+export function labelLedgerType(type: LedgerEntryType, locale: Locale): string {
+  const map: Record<LedgerEntryType, { ar: string; en: string }> = {
+    TOP_UP: { ar: 'شحن رصيد', en: 'Top-Up' },
+    MATCH_FEE: { ar: 'رسوم مطابقة', en: 'Match Fee' },
+    PROMOTION_COVERAGE: { ar: 'تغطية ترويجية', en: 'Promo Coverage' },
+    TECHNICAL_REFUND: { ar: 'استرداد تقني', en: 'Technical Refund' },
+    ADMIN_ADJUSTMENT: { ar: 'تسوية إدارية', en: 'Admin Adjustment' },
+  };
+  return map[type][locale];
+}
+
+export function labelCorrectionField(field: CorrectionFieldKey, locale: Locale): string {
+  const map: Record<CorrectionFieldKey, { ar: string; en: string }> = {
+    base_location: { ar: 'إحداثيات الموقع الأساسي', en: 'Base Location Coordinates' },
+    base_location_address: { ar: 'عنوان المقر / السكن', en: 'Base Location Address' },
+    national_id_front_url: { ar: 'صورة وجه البطاقة الشخصية', en: 'National ID Front' },
+    national_id_back_url: { ar: 'صورة ظهر البطاقة الشخصية', en: 'National ID Back' },
+  };
+  return map[field][locale];
+}
+
+export function statusColorClass(status: string): string {
+  switch (status) {
+    case 'ACTIVE':
+    case 'APPROVED':
+    case 'MATCHED':
+    case 'CONSUMED':
+    case 'OPEN':
+      return 'text-[#15803D]';
+    case 'PENDING_REVIEW':
+    case 'AWAITING_PROVIDER_CONFIRMATION':
+    case 'DRAFT':
+    case 'RELEASED':
+      return 'text-[#B45309]';
+    case 'SUSPENDED':
+    case 'REJECTED':
+    case 'EXPIRED':
+    case 'DECLINED':
+    case 'REVOKED':
+      return 'text-[#B91C1C]';
+    default:
+      return 'text-stone-600';
+  }
+}

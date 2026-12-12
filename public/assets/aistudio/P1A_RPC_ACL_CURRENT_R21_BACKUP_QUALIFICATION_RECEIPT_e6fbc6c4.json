@@ -1,0 +1,32 @@
+{
+  "business_row_mutation": "NONE",
+  "candidate_apply_markers": [
+    "P1A_ADMIN_PROVIDER_RPC_EXECUTE_HARDENING_APPLY=PASS",
+    "P1A_ADMIN_PROVIDER_RPC_EXECUTE_HARDENING_RUNTIME_QUALIFICATION=NOT_RUN",
+    "P1A_ADMIN_PROVIDER_RPC_EXECUTE_HARDENING_TARGET=DISPOSABLE_ONLY"
+  ],
+  "candidate_effect_scope": "FUNCTION_EXECUTE_ACL_ONLY",
+  "candidate_sha256": "23d019448a513764d917a7fcda8c97dbe543d6eec463b808c86872014e729481",
+  "database": "postgres",
+  "database_identity": "postgres|17.6",
+  "disposable_container": "supabase_db_craftsmen-r21-48903642561-1",
+  "disposable_destroyed_by_orchestrator_finally": true,
+  "disposable_project_id": "craftsmen-r21-48903642561-1",
+  "functions_checked": 15,
+  "hosted_makers_mutated": false,
+  "makers_accessed": false,
+  "official_migration_ledger_entries": 14,
+  "production_accessed": false,
+  "run_id": "48903642561",
+  "runtime_test_markers": [
+    "P1A_ADMIN_PROVIDER_RPC_EXECUTE_TEST=PASS",
+    "P1A_ADMIN_PROVIDER_RPC_EXECUTE_TEST_FUNCTION_COUNT=15",
+    "P1A_ADMIN_PROVIDER_RPC_EXECUTE_TEST_DATA_MUTATION=NONE",
+    "P1A_ADMIN_PROVIDER_RPC_EXECUTE_TEST_ROLLBACK=PASS"
+  ],
+  "source_backup_run_id": "48446475912",
+  "source_backup_sha256": "5a830c0c151f1791368ed39a63e249d6df35cb6894e84e0b966cb1098504c7fc",
+  "status": "P1A_ADMIN_PROVIDER_RPC_EXECUTE_CURRENT_R21_BACKUP_DISPOSABLE_PASS",
+  "test_sha256": "4530a4143981b0bf8ff98859f47bd6bc31a400f7314db0894ee2485bc9177506",
+  "test_transaction": "READ_ONLY_ROLLBACK"
+}

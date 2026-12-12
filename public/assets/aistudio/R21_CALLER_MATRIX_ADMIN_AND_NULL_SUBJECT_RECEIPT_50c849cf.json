@@ -1,0 +1,519 @@
+{
+  "status": "R21_CALLER_MATRIX_ADMIN_AND_NULL_SUBJECT_NEGATIVE_PASS",
+  "run_id": "48903642561_1",
+  "database": "postgres",
+  "official_migration_ledger_entries": 14,
+  "official_migration_ledger_max": "20261209067000",
+  "admin_rpc_count": 9,
+  "admin_caller_classes": 5,
+  "admin_negative_cases": 45,
+  "owner_scoped_rpc_count": 17,
+  "null_subject_negative_cases": 17,
+  "total_cases": 62,
+  "cases": [
+    {
+      "rpc": "admin_initiate_provider_reclassification",
+      "caller_class": "anon",
+      "http_status": 401,
+      "expected_denial": "ACL_DENIED",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_initiate_provider_reclassification",
+      "caller_class": "authenticated_non_admin_aal1",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_initiate_provider_reclassification",
+      "caller_class": "authenticated_non_admin_aal2",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_initiate_provider_reclassification",
+      "caller_class": "admin_aal1",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_initiate_provider_reclassification",
+      "caller_class": "service_role_without_subject",
+      "http_status": 403,
+      "expected_denial": "AUTH_OR_FORBIDDEN",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_review_craftsman_kyc",
+      "caller_class": "anon",
+      "http_status": 401,
+      "expected_denial": "ACL_DENIED",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_review_craftsman_kyc",
+      "caller_class": "authenticated_non_admin_aal1",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_review_craftsman_kyc",
+      "caller_class": "authenticated_non_admin_aal2",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_review_craftsman_kyc",
+      "caller_class": "admin_aal1",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_review_craftsman_kyc",
+      "caller_class": "service_role_without_subject",
+      "http_status": 403,
+      "expected_denial": "AUTH_OR_FORBIDDEN",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_review_craftsman_primary_category_change",
+      "caller_class": "anon",
+      "http_status": 401,
+      "expected_denial": "ACL_DENIED",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_review_craftsman_primary_category_change",
+      "caller_class": "authenticated_non_admin_aal1",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_review_craftsman_primary_category_change",
+      "caller_class": "authenticated_non_admin_aal2",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_review_craftsman_primary_category_change",
+      "caller_class": "admin_aal1",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_review_craftsman_primary_category_change",
+      "caller_class": "service_role_without_subject",
+      "http_status": 403,
+      "expected_denial": "AUTH_OR_FORBIDDEN",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_review_craftsman_secondary_category",
+      "caller_class": "anon",
+      "http_status": 401,
+      "expected_denial": "ACL_DENIED",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_review_craftsman_secondary_category",
+      "caller_class": "authenticated_non_admin_aal1",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_review_craftsman_secondary_category",
+      "caller_class": "authenticated_non_admin_aal2",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_review_craftsman_secondary_category",
+      "caller_class": "admin_aal1",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_review_craftsman_secondary_category",
+      "caller_class": "service_role_without_subject",
+      "http_status": 403,
+      "expected_denial": "AUTH_OR_FORBIDDEN",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_review_provider_reclassification",
+      "caller_class": "anon",
+      "http_status": 401,
+      "expected_denial": "ACL_DENIED",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_review_provider_reclassification",
+      "caller_class": "authenticated_non_admin_aal1",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_review_provider_reclassification",
+      "caller_class": "authenticated_non_admin_aal2",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_review_provider_reclassification",
+      "caller_class": "admin_aal1",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_review_provider_reclassification",
+      "caller_class": "service_role_without_subject",
+      "http_status": 403,
+      "expected_denial": "AUTH_OR_FORBIDDEN",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_review_provider_reclassification_evidence",
+      "caller_class": "anon",
+      "http_status": 401,
+      "expected_denial": "ACL_DENIED",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_review_provider_reclassification_evidence",
+      "caller_class": "authenticated_non_admin_aal1",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_review_provider_reclassification_evidence",
+      "caller_class": "authenticated_non_admin_aal2",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_review_provider_reclassification_evidence",
+      "caller_class": "admin_aal1",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_review_provider_reclassification_evidence",
+      "caller_class": "service_role_without_subject",
+      "http_status": 403,
+      "expected_denial": "AUTH_OR_FORBIDDEN",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_set_account_status",
+      "caller_class": "anon",
+      "http_status": 401,
+      "expected_denial": "ACL_DENIED",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_set_account_status",
+      "caller_class": "authenticated_non_admin_aal1",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_set_account_status",
+      "caller_class": "authenticated_non_admin_aal2",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_set_account_status",
+      "caller_class": "admin_aal1",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_set_account_status",
+      "caller_class": "service_role_without_subject",
+      "http_status": 403,
+      "expected_denial": "AUTH_OR_FORBIDDEN",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_set_category_activity_type",
+      "caller_class": "anon",
+      "http_status": 401,
+      "expected_denial": "ACL_DENIED",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_set_category_activity_type",
+      "caller_class": "authenticated_non_admin_aal1",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_set_category_activity_type",
+      "caller_class": "authenticated_non_admin_aal2",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_set_category_activity_type",
+      "caller_class": "admin_aal1",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_set_category_activity_type",
+      "caller_class": "service_role_without_subject",
+      "http_status": 403,
+      "expected_denial": "AUTH_OR_FORBIDDEN",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_set_match_fee_configuration",
+      "caller_class": "anon",
+      "http_status": 401,
+      "expected_denial": "ACL_DENIED",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_set_match_fee_configuration",
+      "caller_class": "authenticated_non_admin_aal1",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_set_match_fee_configuration",
+      "caller_class": "authenticated_non_admin_aal2",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_set_match_fee_configuration",
+      "caller_class": "admin_aal1",
+      "http_status": 400,
+      "expected_denial": "FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "admin_set_match_fee_configuration",
+      "caller_class": "service_role_without_subject",
+      "http_status": 403,
+      "expected_denial": "AUTH_OR_FORBIDDEN",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "accept_job_match",
+      "caller_class": "service_role_without_subject",
+      "http_status": 200,
+      "expected_denial": "AUTH_OR_FORBIDDEN",
+      "postgrest_code": "AUTH_REQUIRED",
+      "structured_auth_required_error": true
+    },
+    {
+      "rpc": "add_craftsman_service",
+      "caller_class": "service_role_without_subject",
+      "http_status": 400,
+      "expected_denial": "AUTH_OR_FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "cancel_provider_reclassification",
+      "caller_class": "service_role_without_subject",
+      "http_status": 403,
+      "expected_denial": "AUTH_OR_FORBIDDEN",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "deactivate_push_device",
+      "caller_class": "service_role_without_subject",
+      "http_status": 403,
+      "expected_denial": "AUTH_OR_FORBIDDEN",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "provider_decide_provider_reclassification",
+      "caller_class": "service_role_without_subject",
+      "http_status": 403,
+      "expected_denial": "AUTH_OR_FORBIDDEN",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "publish_job_with_reservation",
+      "caller_class": "service_role_without_subject",
+      "http_status": 200,
+      "expected_denial": "AUTH_OR_FORBIDDEN",
+      "postgrest_code": "AUTH_REQUIRED",
+      "structured_auth_required_error": true
+    },
+    {
+      "rpc": "register_provider_reclassification_evidence",
+      "caller_class": "service_role_without_subject",
+      "http_status": 403,
+      "expected_denial": "AUTH_OR_FORBIDDEN",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "remap_craftsman_service",
+      "caller_class": "service_role_without_subject",
+      "http_status": 400,
+      "expected_denial": "AUTH_OR_FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "request_craftsman_secondary_category",
+      "caller_class": "service_role_without_subject",
+      "http_status": 403,
+      "expected_denial": "AUTH_OR_FORBIDDEN",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "resubmit_craftsman_correction",
+      "caller_class": "service_role_without_subject",
+      "http_status": 403,
+      "expected_denial": "AUTH_OR_FORBIDDEN",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "save_craftsman_correction",
+      "caller_class": "service_role_without_subject",
+      "http_status": 403,
+      "expected_denial": "AUTH_OR_FORBIDDEN",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "send_match_chat_message",
+      "caller_class": "service_role_without_subject",
+      "http_status": 403,
+      "expected_denial": "AUTH_OR_FORBIDDEN",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "submit_craftsman_primary_category_change",
+      "caller_class": "service_role_without_subject",
+      "http_status": 403,
+      "expected_denial": "AUTH_OR_FORBIDDEN",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "submit_provider_reclassification_request",
+      "caller_class": "service_role_without_subject",
+      "http_status": 403,
+      "expected_denial": "AUTH_OR_FORBIDDEN",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "touch_push_device",
+      "caller_class": "service_role_without_subject",
+      "http_status": 403,
+      "expected_denial": "AUTH_OR_FORBIDDEN",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "withdraw_craftsman_secondary_category",
+      "caller_class": "service_role_without_subject",
+      "http_status": 403,
+      "expected_denial": "AUTH_OR_FORBIDDEN",
+      "postgrest_code": "42501",
+      "structured_auth_required_error": false
+    },
+    {
+      "rpc": "withdraw_craftsman_service",
+      "caller_class": "service_role_without_subject",
+      "http_status": 400,
+      "expected_denial": "AUTH_OR_FORBIDDEN",
+      "postgrest_code": "P0001",
+      "structured_auth_required_error": false
+    }
+  ],
+  "pre_state_fingerprint": "67865902d76c8b80147d29c5f226f25c4b1139b2da5e59e75826c137b3a5066f",
+  "post_state_fingerprint": "67865902d76c8b80147d29c5f226f25c4b1139b2da5e59e75826c137b3a5066f",
+  "post_test_state": "EXACT_BASELINE",
+  "fixture_rows_removed": true,
+  "test_service_containers_removed": true,
+  "makers_accessed": false,
+  "production_accessed": false,
+  "hosted_makers_mutated": false
+}

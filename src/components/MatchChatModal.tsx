@@ -1,0 +1,310 @@
+import React, { useState } from 'react';
+import { Phone, Send, Star, X } from 'lucide-react';
+import type { AccountStatus, Locale, MarketplaceState, MatchRecord } from '../domain/types';
+import { formatDateTime, formatEgp } from '../i18n/translations';
+
+interface MatchChatModalProps {
+  state: MarketplaceState;
+  match: MatchRecord;
+  viewerRole: 'CUSTOMER' | 'PROVIDER';
+  viewerId: string;
+  viewerAccountStatus: AccountStatus;
+  locale: Locale;
+  onClose: () => void;
+  onSendMessage: (matchId: string, body: string) => void;
+  onSubmitReview?: (matchId: string, rating: number, comment: string) => void;
+}
+
+export const MatchChatModal: React.FC<MatchChatModalProps> = ({
+  state,
+  match,
+  viewerRole,
+  viewerId,
+  viewerAccountStatus,
+  locale,
+  onClose,
+  onSendMessage,
+  onSubmitReview,
+}) => {
+  const isAr = locale === 'ar';
+  const [messageBody, setMessageBody] = useState('');
+  const [rating, setRating] = useState<number>(5);
+  const [comment, setComment] = useState('');
+
+  const job = state.jobs.find((j) => j.id === match.jobId);
+  const customer = state.customers.find((c) => c.id === match.customerId);
+  const provider = state.providers.find((p) => p.id === match.providerId);
+  const messages = state.chatMessages.filter((m) => m.matchId === match.id);
+  const existingReview = state.reviews.find((r) => r.matchId === match.id);
+  const windowOpen = Date.parse(match.communicationWindowUntil) > Date.now();
+  const canSend = viewerAccountStatus === 'ACTIVE' && windowOpen;
+
+  const counterpartName =
+    viewerRole === 'CUSTOMER'
+      ? isAr
+        ? provider?.fullNameAr
+        : provider?.fullNameEn
+      : isAr
+      ? customer?.fullNameAr
+      : customer?.fullNameEn;
+
+  const counterpartPhone =
+    viewerRole === 'CUSTOMER' ? match.providerPhoneRevealed : match.customerPhoneRevealed;
+
+  const handleSend = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!messageBody.trim()) return;
+    onSendMessage(match.id, messageBody);
+    setMessageBody('');
+  };
+
+  const handleReview = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onSubmitReview) return;
+    onSubmitReview(match.id, rating, comment);
+    setComment('');
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-stone-950/40 flex justify-end"
+      role="dialog"
+      aria-modal="true"
+      aria-label={isAr ? 'تفاصيل ومحادثة المطابقة' : 'Match Details & Chat'}
+    >
+      <div className="w-full max-w-xl bg-white h-full flex flex-col border-s border-stone-200">
+        {/* Header */}
+        <div className="px-5 py-4 border-b border-stone-200 flex items-start justify-between gap-4">
+          <div className="min-w-0">
+            <p className="text-xs text-stone-500 font-mono-num">
+              {match.id} · {formatDateTime(match.createdAt, locale)}
+            </p>
+            <h2 className="text-base font-bold text-[#14171A] truncate mt-0.5">
+              {job?.title ?? (isAr ? 'مطابقة نشطة' : 'Active Match')}
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label={isAr ? 'إغلاق المحادثة' : 'Close match drawer'}
+            className="p-2 text-stone-500 hover:text-[#14171A] rounded-lg hover:bg-stone-100 shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Contact & Commercial Breakdown */}
+        <div className="px-5 py-4 bg-stone-50 border-b border-stone-200 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-xs text-stone-500">
+                {viewerRole === 'CUSTOMER'
+                  ? isAr
+                    ? 'مقدم الخدمة المطابق'
+                    : 'Matched Provider'
+                  : isAr
+                  ? 'العميل'
+                  : 'Customer'}
+              </p>
+              <p className="text-sm font-bold text-[#14171A]">{counterpartName}</p>
+            </div>
+            <div className="flex items-center gap-2 text-sm font-mono-num font-semibold text-[#0F766E]">
+              <Phone className="w-4 h-4" />
+              <span dir="ltr">{counterpartPhone}</span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-stone-600 pt-2 border-t border-stone-200">
+            <span>
+              {isAr ? 'رسومك' : 'Your fee'}:{' '}
+              <strong className="font-mono-num text-[#14171A]">
+                {formatEgp(
+                  viewerRole === 'CUSTOMER'
+                    ? match.customerGrossFeeEgp
+                    : match.providerGrossFeeEgp,
+                  locale
+                )}
+              </strong>
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              {isAr ? 'التغطية الترويجية' : 'Promo coverage'}:{' '}
+              <strong className="font-mono-num text-[#15803D]">
+                {formatEgp(
+                  viewerRole === 'CUSTOMER'
+                    ? match.customerPromotionCoverageEgp
+                    : match.providerPromotionCoverageEgp,
+                  locale
+                )}
+              </strong>
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              {isAr ? 'الصافي المخصوم' : 'Net charged'}:{' '}
+              <strong className="font-mono-num text-[#14171A]">
+                {formatEgp(
+                  viewerRole === 'CUSTOMER'
+                    ? match.customerNetPaidEgp
+                    : match.providerNetPaidEgp,
+                  locale
+                )}
+              </strong>
+            </span>
+          </div>
+
+          <p className="text-xs text-stone-500">
+            {isAr ? 'نافذة التواصل مفتوحة حتى' : 'Communication window open until'}:{' '}
+            <span className="font-mono-num text-stone-700">
+              {formatDateTime(match.communicationWindowUntil, locale)}
+            </span>
+          </p>
+        </div>
+
+        {/* Messages List */}
+        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3">
+          {messages.length === 0 ? (
+            <p className="text-sm text-stone-500 text-center py-8">
+              {isAr
+                ? 'ابدأ التنسيق حول الموعد وتفاصيل التنفيذ هنا.'
+                : 'Coordinate visit timing and execution details here.'}
+            </p>
+          ) : (
+            messages.map((msg) => {
+              const isMine = msg.senderId === viewerId;
+              return (
+                <div
+                  key={msg.id}
+                  className={`flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
+                >
+                  <div
+                    className={`max-w-[85%] rounded-xl px-3.5 py-2.5 text-sm ${
+                      isMine
+                        ? 'bg-[#0F766E] text-white'
+                        : 'bg-stone-100 text-[#14171A] border border-stone-200'
+                    }`}
+                  >
+                    <p className="whitespace-pre-wrap leading-relaxed">{msg.body}</p>
+                  </div>
+                  <span className="text-[11px] text-stone-400 font-mono-num mt-1">
+                    {formatDateTime(msg.createdAt, locale)}
+                  </span>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Chat Composer */}
+        <form
+          onSubmit={handleSend}
+          className="px-5 py-3 border-t border-stone-200 bg-white space-y-2"
+        >
+          {!canSend && (
+            <p className="text-xs text-[#B91C1C]">
+              {viewerAccountStatus !== 'ACTIVE'
+                ? isAr
+                  ? 'الحساب معلق — المحادثة متاحة للقراءة فقط.'
+                  : 'Account suspended — chat is read-only.'
+                : isAr
+                ? 'انتهت نافذة التواصل — المحادثة للقراءة فقط.'
+                : 'Communication window ended — chat is read-only.'}
+            </p>
+          )}
+          <div className="flex items-center gap-2">
+            <label htmlFor="match-chat-input" className="sr-only">
+              {isAr ? 'اكتب رسالة' : 'Write a message'}
+            </label>
+            <input
+              id="match-chat-input"
+              type="text"
+              value={messageBody}
+              onChange={(e) => setMessageBody(e.target.value)}
+              disabled={!canSend}
+              placeholder={
+                isAr ? 'اكتب رسالة للطرف الآخر...' : 'Write a message to coordinate...'
+              }
+              className="flex-1 px-3 py-2 text-sm border border-stone-300 rounded-lg disabled:bg-stone-100"
+            />
+            <button
+              type="submit"
+              disabled={!canSend || !messageBody.trim()}
+              className="px-4 py-2 text-sm font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <Send className="w-4 h-4" />
+              <span>{isAr ? 'إرسال' : 'Send'}</span>
+            </button>
+          </div>
+        </form>
+
+        {/* Post-Match Review Section (Customer) */}
+        {viewerRole === 'CUSTOMER' && onSubmitReview && (
+          <div className="px-5 py-4 border-t border-stone-200 bg-stone-50 space-y-3">
+            <h3 className="text-xs font-bold text-[#14171A]">
+              {isAr ? 'تقييم الخدمة بعد المطابقة' : 'Post-Match Service Review'}
+            </h3>
+            {existingReview ? (
+              <div className="text-xs text-stone-700 space-y-1">
+                <div className="flex items-center gap-1 text-[#B45309] font-mono-num font-semibold">
+                  <Star className="w-3.5 h-3.5 fill-current" />
+                  <span>{existingReview.rating} / 5</span>
+                  {existingReview.isHidden && (
+                    <span className="text-[#B91C1C] ms-2">
+                      ({isAr ? 'مخفي إدارياً' : 'Hidden by moderation'})
+                    </span>
+                  )}
+                </div>
+                <p className="text-stone-600">{existingReview.comment}</p>
+              </div>
+            ) : (
+              <form onSubmit={handleReview} className="space-y-2.5">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs text-stone-600">
+                    {isAr ? 'التقييم:' : 'Rating:'}
+                  </span>
+                  <div className="flex items-center gap-1">
+                    {[1, 2, 3, 4, 5].map((star) => (
+                      <button
+                        key={star}
+                        type="button"
+                        aria-label={`${star} ${isAr ? 'نجوم' : 'stars'}`}
+                        onClick={() => setRating(star)}
+                        className={`p-1 rounded ${
+                          star <= rating ? 'text-[#B45309]' : 'text-stone-300'
+                        }`}
+                      >
+                        <Star
+                          className={`w-4 h-4 ${star <= rating ? 'fill-current' : ''}`}
+                        />
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="flex gap-2">
+                  <label htmlFor="review-comment-input" className="sr-only">
+                    {isAr ? 'تعليق التقييم' : 'Review comment'}
+                  </label>
+                  <input
+                    id="review-comment-input"
+                    type="text"
+                    value={comment}
+                    onChange={(e) => setComment(e.target.value)}
+                    placeholder={
+                      isAr ? 'اكتب تقييمك لجودة الخدمة والالتزام...' : 'Share feedback on quality and punctuality...'
+                    }
+                    className="flex-1 px-3 py-1.5 text-xs bg-white border border-stone-300 rounded-lg"
+                  />
+                  <button
+                    type="submit"
+                    className="px-3 py-1.5 text-xs font-semibold text-white bg-[#14171A] hover:bg-stone-800 rounded-lg whitespace-nowrap shrink-0"
+                  >
+                    {isAr ? 'إرسال التقييم' : 'Submit Review'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};

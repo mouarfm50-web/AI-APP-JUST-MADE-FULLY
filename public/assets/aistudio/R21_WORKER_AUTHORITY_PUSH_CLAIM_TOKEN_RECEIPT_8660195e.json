@@ -1,0 +1,218 @@
+{
+  "status": "R21_WORKER_AUTHORITY_PUSH_CLAIM_TOKEN_PASS",
+  "run_id": "48903642561_1",
+  "database": "postgres",
+  "official_migration_ledger_entries": 14,
+  "official_migration_ledger_max": "20261209067000",
+  "worker_rpc_count": 8,
+  "worker_acl_contract": "8_OF_8_SERVICE_ROLE_ONLY",
+  "reconciliation_horizon_setting": "24H_DISPOSABLE_ONLY",
+  "baseline_reconciliation_horizon_setting_missing": true,
+  "worker_authority_denial_cases": 8,
+  "worker_service_role_cases": 18,
+  "maintenance_cases": 3,
+  "reconcile_cases": 2,
+  "claim_batch_rows": 4,
+  "push_claim_token_cases": 12,
+  "total_cases": 26,
+  "cases": [
+    {
+      "case": "worker_authority_denied:claim_notification_push_deliveries",
+      "rpc": "claim_notification_push_deliveries",
+      "caller_class": "authenticated_without_worker_authority",
+      "expected": "ACL_DENIED",
+      "postgrest_code": "42501",
+      "status": "PASS"
+    },
+    {
+      "case": "worker_authority_denied:expire_stale_promotion_credits",
+      "rpc": "expire_stale_promotion_credits",
+      "caller_class": "authenticated_without_worker_authority",
+      "expected": "ACL_DENIED",
+      "postgrest_code": "42501",
+      "status": "PASS"
+    },
+    {
+      "case": "worker_authority_denied:mark_notification_push_delivery_failed#6",
+      "rpc": "mark_notification_push_delivery_failed#6",
+      "caller_class": "authenticated_without_worker_authority",
+      "expected": "ACL_DENIED",
+      "postgrest_code": "42501",
+      "status": "PASS"
+    },
+    {
+      "case": "worker_authority_denied:mark_notification_push_delivery_failed#7",
+      "rpc": "mark_notification_push_delivery_failed#7",
+      "caller_class": "authenticated_without_worker_authority",
+      "expected": "ACL_DENIED",
+      "postgrest_code": "42501",
+      "status": "PASS"
+    },
+    {
+      "case": "worker_authority_denied:mark_notification_push_delivery_sent",
+      "rpc": "mark_notification_push_delivery_sent",
+      "caller_class": "authenticated_without_worker_authority",
+      "expected": "ACL_DENIED",
+      "postgrest_code": "42501",
+      "status": "PASS"
+    },
+    {
+      "case": "worker_authority_denied:reconcile_notification_push_deliveries",
+      "rpc": "reconcile_notification_push_deliveries",
+      "caller_class": "authenticated_without_worker_authority",
+      "expected": "ACL_DENIED",
+      "postgrest_code": "42501",
+      "status": "PASS"
+    },
+    {
+      "case": "worker_authority_denied:release_expired_jobs",
+      "rpc": "release_expired_jobs",
+      "caller_class": "authenticated_without_worker_authority",
+      "expected": "ACL_DENIED",
+      "postgrest_code": "42501",
+      "status": "PASS"
+    },
+    {
+      "case": "worker_authority_denied:run_financial_maintenance",
+      "rpc": "run_financial_maintenance",
+      "caller_class": "authenticated_without_worker_authority",
+      "expected": "ACL_DENIED",
+      "postgrest_code": "42501",
+      "status": "PASS"
+    },
+    {
+      "case": "service_role_expire_stale_promotion_credits",
+      "rpc": "expire_stale_promotion_credits",
+      "caller_class": "service_role_without_subject",
+      "outcome": "ok_zero_expired",
+      "status": "PASS"
+    },
+    {
+      "case": "service_role_release_expired_jobs",
+      "rpc": "release_expired_jobs",
+      "caller_class": "service_role_without_subject",
+      "outcome": "ok_zero_released_zero_errors",
+      "status": "PASS"
+    },
+    {
+      "case": "service_role_run_financial_maintenance",
+      "rpc": "run_financial_maintenance",
+      "caller_class": "service_role_without_subject",
+      "outcome": "ok_zero_release_zero_credit",
+      "status": "PASS"
+    },
+    {
+      "case": "service_role_reconcile_repairs_one_missing_delivery",
+      "rpc": "reconcile_notification_push_deliveries",
+      "caller_class": "service_role_without_subject",
+      "outcome": "inserted_one",
+      "status": "PASS"
+    },
+    {
+      "case": "service_role_reconcile_idempotent_replay",
+      "rpc": "reconcile_notification_push_deliveries",
+      "caller_class": "service_role_without_subject",
+      "outcome": "inserted_zero",
+      "status": "PASS"
+    },
+    {
+      "case": "service_role_claims_four_synthetic_deliveries",
+      "rpc": "claim_notification_push_deliveries",
+      "caller_class": "service_role_without_subject",
+      "outcome": "four_unique_claims",
+      "status": "PASS"
+    },
+    {
+      "case": "wrong_claim_token_cannot_mark_sent",
+      "rpc": "mark_notification_push_delivery_sent",
+      "caller_class": "service_role_without_subject",
+      "outcome": "false_without_state_change",
+      "status": "PASS"
+    },
+    {
+      "case": "expired_lease_reclaimed_with_new_fencing_token",
+      "rpc": "claim_notification_push_deliveries",
+      "caller_class": "service_role_without_subject",
+      "outcome": "attempt_two_new_token",
+      "status": "PASS"
+    },
+    {
+      "case": "superseded_claim_token_cannot_complete_new_lease",
+      "rpc": "mark_notification_push_delivery_sent",
+      "caller_class": "service_role_without_subject",
+      "outcome": "false_new_claim_preserved",
+      "status": "PASS"
+    },
+    {
+      "case": "current_claim_marks_sent",
+      "rpc": "mark_notification_push_delivery_sent",
+      "caller_class": "service_role_without_subject",
+      "outcome": "true",
+      "status": "PASS"
+    },
+    {
+      "case": "sent_replay_is_fenced",
+      "rpc": "mark_notification_push_delivery_sent",
+      "caller_class": "service_role_without_subject",
+      "outcome": "false_terminal_row_unchanged",
+      "status": "PASS"
+    },
+    {
+      "case": "failed6_wrong_token_rejected",
+      "rpc": "mark_notification_push_delivery_failed#6",
+      "caller_class": "service_role_without_subject",
+      "outcome": "false_without_state_change",
+      "status": "PASS"
+    },
+    {
+      "case": "failed6_current_token_accepts_retry",
+      "rpc": "mark_notification_push_delivery_failed#6",
+      "caller_class": "service_role_without_subject",
+      "outcome": "true_pending_retry_token_cleared",
+      "status": "PASS"
+    },
+    {
+      "case": "failed6_replay_is_fenced",
+      "rpc": "mark_notification_push_delivery_failed#6",
+      "caller_class": "service_role_without_subject",
+      "outcome": "false",
+      "status": "PASS"
+    },
+    {
+      "case": "failed7_wrong_token_rejected",
+      "rpc": "mark_notification_push_delivery_failed#7",
+      "caller_class": "service_role_without_subject",
+      "outcome": "false_without_state_change",
+      "status": "PASS"
+    },
+    {
+      "case": "failed7_retry_after_is_capped",
+      "rpc": "mark_notification_push_delivery_failed#7",
+      "caller_class": "service_role_without_subject",
+      "outcome": "true_retry_after_capped_at_one_hour",
+      "status": "PASS"
+    },
+    {
+      "case": "failed7_replay_is_fenced",
+      "rpc": "mark_notification_push_delivery_failed#7",
+      "caller_class": "service_role_without_subject",
+      "outcome": "false",
+      "status": "PASS"
+    },
+    {
+      "case": "eighth_attempt_failure_terminalizes_delivery",
+      "rpc": "mark_notification_push_delivery_failed#7",
+      "caller_class": "service_role_without_subject",
+      "outcome": "failed_terminal_claim_cleared",
+      "status": "PASS"
+    }
+  ],
+  "pre_state_fingerprint": "67865902d76c8b80147d29c5f226f25c4b1139b2da5e59e75826c137b3a5066f",
+  "post_state_fingerprint": "67865902d76c8b80147d29c5f226f25c4b1139b2da5e59e75826c137b3a5066f",
+  "post_test_state": "EXACT_BASELINE",
+  "fixture_rows_removed": true,
+  "test_service_containers_removed": true,
+  "makers_accessed": false,
+  "production_accessed": false,
+  "hosted_makers_mutated": false
+}

@@ -1,0 +1,995 @@
+import React, { useMemo, useState } from 'react';
+import { CheckCircle2, MapPin, MessageSquare, ShieldAlert, Star } from 'lucide-react';
+import {
+  computeWalletSummary,
+  findEligibleProvidersForJob,
+} from '../domain/eligibility';
+import type {
+  ActivityType,
+  CategoryRequestType,
+  CorrectionFieldKey,
+  Locale,
+  MarketplaceState,
+  MatchRecord,
+  ProviderProfile,
+  ProviderType,
+} from '../domain/types';
+import {
+  formatDateTime,
+  formatEgp,
+  formatRemainingMinutes,
+  labelActivityType,
+  labelCorrectionField,
+  labelKycStatus,
+  labelProviderType,
+  statusColorClass,
+} from '../i18n/translations';
+import { WalletPanel } from './WalletPanel';
+
+export type ProviderTab = 'feed' | 'matches' | 'profile' | 'wallet';
+
+interface ProviderWorkspaceProps {
+  state: MarketplaceState;
+  provider: ProviderProfile;
+  activeTab: ProviderTab;
+  onTabChange: (tab: ProviderTab) => void;
+  locale: Locale;
+  nowMs: number;
+  onAcceptJob: (jobId: string) => void;
+  onUpdateProfile: (payload: {
+    isAvailable?: boolean;
+    customMatchRadiusMeters?: number;
+    workRegionIds?: string[];
+  }) => void;
+  onHandleCorrection: (
+    mode: 'SAVE' | 'RESUBMIT',
+    updates: {
+      baseLocationAddress?: string;
+      nationalIdFrontUrl?: string;
+      nationalIdBackUrl?: string;
+    }
+  ) => void;
+  onSubmitCategoryRequest: (payload: {
+    requestType: CategoryRequestType;
+    targetCategoryId: string;
+    retainOldPrimaryAsSecondary: boolean;
+    reconciliationPlan: Array<{
+      serviceId: string;
+      action: 'REMAP' | 'WITHDRAW';
+      newCategoryId?: string;
+    }>;
+    reason: string;
+  }) => void;
+  onSubmitReclassification: (payload: {
+    targetProviderType: ProviderType;
+    targetActivityType: ActivityType;
+    storefrontPhotoUrl: string;
+    reason: string;
+  }) => void;
+  onRespondReclassification: (
+    requestId: string,
+    action: 'CONFIRM' | 'DECLINE',
+    storefrontPhotoUrl?: string
+  ) => void;
+  onTopUp: (amountEgp: number, idempotencyKey: string) => void;
+  onOpenMatch: (match: MatchRecord) => void;
+}
+
+export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
+  state,
+  provider,
+  activeTab,
+  onTabChange,
+  locale,
+  nowMs,
+  onAcceptJob,
+  onUpdateProfile,
+  onHandleCorrection,
+  onSubmitCategoryRequest,
+  onSubmitReclassification,
+  onRespondReclassification,
+  onTopUp,
+  onOpenMatch,
+}) => {
+  const isAr = locale === 'ar';
+  const nowIso = new Date(nowMs).toISOString();
+
+  // Guided Correction form state
+  const [corrAddress, setCorrAddress] = useState(provider.baseLocationAddress);
+  const [corrFrontUrl, setCorrFrontUrl] = useState(provider.nationalIdFrontUrl);
+  const [corrBackUrl, setCorrBackUrl] = useState(provider.nationalIdBackUrl);
+
+  // Category Change Request state
+  const [catReqType, setCatReqType] = useState<CategoryRequestType>('ADD_SECONDARY');
+  const [targetCatId, setTargetCatId] = useState<string>('cat_painting');
+  const [retainOldPrimary, setRetainOldPrimary] = useState<boolean>(false);
+  const [catReason, setCatReason] = useState('');
+  const [reconcileActions, setReconcileActions] = useState<Record<string, 'REMAP' | 'WITHDRAW'>>({});
+
+  // Reclassification Request state
+  const [targetProvType, setTargetProvType] = useState<ProviderType>('HYBRID');
+  const [targetActType, setTargetActType] = useState<ActivityType>('BOTH');
+  const [storefrontUrl, setStorefrontUrl] = useState(provider.storefrontPhotoUrl ?? '');
+  const [reclassReason, setReclassReason] = useState('');
+
+  const wallet = useMemo(
+    () =>
+      computeWalletSummary({
+        userId: provider.id,
+        ledgers: state.ledgers,
+        reservations: state.reservations,
+        promotionCredits: state.promotionCredits,
+        nowIso,
+      }),
+    [provider.id, state.ledgers, state.reservations, state.promotionCredits, nowIso]
+  );
+
+  const openCorrectionTask = useMemo(
+    () => state.kycTasks.find((t) => t.providerId === provider.id && t.status === 'OPEN') ?? null,
+    [state.kycTasks, provider.id]
+  );
+
+  const awaitingReclassRequests = useMemo(
+    () =>
+      state.reclassificationRequests.filter(
+        (r) => r.providerId === provider.id && r.status === 'AWAITING_PROVIDER_CONFIRMATION'
+      ),
+    [state.reclassificationRequests, provider.id]
+  );
+
+  // Live Broadcast Discovery Feed evaluated through canonical eligibility engine
+  const feedItems = useMemo(() => {
+    const openJobs = state.jobs.filter(
+      (j) => j.status === 'OPEN' && j.snapshot && (!j.expiresAt || Date.parse(j.expiresAt) > nowMs)
+    );
+    const items: Array<{
+      job: (typeof openJobs)[number];
+      distanceBucketMeters: number;
+      grossFeeEgp: number;
+      promotionCoverageEgp: number;
+      netFeeEgp: number;
+    }> = [];
+
+    for (const job of openJobs) {
+      const eligible = findEligibleProvidersForJob({
+        job,
+        providerGrossFeeEgp: job.snapshot!.providerGrossFeeEgp,
+        providers: [provider],
+        ledgers: state.ledgers,
+        reservations: state.reservations,
+        promotionCredits: state.promotionCredits,
+        broadcastFanoutLimit: 10,
+        nowIso,
+      });
+      if (eligible.length > 0) {
+        items.push({
+          job,
+          distanceBucketMeters: eligible[0].distanceBucketMeters,
+          grossFeeEgp: eligible[0].grossFeeEgp,
+          promotionCoverageEgp: eligible[0].promotionCoverageEgp,
+          netFeeEgp: eligible[0].netFeeEgp,
+        });
+      }
+    }
+    return items;
+  }, [state.jobs, state.ledgers, state.reservations, state.promotionCredits, provider, nowIso, nowMs]);
+
+  const myMatches = useMemo(
+    () => state.matches.filter((m) => m.providerId === provider.id),
+    [state.matches, provider.id]
+  );
+
+  const myActivePrimaryServices = useMemo(
+    () =>
+      state.providerServices.filter(
+        (s) => s.providerId === provider.id && s.categoryId === provider.primaryCategoryId && s.isActive
+      ),
+    [state.providerServices, provider.id, provider.primaryCategoryId]
+  );
+
+  const isSuspended = provider.accountStatus !== 'ACTIVE';
+  const primaryCat = state.categories.find((c) => c.id === provider.primaryCategoryId);
+
+  const handleToggleRegion = (regionId: string) => {
+    const has = provider.workRegionIds.includes(regionId);
+    const next = has
+      ? provider.workRegionIds.filter((r) => r !== regionId)
+      : [...provider.workRegionIds, regionId];
+    if (next.length > 0) {
+      onUpdateProfile({ workRegionIds: next });
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Account Suspension Notice */}
+      {isSuspended && (
+        <div
+          role="alert"
+          className="bg-red-50/80 border border-red-200 rounded-xl p-4 flex items-start gap-3"
+        >
+          <ShieldAlert className="w-5 h-5 text-[#B91C1C] shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <h2 className="text-sm font-bold text-[#B91C1C]">
+              {isAr ? 'حساب مقدم الخدمة معلق مؤقتاً' : 'Provider Account Suspended'}
+            </h2>
+            <p className="text-xs text-stone-700">{provider.suspensionReasonVisible}</p>
+          </div>
+        </div>
+      )}
+
+      {/* Guided KYC Correction Banner (v1.9.1) */}
+      {openCorrectionTask && (
+        <section
+          data-testid="provider-correction-panel"
+          className="bg-amber-50/80 border border-amber-300 rounded-xl p-5 space-y-4"
+        >
+          <div>
+            <p className="text-xs font-mono-num text-[#B45309] font-semibold">
+              {isAr
+                ? `مهمة تصحيح التوثيق · الجولة ${provider.reviewRound}`
+                : `KYC Correction Task · Review Round ${provider.reviewRound}`}
+            </p>
+            <h2 className="text-base font-bold text-[#14171A] mt-0.5">
+              {isAr
+                ? 'مطلوب تعديل الحقول التالية فقط لإتمام المراجعة'
+                : 'Please Update the Requested Fields to Complete Verification'}
+            </h2>
+            {openCorrectionTask.adminNote && (
+              <p className="text-xs text-stone-700 mt-1">{openCorrectionTask.adminNote}</p>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {(Object.entries(openCorrectionTask.requestedFields) as Array<[CorrectionFieldKey, string]>).map(
+              ([fieldKey, reason]) => (
+                <div key={fieldKey} className="bg-white border border-amber-200 rounded-lg p-3.5 space-y-2">
+                  <label
+                    htmlFor={`corr-${fieldKey}`}
+                    className="block text-xs font-bold text-[#14171A]"
+                  >
+                    {labelCorrectionField(fieldKey, locale)}
+                  </label>
+                  <p className="text-xs text-[#B45309]">{reason}</p>
+                  {fieldKey === 'base_location_address' && (
+                    <input
+                      id={`corr-${fieldKey}`}
+                      type="text"
+                      value={corrAddress}
+                      onChange={(e) => setCorrAddress(e.target.value)}
+                      className="w-full px-3 py-1.5 text-sm border border-stone-300 rounded-lg"
+                    />
+                  )}
+                  {fieldKey === 'national_id_front_url' && (
+                    <input
+                      id={`corr-${fieldKey}`}
+                      type="text"
+                      value={corrFrontUrl}
+                      onChange={(e) => setCorrFrontUrl(e.target.value)}
+                      className="w-full px-3 py-1.5 text-sm font-mono-num border border-stone-300 rounded-lg"
+                    />
+                  )}
+                  {fieldKey === 'national_id_back_url' && (
+                    <input
+                      id={`corr-${fieldKey}`}
+                      type="text"
+                      value={corrBackUrl}
+                      onChange={(e) => setCorrBackUrl(e.target.value)}
+                      className="w-full px-3 py-1.5 text-sm font-mono-num border border-stone-300 rounded-lg"
+                    />
+                  )}
+                  {fieldKey === 'base_location' && (
+                    <p className="text-xs font-mono-num text-stone-600">
+                      {provider.baseLocation.lat.toFixed(4)}, {provider.baseLocation.lng.toFixed(4)}
+                    </p>
+                  )}
+                </div>
+              )
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={() =>
+                onHandleCorrection('SAVE', {
+                  baseLocationAddress: corrAddress,
+                  nationalIdFrontUrl: corrFrontUrl,
+                  nationalIdBackUrl: corrBackUrl,
+                })
+              }
+              className="px-4 py-2 text-xs font-semibold text-stone-800 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg whitespace-nowrap"
+            >
+              {isAr ? 'حفظ التعديلات كمسودة' : 'Save Correction Draft'}
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onHandleCorrection('RESUBMIT', {
+                  baseLocationAddress: corrAddress,
+                  nationalIdFrontUrl: corrFrontUrl,
+                  nationalIdBackUrl: corrBackUrl,
+                })
+              }
+              className="px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg whitespace-nowrap"
+            >
+              {isAr ? 'إعادة الإرسال للمراجعة' : 'Resubmit for Review'}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Admin-Initiated Reclassification Confirmation Banner */}
+      {awaitingReclassRequests.map((req) => (
+        <section
+          key={req.id}
+          className="bg-stone-50 border border-stone-300 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="space-y-1">
+            <h3 className="text-sm font-bold text-[#14171A]">
+              {isAr
+                ? 'طلب إعادة تصنيف مقترح من إدارة المنصة'
+                : 'Admin-Initiated Reclassification Awaiting Confirmation'}
+            </h3>
+            <p className="text-xs text-stone-600">
+              {labelProviderType(req.targetProviderType, locale)} ·{' '}
+              {labelActivityType(req.targetActivityType, locale)} — {req.reason}
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => onRespondReclassification(req.id, 'CONFIRM', storefrontUrl)}
+              className="px-3.5 py-1.5 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg whitespace-nowrap"
+            >
+              {isAr ? 'تأكيد وإرسال للاعتماد' : 'Confirm'}
+            </button>
+            <button
+              type="button"
+              onClick={() => onRespondReclassification(req.id, 'DECLINE')}
+              className="px-3.5 py-1.5 text-xs font-semibold text-[#B91C1C] bg-white border border-red-200 hover:bg-red-50 rounded-lg whitespace-nowrap"
+            >
+              {isAr ? 'رفض' : 'Decline'}
+            </button>
+          </div>
+        </section>
+      ))}
+
+      {/* Operational Header Bar & Availability Toggle */}
+      <div className="bg-white border border-stone-200 rounded-xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500">
+            <span className={`font-bold ${statusColorClass(provider.kycStatus)}`} data-testid="provider-kyc-status">
+              {labelKycStatus(provider.kycStatus, locale)}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>{labelProviderType(provider.providerType, locale)}</span>
+            <span aria-hidden="true">·</span>
+            <span>{isAr ? primaryCat?.nameAr : primaryCat?.nameEn}</span>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono-num">
+              {isAr ? 'نطاق' : 'Radius'} {provider.customMatchRadiusMeters}m
+            </span>
+            {provider.ratingCount > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="inline-flex items-center gap-1 font-mono-num text-[#B45309] font-semibold">
+                  <Star className="w-3.5 h-3.5 fill-current" />
+                  {provider.ratingAverage} ({provider.ratingCount})
+                </span>
+              </>
+            )}
+          </div>
+          {provider.kycDelayReason && (
+            <p className="text-xs text-[#B45309]">
+              {isAr ? 'ملاحظة تأخير المراجعة' : 'Review delay note'}: {provider.kycDelayReason}
+            </p>
+          )}
+          {provider.kycRejectionReason && (
+            <p className="text-xs text-[#B91C1C]">
+              {isAr ? 'سبب قرار التوثيق' : 'KYC decision reason'}: {provider.kycRejectionReason}
+            </p>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-4 shrink-0">
+          <div className="text-xs text-stone-600">
+            {isAr ? 'المتاح' : 'Available'}:{' '}
+            <strong className="font-mono-num text-[#14171A]">
+              {formatEgp(wallet.availableBalanceEgp, locale)}
+            </strong>
+          </div>
+          <button
+            type="button"
+            data-testid="provider-availability-toggle"
+            disabled={isSuspended || provider.kycStatus !== 'APPROVED'}
+            onClick={() => onUpdateProfile({ isAvailable: !provider.isAvailable })}
+            className={`px-4 py-2 text-xs font-semibold rounded-lg border whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed ${
+              provider.isAvailable
+                ? 'bg-[#0F766E] text-white border-[#0F766E] hover:bg-[#115E59]'
+                : 'bg-white text-stone-700 border-stone-300 hover:bg-stone-50'
+            }`}
+          >
+            {provider.isAvailable
+              ? isAr
+                ? 'متاح لاستقبال الطلبات'
+                : 'Available for Jobs'
+              : isAr
+              ? 'غير متاح حالياً'
+              : 'Currently Offline'}
+          </button>
+        </div>
+      </div>
+
+      {/* Tabs */}
+      <div className="flex items-center gap-1 p-1 bg-stone-200/70 rounded-lg w-fit max-w-full overflow-x-auto">
+        <button
+          type="button"
+          onClick={() => onTabChange('feed')}
+          className={`px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+            activeTab === 'feed'
+              ? 'bg-white text-[#14171A] shadow-xs'
+              : 'text-stone-600 hover:text-[#14171A]'
+          }`}
+        >
+          {isAr ? 'الطلبات المتاحة' : 'Live Job Feed'} (
+          <span className="font-mono-num">{feedItems.length}</span>)
+        </button>
+        <button
+          type="button"
+          onClick={() => onTabChange('matches')}
+          className={`px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+            activeTab === 'matches'
+              ? 'bg-white text-[#14171A] shadow-xs'
+              : 'text-stone-600 hover:text-[#14171A]'
+          }`}
+        >
+          {isAr ? 'مطابقاتي والمحادثات' : 'Matches & Chat'} (
+          <span className="font-mono-num">{myMatches.length}</span>)
+        </button>
+        <button
+          type="button"
+          onClick={() => onTabChange('profile')}
+          className={`px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+            activeTab === 'profile'
+              ? 'bg-white text-[#14171A] shadow-xs'
+              : 'text-stone-600 hover:text-[#14171A]'
+          }`}
+        >
+          {isAr ? 'النطاق والفئات والتصنيف' : 'Radius, Categories & KYC'}
+        </button>
+        <button
+          type="button"
+          onClick={() => onTabChange('wallet')}
+          className={`px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+            activeTab === 'wallet'
+              ? 'bg-white text-[#14171A] shadow-xs'
+              : 'text-stone-600 hover:text-[#14171A]'
+          }`}
+        >
+          {isAr ? 'المحفظة التشغيلية' : 'Operational Wallet'}
+        </button>
+      </div>
+
+      {/* TAB 1: Live Broadcast Discovery Feed */}
+      {activeTab === 'feed' && (
+        <div className="space-y-4">
+          {feedItems.length === 0 ? (
+            <div className="bg-white border border-stone-200 rounded-xl p-10 text-center space-y-2">
+              <p className="text-sm font-semibold text-[#14171A]">
+                {isAr
+                  ? 'لا توجد بطاقات طلبات مؤهلة في نطاقك حالياً'
+                  : 'No Eligible Job Cards in Your Discovery Radius'}
+              </p>
+              <p className="text-xs text-stone-500 max-w-md mx-auto">
+                {provider.kycStatus !== 'APPROVED'
+                  ? isAr
+                    ? 'تظهر الطلبات فور اعتماد ملف التوثيق وتفعيل حالة التوفر.'
+                    : 'Live requests appear once your KYC is APPROVED and availability is ON.'
+                  : !provider.isAvailable
+                  ? isAr
+                    ? 'فعّل زر "متاح لاستقبال الطلبات" أعلاه لعرض الطلبات القريبة.'
+                    : 'Turn on Availability above to receive matching requests.'
+                  : isAr
+                  ? 'تحقق من اتساع نطاق المطابقة ومناطق العمل المعتمدة والرصيد المتاح.'
+                  : 'Adjust your custom match radius, work areas, or available wallet balance.'}
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {feedItems.map(({ job, distanceBucketMeters, grossFeeEgp, promotionCoverageEgp, netFeeEgp }) => {
+                const cat = state.categories.find((c) => c.id === job.craftId);
+                const reg = state.regions.find((r) => r.id === job.regionId);
+                return (
+                  <article
+                    key={job.id}
+                    data-testid={`provider-feed-job-${job.id}`}
+                    className="bg-white border border-stone-200 rounded-xl p-5 flex flex-col justify-between gap-4"
+                  >
+                    <div className="space-y-2">
+                      <div className="flex items-start justify-between gap-3">
+                        <h3 className="text-base font-bold text-[#14171A]">{job.title}</h3>
+                        <span className="text-xs font-mono-num font-semibold text-[#B45309] shrink-0">
+                          {formatRemainingMinutes(job.expiresAt, nowMs, locale)}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500">
+                        <span>{isAr ? cat?.nameAr : cat?.nameEn}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{labelActivityType(job.activityType, locale)}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="inline-flex items-center gap-1">
+                          <MapPin className="w-3.5 h-3.5" />
+                          {isAr ? reg?.nameAr : reg?.nameEn}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono-num text-stone-700 font-semibold">
+                          ~{distanceBucketMeters}m
+                        </span>
+                      </div>
+
+                      <p className="text-sm text-stone-600 leading-relaxed">{job.description}</p>
+                      {job.budgetText && (
+                        <p className="text-xs text-stone-500">
+                          {isAr ? 'الميزانية التقديرية' : 'Customer budget'}:{' '}
+                          <span className="font-mono-num text-stone-800">{job.budgetText}</span>
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="pt-3 border-t border-stone-100 flex flex-wrap items-center justify-between gap-3">
+                      <div className="text-xs text-stone-600 space-y-0.5">
+                        <div>
+                          {isAr ? 'رسوم المطابقة' : 'Match Fee'}:{' '}
+                          <strong className="font-mono-num text-[#14171A]">
+                            {formatEgp(netFeeEgp, locale)}
+                          </strong>
+                          {promotionCoverageEgp > 0 && (
+                            <span className="text-[#15803D] ms-1.5">
+                              ({isAr ? 'بعد خصم' : 'after'} {formatEgp(promotionCoverageEgp, locale)}{' '}
+                              {isAr ? 'من' : 'off'} {formatEgp(grossFeeEgp, locale)})
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-stone-400">
+                          {isAr
+                            ? 'أول قبول مؤهل يفوز بالمطابقة فوراً — غير الفائزين يدفعون 0 ج.م'
+                            : 'First valid acceptance wins atomically — others pay 0 EGP'}
+                        </p>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => onAcceptJob(job.id)}
+                        className="px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                      >
+                        <CheckCircle2 className="w-4 h-4" />
+                        <span>{isAr ? 'قبول الطلب الآن' : 'Accept Job'}</span>
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 2: Active Matches & Chat */}
+      {activeTab === 'matches' && (
+        <div className="space-y-3">
+          {myMatches.length === 0 ? (
+            <div className="bg-white border border-stone-200 rounded-xl p-10 text-center text-sm text-stone-500">
+              {isAr ? 'لا توجد مطابقات نشطة أو سابقة بعد.' : 'No matches yet.'}
+            </div>
+          ) : (
+            myMatches.map((match) => {
+              const job = state.jobs.find((j) => j.id === match.jobId);
+              const customer = state.customers.find((c) => c.id === match.customerId);
+              const msgCount = state.chatMessages.filter((m) => m.matchId === match.id).length;
+              return (
+                <article
+                  key={match.id}
+                  className="bg-white border border-stone-200 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                >
+                  <div className="space-y-1">
+                    <h3 className="text-base font-bold text-[#14171A]">{job?.title}</h3>
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500">
+                      <span>{isAr ? customer?.fullNameAr : customer?.fullNameEn}</span>
+                      <span aria-hidden="true">·</span>
+                      <span dir="ltr" className="font-mono-num text-[#0F766E] font-semibold">
+                        {match.customerPhoneRevealed}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono-num">
+                        {isAr ? 'صافي الرسوم' : 'Net fee'}: {formatEgp(match.providerNetPaidEgp, locale)}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono-num">{formatDateTime(match.createdAt, locale)}</span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onOpenMatch(match)}
+                    className="px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  >
+                    <MessageSquare className="w-4 h-4" />
+                    <span>
+                      {isAr ? 'فتح المحادثة' : 'Open Chat'} ({msgCount})
+                    </span>
+                  </button>
+                </article>
+              );
+            })
+          )}
+        </div>
+      )}
+
+      {/* TAB 3: Operational Profile, Radius, Categories & Reclassification */}
+      {activeTab === 'profile' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          {/* Left: Radius & Work Areas */}
+          <section className="lg:col-span-5 bg-white border border-stone-200 rounded-xl p-5 space-y-5">
+            <div>
+              <h2 className="text-base font-bold text-[#14171A]">
+                {isAr ? 'نطاق المطابقة ومناطق العمل' : 'Match Radius & Work Areas'}
+              </h2>
+              <p className="text-xs text-stone-500 mt-1">
+                {isAr
+                  ? 'نطاق التغطية الجغرافي المخصص بين 300 متر و 5000 متر من موقعك الأساسي.'
+                  : 'Custom geodesic discovery radius between 300m and 5000m from your base location.'}
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <label htmlFor="provider-radius-slider" className="font-semibold text-stone-700">
+                  {isAr ? 'نطاق المطابقة المخصص' : 'Custom Match Radius'}
+                </label>
+                <span className="font-mono-num font-bold text-[#0F766E]">
+                  {provider.customMatchRadiusMeters} m
+                </span>
+              </div>
+              <input
+                id="provider-radius-slider"
+                type="range"
+                min={300}
+                max={5000}
+                step={100}
+                disabled={isSuspended}
+                value={provider.customMatchRadiusMeters}
+                onChange={(e) =>
+                  onUpdateProfile({ customMatchRadiusMeters: Number(e.target.value) })
+                }
+                className="w-full accent-[#0F766E]"
+              />
+              <div className="flex justify-between text-[11px] font-mono-num text-stone-400">
+                <span>300m</span>
+                <span>2500m</span>
+                <span>5000m</span>
+              </div>
+            </div>
+
+            <div className="space-y-2 pt-3 border-t border-stone-100">
+              <p className="text-xs font-semibold text-stone-700">
+                {isAr ? 'المناطق الإدارية المعتمدة' : 'Active Work Regions'}
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                {state.regions.map((reg) => {
+                  const checked = provider.workRegionIds.includes(reg.id);
+                  return (
+                    <label
+                      key={reg.id}
+                      className="flex items-center gap-2 text-xs text-stone-700 p-2 rounded-lg border border-stone-200 cursor-pointer hover:bg-stone-50"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={isSuspended}
+                        onChange={() => handleToggleRegion(reg.id)}
+                        className="accent-[#0F766E]"
+                      />
+                      <span className="truncate">{isAr ? reg.nameAr : reg.nameEn}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="pt-3 border-t border-stone-100 text-xs text-stone-600 space-y-1">
+              <p className="font-semibold text-stone-700">
+                {isAr ? 'مستندات التوثيق المسجلة' : 'Recorded KYC Documents'}
+              </p>
+              <p>
+                {isAr ? 'العنوان' : 'Address'}: {provider.baseLocationAddress}
+              </p>
+              <p className="font-mono-num text-[11px] text-stone-500">
+                ID Front: {provider.nationalIdFrontUrl}
+              </p>
+              <p className="font-mono-num text-[11px] text-stone-500">
+                ID Back: {provider.nationalIdBackUrl}
+              </p>
+              <p className="font-mono-num text-[11px] text-stone-500">
+                {isAr ? 'جولة المراجعة' : 'Review Round'}: #{provider.reviewRound}
+              </p>
+            </div>
+          </section>
+
+          {/* Right: Category Management + Reclassification Workflows */}
+          <div className="lg:col-span-7 space-y-6">
+            <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-4">
+              <div>
+                <h2 className="text-base font-bold text-[#14171A]">
+                  {isAr ? 'إدارة الفئة الرئيسية والفئات الثانوية' : 'Primary & Secondary Categories'}
+                </h2>
+                <p className="text-xs text-stone-500 mt-1">
+                  {isAr ? 'الفئة الرئيسية الحالية:' : 'Approved Primary:'}{' '}
+                  <strong className="text-[#14171A]">
+                    {isAr ? primaryCat?.nameAr : primaryCat?.nameEn}
+                  </strong>
+                  {' · '}
+                  {isAr ? 'الفئات الثانوية:' : 'Secondaries:'}{' '}
+                  {provider.secondaryCategoryIds.length === 0
+                    ? isAr
+                      ? 'لا يوجد'
+                      : 'None'
+                    : provider.secondaryCategoryIds
+                        .map((id) => {
+                          const c = state.categories.find((cat) => cat.id === id);
+                          return isAr ? c?.nameAr : c?.nameEn;
+                        })
+                        .join(' / ')}
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="cat-req-type" className="block text-xs font-semibold text-stone-700 mb-1">
+                    {isAr ? 'نوع الطلب' : 'Request Type'}
+                  </label>
+                  <select
+                    id="cat-req-type"
+                    value={catReqType}
+                    onChange={(e) => setCatReqType(e.target.value as CategoryRequestType)}
+                    className="w-full px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
+                  >
+                    <option value="ADD_SECONDARY">
+                      {isAr ? 'إضافة فئة ثانوية (يتطلب اعتماد)' : 'Add Secondary Category'}
+                    </option>
+                    <option value="REMOVE_SECONDARY">
+                      {isAr ? 'إزالة فئة ثانوية' : 'Remove Secondary Category'}
+                    </option>
+                    <option value="CHANGE_PRIMARY">
+                      {isAr ? 'تغيير الفئة الرئيسية' : 'Change Primary Category'}
+                    </option>
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="cat-target-id" className="block text-xs font-semibold text-stone-700 mb-1">
+                    {isAr ? 'الفئة المستهدفة' : 'Target Category'}
+                  </label>
+                  <select
+                    id="cat-target-id"
+                    value={targetCatId}
+                    onChange={(e) => setTargetCatId(e.target.value)}
+                    className="w-full px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
+                  >
+                    {state.categories.map((cat) => (
+                      <option key={cat.id} value={cat.id}>
+                        {isAr ? cat.nameAr : cat.nameEn}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {catReqType === 'CHANGE_PRIMARY' && (
+                <div className="space-y-3 p-3.5 rounded-lg bg-stone-50 border border-stone-200">
+                  <label className="flex items-center gap-2 text-xs text-stone-700">
+                    <input
+                      type="checkbox"
+                      checked={retainOldPrimary}
+                      onChange={(e) => setRetainOldPrimary(e.target.checked)}
+                      className="accent-[#0F766E]"
+                    />
+                    <span>
+                      {isAr
+                        ? 'أطلب الاحتفاظ بالفئة الرئيسية السابقة كفئة ثانوية'
+                        : 'Request to retain old primary category as a secondary category'}
+                    </span>
+                  </label>
+
+                  {!retainOldPrimary && myActivePrimaryServices.length > 0 && (
+                    <div className="space-y-2 pt-2 border-t border-stone-200">
+                      <p className="text-xs font-semibold text-stone-700">
+                        {isAr
+                          ? 'تسوية الخدمات النشطة في الفئة السابقة (لا يتم الحذف الصامت):'
+                          : 'Reconcile Active Services in Old Primary (No Silent Deletion):'}
+                      </p>
+                      {myActivePrimaryServices.map((srv) => (
+                        <div key={srv.id} className="flex items-center justify-between gap-2 text-xs">
+                          <span className="truncate text-stone-700">
+                            {isAr ? srv.titleAr : srv.titleEn}
+                          </span>
+                          <select
+                            aria-label={isAr ? srv.titleAr : srv.titleEn}
+                            value={reconcileActions[srv.id] ?? 'REMAP'}
+                            onChange={(e) =>
+                              setReconcileActions((prev) => ({
+                                ...prev,
+                                [srv.id]: e.target.value as 'REMAP' | 'WITHDRAW',
+                              }))
+                            }
+                            className="px-2 py-1 text-xs bg-white border border-stone-300 rounded"
+                          >
+                            <option value="REMAP">
+                              {isAr ? 'نقل للفئة الجديدة' : 'Remap to New'}
+                            </option>
+                            <option value="WITHDRAW">
+                              {isAr ? 'سحب / إيقاف الخدمة' : 'Withdraw Service'}
+                            </option>
+                          </select>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="flex gap-2">
+                <label htmlFor="cat-reason-input" className="sr-only">
+                  {isAr ? 'سبب الطلب' : 'Reason'}
+                </label>
+                <input
+                  id="cat-reason-input"
+                  type="text"
+                  value={catReason}
+                  onChange={(e) => setCatReason(e.target.value)}
+                  placeholder={isAr ? 'اكتب مبرر أو تفاصيل الخبرة...' : 'Brief justification or experience note...'}
+                  className="flex-1 px-3 py-2 text-xs border border-stone-300 rounded-lg"
+                />
+                <button
+                  type="button"
+                  disabled={isSuspended}
+                  onClick={() => {
+                    onSubmitCategoryRequest({
+                      requestType: catReqType,
+                      targetCategoryId: targetCatId,
+                      retainOldPrimaryAsSecondary: retainOldPrimary,
+                      reconciliationPlan:
+                        catReqType === 'CHANGE_PRIMARY' && !retainOldPrimary
+                          ? myActivePrimaryServices.map((s) => ({
+                              serviceId: s.id,
+                              action: reconcileActions[s.id] ?? 'REMAP',
+                              newCategoryId: targetCatId,
+                            }))
+                          : [],
+                      reason: catReason || (isAr ? 'توسيع نطاق العمل' : 'Expanding trade scope'),
+                    });
+                    setCatReason('');
+                  }}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-[#14171A] hover:bg-stone-800 rounded-lg disabled:opacity-40 whitespace-nowrap shrink-0"
+                >
+                  {isAr ? 'إرسال الطلب' : 'Submit Request'}
+                </button>
+              </div>
+            </section>
+
+            {/* Provider Reclassification Request */}
+            <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-4">
+              <div>
+                <h2 className="text-base font-bold text-[#14171A]">
+                  {isAr ? 'طلب إعادة تصنيف نوع مقدم الخدمة أو النشاط' : 'Provider Reclassification Workflow'}
+                </h2>
+                <p className="text-xs text-stone-500 mt-1">
+                  {isAr
+                    ? 'التحول إلى محل أو تاجر أو هجين يتطلب إرفاق صورة واجهة النشاط التجاري وموافقة الإدارة.'
+                    : 'Changing to SHOP_STORE, TRADER_MERCHANT, or HYBRID requires storefront photo evidence and Admin approval.'}
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="reclass-provider-type" className="block text-xs font-semibold text-stone-700 mb-1">
+                    {isAr ? 'نوع مقدم الخدمة المستهدف' : 'Target Provider Type'}
+                  </label>
+                  <select
+                    id="reclass-provider-type"
+                    value={targetProvType}
+                    onChange={(e) => setTargetProvType(e.target.value as ProviderType)}
+                    className="w-full px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
+                  >
+                    {(['CRAFTSMAN', 'SHOP_STORE', 'TRADER_MERCHANT', 'SERVICE_PROVIDER', 'HYBRID'] as ProviderType[]).map(
+                      (pt) => (
+                        <option key={pt} value={pt}>
+                          {labelProviderType(pt, locale)}
+                        </option>
+                      )
+                    )}
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="reclass-activity-type" className="block text-xs font-semibold text-stone-700 mb-1">
+                    {isAr ? 'نوع النشاط المستهدف' : 'Target Activity Type'}
+                  </label>
+                  <select
+                    id="reclass-activity-type"
+                    value={targetActType}
+                    onChange={(e) => setTargetActType(e.target.value as ActivityType)}
+                    className="w-full px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
+                  >
+                    {(['SERVICES', 'PRODUCTS_AND_GOODS', 'BOTH'] as ActivityType[]).map((at) => (
+                      <option key={at} value={at}>
+                        {labelActivityType(at, locale)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="reclass-storefront" className="block text-xs font-semibold text-stone-700 mb-1">
+                    {isAr ? 'رابط/مرجع صورة واجهة المحل' : 'Storefront Photo Evidence'}
+                  </label>
+                  <input
+                    id="reclass-storefront"
+                    type="text"
+                    value={storefrontUrl}
+                    onChange={(e) => setStorefrontUrl(e.target.value)}
+                    placeholder="kyc/storefront_photo.jpg"
+                    className="w-full px-3 py-2 text-xs font-mono-num border border-stone-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="reclass-reason" className="block text-xs font-semibold text-stone-700 mb-1">
+                    {isAr ? 'سبب إعادة التصنيف' : 'Reason'}
+                  </label>
+                  <input
+                    id="reclass-reason"
+                    type="text"
+                    value={reclassReason}
+                    onChange={(e) => setReclassReason(e.target.value)}
+                    placeholder={isAr ? 'افتتاح معرض قطع غيار...' : 'Opened hardware storefront...'}
+                    className="w-full px-3 py-2 text-xs border border-stone-300 rounded-lg"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={isSuspended}
+                onClick={() => {
+                  onSubmitReclassification({
+                    targetProviderType: targetProvType,
+                    targetActivityType: targetActType,
+                    storefrontPhotoUrl: storefrontUrl,
+                    reason: reclassReason || (isAr ? 'تطوير النشاط التجاري' : 'Business expansion'),
+                  });
+                  setReclassReason('');
+                }}
+                className="px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 whitespace-nowrap"
+              >
+                {isAr ? 'تقديم طلب إعادة التصنيف' : 'Request Reclassification'}
+              </button>
+            </section>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 4: Operational Wallet */}
+      {activeTab === 'wallet' && (
+        <WalletPanel
+          state={state}
+          userId={provider.id}
+          accountStatus={provider.accountStatus}
+          locale={locale}
+          onTopUp={onTopUp}
+        />
+      )}
+    </div>
+  );
+};
