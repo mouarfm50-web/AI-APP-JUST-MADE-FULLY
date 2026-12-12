@@ -217,6 +217,67 @@ export function createPaymobRouter(service: PaymobPaymentService): express.Route
   return router;
 }
 
+export function createWebhookOnlyApp(
+  service: PaymobPaymentService = new PaymobPaymentService()
+): Express {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '256kb' }));
+  app.use((_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
+  // Minimal health probe only (no secrets, no config metadata)
+  app.get('/healthz', (_req: Request, res: Response) => {
+    res.json({ ok: true, service: 'sanayee-paymob-webhook-only' });
+  });
+
+  // Expose ONLY Paymob Transaction Processed Webhook (mandatory HMAC-SHA512 inside handleWebhook)
+  app.post('/api/payments/paymob/webhook', async (req: Request, res: Response) => {
+    const queryHmac = typeof req.query.hmac === 'string' ? req.query.hmac : '';
+    const headerHmac =
+      typeof req.headers['x-paymob-hmac'] === 'string' ? req.headers['x-paymob-hmac'] : '';
+    const receivedHmac = (queryHmac || headerHmac).trim();
+
+    const result = await service.handleWebhook({
+      body: req.body,
+      receivedHmac,
+    });
+
+    if (!result.ok) {
+      res.status(result.httpStatus).json({
+        ok: false,
+        code: result.code,
+        messageEn: result.messageEn,
+      });
+      return;
+    }
+
+    res.status(200).json({
+      ok: true,
+      received: true,
+      paymentId: result.data.paymentId,
+      paymobTransactionId: result.data.paymobTransactionId,
+      status: result.data.status,
+      duplicate: result.data.duplicate,
+      credited: result.data.credited,
+      amountEgp: result.data.amountEgp,
+      ledgerEntryId: result.data.ledgerEntry?.id ?? null,
+    });
+  });
+
+  // Explicitly block every other route (SPA, intention creation, user queries, config)
+  app.use((_req: Request, res: Response) => {
+    res.status(404).json({ ok: false, code: 'NOT_FOUND' });
+  });
+
+  return app;
+}
+
 export function createApiApp(service: PaymobPaymentService = new PaymobPaymentService()): Express {
   const app = express();
   app.set('trust proxy', 1);
@@ -233,6 +294,16 @@ export function createApiApp(service: PaymobPaymentService = new PaymobPaymentSe
 
 async function startServer(): Promise<void> {
   const PORT = Number(process.env.PORT ?? 3000) || 3000;
+  const webhookOnly = (process.env.WEBHOOK_ONLY_MODE ?? 'false').trim().toLowerCase() === 'true';
+
+  if (webhookOnly) {
+    const app = createWebhookOnlyApp();
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(`Sanayee Paymob webhook-only listener running on http://0.0.0.0:${PORT}`);
+    });
+    return;
+  }
+
   const app = createApiApp();
 
   if (process.env.NODE_ENV !== 'production') {

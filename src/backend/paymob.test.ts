@@ -12,7 +12,7 @@ import {
   verifyPaymobWebhookSignature,
   type PaymobRawTransactionObj,
 } from './paymob.ts';
-import { createApiApp } from '../../server.ts';
+import { createApiApp, createWebhookOnlyApp } from '../../server.ts';
 
 // Strictly synthetic unit-test fixtures (NEVER real credentials)
 const SYNTHETIC_ENV: Record<string, string> = {
@@ -433,3 +433,70 @@ test('Express Paymob routes handle config, intention, webhook, status, and redir
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('PAYMOB_WEBHOOK_URL enforces HTTPS and createWebhookOnlyApp exposes ONLY /healthz and POST /api/payments/paymob/webhook', async () => {
+  const withCustomWebhook = getPublicPaymobConfigStatus({
+    ...SYNTHETIC_ENV,
+    PAYMOB_WEBHOOK_URL: 'https://hooks.staging.sanayee.eg/api/payments/paymob/webhook',
+  });
+  assert.equal(
+    withCustomWebhook.webhookUrl,
+    'https://hooks.staging.sanayee.eg/api/payments/paymob/webhook'
+  );
+
+  // Non-HTTPS or loopback webhook URLs are safely ignored and fall back to APP_URL
+  const withInsecureWebhook = getPublicPaymobConfigStatus({
+    ...SYNTHETIC_ENV,
+    PAYMOB_WEBHOOK_URL: 'http://127.0.0.1:3000/api/payments/paymob/webhook',
+  });
+  assert.equal(
+    withInsecureWebhook.webhookUrl,
+    'https://sandbox.sanayee.example/api/payments/paymob/webhook'
+  );
+
+  const service = new PaymobPaymentService({ envSource: () => SYNTHETIC_ENV });
+  const app = createWebhookOnlyApp(service);
+  const server = app.listen(0, '127.0.0.1');
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once('listening', () => resolve());
+      server.once('error', (err) => reject(err));
+    });
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+
+    // Health check allowed
+    const health = await fetch(`${base}/healthz`);
+    assert.equal(health.status, 200);
+
+    // Non-webhook routes MUST return 404 (strict surface isolation)
+    for (const blockedPath of [
+      '/',
+      '/api/health',
+      '/api/payments/paymob/config',
+      '/api/payments/paymob/user/cust_nour',
+      '/api/payments/paymob/status/pay_123',
+    ]) {
+      const r = await fetch(`${base}${blockedPath}`);
+      assert.equal(r.status, 404, `Expected 404 for ${blockedPath}`);
+    }
+    const blockedIntention = await fetch(`${base}/api/payments/paymob/intention`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: 'cust_nour', amountEgp: 50 }),
+    });
+    assert.equal(blockedIntention.status, 404);
+
+    // Webhook route enforces mandatory HMAC-SHA512 -> 401 on invalid signature
+    const badWh = await fetch(`${base}/api/payments/paymob/webhook?hmac=${'0'.repeat(128)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'TRANSACTION', obj: makeWebhookObj() }),
+    });
+    assert.equal(badWh.status, 401);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+

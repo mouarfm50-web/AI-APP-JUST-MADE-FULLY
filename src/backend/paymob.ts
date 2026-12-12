@@ -39,6 +39,7 @@ export interface PaymobConfig {
   sandboxMode: boolean;
   baseUrl: string;
   appUrl: string;
+  webhookUrl: string;
 }
 
 export interface PublicPaymobConfigStatus {
@@ -349,6 +350,30 @@ function validateAppUrl(rawUrl: string | undefined): string {
   }
 }
 
+function resolveWebhookUrl(rawWebhookUrl: string | undefined, appUrl: string): string {
+  const defaultUrl = `${appUrl}/api/payments/paymob/webhook`;
+  if (!rawWebhookUrl || !rawWebhookUrl.trim()) return defaultUrl;
+  const candidate = rawWebhookUrl.trim();
+  try {
+    const parsed = new URL(candidate);
+    const host = parsed.hostname.toLowerCase();
+    // Enforce HTTPS-only and block loopback/private metadata hosts on explicit webhook URLs
+    if (
+      parsed.protocol !== 'https:' ||
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host === '169.254.169.254' ||
+      host.endsWith('.internal')
+    ) {
+      return defaultUrl;
+    }
+    return parsed.toString();
+  } catch {
+    return defaultUrl;
+  }
+}
+
 export function isLivePaymobKey(key: string): boolean {
   const lower = key.trim().toLowerCase();
   return lower.includes('_sk_live_') || lower.includes('_pk_live_');
@@ -374,6 +399,7 @@ export function getPublicPaymobConfigStatus(
     baseUrl = 'https://accept.paymob.com';
   }
   const appUrl = validateAppUrl(env.APP_URL);
+  const webhookUrl = resolveWebhookUrl(env.PAYMOB_WEBHOOK_URL, appUrl);
 
   const missingVars: string[] = [];
   if (!secretKey) missingVars.push('PAYMOB_SECRET_KEY');
@@ -398,7 +424,7 @@ export function getPublicPaymobConfigStatus(
     },
     missingVars,
     baseUrl,
-    webhookUrl: `${appUrl}/api/payments/paymob/webhook`,
+    webhookUrl,
     callbackUrl: `${appUrl}/api/payments/paymob/callback`,
   };
 }
@@ -461,7 +487,8 @@ export function loadPaymobConfigFromEnv(
       channels: resolved.channels,
       sandboxMode: status.sandboxMode,
       baseUrl,
-      appUrl: status.webhookUrl.replace(/\/api\/payments\/paymob\/webhook$/, ''),
+      appUrl: validateAppUrl(env.APP_URL),
+      webhookUrl: status.webhookUrl,
     },
   };
 }
@@ -770,9 +797,7 @@ export class PaymobPaymentService {
 
     const notificationUrl =
       input.notificationUrl ??
-      (config.appUrl.startsWith('https://')
-        ? `${config.appUrl}/api/payments/paymob/webhook`
-        : undefined);
+      (config.webhookUrl.startsWith('https://') ? config.webhookUrl : undefined);
     const redirectionUrl =
       input.redirectionUrl ??
       (config.appUrl.startsWith('https://')
