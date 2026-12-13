@@ -43,6 +43,9 @@ import type {
   ProfileTargetType,
 } from '../domain/types.ts';
 import {
+  clampFirestorePageSize,
+  decodeFirestoreCursor,
+  encodeFirestoreCursor,
   resolveFirestoreRuntimeTarget,
   type FirestoreDocRefLike,
   type FirestoreDocSnapshotLike,
@@ -50,10 +53,12 @@ import {
   type FirestoreTimestampFactory,
   type FirestoreTransactionLike,
 } from './firestorePaymobAdapter.ts';
+import { runWithContentionRetry } from '../lib/shardedCounters.ts';
 
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 const DEFAULT_FOUNDER_EMAIL = 'coolmou245@gmail.com';
-const MAX_QUERY_LIMIT = 100;
+const MAX_QUERY_LIMIT = 50;
+const GET_ALL_BATCH_SIZE = 100;
 
 export interface FirestoreQuerySnapshotLike {
   readonly docs: ReadonlyArray<FirestoreDocSnapshotLike>;
@@ -62,6 +67,7 @@ export interface FirestoreQuerySnapshotLike {
 export interface FirestoreQueryLike {
   where(fieldPath: string, opStr: '==' | 'in', value: unknown): FirestoreQueryLike;
   orderBy(fieldPath: string, directionStr?: 'asc' | 'desc'): FirestoreQueryLike;
+  startAfter?(...fieldValues: unknown[]): FirestoreQueryLike;
   limit(limitCount: number): FirestoreQueryLike;
   get(): Promise<FirestoreQuerySnapshotLike>;
 }
@@ -69,6 +75,8 @@ export interface FirestoreQueryLike {
 export interface ProfileReviewFirestoreClient {
   doc(documentPath: string): FirestoreDocRefLike;
   collection(collectionPath: string): FirestoreQueryLike;
+  collectionGroup?(collectionId: string): FirestoreQueryLike;
+  getAll?(...documentRefs: FirestoreDocRefLike[]): Promise<FirestoreDocSnapshotLike[]>;
   runTransaction<T>(updateFunction: (tx: FirestoreTransactionLike) => Promise<T>): Promise<T>;
 }
 
@@ -99,6 +107,10 @@ export interface TargetAuthStatusLookup {
   (uid: string): Promise<{ emailVerified: boolean; disabled: boolean } | null>;
 }
 
+export interface TargetEmailToUidLookup {
+  (email: string): Promise<string | null>;
+}
+
 export interface ProfileReviewPersistenceBackend {
   authorize(
     actor: AdminActorIdentity | null | undefined,
@@ -110,7 +122,17 @@ export interface ProfileReviewPersistenceBackend {
     profileType?: 'ALL' | ProfileTargetType;
     status?: 'ALL' | KycStatus;
     search?: string;
-  }): Promise<AdapterResult<{ profiles: ReviewableProfileSummary[]; pendingCount: number }>>;
+    pageSize?: number;
+    cursor?: string;
+  }): Promise<
+    AdapterResult<{
+      profiles: ReviewableProfileSummary[];
+      pendingCount: number;
+      nextCursor?: string | null;
+      hasMore?: boolean;
+      pageSize?: number;
+    }>
+  >;
 
   getProfileDetails(params: {
     actor: AdminActorIdentity | null | undefined;
@@ -222,7 +244,8 @@ function clampString(value: string | null | undefined, maxLen: number): string |
 }
 
 function generateId(prefix: string): string {
-  return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`;
+  // High-entropy non-sequential ID avoids Firestore __name__ tablet write hotspots
+  return `${prefix}_${crypto.randomBytes(10).toString('hex')}`;
 }
 
 function deterministicId(prefix: string, scope: string, idempotencyKey: string): string {
@@ -657,12 +680,14 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
   private readonly toTimestamp: FirestoreTimestampFactory;
   private readonly founderEmail: string;
   private readonly lookupTargetAuthUser?: TargetAuthStatusLookup;
+  private readonly lookupTargetByEmail?: TargetEmailToUidLookup;
 
   constructor(options: {
     db: ProfileReviewFirestoreClient;
     toTimestamp?: FirestoreTimestampFactory;
     founderSuperAdminEmail?: string;
     lookupTargetAuthUser?: TargetAuthStatusLookup;
+    lookupTargetByEmail?: TargetEmailToUidLookup;
   }) {
     this.db = options.db;
     this.toTimestamp = options.toTimestamp ?? ((iso) => new Date(iso));
@@ -670,6 +695,27 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
       .trim()
       .toLowerCase();
     this.lookupTargetAuthUser = options.lookupTargetAuthUser;
+    this.lookupTargetByEmail = options.lookupTargetByEmail;
+  }
+
+  /**
+   * Batches document reads into single RPC calls via `db.getAll(...refs)` (chunked at 100)
+   * when supported by the Admin SDK client, eliminating N+1 RPC overhead.
+   */
+  private async batchGetDocs(
+    refs: FirestoreDocRefLike[]
+  ): Promise<FirestoreDocSnapshotLike[]> {
+    if (refs.length === 0) return [];
+    if (typeof this.db.getAll === 'function') {
+      const results: FirestoreDocSnapshotLike[] = [];
+      for (let i = 0; i < refs.length; i += GET_ALL_BATCH_SIZE) {
+        const chunk = refs.slice(i, i + GET_ALL_BATCH_SIZE);
+        const snaps = await this.db.getAll(...chunk);
+        results.push(...snaps);
+      }
+      return results;
+    }
+    return Promise.all(refs.map((r) => r.get()));
   }
 
   /**
@@ -772,36 +818,133 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
     profileType?: 'ALL' | ProfileTargetType;
     status?: 'ALL' | KycStatus;
     search?: string;
-  }): Promise<AdapterResult<{ profiles: ReviewableProfileSummary[]; pendingCount: number }>> {
+    pageSize?: number;
+    cursor?: string;
+  }): Promise<
+    AdapterResult<{
+      profiles: ReviewableProfileSummary[];
+      pendingCount: number;
+      nextCursor?: string | null;
+      hasMore?: boolean;
+      pageSize?: number;
+    }>
+  > {
     const authz = await this.authorize(params.actor, 'profile:read');
     if (!authz.ok) return authz;
 
     const nowIso = new Date().toISOString();
     const typeFilter = params.profileType ?? 'ALL';
     const statusFilter = params.status ?? 'ALL';
-    const rolesToQuery: ProfileTargetType[] =
-      typeFilter === 'ALL' ? ['PROVIDER', 'CUSTOMER'] : [typeFilter];
+    const safePageSize = clampFirestorePageSize(params.pageSize);
+    const searchRaw = (params.search ?? '').trim();
+    const search = searchRaw.toLowerCase();
 
-    const userDocs: Array<{ id: string; data: Record<string, unknown> }> = [];
-    for (const role of rolesToQuery) {
-      let q = this.db.collection('users').where('role', '==', role);
-      if (statusFilter !== 'ALL') {
-        const statusField = role === 'PROVIDER' ? 'kycStatus' : 'profileReviewStatus';
-        q = q.where(statusField, '==', statusFilter);
+    // Fast path 1: Exact UID or email search resolves in O(1) reads without scanning queues
+    if (searchRaw && !params.cursor) {
+      let directUid: string | null = null;
+      if (searchRaw.includes('@')) {
+        directUid = await this.resolveUidByEmailFastPath(search);
+      } else if (VALID_ID_REGEX.test(searchRaw)) {
+        const directSnap = await this.db.doc(`users/${searchRaw}`).get();
+        if (directSnap.exists && directSnap.data()) {
+          directUid = searchRaw;
+        }
       }
-      q = q.orderBy('createdAt', 'desc').limit(50);
-      const snap = await q.get();
-      for (const doc of snap.docs) {
-        const data = doc.data();
-        if (data) userDocs.push({ id: doc.id, data });
+
+      if (directUid) {
+        const [uSnap, pSnap] = await this.batchGetDocs([
+          this.db.doc(`users/${directUid}`),
+          this.db.doc(`users/${directUid}/private/info`),
+        ]);
+        if (uSnap?.exists && uSnap.data()) {
+          const uData = uSnap.data()!;
+          if (uData.role === 'PROVIDER' || uData.role === 'CUSTOMER') {
+            const summary = buildReviewableProfileSummary(
+              uSnap.id,
+              uData,
+              pSnap?.exists ? pSnap.data() : undefined,
+              nowIso
+            );
+            const matchesType = typeFilter === 'ALL' || summary.profileType === typeFilter;
+            const matchesStatus =
+              statusFilter === 'ALL' || summary.verificationStatus === statusFilter;
+            const profiles = matchesType && matchesStatus ? [summary] : [];
+            const pendingCount = profiles.filter(
+              (p) => p.verificationStatus === 'PENDING_REVIEW'
+            ).length;
+            return {
+              ok: true,
+              httpStatus: 200,
+              data: {
+                profiles,
+                pendingCount,
+                nextCursor: null,
+                hasMore: false,
+                pageSize: safePageSize,
+              },
+            };
+          }
+        }
       }
     }
 
-    const privateSnaps = await Promise.all(
-      userDocs.map((u) => this.db.doc(`users/${u.id}/private/info`).get())
+    const rolesToQuery: ProfileTargetType[] =
+      typeFilter === 'ALL' ? ['PROVIDER', 'CUSTOMER'] : [typeFilter];
+    const decodedCursor = decodeFirestoreCursor(params.cursor);
+    const perRoleLimit = safePageSize + 1;
+
+    // Parallel indexed queries matching composite indexes #16, #25, and #30 with __name__ tie-breaker
+    const roleSnaps = await Promise.all(
+      rolesToQuery.map((role) => {
+        let q = this.db.collection('users').where('role', '==', role);
+        if (statusFilter !== 'ALL') {
+          const statusField = role === 'PROVIDER' ? 'kycStatus' : 'profileReviewStatus';
+          q = q.where(statusField, '==', statusFilter);
+        }
+        q = q.orderBy('createdAt', 'desc').orderBy('__name__', 'desc');
+        if (decodedCursor && q.startAfter) {
+          q = q.startAfter(this.toTimestamp(decodedCursor.createdAt), decodedCursor.id);
+        }
+        return q.limit(perRoleLimit).get();
+      })
     );
 
-    const summaries = userDocs.map((u, i) =>
+    const combinedUserDocs: Array<{
+      id: string;
+      data: Record<string, unknown>;
+      createdAtIso: string;
+    }> = [];
+    let anyRoleOverflowed = false;
+    for (const snap of roleSnaps) {
+      if (snap.docs.length > safePageSize) anyRoleOverflowed = true;
+      for (const doc of snap.docs) {
+        const data = doc.data();
+        if (data) {
+          combinedUserDocs.push({
+            id: doc.id,
+            data,
+            createdAtIso: toIsoString(data.createdAt, nowIso),
+          });
+        }
+      }
+    }
+
+    // Deterministic global sort (createdAt DESC, __name__ DESC) before slicing page
+    combinedUserDocs.sort((a, b) => {
+      const diff = Date.parse(b.createdAtIso) - Date.parse(a.createdAtIso);
+      if (diff !== 0) return diff;
+      return b.id.localeCompare(a.id);
+    });
+
+    const hasMore = !search && (anyRoleOverflowed || combinedUserDocs.length > safePageSize);
+    const pageUserDocs = search ? combinedUserDocs : combinedUserDocs.slice(0, safePageSize);
+
+    // Batch-read private/info docs in a single getAll RPC instead of N individual RPCs
+    const privateSnaps = await this.batchGetDocs(
+      pageUserDocs.map((u) => this.db.doc(`users/${u.id}/private/info`))
+    );
+
+    const summaries = pageUserDocs.map((u, i) =>
       buildReviewableProfileSummary(
         u.id,
         u.data,
@@ -810,7 +953,6 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
       )
     );
 
-    const search = (params.search ?? '').trim().toLowerCase();
     const filtered = search
       ? summaries.filter(
           (item) =>
@@ -825,16 +967,35 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
       const aPend = a.verificationStatus === 'PENDING_REVIEW' ? 0 : 1;
       const bPend = b.verificationStatus === 'PENDING_REVIEW' ? 0 : 1;
       if (aPend !== bPend) return aPend - bPend;
-      return Date.parse(b.createdAt) - Date.parse(a.createdAt);
+      const diff = Date.parse(b.createdAt) - Date.parse(a.createdAt);
+      if (diff !== 0) return diff;
+      return b.profileId.localeCompare(a.profileId);
     });
 
+    const lastPageDoc = pageUserDocs.length > 0 ? pageUserDocs[pageUserDocs.length - 1] : null;
+    const nextCursor =
+      hasMore && lastPageDoc
+        ? encodeFirestoreCursor({ createdAt: lastPageDoc.createdAtIso, id: lastPageDoc.id })
+        : null;
+
     const pendingCount = filtered.filter((p) => p.verificationStatus === 'PENDING_REVIEW').length;
-    return { ok: true, httpStatus: 200, data: { profiles: filtered, pendingCount } };
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: {
+        profiles: filtered,
+        pendingCount,
+        nextCursor,
+        hasMore,
+        pageSize: safePageSize,
+      },
+    };
   }
 
   async getProfileDetails(params: {
     actor: AdminActorIdentity | null | undefined;
     profileId: string;
+    historyLimit?: number;
   }): Promise<
     AdapterResult<{
       profile: ReviewableProfileSummary;
@@ -857,22 +1018,28 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
     }
 
     const nowIso = new Date().toISOString();
-    const [userSnap, privateSnap, reviewsSnap, notesSnap] = await Promise.all([
-      this.db.doc(`users/${params.profileId}`).get(),
-      this.db.doc(`users/${params.profileId}/private/info`).get(),
+    const safeHistoryLimit = clampFirestorePageSize(params.historyLimit ?? 25);
+    const [profileSnaps, reviewsSnap, notesSnap] = await Promise.all([
+      this.batchGetDocs([
+        this.db.doc(`users/${params.profileId}`),
+        this.db.doc(`users/${params.profileId}/private/info`),
+      ]),
       this.db
         .collection('profile_reviews')
         .where('profileId', '==', params.profileId)
         .orderBy('createdAt', 'desc')
-        .limit(50)
+        .orderBy('__name__', 'desc')
+        .limit(safeHistoryLimit)
         .get(),
       this.db
         .collection('profile_review_notes')
         .where('profileId', '==', params.profileId)
         .orderBy('createdAt', 'desc')
-        .limit(50)
+        .orderBy('__name__', 'desc')
+        .limit(safeHistoryLimit)
         .get(),
     ]);
+    const [userSnap, privateSnap] = profileSnaps;
 
     if (!userSnap.exists || !userSnap.data()) {
       return {
@@ -999,8 +1166,24 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
     const reviewRef = this.db.doc(`profile_reviews/${reviewId}`);
     const auditRef = this.db.doc(`audit_logs/${auditId}`);
 
-    return this.db.runTransaction(async (tx) => {
-      // Phase 1: ALL READS BEFORE ANY WRITES
+    const retryRes = await runWithContentionRetry<
+      AdapterResult<{
+        reviewRecord: ProfileReviewRecord;
+        newStatus: KycStatus;
+        newVersion: number;
+        duplicate?: boolean;
+      }>
+    >(
+      () =>
+        this.db.runTransaction<
+          AdapterResult<{
+            reviewRecord: ProfileReviewRecord;
+            newStatus: KycStatus;
+            newVersion: number;
+            duplicate?: boolean;
+          }>
+        >(async (tx) => {
+          // Phase 1: ALL READS BEFORE ANY WRITES
       const [actorAdminSnap, userSnap, privateSnap, existingReviewSnap] = await Promise.all([
         tx.get(actorAdminRef),
         tx.get(userRef),
@@ -1204,7 +1387,10 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
         httpStatus: 200,
         data: { reviewRecord, newStatus, newVersion, duplicate: false },
       };
-    });
+        }),
+      { maxAttempts: 5, baseDelayMs: 25, maxDelayMs: 600 }
+    );
+    return retryRes.value;
   }
 
   /**
@@ -1263,8 +1449,14 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
     const noteRef = this.db.doc(`profile_review_notes/${noteId}`);
     const auditRef = this.db.doc(`audit_logs/${auditId}`);
 
-    return this.db.runTransaction(async (tx) => {
-      // Phase 1: ALL READS FIRST
+    const retryRes = await runWithContentionRetry<
+      AdapterResult<{ reviewNote: ProfileReviewNote; duplicate?: boolean }>
+    >(
+      () =>
+        this.db.runTransaction<
+          AdapterResult<{ reviewNote: ProfileReviewNote; duplicate?: boolean }>
+        >(async (tx) => {
+          // Phase 1: ALL READS FIRST
       const [actorAdminSnap, userSnap, existingNoteSnap] = await Promise.all([
         tx.get(actorAdminRef),
         tx.get(userRef),
@@ -1332,20 +1524,119 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
       );
 
       return { ok: true, httpStatus: 201, data: { reviewNote, duplicate: false } };
-    });
+        }),
+      { maxAttempts: 5, baseDelayMs: 25, maxDelayMs: 600 }
+    );
+    return retryRes.value;
+  }
+
+  /**
+   * O(1) email-to-UID resolution using Auth lookup (0 Firestore reads) or
+   * the dedicated `private.email` COLLECTION_GROUP single-field index (1 Firestore read).
+   */
+  private async resolveUidByEmailFastPath(normalizedEmail: string): Promise<string | null> {
+    if (!normalizedEmail || !normalizedEmail.includes('@')) return null;
+
+    if (this.lookupTargetByEmail) {
+      try {
+        const uid = await this.lookupTargetByEmail(normalizedEmail);
+        if (uid && VALID_ID_REGEX.test(uid)) return uid;
+      } catch {
+        // Fall through to Firestore collectionGroup lookup if Auth lookup is unavailable
+      }
+    }
+
+    if (typeof this.db.collectionGroup === 'function') {
+      const cgSnap = await this.db
+        .collectionGroup('private')
+        .where('email', '==', normalizedEmail)
+        .limit(1)
+        .get();
+      if (cgSnap.docs.length > 0) {
+        const data = cgSnap.docs[0].data();
+        if (data && typeof data.uid === 'string' && VALID_ID_REGEX.test(data.uid)) {
+          return data.uid;
+        }
+      }
+    }
+
+    return null;
   }
 
   async searchAssignableAccounts(params: {
     actor: AdminActorIdentity | null | undefined;
     query: string;
+    limit?: number;
   }): Promise<AdapterResult<{ accounts: AssignableAccountSummary[] }>> {
     const authz = await this.authorize(params.actor, 'roles:read');
     if (!authz.ok) return authz;
 
-    const q = params.query.trim().toLowerCase();
+    const qRaw = params.query.trim();
+    const q = qRaw.toLowerCase();
+    const safeLimit = clampFirestorePageSize(params.limit ?? 25);
+
+    // O(1) fast path for direct UID or exact email search
+    if (qRaw) {
+      let directUid: string | null = null;
+      if (qRaw.includes('@')) {
+        directUid = await this.resolveUidByEmailFastPath(q);
+      } else if (VALID_ID_REGEX.test(qRaw)) {
+        const snap = await this.db.doc(`users/${qRaw}`).get();
+        if (snap.exists && snap.data()) directUid = qRaw;
+      }
+
+      if (directUid) {
+        const [uSnap, pSnap, aSnap] = await this.batchGetDocs([
+          this.db.doc(`users/${directUid}`),
+          this.db.doc(`users/${directUid}/private/info`),
+          this.db.doc(`admins/${directUid}`),
+        ]);
+        if (uSnap?.exists && uSnap.data()) {
+          const u = uSnap.data()!;
+          const p = pSnap?.exists ? pSnap.data() : undefined;
+          const a = aSnap?.exists ? aSnap.data() : undefined;
+          const activeRole =
+            a && (a.status === 'ACTIVE' || !('status' in a))
+              ? parseAdminRole(a.adminRole) ?? 'ADMIN'
+              : 'NONE';
+          const name = typeof u.displayName === 'string' && u.displayName ? u.displayName : directUid;
+          return {
+            ok: true,
+            httpStatus: 200,
+            data: {
+              accounts: [
+                {
+                  userId: directUid,
+                  email: typeof p?.email === 'string' ? p.email : '',
+                  emailVerified: u.emailVerified !== false,
+                  fullNameAr: name,
+                  fullNameEn: name,
+                  baseUserRole: u.role === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER',
+                  accountStatus: u.accountStatus === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE',
+                  currentAdminRole: activeRole,
+                },
+              ],
+            },
+          };
+        }
+      }
+    }
+
     const [providersSnap, customersSnap, adminsSnap] = await Promise.all([
-      this.db.collection('users').where('role', '==', 'PROVIDER').limit(50).get(),
-      this.db.collection('users').where('role', '==', 'CUSTOMER').limit(50).get(),
+      this.db
+        .collection('users')
+        .where('role', '==', 'PROVIDER')
+        .orderBy('createdAt', 'desc')
+        .orderBy('__name__', 'desc')
+        .limit(safeLimit)
+        .get(),
+      this.db
+        .collection('users')
+        .where('role', '==', 'CUSTOMER')
+        .orderBy('createdAt', 'desc')
+        .orderBy('__name__', 'desc')
+        .limit(safeLimit)
+        .get(),
       this.db.collection('admins').limit(MAX_QUERY_LIMIT).get(),
     ]);
 
@@ -1359,8 +1650,8 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
     }
 
     const userDocs = [...providersSnap.docs, ...customersSnap.docs].filter((d) => Boolean(d.data()));
-    const privateSnaps = await Promise.all(
-      userDocs.map((d) => this.db.doc(`users/${d.id}/private/info`).get())
+    const privateSnaps = await this.batchGetDocs(
+      userDocs.map((d) => this.db.doc(`users/${d.id}/private/info`))
     );
 
     const accounts: AssignableAccountSummary[] = userDocs.map((d, idx) => {
@@ -1407,14 +1698,13 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
       this.db
         .collection('admin_role_history')
         .orderBy('createdAt', 'desc')
+        .orderBy('__name__', 'desc')
         .limit(MAX_QUERY_LIMIT)
         .get(),
     ]);
 
     const adminDocs = adminsSnap.docs.filter((d) => Boolean(d.data()));
-    const userSnaps = await Promise.all(
-      adminDocs.map((d) => this.db.doc(`users/${d.id}`).get())
-    );
+    const userSnaps = await this.batchGetDocs(adminDocs.map((d) => this.db.doc(`users/${d.id}`)));
 
     const allAssignments = adminDocs.map((d, idx) =>
       fromFirestoreAdminRecordDoc(
@@ -1437,8 +1727,9 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
   }
 
   /**
-   * Resolves a target user's UID from either a direct UID or verified email before entering
-   * the atomic role assignment transaction.
+   * Resolves a target user's UID in O(1) via direct UID get, Auth email lookup,
+   * or `private.email` COLLECTION_GROUP index before entering the role-assignment transaction.
+   * Falls back to a bounded indexed scan only for minimal test mocks lacking `collectionGroup`.
    */
   private async resolveTargetUid(targetIdentifier: string): Promise<string | null> {
     const trimmed = targetIdentifier.trim();
@@ -1450,14 +1741,28 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
     }
 
     const needle = trimmed.toLowerCase();
+    const fastUid = await this.resolveUidByEmailFastPath(needle);
+    if (fastUid) return fastUid;
+
+    // Fallback for lightweight unit-test mocks without collectionGroup or Auth lookup
     const [providersSnap, customersSnap] = await Promise.all([
-      this.db.collection('users').where('role', '==', 'PROVIDER').limit(50).get(),
-      this.db.collection('users').where('role', '==', 'CUSTOMER').limit(50).get(),
+      this.db
+        .collection('users')
+        .where('role', '==', 'PROVIDER')
+        .orderBy('createdAt', 'desc')
+        .orderBy('__name__', 'desc')
+        .limit(MAX_QUERY_LIMIT)
+        .get(),
+      this.db
+        .collection('users')
+        .where('role', '==', 'CUSTOMER')
+        .orderBy('createdAt', 'desc')
+        .orderBy('__name__', 'desc')
+        .limit(MAX_QUERY_LIMIT)
+        .get(),
     ]);
     const docs = [...providersSnap.docs, ...customersSnap.docs];
-    const privates = await Promise.all(
-      docs.map((d) => this.db.doc(`users/${d.id}/private/info`).get())
-    );
+    const privates = await this.batchGetDocs(docs.map((d) => this.db.doc(`users/${d.id}/private/info`)));
 
     for (let i = 0; i < docs.length; i += 1) {
       const uid = docs[i].id;
@@ -1614,8 +1919,22 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
     const historyRef = this.db.doc(`admin_role_history/${historyId}`);
     const auditRef = this.db.doc(`audit_logs/${auditId}`);
 
-    return this.db.runTransaction(async (tx) => {
-      // Phase 1: ALL READS BEFORE WRITES
+    const retryRes = await runWithContentionRetry<
+      AdapterResult<{
+        assignment: AdminRoleAssignment;
+        historyEntry: AdminRoleHistoryEntry;
+        duplicate?: boolean;
+      }>
+    >(
+      () =>
+        this.db.runTransaction<
+          AdapterResult<{
+            assignment: AdminRoleAssignment;
+            historyEntry: AdminRoleHistoryEntry;
+            duplicate?: boolean;
+          }>
+        >(async (tx) => {
+          // Phase 1: ALL READS BEFORE WRITES
       const [
         actorAdminSnap,
         targetUserSnap,
@@ -1831,7 +2150,10 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
         httpStatus: 201,
         data: { assignment, historyEntry, duplicate: false },
       };
-    });
+        }),
+      { maxAttempts: 5, baseDelayMs: 25, maxDelayMs: 600 }
+    );
+    return retryRes.value;
   }
 
   /**
@@ -1908,8 +2230,22 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
     const historyRef = this.db.doc(`admin_role_history/${historyId}`);
     const auditRef = this.db.doc(`audit_logs/${auditId}`);
 
-    return this.db.runTransaction(async (tx) => {
-      // Phase 1: ALL READS FIRST
+    const retryRes = await runWithContentionRetry<
+      AdapterResult<{
+        assignment: AdminRoleAssignment;
+        historyEntry: AdminRoleHistoryEntry;
+        duplicate?: boolean;
+      }>
+    >(
+      () =>
+        this.db.runTransaction<
+          AdapterResult<{
+            assignment: AdminRoleAssignment;
+            historyEntry: AdminRoleHistoryEntry;
+            duplicate?: boolean;
+          }>
+        >(async (tx) => {
+          // Phase 1: ALL READS FIRST
       const [actorAdminSnap, targetAdminSnap, targetUserSnap, existingHistorySnap] =
         await Promise.all([
           tx.get(actorAdminRef),
@@ -2094,7 +2430,10 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
         httpStatus: 200,
         data: { assignment: updatedAssignment, historyEntry, duplicate: false },
       };
-    });
+        }),
+      { maxAttempts: 5, baseDelayMs: 25, maxDelayMs: 600 }
+    );
+    return retryRes.value;
   }
 }
 
@@ -2152,10 +2491,28 @@ export async function createLazyProfileReviewFirestoreAdapterFromEnv(
       : fsMod.getFirestore(app)
   ) as ProfileReviewFirestoreClient;
 
+  let lookupTargetByEmail: TargetEmailToUidLookup | undefined;
+  try {
+    const authModName = 'firebase-admin/auth';
+    const authMod = (await import(authModName)) as {
+      getAuth: (app: unknown) => {
+        getUserByEmail: (email: string) => Promise<{ uid: string }>;
+      };
+    };
+    const adminAuth = authMod.getAuth(app);
+    lookupTargetByEmail = async (email: string) => {
+      const rec = await adminAuth.getUserByEmail(email);
+      return rec?.uid ?? null;
+    };
+  } catch {
+    lookupTargetByEmail = undefined;
+  }
+
   const adapter = new FirestoreProfileReviewPersistenceAdapter({
     db,
     toTimestamp: (iso) => fsMod.Timestamp.fromDate(new Date(iso)),
     founderSuperAdminEmail: env.FOUNDER_SUPER_ADMIN_EMAIL ?? DEFAULT_FOUNDER_EMAIL,
+    lookupTargetByEmail,
   });
 
   return { adapter, target };

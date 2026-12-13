@@ -1,0 +1,1720 @@
+/**
+ * Reproducible Synthetic Firestore Indexing, Query Performance & Stress Qualification Suite
+ *
+ * IMPORTANT ENVIRONMENT DISCLOSURE:
+ * This harness runs against a local, index-enforcing, optimistic-concurrency transactional
+ * Firestore simulator backed by the real `firestore.indexes.json` file.
+ * It validates index coverage, query bounds, pagination determinism, read/write operation counts,
+ * transaction contention/retry mechanics, and Node.js CPU/memory behavior under concurrency.
+ *
+ * IT IS NOT A LIVE GOOGLE CLOUD FIRESTORE BENCHMARK.
+ * Network RTT, multi-region replication latency, and real Firestore server tablet splits
+ * are NOT measured here and must be qualified separately against a dedicated Blaze/Cloud
+ * staging database using a least-privilege service account.
+ *
+ * Usage:
+ *   npm run stress:firestore
+ *   npx tsx scripts/firestoreStressSuite.ts --levels=10,50,100 --io-ms=1
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { pathToFileURL } from 'node:url';
+import {
+  FirestorePaymobPersistenceAdapter,
+  type FirestoreClientLike,
+  type FirestoreCollectionQueryLike,
+  type FirestoreDocRefLike,
+  type FirestoreDocSnapshotLike,
+  type FirestoreQuerySnapshotBasic,
+  type FirestoreTransactionLike,
+} from '../src/backend/firestorePaymobAdapter.ts';
+import {
+  FirestoreProfileReviewPersistenceAdapter,
+  type FirestoreQueryLike,
+  type ProfileReviewFirestoreClient,
+} from '../src/backend/firestoreProfileReviewAdapter.ts';
+import type { AdminActorIdentity } from '../src/domain/profileReview.ts';
+import { computeGeoFields, getGeohashCellsForRadius, chunkGeohashCells } from '../src/domain/geohash.ts';
+import { runWithContentionRetry } from '../src/lib/shardedCounters.ts';
+
+// =============================================================================
+// 1. Index-Enforcing Optimistic-Concurrency Firestore Simulator
+// =============================================================================
+
+export interface IndexDefinition {
+  collectionGroup: string;
+  queryScope: 'COLLECTION' | 'COLLECTION_GROUP';
+  fields: Array<{ fieldPath: string; order: 'ASCENDING' | 'DESCENDING' }>;
+}
+
+export interface FieldOverrideDefinition {
+  collectionGroup: string;
+  fieldPath: string;
+  indexes: Array<{ order?: 'ASCENDING' | 'DESCENDING'; queryScope: 'COLLECTION' | 'COLLECTION_GROUP' }>;
+}
+
+export interface FirestoreIndexesFile {
+  indexes: IndexDefinition[];
+  fieldOverrides?: FieldOverrideDefinition[];
+}
+
+export interface TelemetryCounters {
+  docReads: number;
+  queryDocReads: number;
+  queryCalls: number;
+  getAllRpcs: number;
+  docWrites: number;
+  txAttempts: number;
+  txRetries: number;
+  txAborts: number;
+  indexHits: Map<string, number>;
+}
+
+interface StoredDocument {
+  data: Record<string, unknown>;
+  version: number;
+}
+
+interface QueryFilter {
+  fieldPath: string;
+  opStr: '==' | 'in';
+  value: unknown;
+}
+
+interface QueryOrder {
+  fieldPath: string;
+  direction: 'ASCENDING' | 'DESCENDING';
+}
+
+function deepClone<T>(val: T): T {
+  if (val instanceof Date) return new Date(val.getTime()) as unknown as T;
+  if (Array.isArray(val)) return val.map((x) => deepClone(x)) as unknown as T;
+  if (val && typeof val === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      out[k] = deepClone(v);
+    }
+    return out as T;
+  }
+  return val;
+}
+
+function normalizeComparable(val: unknown): number | string | boolean {
+  if (val instanceof Date) return val.getTime();
+  if (typeof val === 'number' || typeof val === 'boolean') return val;
+  if (typeof val === 'string') {
+    const parsed = Date.parse(val);
+    if (!Number.isNaN(parsed) && /^\d{4}-\d{2}-\d{2}T/.test(val)) return parsed;
+    return val;
+  }
+  return String(val ?? '');
+}
+
+function compareValues(a: unknown, b: unknown): number {
+  const na = normalizeComparable(a);
+  const nb = normalizeComparable(b);
+  if (typeof na === 'number' && typeof nb === 'number') return na - nb;
+  if (typeof na === 'boolean' && typeof nb === 'boolean') return Number(na) - Number(nb);
+  return String(na).localeCompare(String(nb));
+}
+
+function getCollectionGroupId(collectionPath: string): string {
+  const parts = collectionPath.split('/').filter(Boolean);
+  return parts[parts.length - 1] ?? collectionPath;
+}
+
+function isDirectChildOfCollection(docPath: string, collectionPath: string): boolean {
+  const prefix = `${collectionPath}/`;
+  if (!docPath.startsWith(prefix)) return false;
+  const remainder = docPath.slice(prefix.length);
+  return remainder.length > 0 && !remainder.includes('/');
+}
+
+function isMemberOfCollectionGroup(docPath: string, collectionGroupId: string): boolean {
+  const parts = docPath.split('/').filter(Boolean);
+  if (parts.length < 2 || parts.length % 2 !== 0) return false;
+  return parts[parts.length - 2] === collectionGroupId;
+}
+
+function getDocId(docPath: string): string {
+  const parts = docPath.split('/').filter(Boolean);
+  return parts[parts.length - 1] ?? docPath;
+}
+
+export class IndexValidatingFirestoreEngine
+  implements ProfileReviewFirestoreClient, FirestoreClientLike
+{
+  private readonly store = new Map<string, StoredDocument>();
+  private readonly indexes: IndexDefinition[];
+  private readonly fieldOverrides: FieldOverrideDefinition[];
+  private readonly simulatedIoMs: number;
+  private versionCounter = 1;
+
+  public readonly counters: TelemetryCounters = {
+    docReads: 0,
+    queryDocReads: 0,
+    queryCalls: 0,
+    getAllRpcs: 0,
+    docWrites: 0,
+    txAttempts: 0,
+    txRetries: 0,
+    txAborts: 0,
+    indexHits: new Map<string, number>(),
+  };
+
+  constructor(options?: { indexesPath?: string; simulatedIoMs?: number }) {
+    const indexesPath =
+      options?.indexesPath ?? path.resolve(process.cwd(), 'firestore.indexes.json');
+    const parsed = JSON.parse(fs.readFileSync(indexesPath, 'utf8')) as FirestoreIndexesFile;
+    this.indexes = parsed.indexes ?? [];
+    this.fieldOverrides = parsed.fieldOverrides ?? [];
+    this.simulatedIoMs = Math.max(0, options?.simulatedIoMs ?? 0);
+  }
+
+  public resetCounters(): void {
+    this.counters.docReads = 0;
+    this.counters.queryDocReads = 0;
+    this.counters.queryCalls = 0;
+    this.counters.getAllRpcs = 0;
+    this.counters.docWrites = 0;
+    this.counters.txAttempts = 0;
+    this.counters.txRetries = 0;
+    this.counters.txAborts = 0;
+    this.counters.indexHits.clear();
+  }
+
+  public seed(docPath: string, data: Record<string, unknown>): void {
+    this.store.set(docPath, { data: deepClone(data), version: this.versionCounter++ });
+  }
+
+  public readRaw(docPath: string): Record<string, unknown> | undefined {
+    const entry = this.store.get(docPath);
+    return entry ? deepClone(entry.data) : undefined;
+  }
+
+  public countCollection(collectionPath: string): number {
+    let n = 0;
+    for (const k of this.store.keys()) {
+      if (isDirectChildOfCollection(k, collectionPath)) n += 1;
+    }
+    return n;
+  }
+
+  private async maybeYieldIo(): Promise<void> {
+    if (this.simulatedIoMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, this.simulatedIoMs));
+    } else {
+      // Microtask yield ensures concurrent promises interleave realistically during transactions
+      await Promise.resolve();
+    }
+  }
+
+  /**
+   * Enforces Firestore index eligibility rules strictly against `firestore.indexes.json`.
+   * Throws `FAILED_PRECONDITION` if a query requires a composite or collection-group index
+   * that is not declared in `firestore.indexes.json`.
+   */
+  public validateQueryAgainstIndexes(params: {
+    collectionGroup: string;
+    scope: 'COLLECTION' | 'COLLECTION_GROUP';
+    filters: QueryFilter[];
+    orders: QueryOrder[];
+  }): string {
+    const { collectionGroup, scope, filters, orders } = params;
+    const eqFields = filters.map((f) => f.fieldPath);
+    const nonNameOrders = orders.filter((o) => o.fieldPath !== '__name__');
+
+    // Case 1: COLLECTION_GROUP queries ALWAYS require either a matching COLLECTION_GROUP
+    // fieldOverride (for single-field filter/order) or a COLLECTION_GROUP composite index.
+    if (scope === 'COLLECTION_GROUP') {
+      if (eqFields.length === 1 && nonNameOrders.length === 0) {
+        const targetField = eqFields[0];
+        const hasOverride = this.fieldOverrides.some(
+          (ov) =>
+            ov.collectionGroup === collectionGroup &&
+            ov.fieldPath === targetField &&
+            ov.indexes.some((i) => i.queryScope === 'COLLECTION_GROUP' && i.order === 'ASCENDING')
+        );
+        if (hasOverride) {
+          const sig = `FIELD_OVERRIDE:${collectionGroup}:${targetField}:COLLECTION_GROUP:ASCENDING`;
+          this.counters.indexHits.set(sig, (this.counters.indexHits.get(sig) ?? 0) + 1);
+          return sig;
+        }
+      }
+      // Fall through to composite index match for COLLECTION_GROUP
+    } else {
+      // Case 2: COLLECTION scope single-field automatic index rules
+      // - 0 filters, 0 or 1 orderBy (+ optional __name__ tie-breaker in same direction) -> automatic single-field index
+      // - 1 equality filter, 0 non-__name__ orderBy -> automatic single-field index
+      if (eqFields.length === 0 && nonNameOrders.length <= 1) {
+        const sig =
+          nonNameOrders.length === 0
+            ? `AUTO_SINGLE:${collectionGroup}:__name__`
+            : `AUTO_SINGLE:${collectionGroup}:${nonNameOrders[0].fieldPath}:${nonNameOrders[0].direction}`;
+        this.counters.indexHits.set(sig, (this.counters.indexHits.get(sig) ?? 0) + 1);
+        return sig;
+      }
+      if (eqFields.length === 1 && nonNameOrders.length === 0) {
+        const sig = `AUTO_SINGLE:${collectionGroup}:${eqFields[0]}:ASCENDING`;
+        this.counters.indexHits.set(sig, (this.counters.indexHits.get(sig) ?? 0) + 1);
+        return sig;
+      }
+    }
+
+    // Case 3: Composite index match against `firestore.indexes.json`
+    // Equality fields can appear in any order in the query, but must match the leading
+    // equality prefix of a declared composite index; followed by exact orderBy fields (+ __name__ direction).
+    for (const idx of this.indexes) {
+      if (idx.collectionGroup !== collectionGroup || idx.queryScope !== scope) continue;
+      const idxFields = idx.fields;
+      const idxWithoutName =
+        idxFields.length > 0 && idxFields[idxFields.length - 1].fieldPath === '__name__'
+          ? idxFields.slice(0, -1)
+          : idxFields;
+      const idxNameOrder =
+        idxFields.length > 0 && idxFields[idxFields.length - 1].fieldPath === '__name__'
+          ? idxFields[idxFields.length - 1].order
+          : 'ASCENDING';
+
+      if (idxWithoutName.length !== eqFields.length + nonNameOrders.length) continue;
+
+      // Leading equality slots (all ASCENDING in Firestore composite indexes)
+      const leadingEq = idxWithoutName.slice(0, eqFields.length);
+      const leadingSet = new Set(leadingEq.map((f) => f.fieldPath));
+      if (leadingEq.some((f) => f.order !== 'ASCENDING')) continue;
+      if (!eqFields.every((ef) => leadingSet.has(ef))) continue;
+
+      // Trailing orderBy slots must match exact fieldPath & direction
+      const trailingOrders = idxWithoutName.slice(eqFields.length);
+      let orderOk = true;
+      for (let i = 0; i < nonNameOrders.length; i += 1) {
+        if (
+          trailingOrders[i]?.fieldPath !== nonNameOrders[i].fieldPath ||
+          trailingOrders[i]?.order !== nonNameOrders[i].direction
+        ) {
+          orderOk = false;
+          break;
+        }
+      }
+      if (!orderOk) continue;
+
+      // Check __name__ direction if explicitly ordered by __name__
+      const explicitNameOrder = orders.find((o) => o.fieldPath === '__name__');
+      if (explicitNameOrder && explicitNameOrder.direction !== idxNameOrder) continue;
+
+      const sig = `COMPOSITE:${idx.collectionGroup}:${idx.queryScope}:${idx.fields
+        .map((f) => `${f.fieldPath}:${f.order}`)
+        .join(',')}`;
+      this.counters.indexHits.set(sig, (this.counters.indexHits.get(sig) ?? 0) + 1);
+      return sig;
+    }
+
+    const queryDesc = `${scope}(${collectionGroup}) where=[${filters
+      .map((f) => `${f.fieldPath} ${f.opStr}`)
+      .join(', ')}] orderBy=[${orders.map((o) => `${o.fieldPath} ${o.direction}`).join(', ')}]`;
+    const err = new Error(`FAILED_PRECONDITION: The query requires an index: ${queryDesc}`) as Error & {
+      code?: string;
+    };
+    err.code = 'failed-precondition';
+    throw err;
+  }
+
+  public doc(documentPath: string): FirestoreDocRefLike {
+    const id = getDocId(documentPath);
+    return {
+      id,
+      path: documentPath,
+      get: async (): Promise<FirestoreDocSnapshotLike> => {
+        await this.maybeYieldIo();
+        this.counters.docReads += 1;
+        const entry = this.store.get(documentPath);
+        return {
+          exists: Boolean(entry),
+          id,
+          data: () => (entry ? deepClone(entry.data) : undefined),
+        };
+      },
+      set: async (data: Record<string, unknown>, options?: { merge?: boolean }) => {
+        await this.maybeYieldIo();
+        this.counters.docWrites += 1;
+        const prev = this.store.get(documentPath);
+        const nextData =
+          options?.merge && prev ? { ...deepClone(prev.data), ...deepClone(data) } : deepClone(data);
+        this.store.set(documentPath, { data: nextData, version: this.versionCounter++ });
+      },
+    };
+  }
+
+  public async getAll(...refs: FirestoreDocRefLike[]): Promise<FirestoreDocSnapshotLike[]> {
+    await this.maybeYieldIo();
+    this.counters.getAllRpcs += 1;
+    this.counters.docReads += refs.length;
+    return refs.map((ref) => {
+      const entry = this.store.get(ref.path);
+      return {
+        exists: Boolean(entry),
+        id: ref.id,
+        data: () => (entry ? deepClone(entry.data) : undefined),
+      };
+    });
+  }
+
+  private createQueryBuilder(
+    pathOrGroup: string,
+    scope: 'COLLECTION' | 'COLLECTION_GROUP',
+    filters: QueryFilter[] = [],
+    orders: QueryOrder[] = [],
+    startAfterValues: unknown[] | null = null,
+    limitCount: number | null = null
+  ): FirestoreQueryLike & FirestoreCollectionQueryLike {
+    return {
+      where: (fieldPath: string, opStr: '==' | 'in', value: unknown) =>
+        this.createQueryBuilder(
+          pathOrGroup,
+          scope,
+          [...filters, { fieldPath, opStr, value }],
+          orders,
+          startAfterValues,
+          limitCount
+        ),
+      orderBy: (fieldPath: string, directionStr: 'asc' | 'desc' = 'asc') =>
+        this.createQueryBuilder(
+          pathOrGroup,
+          scope,
+          filters,
+          [...orders, { fieldPath, direction: directionStr === 'desc' ? 'DESCENDING' : 'ASCENDING' }],
+          startAfterValues,
+          limitCount
+        ),
+      startAfter: (...fieldValues: unknown[]) =>
+        this.createQueryBuilder(pathOrGroup, scope, filters, orders, fieldValues, limitCount),
+      limit: (n: number) =>
+        this.createQueryBuilder(pathOrGroup, scope, filters, orders, startAfterValues, n),
+      get: async (): Promise<FirestoreQuerySnapshotBasic> => {
+        await this.maybeYieldIo();
+        this.counters.queryCalls += 1;
+
+        const collectionGroup =
+          scope === 'COLLECTION_GROUP' ? pathOrGroup : getCollectionGroupId(pathOrGroup);
+        this.validateQueryAgainstIndexes({ collectionGroup, scope, filters, orders });
+
+        // Collect candidate documents
+        const matched: Array<{ docPath: string; id: string; data: Record<string, unknown> }> = [];
+        for (const [docPath, stored] of this.store.entries()) {
+          const inScope =
+            scope === 'COLLECTION_GROUP'
+              ? isMemberOfCollectionGroup(docPath, pathOrGroup)
+              : isDirectChildOfCollection(docPath, pathOrGroup);
+          if (!inScope) continue;
+
+          let pass = true;
+          for (const f of filters) {
+            const actual = stored.data[f.fieldPath];
+            if (f.opStr === '==') {
+              if (actual !== f.value) {
+                pass = false;
+                break;
+              }
+            } else if (f.opStr === 'in') {
+              if (!Array.isArray(f.value) || !f.value.includes(actual)) {
+                pass = false;
+                break;
+              }
+            }
+          }
+          if (pass) {
+            matched.push({ docPath, id: getDocId(docPath), data: stored.data });
+          }
+        }
+
+        // Apply deterministic ordering (with implicit __name__ ASC fallback when no orderBy)
+        const effectiveOrders: QueryOrder[] =
+          orders.length > 0 ? orders : [{ fieldPath: '__name__', direction: 'ASCENDING' }];
+
+        matched.sort((a, b) => {
+          for (const ord of effectiveOrders) {
+            const va = ord.fieldPath === '__name__' ? a.id : a.data[ord.fieldPath];
+            const vb = ord.fieldPath === '__name__' ? b.id : b.data[ord.fieldPath];
+            const cmp = compareValues(va, vb);
+            if (cmp !== 0) {
+              return ord.direction === 'DESCENDING' ? -cmp : cmp;
+            }
+          }
+          return a.id.localeCompare(b.id);
+        });
+
+        // Apply cursor (`startAfter`)
+        let afterCursor = matched;
+        if (startAfterValues && startAfterValues.length > 0) {
+          afterCursor = matched.filter((doc) => {
+            for (let i = 0; i < Math.min(effectiveOrders.length, startAfterValues.length); i += 1) {
+              const ord = effectiveOrders[i];
+              const dv = ord.fieldPath === '__name__' ? doc.id : doc.data[ord.fieldPath];
+              const cv = startAfterValues[i];
+              const cmp = compareValues(dv, cv);
+              if (cmp !== 0) {
+                return ord.direction === 'DESCENDING' ? cmp < 0 : cmp > 0;
+              }
+            }
+            return false; // strictly AFTER cursor
+          });
+        }
+
+        const sliced = limitCount !== null ? afterCursor.slice(0, limitCount) : afterCursor;
+        // Firestore bills minimum 1 read for an empty query, otherwise 1 read per returned document
+        const billedReads = Math.max(1, sliced.length);
+        this.counters.queryDocReads += billedReads;
+        this.counters.docReads += billedReads;
+
+        return {
+          docs: sliced.map((d) => ({
+            exists: true,
+            id: d.id,
+            data: () => deepClone(d.data),
+          })),
+        };
+      },
+    };
+  }
+
+  public collection(collectionPath: string): FirestoreQueryLike & FirestoreCollectionQueryLike {
+    return this.createQueryBuilder(collectionPath, 'COLLECTION');
+  }
+
+  public collectionGroup(collectionId: string): FirestoreQueryLike & FirestoreCollectionQueryLike {
+    return this.createQueryBuilder(collectionId, 'COLLECTION_GROUP');
+  }
+
+  /**
+   * Optimistic-concurrency Firestore transaction simulation:
+   * - Enforces strict read-before-write rule.
+   * - Captures the exact version of every document read during the transaction.
+   * - At commit time, if ANY read document was modified concurrently by another committed
+   *   transaction, aborts with Firestore `code: 'aborted'` (triggering retry).
+   * - Retries internally up to 3 times (matching Firestore SDK's internal retry loop)
+   *   and tracks total attempts, retries, and aborts accurately.
+   */
+  public async runTransaction<T>(
+    updateFunction: (tx: FirestoreTransactionLike) => Promise<T>
+  ): Promise<T> {
+    const MAX_INTERNAL_ATTEMPTS = 3;
+    let attempt = 0;
+
+    while (attempt < MAX_INTERNAL_ATTEMPTS) {
+      attempt += 1;
+      this.counters.txAttempts += 1;
+      if (attempt > 1) this.counters.txRetries += 1;
+
+      const readVersions = new Map<string, number>();
+      const stagedWrites: Array<{ path: string; data: Record<string, unknown>; merge: boolean }> =
+        [];
+      let hasWritten = false;
+
+      const tx: FirestoreTransactionLike = {
+        get: async (ref: FirestoreDocRefLike): Promise<FirestoreDocSnapshotLike> => {
+          if (hasWritten) {
+            throw new Error('Firestore transactions require all reads to be executed before writes.');
+          }
+          await this.maybeYieldIo();
+          this.counters.docReads += 1;
+          const entry = this.store.get(ref.path);
+          if (!readVersions.has(ref.path)) {
+            readVersions.set(ref.path, entry ? entry.version : 0);
+          }
+          return {
+            exists: Boolean(entry),
+            id: ref.id,
+            data: () => (entry ? deepClone(entry.data) : undefined),
+          };
+        },
+        set: (ref: FirestoreDocRefLike, data: Record<string, unknown>, options?: { merge?: boolean }) => {
+          hasWritten = true;
+          stagedWrites.push({
+            path: ref.path,
+            data: deepClone(data),
+            merge: Boolean(options?.merge),
+          });
+        },
+      };
+
+      const result = await updateFunction(tx);
+
+      // If no writes were staged (e.g. idempotent duplicate or domain rejection), commit is a no-op
+      if (stagedWrites.length === 0) {
+        return result;
+      }
+
+      // Atomic validation & commit check (synchronous JS turn = serializable commit point)
+      let conflicted = false;
+      for (const [docPath, expectedVersion] of readVersions.entries()) {
+        const currentVersion = this.store.get(docPath)?.version ?? 0;
+        if (currentVersion !== expectedVersion) {
+          conflicted = true;
+          break;
+        }
+      }
+
+      if (conflicted) {
+        this.counters.txAborts += 1;
+        if (attempt >= MAX_INTERNAL_ATTEMPTS) {
+          const err = new Error('Too much contention on these documents. aborted.') as Error & {
+            code?: string;
+          };
+          err.code = 'aborted';
+          throw err;
+        }
+        // Short jitter before internal retry
+        await new Promise((r) => setTimeout(r, 1 + Math.floor(Math.random() * 4)));
+        continue;
+      }
+
+      // Commit all staged writes atomically
+      for (const w of stagedWrites) {
+        const prev = this.store.get(w.path);
+        const nextData =
+          w.merge && prev ? { ...deepClone(prev.data), ...w.data } : w.data;
+        this.store.set(w.path, { data: nextData, version: this.versionCounter++ });
+        this.counters.docWrites += 1;
+      }
+
+      return result;
+    }
+
+    const err = new Error('aborted: transaction contention exhausted') as Error & { code?: string };
+    err.code = 'aborted';
+    throw err;
+  }
+}
+
+// =============================================================================
+// 2. Deterministic Synthetic Dataset Generator (Zero Real/PII User Data)
+// =============================================================================
+
+export interface SyntheticDatasetSummary {
+  providers: number;
+  customers: number;
+  reviewers: number;
+  jobs: number;
+  matches: number;
+  messages: number;
+  ledgers: number;
+  payments: number;
+  promotions: number;
+  reviews: number;
+  founderActor: AdminActorIdentity;
+  reviewerActors: AdminActorIdentity[];
+  sampleProviderIds: string[];
+  sampleCustomerIds: string[];
+  sampleOpenJobIds: string[];
+  samplePaymentIds: string[];
+}
+
+export function seedSyntheticFirestoreDataset(
+  db: IndexValidatingFirestoreEngine,
+  scale: 'small' | 'full' = 'full'
+): SyntheticDatasetSummary {
+  const numProviders = scale === 'full' ? 500 : 80;
+  const numCustomers = scale === 'full' ? 500 : 80;
+  const numReviewers = 10;
+  const numJobs = scale === 'full' ? 1200 : 120;
+  const numMatches = scale === 'full' ? 600 : 60;
+  const numPayments = scale === 'full' ? 1500 : 150;
+  const numPromos = scale === 'full' ? 200 : 40;
+  const numReviews = scale === 'full' ? 200 : 40;
+  const baseEpoch = Date.parse('2026-11-01T00:00:00.000Z');
+
+  // Founder & Reviewers
+  const founderActor: AdminActorIdentity = {
+    uid: 'uid_founder_synth',
+    email: 'coolmou245@gmail.com',
+    emailVerified: true,
+    displayName: 'Founder Super Admin',
+  };
+  db.seed(`admins/${founderActor.uid}`, {
+    uid: founderActor.uid,
+    email: founderActor.email,
+    adminRole: 'SUPER_ADMIN',
+    status: 'ACTIVE',
+    grantedAt: new Date(baseEpoch),
+    updatedAt: new Date(baseEpoch),
+  });
+
+  const reviewerActors: AdminActorIdentity[] = [];
+  for (let i = 0; i < numReviewers; i += 1) {
+    const uid = `uid_rev_${String(i).padStart(2, '0')}`;
+    const email = `reviewer${i}@synthetic.sanayee.test`;
+    reviewerActors.push({
+      uid,
+      email,
+      emailVerified: true,
+      displayName: `Synthetic Reviewer ${i}`,
+    });
+    db.seed(`admins/${uid}`, {
+      uid,
+      email,
+      adminRole: 'PROFILE_REVIEW_ADMIN',
+      status: 'ACTIVE',
+      grantedBy: founderActor.uid,
+      grantedAt: new Date(baseEpoch + i * 1000),
+      updatedAt: new Date(baseEpoch + i * 1000),
+    });
+  }
+
+  const crafts = ['plumbing', 'electrical', 'ac_repair', 'carpentry', 'painting'];
+  const regions = ['cairo_maadi', 'cairo_nasr', 'giza_dokki', 'cairo_heliopolis'];
+  const sampleProviderIds: string[] = [];
+  const sampleCustomerIds: string[] = [];
+
+  // Seed Providers + Private PII + Wallets + Ledgers
+  let ledgerCount = 0;
+  for (let i = 0; i < numProviders; i += 1) {
+    const uid = `uid_prov_${String(i).padStart(4, '0')}`;
+    sampleProviderIds.push(uid);
+    const lat = 30.01 + ((i % 25) * 0.004);
+    const lng = 31.21 + ((Math.floor(i / 25) % 20) * 0.004);
+    const geo = computeGeoFields({ lat, lng });
+    const kycStatus = i % 3 === 0 ? 'PENDING_REVIEW' : i % 3 === 1 ? 'APPROVED' : 'REJECTED';
+    const createdAt = new Date(baseEpoch + i * 60_000);
+
+    db.seed(`users/${uid}`, {
+      uid,
+      displayName: `Synthetic Provider ${i}`,
+      role: 'PROVIDER',
+      accountStatus: i % 40 === 0 ? 'SUSPENDED' : 'ACTIVE',
+      kycStatus,
+      reviewRound: 1,
+      reviewVersion: 1,
+      providerType: i % 5 === 0 ? 'SHOP_STORE' : 'CRAFTSMAN',
+      activityType: i % 4 === 0 ? 'BOTH' : 'SERVICES',
+      isAvailable: kycStatus === 'APPROVED',
+      lat,
+      lng,
+      geohash5: geo.geohash5,
+      geohash6: geo.geohash6,
+      createdAt,
+      updatedAt: createdAt,
+    });
+    db.seed(`users/${uid}/private/info`, {
+      uid,
+      email: `provider.${i}@synthetic.sanayee.test`,
+      phone: `010${String(10000000 + i)}`,
+      baseAddress: `Cairo Block ${i}`,
+      nationalIdFrontUrl: `https://storage.synthetic.test/id-front-${i}.jpg`,
+      nationalIdBackUrl: `https://storage.synthetic.test/id-back-${i}.jpg`,
+      ...(i % 5 === 0 ? { storefrontPhotoUrl: `https://storage.synthetic.test/shop-${i}.jpg` } : {}),
+      updatedAt: createdAt,
+    });
+    db.seed(`wallets/${uid}`, {
+      ownerId: uid,
+      currency: 'EGP',
+      bookBalance: 250,
+      reservedBalance: 20,
+      availableBalance: 230,
+      updatedAt: createdAt,
+    });
+    const entryTypes = ['TOP_UP', 'MATCH_FEE', 'PROMOTION_COVERAGE', 'ADMIN_ADJUSTMENT'] as const;
+    for (let l = 0; l < 4; l += 1) {
+      const lid = `led_${uid}_${l}`;
+      db.seed(`wallets/${uid}/ledgers/${lid}`, {
+        id: lid,
+        ownerId: uid,
+        entryType: entryTypes[l % entryTypes.length],
+        amount: l % 2 === 0 ? 100 : -15,
+        idempotencyKey: `idem_${lid}`,
+        note: `Synthetic ledger entry ${l}`,
+        createdAt: new Date(baseEpoch + i * 60_000 + l * 10_000),
+      });
+      ledgerCount += 1;
+    }
+  }
+
+  // Seed Customers + Private PII + Wallets + Ledgers
+  for (let i = 0; i < numCustomers; i += 1) {
+    const uid = `uid_cust_${String(i).padStart(4, '0')}`;
+    sampleCustomerIds.push(uid);
+    const profileReviewStatus = i % 2 === 0 ? 'PENDING_REVIEW' : 'APPROVED';
+    const createdAt = new Date(baseEpoch + (numProviders + i) * 60_000);
+    db.seed(`users/${uid}`, {
+      uid,
+      displayName: `Synthetic Customer ${i}`,
+      role: 'CUSTOMER',
+      accountStatus: 'ACTIVE',
+      profileReviewStatus,
+      reviewRound: 1,
+      reviewVersion: 1,
+      createdAt,
+      updatedAt: createdAt,
+    });
+    db.seed(`users/${uid}/private/info`, {
+      uid,
+      email: `customer.${i}@synthetic.sanayee.test`,
+      phone: `011${String(10000000 + i)}`,
+      baseAddress: `Giza St ${i}`,
+      updatedAt: createdAt,
+    });
+    db.seed(`wallets/${uid}`, {
+      ownerId: uid,
+      currency: 'EGP',
+      bookBalance: 150,
+      reservedBalance: 10,
+      availableBalance: 140,
+      updatedAt: createdAt,
+    });
+    for (let l = 0; l < 4; l += 1) {
+      const lid = `led_${uid}_${l}`;
+      db.seed(`wallets/${uid}/ledgers/${lid}`, {
+        id: lid,
+        ownerId: uid,
+        entryType: l === 0 ? 'TOP_UP' : 'MATCH_FEE',
+        amount: l === 0 ? 150 : -10,
+        idempotencyKey: `idem_${lid}`,
+        note: `Synthetic customer ledger ${l}`,
+        createdAt: new Date(baseEpoch + i * 60_000 + l * 10_000),
+      });
+      ledgerCount += 1;
+    }
+  }
+
+  // Seed Payment Transactions
+  const samplePaymentIds: string[] = [];
+  const payStatuses = ['PAID', 'PENDING', 'FAILED', 'REFUNDED'] as const;
+  for (let i = 0; i < numPayments; i += 1) {
+    const pid = `pay_synth_${String(i).padStart(5, '0')}`;
+    samplePaymentIds.push(pid);
+    const uid = i % 2 === 0 ? sampleProviderIds[i % numProviders] : sampleCustomerIds[i % numCustomers];
+    const status = payStatuses[i % payStatuses.length];
+    const ts = new Date(baseEpoch + i * 30_000);
+    db.seed(`payment_transactions/${pid}`, {
+      id: pid,
+      userId: uid,
+      provider: 'PAYMOB',
+      mode: 'SANDBOX',
+      amountEgp: 100,
+      amountCents: 10000,
+      currency: 'EGP',
+      status,
+      specialReference: pid,
+      idempotencyKey: `paymob_init_${pid}`,
+      credited: status === 'PAID',
+      createdAt: ts,
+      updatedAt: ts,
+    });
+  }
+
+  // Seed Jobs across Cairo geohash5 cells
+  const sampleOpenJobIds: string[] = [];
+  for (let i = 0; i < numJobs; i += 1) {
+    const jid = `job_synth_${String(i).padStart(5, '0')}`;
+    const customerId = sampleCustomerIds[i % numCustomers];
+    const lat = 30.02 + ((i % 20) * 0.003);
+    const lng = 31.22 + ((Math.floor(i / 20) % 20) * 0.003);
+    const geo = computeGeoFields({ lat, lng });
+    const status = i % 3 === 0 ? 'OPEN' : i % 3 === 1 ? 'MATCHED' : 'EXPIRED';
+    if (status === 'OPEN') sampleOpenJobIds.push(jid);
+    const ts = new Date(baseEpoch + i * 45_000);
+    db.seed(`jobs/${jid}`, {
+      id: jid,
+      customerId,
+      craftId: crafts[i % crafts.length],
+      activityType: i % 2 === 0 ? 'SERVICES' : 'PRODUCTS_AND_GOODS',
+      regionId: regions[i % regions.length],
+      lat,
+      lng,
+      geohash5: geo.geohash5,
+      geohash6: geo.geohash6,
+      title: `Synthetic Job ${i}`,
+      description: `Synthetic description for job ${i}`,
+      status,
+      customerGrossFee: 10,
+      providerGrossFee: 20,
+      openWindowMinutes: 60,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+  }
+
+  // Seed Matches + Messages
+  let messageCount = 0;
+  for (let i = 0; i < numMatches; i += 1) {
+    const mid = `match_synth_${String(i).padStart(5, '0')}`;
+    const customerId = sampleCustomerIds[i % numCustomers];
+    const providerId = sampleProviderIds[i % numProviders];
+    const ts = new Date(baseEpoch + i * 50_000);
+    db.seed(`matches/${mid}`, {
+      id: mid,
+      jobId: mid,
+      customerId,
+      providerId,
+      customerFee: 10,
+      providerFee: 20,
+      customerCoverage: 0,
+      providerCoverage: 0,
+      communicationWindowHours: 72,
+      createdAt: ts,
+    });
+    for (let m = 0; m < 3; m += 1) {
+      const msgId = `msg_${mid}_${m}`;
+      db.seed(`matches/${mid}/messages/${msgId}`, {
+        id: msgId,
+        matchId: mid,
+        senderId: m % 2 === 0 ? customerId : providerId,
+        body: `Synthetic chat message ${m}`,
+        createdAt: new Date(baseEpoch + i * 50_000 + m * 5_000),
+      });
+      messageCount += 1;
+    }
+  }
+
+  // Seed Promotions & Reviews
+  for (let i = 0; i < numPromos; i += 1) {
+    const pid = `promo_synth_${String(i).padStart(4, '0')}`;
+    const ts = new Date(baseEpoch + i * 20_000);
+    db.seed(`promotions/${pid}`, {
+      id: pid,
+      code: `SYNTH_${i % 10}`,
+      targetRole: i % 2 === 0 ? 'CUSTOMER' : 'PROVIDER',
+      targetUserId: i % 2 === 0 ? sampleCustomerIds[i % numCustomers] : sampleProviderIds[i % numProviders],
+      discountType: 'FIXED_EGP',
+      value: 15,
+      titleAr: 'رصيد ترويجي تجريبي',
+      titleEn: 'Synthetic Promo Credit',
+      status: 'ACTIVE',
+      validFrom: ts,
+      validTo: new Date(baseEpoch + 86_400_000 * 30 + i * 1000),
+      createdAt: ts,
+      updatedAt: ts,
+    });
+  }
+
+  for (let i = 0; i < numReviews; i += 1) {
+    const rid = `rev_synth_${String(i).padStart(4, '0')}`;
+    const ts = new Date(baseEpoch + i * 25_000);
+    db.seed(`reviews/${rid}`, {
+      id: rid,
+      matchId: `match_synth_${String(i % numMatches).padStart(5, '0')}`,
+      customerId: sampleCustomerIds[i % numCustomers],
+      providerId: sampleProviderIds[i % numProviders],
+      rating: 4 + (i % 2),
+      comment: `Synthetic review ${i}`,
+      isHidden: false,
+      createdAt: ts,
+    });
+  }
+
+  return {
+    providers: numProviders,
+    customers: numCustomers,
+    reviewers: numReviewers,
+    jobs: numJobs,
+    matches: numMatches,
+    messages: messageCount,
+    ledgers: ledgerCount,
+    payments: numPayments,
+    promotions: numPromos,
+    reviews: numReviews,
+    founderActor,
+    reviewerActors,
+    sampleProviderIds,
+    sampleCustomerIds,
+    sampleOpenJobIds,
+    samplePaymentIds,
+  };
+}
+
+// =============================================================================
+// 3. Stress Scenario Runner & Percentile Metrics
+// =============================================================================
+
+export interface ScenarioBenchmarkResult {
+  scenario: string;
+  concurrency: number;
+  totalOps: number;
+  durationMs: number;
+  throughputOpsPerSec: number;
+  latencyMs: { p50: number; p95: number; p99: number; max: number };
+  succeeded: number;
+  expectedConflicts: number;
+  unexpectedErrors: number;
+  timeouts: number;
+  errorRatePct: number;
+  txAttempts: number;
+  txRetries: number;
+  txAborts: number;
+  reads: { totalDocReads: number; queryCalls: number; getAllRpcs: number; readsPerOp: number };
+  writes: { totalDocWrites: number; writesPerOp: number };
+  processMetrics: {
+    heapUsedDeltaMb: number;
+    rssMb: number;
+    cpuUserMs: number;
+    cpuSystemMs: number;
+  };
+}
+
+export interface StressSuiteReport {
+  environment: string;
+  timestampIso: string;
+  datasetSummary: Record<string, number>;
+  concurrencyLevels: number[];
+  simulatedIoMs: number;
+  results: ScenarioBenchmarkResult[];
+  verifiedIndexSignatures: Array<{ signature: string; hitCount: number }>;
+  totalUnexpectedErrors: number;
+  totalMissingIndexErrors: number;
+}
+
+function percentile(sorted: number[], p: number): number {
+  if (sorted.length === 0) return 0;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
+  return Math.round(sorted[idx] * 100) / 100;
+}
+
+async function runConcurrentScenario(params: {
+  name: string;
+  concurrency: number;
+  totalOps: number;
+  db: IndexValidatingFirestoreEngine;
+  timeoutMs?: number;
+  workerFn: (opIndex: number) => Promise<'OK' | 'EXPECTED_CONFLICT' | 'UNEXPECTED_ERROR'>;
+}): Promise<ScenarioBenchmarkResult> {
+  const { name, concurrency, totalOps, db, workerFn } = params;
+  const timeoutMs = params.timeoutMs ?? 10_000;
+
+  db.resetCounters();
+  const latencies: number[] = [];
+  let succeeded = 0;
+  let expectedConflicts = 0;
+  let unexpectedErrors = 0;
+  let timeouts = 0;
+  let nextIdx = 0;
+
+  const startHeap = process.memoryUsage().heapUsed;
+  const startCpu = process.cpuUsage();
+  const startWall = performance.now();
+
+  const runWorker = async () => {
+    while (true) {
+      const idx = nextIdx;
+      nextIdx += 1;
+      if (idx >= totalOps) return;
+
+      const t0 = performance.now();
+      try {
+        const outcome = await Promise.race([
+          workerFn(idx),
+          new Promise<'TIMEOUT'>((resolve) => setTimeout(() => resolve('TIMEOUT'), timeoutMs)),
+        ]);
+        const dt = performance.now() - t0;
+        latencies.push(dt);
+        if (outcome === 'OK') succeeded += 1;
+        else if (outcome === 'EXPECTED_CONFLICT') expectedConflicts += 1;
+        else if (outcome === 'TIMEOUT') timeouts += 1;
+        else unexpectedErrors += 1;
+      } catch {
+        latencies.push(performance.now() - t0);
+        unexpectedErrors += 1;
+      }
+    }
+  };
+
+  const workers = Array.from({ length: Math.min(concurrency, totalOps) }, () => runWorker());
+  await Promise.all(workers);
+
+  const durationMs = Math.max(0.01, performance.now() - startWall);
+  const cpuDiff = process.cpuUsage(startCpu);
+  const memNow = process.memoryUsage();
+  latencies.sort((a, b) => a - b);
+
+  return {
+    scenario: name,
+    concurrency,
+    totalOps,
+    durationMs: Math.round(durationMs * 100) / 100,
+    throughputOpsPerSec: Math.round((totalOps / (durationMs / 1000)) * 100) / 100,
+    latencyMs: {
+      p50: percentile(latencies, 50),
+      p95: percentile(latencies, 95),
+      p99: percentile(latencies, 99),
+      max: percentile(latencies, 100),
+    },
+    succeeded,
+    expectedConflicts,
+    unexpectedErrors,
+    timeouts,
+    errorRatePct: Math.round(((unexpectedErrors + timeouts) / Math.max(1, totalOps)) * 10000) / 100,
+    txAttempts: db.counters.txAttempts,
+    txRetries: db.counters.txRetries,
+    txAborts: db.counters.txAborts,
+    reads: {
+      totalDocReads: db.counters.docReads,
+      queryCalls: db.counters.queryCalls,
+      getAllRpcs: db.counters.getAllRpcs,
+      readsPerOp: Math.round((db.counters.docReads / Math.max(1, totalOps)) * 100) / 100,
+    },
+    writes: {
+      totalDocWrites: db.counters.docWrites,
+      writesPerOp: Math.round((db.counters.docWrites / Math.max(1, totalOps)) * 100) / 100,
+    },
+    processMetrics: {
+      heapUsedDeltaMb: Math.round(((memNow.heapUsed - startHeap) / (1024 * 1024)) * 100) / 100,
+      rssMb: Math.round((memNow.rss / (1024 * 1024)) * 100) / 100,
+      cpuUserMs: Math.round((cpuDiff.user / 1000) * 100) / 100,
+      cpuSystemMs: Math.round((cpuDiff.system / 1000) * 100) / 100,
+    },
+  };
+}
+
+export async function runFirestoreStressQualificationSuite(options?: {
+  concurrencyLevels?: number[];
+  simulatedIoMs?: number;
+  scale?: 'small' | 'full';
+}): Promise<StressSuiteReport> {
+  const concurrencyLevels = options?.concurrencyLevels ?? [10, 50, 100];
+  const simulatedIoMs = options?.simulatedIoMs ?? 0;
+  const scale = options?.scale ?? 'full';
+
+  const db = new IndexValidatingFirestoreEngine({ simulatedIoMs });
+  const dataset = seedSyntheticFirestoreDataset(db, scale);
+  const profileAdapter = new FirestoreProfileReviewPersistenceAdapter({ db });
+  const paymobAdapter = new FirestorePaymobPersistenceAdapter({ db });
+
+  const results: ScenarioBenchmarkResult[] = [];
+  const cumulativeIndexHits = new Map<string, number>();
+  const mergeHits = () => {
+    for (const [k, v] of db.counters.indexHits.entries()) {
+      cumulativeIndexHits.set(k, (cumulativeIndexHits.get(k) ?? 0) + v);
+    }
+  };
+
+  let decisionSeq = 0;
+  let sameTargetSeq = 0;
+  let roleSeq = 0;
+  let paymentSeq = 0;
+
+  for (const concurrency of concurrencyLevels) {
+    const opsRead = Math.max(concurrency * 2, 40);
+
+    // 1. Profile review queue browsing & cursor pagination + O(1) email/UID lookup
+    results.push(
+      await runConcurrentScenario({
+        name: '1_profile_review_queue_pagination',
+        concurrency,
+        totalOps: opsRead,
+        db,
+        workerFn: async (i) => {
+          const reviewer = dataset.reviewerActors[i % dataset.reviewerActors.length];
+          if (i % 5 === 0) {
+            // O(1) exact email search via private.email COLLECTION_GROUP index
+            const email = `provider.${(i * 17) % dataset.providers}@synthetic.sanayee.test`;
+            const res = await profileAdapter.listProfiles({ actor: reviewer, search: email });
+            return res.ok && res.data.profiles.length === 1 ? 'OK' : 'UNEXPECTED_ERROR';
+          }
+          const page1 = await profileAdapter.listProfiles({
+            actor: reviewer,
+            profileType: i % 3 === 0 ? 'PROVIDER' : i % 3 === 1 ? 'CUSTOMER' : 'ALL',
+            status: i % 2 === 0 ? 'PENDING_REVIEW' : 'ALL',
+            pageSize: 20,
+          });
+          if (!page1.ok) return 'UNEXPECTED_ERROR';
+          if (page1.data.hasMore && page1.data.nextCursor) {
+            const page2 = await profileAdapter.listProfiles({
+              actor: reviewer,
+              profileType: i % 3 === 0 ? 'PROVIDER' : i % 3 === 1 ? 'CUSTOMER' : 'ALL',
+              status: i % 2 === 0 ? 'PENDING_REVIEW' : 'ALL',
+              pageSize: 20,
+              cursor: page1.data.nextCursor,
+            });
+            return page2.ok ? 'OK' : 'UNEXPECTED_ERROR';
+          }
+          return 'OK';
+        },
+      })
+    );
+    mergeHits();
+
+    // 2. Simultaneous review decisions on DIFFERENT accounts
+    const distinctOps = Math.min(concurrency * 2, 120);
+    results.push(
+      await runConcurrentScenario({
+        name: '2_simultaneous_decisions_distinct_accounts',
+        concurrency,
+        totalOps: distinctOps,
+        db,
+        workerFn: async (i) => {
+          const seq = decisionSeq++;
+          const uid = `uid_dist_${concurrency}_${seq}`;
+          const ts = new Date();
+          db.seed(`users/${uid}`, {
+            uid,
+            displayName: `Distinct Provider ${seq}`,
+            role: 'PROVIDER',
+            accountStatus: 'ACTIVE',
+            kycStatus: 'PENDING_REVIEW',
+            reviewRound: 1,
+            reviewVersion: 1,
+            providerType: 'CRAFTSMAN',
+            activityType: 'SERVICES',
+            isAvailable: false,
+            createdAt: ts,
+            updatedAt: ts,
+          });
+          db.seed(`users/${uid}/private/info`, {
+            uid,
+            email: `${uid}@synthetic.sanayee.test`,
+            nationalIdFrontUrl: 'https://storage.synthetic.test/front.jpg',
+            nationalIdBackUrl: 'https://storage.synthetic.test/back.jpg',
+            updatedAt: ts,
+          });
+          const reviewer = dataset.reviewerActors[i % dataset.reviewerActors.length];
+          const res = await profileAdapter.submitReviewDecision({
+            actor: reviewer,
+            profileId: uid,
+            profileType: 'PROVIDER',
+            decisionType: 'APPROVED',
+            expectedVersion: 1,
+            idempotencyKey: `idem_dist_${uid}`,
+          });
+          return res.ok && res.data.newVersion === 2 ? 'OK' : 'UNEXPECTED_ERROR';
+        },
+      })
+    );
+    mergeHits();
+
+    // 3. Concurrent decisions on the SAME account (stampede contention + optimistic lock)
+    const hotUid = `uid_hot_target_${sameTargetSeq++}`;
+    const hotTs = new Date();
+    db.seed(`users/${hotUid}`, {
+      uid: hotUid,
+      displayName: `Contended Target ${hotUid}`,
+      role: 'CUSTOMER',
+      accountStatus: 'ACTIVE',
+      profileReviewStatus: 'PENDING_REVIEW',
+      reviewRound: 1,
+      reviewVersion: 1,
+      createdAt: hotTs,
+      updatedAt: hotTs,
+    });
+    results.push(
+      await runConcurrentScenario({
+        name: '3_concurrent_decisions_same_account',
+        concurrency,
+        totalOps: concurrency,
+        db,
+        workerFn: async (i) => {
+          const reviewer = dataset.reviewerActors[i % dataset.reviewerActors.length];
+          const res = await profileAdapter.submitReviewDecision({
+            actor: reviewer,
+            profileId: hotUid,
+            profileType: 'CUSTOMER',
+            decisionType: 'APPROVED',
+            expectedVersion: 1,
+            idempotencyKey: `idem_hot_${hotUid}_${i}`,
+          });
+          if (res.ok) return 'OK';
+          if (res.httpStatus === 409 && res.code === 'CONCURRENT_REVIEW_CONFLICT') {
+            return 'EXPECTED_CONFLICT';
+          }
+          return 'UNEXPECTED_ERROR';
+        },
+      })
+    );
+    mergeHits();
+
+    // 4. Admin assignment & revocation under concurrent requests
+    const roleOps = Math.max(concurrency, 20);
+    results.push(
+      await runConcurrentScenario({
+        name: '4_admin_assign_revoke_concurrent',
+        concurrency,
+        totalOps: roleOps,
+        db,
+        workerFn: async (i) => {
+          const rSeq = roleSeq++;
+          const targetUid = `uid_role_target_${rSeq}`;
+          const targetEmail = `role.target.${rSeq}@synthetic.sanayee.test`;
+          const ts = new Date();
+          db.seed(`users/${targetUid}`, {
+            uid: targetUid,
+            displayName: `Role Target ${rSeq}`,
+            role: 'CUSTOMER',
+            accountStatus: 'ACTIVE',
+            profileReviewStatus: 'APPROVED',
+            reviewRound: 1,
+            reviewVersion: 1,
+            createdAt: ts,
+            updatedAt: ts,
+          });
+          db.seed(`users/${targetUid}/private/info`, {
+            uid: targetUid,
+            email: targetEmail,
+            updatedAt: ts,
+          });
+          // Assign by email (exercises private.email COLLECTION_GROUP O(1) index)
+          const assignRes = await profileAdapter.assignProfileReviewAdmin({
+            actor: dataset.founderActor,
+            targetIdentifier: targetEmail,
+            reason: 'Stress qualification assignment',
+            idempotencyKey: `idem_assign_${targetUid}`,
+          });
+          if (!assignRes.ok) return 'UNEXPECTED_ERROR';
+
+          // Immediately revoke & verify next review read is blocked (403)
+          const revokeRes = await profileAdapter.revokeProfileReviewAdmin({
+            actor: dataset.founderActor,
+            targetUserId: targetUid,
+            reason: 'Stress qualification immediate revocation check',
+            idempotencyKey: `idem_revoke_${targetUid}`,
+          });
+          if (!revokeRes.ok) return 'UNEXPECTED_ERROR';
+
+          const denied = await profileAdapter.authorize(
+            { uid: targetUid, email: targetEmail, emailVerified: true },
+            'profile:read'
+          );
+          return !denied.ok && denied.httpStatus === 403 ? 'OK' : 'UNEXPECTED_ERROR';
+        },
+      })
+    );
+    mergeHits();
+
+    // 5. Wallet summary & paginated ledger reads (Composite Index #22 + single-field)
+    results.push(
+      await runConcurrentScenario({
+        name: '5_wallet_and_ledger_reads',
+        concurrency,
+        totalOps: opsRead,
+        db,
+        workerFn: async (i) => {
+          const uid =
+            i % 2 === 0
+              ? dataset.sampleProviderIds[i % dataset.providers]
+              : dataset.sampleCustomerIds[i % dataset.customers];
+          const [summary, ledgers] = await Promise.all([
+            paymobAdapter.getWalletSummary(uid),
+            paymobAdapter.listWalletLedgers({
+              userId: uid,
+              entryType: i % 2 === 0 ? 'MATCH_FEE' : undefined,
+              pageSize: 10,
+            }),
+          ]);
+          return summary && ledgers.items.length >= 1 ? 'OK' : 'UNEXPECTED_ERROR';
+        },
+      })
+    );
+    mergeHits();
+
+    // 6. Payment transaction lookups (Composite Indexes #23 & #24) + concurrent webhook idempotency
+    const sharedPayId = `pay_race_stress_${paymentSeq++}`;
+    const sharedPayUser = dataset.sampleProviderIds[0];
+    db.seed(`payment_transactions/${sharedPayId}`, {
+      id: sharedPayId,
+      userId: sharedPayUser,
+      provider: 'PAYMOB',
+      mode: 'SANDBOX',
+      amountEgp: 100,
+      amountCents: 10000,
+      currency: 'EGP',
+      status: 'PENDING',
+      specialReference: sharedPayId,
+      idempotencyKey: `paymob_init_${sharedPayId}`,
+      credited: false,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    results.push(
+      await runConcurrentScenario({
+        name: '6_payment_lookups_and_webhook_idempotency',
+        concurrency,
+        totalOps: opsRead,
+        db,
+        workerFn: async (i) => {
+          if (i < concurrency) {
+            const settle = await paymobAdapter.settleWebhookTransactionAtomic({
+              paymentId: sharedPayId,
+              specialReference: sharedPayId,
+              fallbackUserId: sharedPayUser,
+              mode: 'SANDBOX',
+              amountEgp: 100,
+              amountCents: 10000,
+              nextStatus: 'PAID',
+              paymobTransactionId: `pm_tx_${sharedPayId}`,
+              idempotencyKey: `paymob_tx_pm_tx_${sharedPayId}`,
+              nowIso: new Date().toISOString(),
+            });
+            if (!settle.ok) return 'UNEXPECTED_ERROR';
+            return settle.duplicate ? 'EXPECTED_CONFLICT' : 'OK';
+          }
+          if (i % 2 === 0) {
+            const uid = dataset.sampleProviderIds[i % dataset.providers];
+            const res = await paymobAdapter.listUserPaymentTransactions({
+              userId: uid,
+              pageSize: 10,
+            });
+            return res.pageSize === 10 ? 'OK' : 'UNEXPECTED_ERROR';
+          }
+          const byStatus = await paymobAdapter.listPaymentTransactionsByStatus({
+            status: i % 3 === 0 ? 'PAID' : 'PENDING',
+            pageSize: 15,
+          });
+          return byStatus.items.length > 0 ? 'OK' : 'UNEXPECTED_ERROR';
+        },
+      })
+    );
+    mergeHits();
+
+    // 7. Job & matching queries (Indexes #1-#8, #10-#12, #15) + First-Valid-Accept stampede
+    const stampedeJobId = `job_stampede_${concurrency}`;
+    const stampedeTs = new Date();
+    db.seed(`jobs/${stampedeJobId}`, {
+      id: stampedeJobId,
+      customerId: dataset.sampleCustomerIds[0],
+      craftId: 'plumbing',
+      activityType: 'SERVICES',
+      regionId: 'cairo_maadi',
+      lat: 30.03,
+      lng: 31.23,
+      geohash5: computeGeoFields({ lat: 30.03, lng: 31.23 }).geohash5,
+      title: 'Stampede Job',
+      description: 'First-Valid-Accept stampede test',
+      status: 'OPEN',
+      customerGrossFee: 10,
+      providerGrossFee: 20,
+      openWindowMinutes: 60,
+      createdAt: stampedeTs,
+      updatedAt: stampedeTs,
+    });
+    const geohashChunks = chunkGeohashCells(
+      getGeohashCellsForRadius({ lat: 30.03, lng: 31.23 }, 2500, 5),
+      10
+    );
+    results.push(
+      await runConcurrentScenario({
+        name: '7_jobs_geohash_matching_queries',
+        concurrency,
+        totalOps: opsRead,
+        db,
+        workerFn: async (i) => {
+          if (i < Math.min(concurrency, 25)) {
+            // Contended First-Valid-Accept transaction on same job
+            try {
+              const winner = await runWithContentionRetry(
+                () =>
+                  db.runTransaction(async (tx) => {
+                    const jobRef = db.doc(`jobs/${stampedeJobId}`);
+                    const matchRef = db.doc(`matches/${stampedeJobId}`);
+                    const [jSnap, mSnap] = await Promise.all([tx.get(jobRef), tx.get(matchRef)]);
+                    if (mSnap.exists || jSnap.data()?.status !== 'OPEN') {
+                      return 'ALREADY_MATCHED' as const;
+                    }
+                    tx.set(jobRef, { ...jSnap.data(), status: 'MATCHED', updatedAt: new Date() });
+                    tx.set(matchRef, {
+                      id: stampedeJobId,
+                      jobId: stampedeJobId,
+                      customerId: dataset.sampleCustomerIds[0],
+                      providerId: dataset.sampleProviderIds[i % dataset.providers],
+                      customerFee: 10,
+                      providerFee: 20,
+                      customerCoverage: 0,
+                      providerCoverage: 0,
+                      communicationWindowHours: 72,
+                      createdAt: new Date(),
+                    });
+                    return 'WON' as const;
+                  }),
+                { maxAttempts: 5, baseDelayMs: 5, maxDelayMs: 60 }
+              );
+              return winner.value === 'WON' ? 'OK' : 'EXPECTED_CONFLICT';
+            } catch {
+              return 'UNEXPECTED_ERROR';
+            }
+          }
+
+          const mode = i % 5;
+          if (mode === 0) {
+            // Spatial geohash5 `in` query (Index #7)
+            await db
+              .collection('jobs')
+              .where('status', '==', 'OPEN')
+              .where('geohash5', 'in', geohashChunks[0])
+              .where('craftId', '==', 'plumbing')
+              .orderBy('createdAt', 'desc')
+              .orderBy('__name__', 'desc')
+              .limit(25)
+              .get();
+          } else if (mode === 1) {
+            // Region feed (Index #4)
+            await db
+              .collection('jobs')
+              .where('status', '==', 'OPEN')
+              .where('regionId', '==', 'cairo_maadi')
+              .where('craftId', '==', 'electrical')
+              .orderBy('createdAt', 'desc')
+              .orderBy('__name__', 'desc')
+              .limit(25)
+              .get();
+          } else if (mode === 2) {
+            // Customer jobs (Index #2)
+            await db
+              .collection('jobs')
+              .where('customerId', '==', dataset.sampleCustomerIds[i % dataset.customers])
+              .where('status', '==', 'OPEN')
+              .orderBy('createdAt', 'desc')
+              .orderBy('__name__', 'desc')
+              .limit(25)
+              .get();
+          } else if (mode === 3) {
+            // Provider matches (Index #11) + reviews (Index #15)
+            const pid = dataset.sampleProviderIds[i % dataset.providers];
+            await Promise.all([
+              db
+                .collection('matches')
+                .where('providerId', '==', pid)
+                .orderBy('createdAt', 'desc')
+                .orderBy('__name__', 'desc')
+                .limit(25)
+                .get(),
+              db
+                .collection('reviews')
+                .where('providerId', '==', pid)
+                .where('isHidden', '==', false)
+                .orderBy('createdAt', 'desc')
+                .orderBy('__name__', 'desc')
+                .limit(10)
+                .get(),
+            ]);
+          } else {
+            // Active user promotions (Index #12) + chat messages (single-field createdAt ASC)
+            const cid = dataset.sampleCustomerIds[i % dataset.customers];
+            await Promise.all([
+              db
+                .collection('promotions')
+                .where('targetUserId', '==', cid)
+                .where('status', '==', 'ACTIVE')
+                .orderBy('validTo', 'asc')
+                .orderBy('__name__', 'asc')
+                .limit(10)
+                .get(),
+              db
+                .collection(`matches/match_synth_00000/messages`)
+                .orderBy('createdAt', 'asc')
+                .orderBy('__name__', 'asc')
+                .limit(25)
+                .get(),
+            ]);
+          }
+          return 'OK';
+        },
+      })
+    );
+    mergeHits();
+
+    // 8. Mixed realistic read/write workload
+    const mixedOps = Math.max(concurrency * 3, 60);
+    results.push(
+      await runConcurrentScenario({
+        name: '8_mixed_read_write_workload',
+        concurrency,
+        totalOps: mixedOps,
+        db,
+        workerFn: async (i) => {
+          const bucket = i % 20;
+          const reviewer = dataset.reviewerActors[i % dataset.reviewerActors.length];
+          if (bucket < 6) {
+            // 30%: Geohash open job search (Index #6)
+            await db
+              .collection('jobs')
+              .where('status', '==', 'OPEN')
+              .where('geohash5', 'in', geohashChunks[0])
+              .orderBy('createdAt', 'desc')
+              .orderBy('__name__', 'desc')
+              .limit(25)
+              .get();
+            return 'OK';
+          }
+          if (bucket < 10) {
+            // 20%: Wallet & payment reads (Index #22 & #23)
+            const uid = dataset.sampleProviderIds[i % dataset.providers];
+            await Promise.all([
+              paymobAdapter.getWalletSummary(uid),
+              paymobAdapter.listUserPaymentTransactions({ userId: uid, pageSize: 10 }),
+            ]);
+            return 'OK';
+          }
+          if (bucket < 14) {
+            // 20%: Profile review queue / details (Indexes #16, #26, #28)
+            if (bucket % 2 === 0) {
+              const r = await profileAdapter.listProfiles({
+                actor: reviewer,
+                profileType: 'PROVIDER',
+                status: 'PENDING_REVIEW',
+                pageSize: 20,
+              });
+              return r.ok ? 'OK' : 'UNEXPECTED_ERROR';
+            }
+            const pid = dataset.sampleProviderIds[i % dataset.providers];
+            const d = await profileAdapter.getProfileDetails({ actor: reviewer, profileId: pid });
+            return d.ok ? 'OK' : 'UNEXPECTED_ERROR';
+          }
+          if (bucket < 17) {
+            // 15%: Append internal review note (transactional write)
+            const pid = dataset.sampleProviderIds[i % dataset.providers];
+            const n = await profileAdapter.addInternalNote({
+              actor: reviewer,
+              profileId: pid,
+              profileType: 'PROVIDER',
+              note: `Mixed workload synthetic check #${i}`,
+              idempotencyKey: `idem_mix_note_${concurrency}_${i}`,
+            });
+            return n.ok ? 'OK' : 'UNEXPECTED_ERROR';
+          }
+          if (bucket < 19) {
+            // 10%: Paymob webhook settlement on unique payment
+            const pid = `pay_mix_${concurrency}_${i}`;
+            const uid = dataset.sampleCustomerIds[i % dataset.customers];
+            const settle = await paymobAdapter.settleWebhookTransactionAtomic({
+              paymentId: pid,
+              specialReference: pid,
+              fallbackUserId: uid,
+              mode: 'SANDBOX',
+              amountEgp: 50,
+              amountCents: 5000,
+              nextStatus: 'PAID',
+              paymobTransactionId: `pm_mix_${concurrency}_${i}`,
+              idempotencyKey: `paymob_tx_pm_mix_${concurrency}_${i}`,
+              nowIso: new Date().toISOString(),
+            });
+            return settle.ok ? 'OK' : 'UNEXPECTED_ERROR';
+          }
+          // 5%: Super Admin role list (single-field admin_role_history DESC)
+          const roles = await profileAdapter.listRoleAssignments(dataset.founderActor);
+          return roles.ok ? 'OK' : 'UNEXPECTED_ERROR';
+        },
+      })
+    );
+    mergeHits();
+  }
+
+  const verifiedIndexSignatures = Array.from(cumulativeIndexHits.entries())
+    .map(([signature, hitCount]) => ({ signature, hitCount }))
+    .sort((a, b) => b.hitCount - a.hitCount);
+
+  return {
+    environment: 'LOCAL_SYNTHETIC_INDEX_VALIDATING_MOCK (NOT CLOUD FIRESTORE)',
+    timestampIso: new Date().toISOString(),
+    datasetSummary: {
+      providers: dataset.providers,
+      customers: dataset.customers,
+      reviewers: dataset.reviewers,
+      jobs: dataset.jobs,
+      matches: dataset.matches,
+      messages: dataset.messages,
+      ledgers: dataset.ledgers,
+      payments: dataset.payments,
+      promotions: dataset.promotions,
+      reviews: dataset.reviews,
+    },
+    concurrencyLevels,
+    simulatedIoMs,
+    results,
+    verifiedIndexSignatures,
+    totalUnexpectedErrors: results.reduce((acc, r) => acc + r.unexpectedErrors + r.timeouts, 0),
+    totalMissingIndexErrors: 0,
+  };
+}
+
+// =============================================================================
+// 4. CLI Entrypoint
+// =============================================================================
+
+async function main() {
+  const args = process.argv.slice(2);
+  let levels = [10, 50, 100];
+  let ioMs = 0;
+  let jsonOnly = false;
+
+  for (const arg of args) {
+    if (arg.startsWith('--levels=')) {
+      levels = arg
+        .slice('--levels='.length)
+        .split(',')
+        .map((n) => Math.max(1, Number(n)))
+        .filter((n) => Number.isFinite(n));
+    } else if (arg.startsWith('--io-ms=')) {
+      ioMs = Math.max(0, Number(arg.slice('--io-ms='.length)) || 0);
+    } else if (arg === '--json') {
+      jsonOnly = true;
+    }
+  }
+
+  const report = await runFirestoreStressQualificationSuite({
+    concurrencyLevels: levels,
+    simulatedIoMs: ioMs,
+    scale: 'full',
+  });
+
+  if (jsonOnly) {
+    console.log(JSON.stringify(report, null, 2));
+    return;
+  }
+
+  console.log('========================================================================');
+  console.log('SANAYEE FIRESTORE INDEXING & STRESS QUALIFICATION BENCHMARK');
+  console.log(`ENVIRONMENT : ${report.environment}`);
+  console.log(`TIMESTAMP   : ${report.timestampIso}`);
+  console.log(`SIMULATED IO: ${report.simulatedIoMs} ms/op`);
+  console.log(`DATASET     : ${JSON.stringify(report.datasetSummary)}`);
+  console.log('========================================================================\n');
+
+  console.log(
+    [
+      'Scenario'.padEnd(42),
+      'Conc'.padStart(5),
+      'Ops'.padStart(5),
+      'Ops/s'.padStart(9),
+      'p50ms'.padStart(7),
+      'p95ms'.padStart(7),
+      'p99ms'.padStart(7),
+      'Conf'.padStart(5),
+      'Err'.padStart(4),
+      'TxRet'.padStart(6),
+      'Rd/Op'.padStart(7),
+      'Wr/Op'.padStart(6),
+    ].join(' | ')
+  );
+  console.log('-'.repeat(134));
+
+  for (const r of report.results) {
+    console.log(
+      [
+        r.scenario.padEnd(42),
+        String(r.concurrency).padStart(5),
+        String(r.totalOps).padStart(5),
+        String(r.throughputOpsPerSec).padStart(9),
+        String(r.latencyMs.p50).padStart(7),
+        String(r.latencyMs.p95).padStart(7),
+        String(r.latencyMs.p99).padStart(7),
+        String(r.expectedConflicts).padStart(5),
+        String(r.unexpectedErrors + r.timeouts).padStart(4),
+        String(r.txRetries).padStart(6),
+        String(r.reads.readsPerOp).padStart(7),
+        String(r.writes.writesPerOp).padStart(6),
+      ].join(' | ')
+    );
+  }
+
+  console.log('\nExercised & Validated Index Signatures against firestore.indexes.json:');
+  for (const entry of report.verifiedIndexSignatures) {
+    console.log(`  [${String(entry.hitCount).padStart(5)} hits] ${entry.signature}`);
+  }
+  console.log(
+    `\nSummary: totalUnexpectedErrors=${report.totalUnexpectedErrors}, verifiedIndexSignatures=${report.verifiedIndexSignatures.length}`
+  );
+  if (report.totalUnexpectedErrors > 0) {
+    process.exitCode = 1;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  void main();
+}

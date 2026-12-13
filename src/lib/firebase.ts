@@ -224,7 +224,7 @@ export async function syncSignedInUserProfile(user: User): Promise<CloudSyncResu
         email: sanitizedEmail,
         updatedAt: serverTimestamp(),
       });
-    } else {
+    } else if (privateSnap.data()?.email !== sanitizedEmail) {
       await updateDoc(privateRef, {
         email: sanitizedEmail,
         updatedAt: serverTimestamp(),
@@ -877,12 +877,12 @@ export async function fetchOpenJobsByGeohashPage(params: {
       }
     }
 
-    if (params.includeLegacyFallback && params.regionId) {
+    if (params.includeLegacyFallback && params.regionId && rawDocs.length < safeLimit) {
       const legacyPage = await fetchOpenJobsFeedPage({
         regionId: params.regionId,
         craftId: params.craftId,
         activityType: params.activityType,
-        pageSize: safeLimit,
+        pageSize: safeLimit - rawDocs.length,
       });
       for (const item of legacyPage.items) {
         if (!item.geohash5 && typeof item.id === 'string') {

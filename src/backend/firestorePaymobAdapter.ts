@@ -26,6 +26,7 @@ import type {
   PaymentTransactionRecord,
   ServerWalletCreditEntry,
 } from './paymob.ts';
+import { runWithContentionRetry } from '../lib/shardedCounters.ts';
 
 export interface FirestoreDocSnapshotLike {
   readonly exists: boolean;
@@ -40,6 +41,18 @@ export interface FirestoreDocRefLike {
   set(data: Record<string, unknown>, options?: { merge?: boolean }): Promise<unknown>;
 }
 
+export interface FirestoreQuerySnapshotBasic {
+  readonly docs: ReadonlyArray<FirestoreDocSnapshotLike>;
+}
+
+export interface FirestoreCollectionQueryLike {
+  where(fieldPath: string, opStr: '==' | 'in', value: unknown): FirestoreCollectionQueryLike;
+  orderBy(fieldPath: string, directionStr?: 'asc' | 'desc'): FirestoreCollectionQueryLike;
+  startAfter?(...fieldValues: unknown[]): FirestoreCollectionQueryLike;
+  limit(limitCount: number): FirestoreCollectionQueryLike;
+  get(): Promise<FirestoreQuerySnapshotBasic>;
+}
+
 export interface FirestoreTransactionLike {
   get(ref: FirestoreDocRefLike): Promise<FirestoreDocSnapshotLike>;
   set(
@@ -51,7 +64,39 @@ export interface FirestoreTransactionLike {
 
 export interface FirestoreClientLike {
   doc(documentPath: string): FirestoreDocRefLike;
+  collection?(collectionPath: string): FirestoreCollectionQueryLike;
   runTransaction<T>(updateFunction: (tx: FirestoreTransactionLike) => Promise<T>): Promise<T>;
+}
+
+export interface FirestoreCursorToken {
+  createdAt: string;
+  id: string;
+}
+
+export interface PaginatedFirestoreResult<T> {
+  items: T[];
+  nextCursor: string | null;
+  hasMore: boolean;
+  pageSize: number;
+}
+
+export interface PersistedWalletSummary {
+  ownerId: string;
+  currency: 'EGP';
+  bookBalance: number;
+  reservedBalance: number;
+  availableBalance: number;
+  updatedAt: string;
+}
+
+export interface PersistedWalletLedgerRecord {
+  id: string;
+  ownerId: string;
+  entryType: 'TOP_UP' | 'MATCH_FEE' | 'PROMOTION_COVERAGE' | 'TECHNICAL_REFUND' | 'ADMIN_ADJUSTMENT';
+  amount: number;
+  idempotencyKey?: string;
+  note: string;
+  createdAt: string;
 }
 
 export interface AtomicWebhookSettlementInput {
@@ -125,6 +170,42 @@ function clampString(value: string | undefined, maxLen: number): string | undefi
   const trimmed = value.trim();
   if (!trimmed) return undefined;
   return trimmed.slice(0, maxLen);
+}
+
+const DEFAULT_QUERY_PAGE_SIZE = 25;
+const MAX_QUERY_PAGE_SIZE = 50;
+
+export function clampFirestorePageSize(pageSize?: number): number {
+  if (typeof pageSize !== 'number' || !Number.isFinite(pageSize)) return DEFAULT_QUERY_PAGE_SIZE;
+  return Math.max(1, Math.min(MAX_QUERY_PAGE_SIZE, Math.round(pageSize)));
+}
+
+export function encodeFirestoreCursor(token: FirestoreCursorToken): string {
+  return Buffer.from(JSON.stringify({ c: token.createdAt, id: token.id }), 'utf8').toString('base64url');
+}
+
+export function decodeFirestoreCursor(cursor: string | undefined): FirestoreCursorToken | null {
+  if (!cursor || typeof cursor !== 'string') return null;
+  const trimmed = cursor.trim();
+  if (!trimmed || trimmed.length > 512) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(trimmed, 'base64url').toString('utf8')) as {
+      c?: unknown;
+      id?: unknown;
+    };
+    if (
+      typeof parsed.c === 'string' &&
+      parsed.c.length > 0 &&
+      !Number.isNaN(Date.parse(parsed.c)) &&
+      typeof parsed.id === 'string' &&
+      VALID_ID_REGEX.test(parsed.id)
+    ) {
+      return { createdAt: parsed.c, id: parsed.id };
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -265,9 +346,14 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
     const walletRef = this.db.doc(`wallets/${credit.userId}`);
     const ledgerRef = this.db.doc(`wallets/${credit.userId}/ledgers/${credit.id}`);
 
-    await this.db.runTransaction(async (tx) => {
-      // Strictly read before write
-      const [walletSnap, ledgerSnap] = await Promise.all([tx.get(walletRef), tx.get(ledgerRef)]);
+    await runWithContentionRetry(
+      () =>
+        this.db.runTransaction(async (tx) => {
+          // Strictly read before write
+          const [walletSnap, ledgerSnap] = await Promise.all([
+            tx.get(walletRef),
+            tx.get(ledgerRef),
+          ]);
       if (ledgerSnap.exists) {
         return;
       }
@@ -292,16 +378,177 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
         updatedAt: this.toTimestamp(credit.createdAt),
       });
 
-      tx.set(ledgerRef, {
-        id: credit.id,
-        ownerId: credit.userId,
-        entryType: 'TOP_UP',
-        amount: round2(credit.amountEgp),
-        idempotencyKey: credit.idempotencyKey.slice(0, 128),
-        note: credit.noteEn.slice(0, 240),
-        createdAt: this.toTimestamp(credit.createdAt),
+          tx.set(ledgerRef, {
+            id: credit.id,
+            ownerId: credit.userId,
+            entryType: 'TOP_UP',
+            amount: round2(credit.amountEgp),
+            idempotencyKey: credit.idempotencyKey.slice(0, 128),
+            note: credit.noteEn.slice(0, 240),
+            createdAt: this.toTimestamp(credit.createdAt),
+          });
+        }),
+      { maxAttempts: 5, baseDelayMs: 25, maxDelayMs: 600 }
+    );
+  }
+
+  /**
+   * Direct O(1) document read of a user's operational wallet summary (`wallets/{userId}`).
+   */
+  async getWalletSummary(userId: string): Promise<PersistedWalletSummary | null> {
+    if (!VALID_ID_REGEX.test(userId)) return null;
+    const snap = await this.db.doc(`wallets/${userId}`).get();
+    if (!snap.exists || !snap.data()) return null;
+    const data = snap.data()!;
+    const bookBalance = round2(Number(data.bookBalance ?? 0));
+    const reservedBalance = round2(Number(data.reservedBalance ?? 0));
+    const availableBalance = round2(
+      Number(data.availableBalance ?? bookBalance - reservedBalance)
+    );
+    return {
+      ownerId: typeof data.ownerId === 'string' && data.ownerId ? data.ownerId : userId,
+      currency: 'EGP',
+      bookBalance,
+      reservedBalance,
+      availableBalance,
+      updatedAt: toIsoString(data.updatedAt, new Date().toISOString()),
+    };
+  }
+
+  /**
+   * Bounded, cursor-paginated read of `wallets/{userId}/ledgers`.
+   * - Without `entryType`: uses single-field `createdAt DESC, __name__ DESC`.
+   * - With `entryType`: matches composite index #22 (`ledgers: entryType ASC, createdAt DESC, __name__ DESC`).
+   */
+  async listWalletLedgers(params: {
+    userId: string;
+    entryType?: PersistedWalletLedgerRecord['entryType'];
+    pageSize?: number;
+    cursor?: string;
+  }): Promise<PaginatedFirestoreResult<PersistedWalletLedgerRecord>> {
+    const safeLimit = clampFirestorePageSize(params.pageSize);
+    if (!VALID_ID_REGEX.test(params.userId) || !this.db.collection) {
+      return { items: [], nextCursor: null, hasMore: false, pageSize: safeLimit };
+    }
+    let q = this.db.collection(`wallets/${params.userId}/ledgers`);
+    if (params.entryType) {
+      q = q.where('entryType', '==', params.entryType);
+    }
+    q = q.orderBy('createdAt', 'desc').orderBy('__name__', 'desc');
+    const decoded = decodeFirestoreCursor(params.cursor);
+    if (decoded && q.startAfter) {
+      q = q.startAfter(this.toTimestamp(decoded.createdAt), decoded.id);
+    }
+    const snap = await q.limit(safeLimit + 1).get();
+    const hasMore = snap.docs.length > safeLimit;
+    const pageDocs = hasMore ? snap.docs.slice(0, safeLimit) : snap.docs;
+    const nowIso = new Date().toISOString();
+    const items: PersistedWalletLedgerRecord[] = pageDocs
+      .filter((d) => Boolean(d.data()))
+      .map((d) => {
+        const raw = d.data()!;
+        const entryTypeRaw = String(raw.entryType ?? 'TOP_UP');
+        const entryType: PersistedWalletLedgerRecord['entryType'] =
+          entryTypeRaw === 'MATCH_FEE' ||
+          entryTypeRaw === 'PROMOTION_COVERAGE' ||
+          entryTypeRaw === 'TECHNICAL_REFUND' ||
+          entryTypeRaw === 'ADMIN_ADJUSTMENT'
+            ? entryTypeRaw
+            : 'TOP_UP';
+        return {
+          id: typeof raw.id === 'string' && raw.id ? raw.id : d.id,
+          ownerId: typeof raw.ownerId === 'string' && raw.ownerId ? raw.ownerId : params.userId,
+          entryType,
+          amount: round2(Number(raw.amount ?? 0)),
+          idempotencyKey:
+            typeof raw.idempotencyKey === 'string' ? raw.idempotencyKey : undefined,
+          note: typeof raw.note === 'string' ? raw.note : '',
+          createdAt: toIsoString(raw.createdAt, nowIso),
+        };
       });
-    });
+    const last = items.length > 0 ? items[items.length - 1] : null;
+    return {
+      items,
+      nextCursor: hasMore && last ? encodeFirestoreCursor({ createdAt: last.createdAt, id: last.id }) : null,
+      hasMore,
+      pageSize: safeLimit,
+    };
+  }
+
+  /**
+   * Bounded, cursor-paginated read of a user's Paymob payment transactions.
+   * Matches composite index #23 (`payment_transactions: userId ASC, createdAt DESC, __name__ DESC`).
+   */
+  async listUserPaymentTransactions(params: {
+    userId: string;
+    pageSize?: number;
+    cursor?: string;
+  }): Promise<PaginatedFirestoreResult<PaymentTransactionRecord>> {
+    const safeLimit = clampFirestorePageSize(params.pageSize);
+    if (!VALID_ID_REGEX.test(params.userId) || !this.db.collection) {
+      return { items: [], nextCursor: null, hasMore: false, pageSize: safeLimit };
+    }
+    let q = this.db
+      .collection('payment_transactions')
+      .where('userId', '==', params.userId)
+      .orderBy('createdAt', 'desc')
+      .orderBy('__name__', 'desc');
+    const decoded = decodeFirestoreCursor(params.cursor);
+    if (decoded && q.startAfter) {
+      q = q.startAfter(this.toTimestamp(decoded.createdAt), decoded.id);
+    }
+    const snap = await q.limit(safeLimit + 1).get();
+    const hasMore = snap.docs.length > safeLimit;
+    const pageDocs = hasMore ? snap.docs.slice(0, safeLimit) : snap.docs;
+    const nowIso = new Date().toISOString();
+    const items = pageDocs
+      .filter((d) => Boolean(d.data()))
+      .map((d) => fromFirestorePaymentTransactionDoc(d.id, d.data()!, nowIso));
+    const last = items.length > 0 ? items[items.length - 1] : null;
+    return {
+      items,
+      nextCursor: hasMore && last ? encodeFirestoreCursor({ createdAt: last.createdAt, id: last.id }) : null,
+      hasMore,
+      pageSize: safeLimit,
+    };
+  }
+
+  /**
+   * Bounded, cursor-paginated ops lookup of payment transactions by settlement status.
+   * Matches composite index #24 (`payment_transactions: status ASC, createdAt DESC, __name__ DESC`).
+   */
+  async listPaymentTransactionsByStatus(params: {
+    status: PaymobPaymentStatus;
+    pageSize?: number;
+    cursor?: string;
+  }): Promise<PaginatedFirestoreResult<PaymentTransactionRecord>> {
+    const safeLimit = clampFirestorePageSize(params.pageSize);
+    if (!this.db.collection) {
+      return { items: [], nextCursor: null, hasMore: false, pageSize: safeLimit };
+    }
+    let q = this.db
+      .collection('payment_transactions')
+      .where('status', '==', params.status)
+      .orderBy('createdAt', 'desc')
+      .orderBy('__name__', 'desc');
+    const decoded = decodeFirestoreCursor(params.cursor);
+    if (decoded && q.startAfter) {
+      q = q.startAfter(this.toTimestamp(decoded.createdAt), decoded.id);
+    }
+    const snap = await q.limit(safeLimit + 1).get();
+    const hasMore = snap.docs.length > safeLimit;
+    const pageDocs = hasMore ? snap.docs.slice(0, safeLimit) : snap.docs;
+    const nowIso = new Date().toISOString();
+    const items = pageDocs
+      .filter((d) => Boolean(d.data()))
+      .map((d) => fromFirestorePaymentTransactionDoc(d.id, d.data()!, nowIso));
+    const last = items.length > 0 ? items[items.length - 1] : null;
+    return {
+      items,
+      nextCursor: hasMore && last ? encodeFirestoreCursor({ createdAt: last.createdAt, id: last.id }) : null,
+      hasMore,
+      pageSize: safeLimit,
+    };
   }
 
   /**
@@ -339,9 +586,11 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
       };
     }
 
-    return this.db.runTransaction(async (tx): Promise<AtomicWebhookSettlementResult> => {
-      // Phase 1: Read payment transaction first to determine authoritative owner userId
-      const paymentSnap = await tx.get(paymentRef);
+    const retryRes = await runWithContentionRetry(
+      () =>
+        this.db.runTransaction(async (tx): Promise<AtomicWebhookSettlementResult> => {
+          // Phase 1: Read payment transaction first to determine authoritative owner userId
+          const paymentSnap = await tx.get(paymentRef);
       let existing: PaymentTransactionRecord | undefined;
 
       if (paymentSnap.exists) {
@@ -589,7 +838,10 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
         ledgerEntry: createdCredit,
         walletSnapshot: finalWalletSnapshot,
       };
-    });
+        }),
+      { maxAttempts: 5, baseDelayMs: 25, maxDelayMs: 600 }
+    );
+    return retryRes.value;
   }
 
   private readCreditFromSnapshot(

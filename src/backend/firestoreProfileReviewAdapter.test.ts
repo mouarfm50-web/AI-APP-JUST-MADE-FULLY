@@ -831,10 +831,10 @@ test('Firestore Persistence: Review decisions, internal notes, Blueprint KYC doc
     assert.equal(noteRetry.json.duplicate, true);
     assert.equal(db.writeCount, writesAfterNote);
 
-    // 3. Transaction failure & atomic rollback recovery test
+    // 3a. Non-transient transaction failure & atomic rollback recovery test
     const reviewsBeforeFail = db.listCollectionRaw('profile_reviews').length;
     const auditsBeforeFail = db.listCollectionRaw('audit_logs').length;
-    db.failNextCommitMessage = 'SIMULATED_FIRESTORE_ABORTED_TRANSIENT';
+    db.failNextCommitMessage = 'SIMULATED_FIRESTORE_INTERNAL_COMMIT_ERROR';
 
     const failedTxRes = await httpJson(baseUrl, '/api/admin/profiles/uid_salma/decision', {
       method: 'POST',
@@ -855,7 +855,8 @@ test('Firestore Persistence: Review decisions, internal notes, Blueprint KYC doc
     assert.equal(db.listCollectionRaw('profile_reviews').length, reviewsBeforeFail);
     assert.equal(db.listCollectionRaw('audit_logs').length, auditsBeforeFail);
 
-    // Retry the exact same request after transient failure -> succeeds atomically!
+    // 3b. Transient ABORTED contention error is automatically retried by runWithContentionRetry
+    db.failNextCommitMessage = 'SIMULATED_FIRESTORE_ABORTED_TRANSIENT';
     const recoveredRes = await httpJson(baseUrl, '/api/admin/profiles/uid_salma/decision', {
       method: 'POST',
       token: 'tok-nour',

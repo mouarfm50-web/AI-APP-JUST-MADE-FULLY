@@ -33,10 +33,12 @@ Every read and write maps directly to existing entities in `firebase-blueprint.j
 - `/profile_review_notes/{noteId}` (`ProfileReviewNote`, append-only) — Strictly internal reviewer notes, never exposed to end users.
 - `/audit_logs/{logId}` (`AuditLog`, append-only) — Immutable operational audit trail written atomically alongside every role or review mutation.
 
-### Concurrency & Idempotency Guarantees
-- Every mutation (`assignProfileReviewAdmin`, `revokeProfileReviewAdmin`, `submitReviewDecision`, `addInternalNote`) executes inside a single Firestore `runTransaction()` with strict **all-reads-before-writes** ordering.
+### Concurrency, Pagination & Performance Guarantees
+- Every mutation (`assignProfileReviewAdmin`, `revokeProfileReviewAdmin`, `submitReviewDecision`, `addInternalNote`) executes inside a single Firestore `runTransaction()` with strict **all-reads-before-writes** ordering and is wrapped in `runWithContentionRetry` (full-jitter exponential backoff on transient `ABORTED` conflicts).
 - `submitReviewDecision` enforces optimistic concurrency (`expectedVersion === currentVersion`), returning HTTP `409 CONCURRENT_REVIEW_CONFLICT` with zero writes on stale or competing updates.
-- Optional `idempotencyKey` (JSON body field or `x-idempotency-key` header) derives deterministic document IDs (`prev_idem_*`, `pnote_idem_*`, `rolehist_idem_*`) checked inside the transaction so retries return `duplicate: true` with zero duplicate writes.
+- Optional `idempotencyKey` (JSON body field or `x-idempotency-key` header) derives deterministic document IDs (`prev_idem_*`, `pnote_idem_*`, `rolehist_idem_*`) checked inside the transaction so retries return `duplicate: true` with zero duplicate writes. Generated non-idempotent IDs use high-entropy random hex (`crypto.randomBytes(10)`) to avoid Firestore `__name__` tablet write hotspots.
+- `GET /api/admin/profiles` supports deterministic `(createdAt DESC, __name__ DESC)` cursor pagination (`pageSize`, `cursor`, `nextCursor`, `hasMore`), parallel `PROVIDER`/`CUSTOMER` queries, batched `db.getAll()` hydration of `users/{uid}/private/info`, and O(1) exact UID/email lookup (`firebase-admin/auth` `getUserByEmail` → `collectionGroup('private').where('email', '==', email).limit(1)`).
+- Read-only `GET` admin routes authorize once inside the service method (eliminating redundant duplicate `admins/{uid}` reads).
 
 ---
 
@@ -54,14 +56,18 @@ Every read and write maps directly to existing entities in `firebase-blueprint.j
 
 ---
 
-## 4. Schema & Migration Implications
+## 4. Schema, Indexing & Verification References
 
-1. **Composite Index Added (`firestore.indexes.json`, 30 total)**:
-   - Added `users (role ASC, createdAt DESC, __name__ DESC)` to support unfiltered Customer/Provider review queue queries alongside the existing `(role, kycStatus, createdAt)` and `(role, profileReviewStatus, createdAt)` indexes.
+1. **Composite Indexes & Field Override (`firestore.indexes.json` — 30 composite indexes + 1 `fieldOverride`)**:
+   - Retains all 30 composite indexes, including `users (role ASC, createdAt DESC, __name__ DESC)` alongside `(role, kycStatus, createdAt)` and `(role, profileReviewStatus, createdAt)`.
+   - Adds a `fieldOverrides` entry for `collectionGroup: "private", fieldPath: "email"` (`ASCENDING` on `COLLECTION` and `COLLECTION_GROUP`) for O(1) trusted backend email resolution while `firestore.rules` keeps `allow list: if false` for clients.
 2. **Legacy `/users/{userId}` Compatibility**:
-   - Existing user documents lacking `reviewVersion` or `reviewRound` default safely to `1` and increment to `2` on their first review decision (matching `firestore.rules` line 311).
+   - Existing user documents lacking `reviewVersion` or `reviewRound` default safely to `1` and increment to `2` on their first review decision (matching `firestore.rules`).
 3. **Legacy `/admins/{adminId}` Compatibility**:
    - Existing admin documents without `status` default to `'ACTIVE'`; without `adminRole` default to `'ADMIN'` (matching `firestore.rules`).
    - Seeding `/admins/{founderUid}` with `{ uid, email: "coolmou245@gmail.com", adminRole: "SUPER_ADMIN", status: "ACTIVE", grantedAt }` is recommended once live Firestore rules are deployed, alongside the existing `coolmou245@gmail.com` bootstrap parity.
 4. **Zero Static Service-Account Keys**:
-   - Backend uses Application Default Credentials (ADC) exclusively. No JSON key files are used, committed, or accepted.
+   - Backend uses Application Default Credentials (ADC) exclusively via a dedicated least-privilege Cloud Run service account (`roles/datastore.user`, optionally `roles/firebaseauth.viewer`). No JSON key files are used, committed, or accepted.
+5. **Indexing Audit & Synthetic Stress Suite**:
+   - Full query inventory, 30-index matrix, synthetic stress benchmark results (`npm run stress:firestore`), and modeled cost projections are documented in `docs/FIRESTORE_INDEXING_PERFORMANCE_AND_STRESS_QUALIFICATION.md`.
+

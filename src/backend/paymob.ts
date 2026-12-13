@@ -650,7 +650,8 @@ export function buildUnifiedCheckoutUrl(
 }
 
 export function generatePaymentReference(): string {
-  return `pay_${Date.now().toString(36)}_${randomBytes(6).toString('hex')}`;
+  // High-entropy random ID prevents monotonic __name__ tablet write hotspots in Firestore
+  return `pay_${randomBytes(10).toString('hex')}`;
 }
 
 export function extractWebhookTransactionObj(
