@@ -217,7 +217,7 @@ export async function syncSignedInUserProfile(user: User): Promise<CloudSyncResu
 
     const privateRef = doc(db, 'users', user.uid, 'private', 'info');
     const privateSnap = await getDoc(privateRef);
-    const sanitizedEmail = (user.email || '').slice(0, 200);
+    const sanitizedEmail = (user.email || '').trim().toLowerCase().slice(0, 200);
     if (!privateSnap.exists()) {
       await setDoc(privateRef, {
         uid: user.uid,

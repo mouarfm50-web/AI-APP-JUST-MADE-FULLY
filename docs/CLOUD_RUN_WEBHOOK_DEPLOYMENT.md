@@ -1,6 +1,6 @@
 # Isolated Cloud Run Staging Deployment Guide — Paymob Egypt Sandbox Webhook
 
-This guide deploys **only** the isolated `WEBHOOK_ONLY_MODE=true` Paymob webhook listener (`POST /api/payments/paymob/webhook` + `GET /healthz`) to Google Cloud Run while keeping the main AI Studio application private and keeping **Sandbox Mode** strictly enforced.
+This guide deploys **only** the isolated `WEBHOOK_ONLY_MODE=true` Paymob webhook listener (`POST /api/payments/paymob/webhook`, `GET /healthz`, and `GET /readyz`) to Google Cloud Run while keeping the main AI Studio application private and keeping **Sandbox Mode** strictly enforced.
 
 - **Firebase / GCP Project ID**: `scenic-slate-d4cnq`
 - **Named Firestore Database ID**: `ai-studio-remixsanayeecraf-80c59a5b-b59d-4fbd-8780-44e112b992d0`
@@ -99,7 +99,7 @@ gcloud run deploy sanayee-paymob-webhook-staging \
   --timeout 30 \
   --min-instances 0 \
   --max-instances 5 \
-  --set-env-vars "NODE_ENV=production,WEBHOOK_ONLY_MODE=true,PAYMOB_SANDBOX_MODE=true,PAYMOB_BASE_URL=https://accept.paymob.com,PAYMOB_CARD_INTEGRATION_ID=5900404,PAYMOB_CARD_ENABLED=true,PAYMOB_WALLET_INTEGRATION_ID=6104343,PAYMOB_WALLET_ENABLED=false,ENABLE_FIRESTORE_PERSISTENCE=true,FIRESTORE_PROJECT_ID=scenic-slate-d4cnq,FIRESTORE_DATABASE_ID=ai-studio-remixsanayeecraf-80c59a5b-b59d-4fbd-8780-44e112b992d0" \
+  --set-env-vars "NODE_ENV=production,WEBHOOK_ONLY_MODE=true,WEBHOOK_STRICT_PERSISTENCE=true,PAYMOB_SANDBOX_MODE=true,PAYMOB_BASE_URL=https://accept.paymob.com,PAYMOB_CARD_INTEGRATION_ID=5900404,PAYMOB_CARD_ENABLED=true,PAYMOB_WALLET_INTEGRATION_ID=6104343,PAYMOB_WALLET_ENABLED=false,ENABLE_FIRESTORE_PERSISTENCE=true,FIRESTORE_PROJECT_ID=scenic-slate-d4cnq,FIRESTORE_DATABASE_ID=ai-studio-remixsanayeecraf-80c59a5b-b59d-4fbd-8780-44e112b992d0" \
   --set-secrets "PAYMOB_SECRET_KEY=paymob-sandbox-secret-key:latest,PAYMOB_PUBLIC_KEY=paymob-sandbox-public-key:latest,PAYMOB_HMAC_SECRET=paymob-sandbox-hmac-secret:latest"
 ```
 
@@ -112,14 +112,18 @@ gcloud run deploy sanayee-paymob-webhook-staging \
 Replace `<WEBHOOK_SERVICE_URL>` with the HTTPS URL printed by `gcloud run deploy`:
 
 ```bash
-# 1. Must return HTTP 200 with {"ok":true,"mode":"SANDBOX","persistence":"firestore"}
+# 1. Process liveness: Must return HTTP 200 with {"ok":true,"mode":"SANDBOX","persistence":"firestore"}
 curl -i "${WEBHOOK_SERVICE_URL}/healthz"
 
-# 2. Must return HTTP 404 (confirms UI & non-webhook routes are NOT exposed)
+# 2. Live Firestore readiness probe: Must return HTTP 200 {"ok":true,"ready":true,"persistence":"firestore"}
+#    Returns HTTP 503 (PERSISTENCE_REQUIRED / FIRESTORE_PERMISSION_DENIED / FIRESTORE_UNAVAILABLE) if Firestore is unreachable.
+curl -i "${WEBHOOK_SERVICE_URL}/readyz"
+
+# 3. Route isolation: Must return HTTP 404 (confirms UI & non-webhook routes are NOT exposed)
 curl -i "${WEBHOOK_SERVICE_URL}/"
 curl -i "${WEBHOOK_SERVICE_URL}/api/payments/paymob/config"
 
-# 3. Must return HTTP 401 INVALID_WEBHOOK_SIGNATURE (confirms mandatory HMAC check)
+# 4. Mandatory HMAC check: Must return HTTP 401 INVALID_WEBHOOK_SIGNATURE
 curl -i -X POST "${WEBHOOK_SERVICE_URL}/api/payments/paymob/webhook?hmac=invalid" \
   -H "Content-Type: application/json" \
   -d '{"type":"TRANSACTION","obj":{"id":1}}'
@@ -143,16 +147,17 @@ curl -i -X POST "${WEBHOOK_SERVICE_URL}/api/payments/paymob/webhook?hmac=invalid
 
 The following container, runtime, and reliability defects were resolved before staging qualification:
 
-1. **Docker Build Context Fix (`Dockerfile.webhook`)**:
-   - Added `COPY src/lib/shardedCounters.ts ./src/lib/shardedCounters.ts` because `src/backend/firestorePaymobAdapter.ts` imports `runWithContentionRetry` from `../lib/shardedCounters.ts`. Without this line, Cloud Run startup failed immediately with `ERR_MODULE_NOT_FOUND`.
-   - Removed the redundant `npm install --no-save firebase-admin@^13.0.0` layer that previously downgraded `firebase-admin` away from `package-lock.json` (`^13.8.0`).
-2. **Express 4 Async Error Safety & Sanitization (`server.ts`)**:
-   - Both `/api/payments/paymob/webhook` and `/healthz` in `createWebhookOnlyApp` use `asyncRoute` + `sanitizedJsonErrorHandler`.
-   - Transient Firestore failures (`unavailable`, `deadline-exceeded`, `aborted`, `resource-exhausted`) return HTTP `503 SERVICE_UNAVAILABLE` with zero stack-trace leakage, allowing Paymob to retry safely while idempotency prevents duplicate credits.
-3. **Upstream Timeout & Post-Settlement Reversal Audit (`src/backend/paymob.ts`, `src/backend/firestorePaymobAdapter.ts`)**:
-   - Paymob Intention API calls enforce a 15-second `AbortController` timeout (`fetchTimeoutMs`), returning `504 PAYMOB_UPSTREAM_ERROR` rather than hanging Cloud Run workers.
-   - If Paymob delivers a `REFUNDED` or `VOIDED` webhook for an already-credited payment, `settleWebhookTransactionAtomic` preserves `bookBalance === reservedBalance + availableBalance` (no silent un-audited negative debit) and atomically appends an immutable `audit_logs/aud_payrev_*` (`PAYMOB_POST_SETTLEMENT_REVERSAL`) record for financial ops reconciliation.
-   - `saveTransaction` runs inside a contention-retried Firestore transaction and refuses to downgrade an already-`PAID`/credited transaction back to `PENDING`.
+1. **Fail-Closed Durable Persistence Policy (`Dockerfile.webhook`, `server.ts`, `src/backend/firestorePaymobAdapter.ts`)**:
+   - `Dockerfile.webhook` sets `ENV ENABLE_FIRESTORE_PERSISTENCE=true` and `ENV WEBHOOK_STRICT_PERSISTENCE=true` by default, includes `src/lib/shardedCounters.ts`, and preserves `firebase-admin` from `package-lock.json`.
+   - In strict / staging / production / Cloud Run (`K_SERVICE`) environments, `WEBHOOK_ONLY_MODE` **never falls back to in-memory storage**. Startup probes Firestore immediately and exits `1` (`PERSISTENCE_REQUIRED`, `FIRESTORE_PERMISSION_DENIED`, or `FIRESTORE_UNAVAILABLE`) if durable persistence is disabled or unreachable.
+   - Verified locally in isolated Node 22 runs: (A) strict mode + `ENABLE_FIRESTORE_PERSISTENCE=false` exited `1` (`PERSISTENCE_REQUIRED`); (B) `Dockerfile.webhook` defaults connected to real `firebase-admin/firestore` against `scenic-slate-d4cnq` and exited `1` (`FIRESTORE_PERMISSION_DENIED`) instead of starting in memory.
+2. **Liveness (`/healthz`) vs. Live Firestore Readiness (`/readyz`) & Express 4 Error Sanitization**:
+   - `/healthz` reports process liveness; `/readyz` performs an active Firestore readiness probe and returns `503` on outage or permission errors.
+   - Transient Firestore errors on `POST /api/payments/paymob/webhook` return sanitized `HTTP 503 SERVICE_UNAVAILABLE` (zero stack-trace leakage) so Paymob safely retries delivery without losing credits.
+3. **Full Financial State Machine, Refund Reversals & Shortfall Protection (`src/backend/paymob.ts`, `src/backend/firestorePaymobAdapter.ts`)**:
+   - Paymob Intention API calls enforce a 15-second `AbortController` timeout (`fetchTimeoutMs` → `HTTP 504`).
+   - Full `REFUNDED`/`VOIDED` callbacks on an already-credited payment execute atomic wallet reversal in integer piastres under the `DEBIT_AVAILABLE_AND_RECORD_SHORTFALL` policy: debits `min(availableBalance, refundAmount)` (writing deterministic `led_payrev_<paymentId>`), never touches `reservedBalance` (protecting active Match Fee holds), writes immutable `audit_logs/aud_payrev_<paymentId>`, and records any uncollectible shortfall in `reversal_shortfalls/{paymentId}`.
+   - Partial refunds are rejected explicitly (`HTTP 422 PARTIAL_REFUND_UNSUPPORTED`) with an immutable ops alert audit log; late `PAID`/`PENDING` callbacks arriving after `REFUNDED`/`VOIDED` are safely ignored (`NOOP_STALE`); `order_id` and user ownership mismatches return `HTTP 409`.
 4. **Least-Privilege IAM Discipline**:
-   - Provision a dedicated service account (`paymob-webhook-staging@scenic-slate-d4cnq.iam.gserviceaccount.com`) scoped strictly to `roles/datastore.user` and `roles/secretmanager.secretAccessor` (never grant elevated IAM permissions to the shared AI Studio sandbox service account).
+   - Provision a dedicated service account (`sanayee-paymob-webhook@scenic-slate-d4cnq.iam.gserviceaccount.com`) scoped strictly to `roles/datastore.user` and `roles/secretmanager.secretAccessor` (never grant elevated IAM permissions to the shared AI Studio sandbox service account).
 

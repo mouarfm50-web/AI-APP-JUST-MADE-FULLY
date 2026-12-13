@@ -47,6 +47,12 @@ import type {
   ProfileReviewPersistenceBackend,
   ResolvedAdminActor,
 } from './firestoreProfileReviewAdapter.ts';
+import type {
+  AdminLedgerEntryType,
+  FirestoreAdminOperationsBackend,
+} from './firestoreAdminOperationsAdapter.ts';
+import { classifyFirestoreError } from './firestorePaymobAdapter.ts';
+import { getPublicPaymobConfigStatus } from './paymob.ts';
 
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 
@@ -78,6 +84,7 @@ export interface AdminRouterOptions {
 export interface ProfileReviewAdminServiceOptions {
   initialState?: MarketplaceState;
   persistence?: ProfileReviewPersistenceBackend;
+  adminOps?: FirestoreAdminOperationsBackend;
 }
 
 function mapEngineErrorToHttpStatus(code: string): number {
@@ -150,12 +157,18 @@ function isServiceOptions(
 export class ProfileReviewAdminService {
   private state: MarketplaceState;
   private readonly persistence?: ProfileReviewPersistenceBackend;
+  private readonly adminOps?: FirestoreAdminOperationsBackend;
   private profileLocks = new Map<string, Promise<unknown>>();
 
   constructor(input?: MarketplaceState | ProfileReviewAdminServiceOptions) {
     if (isServiceOptions(input)) {
       this.state = input.initialState ?? createInitialMarketplaceState();
       this.persistence = input.persistence;
+      this.adminOps =
+        input.adminOps ??
+        (typeof input.persistence?.getAdminOperationsAdapter === 'function'
+          ? input.persistence.getAdminOperationsAdapter()
+          : undefined);
     } else {
       this.state = input ?? createInitialMarketplaceState();
     }
@@ -163,6 +176,10 @@ export class ProfileReviewAdminService {
 
   hasPersistentAdapter(): boolean {
     return Boolean(this.persistence);
+  }
+
+  hasPersistentAdminOperations(): boolean {
+    return Boolean(this.adminOps);
   }
 
   getState(): MarketplaceState {
@@ -231,7 +248,15 @@ export class ProfileReviewAdminService {
       search: params.search,
     });
     if (!res.ok) return toServiceFailure(res);
-    const pendingCount = res.data.filter((p) => p.verificationStatus === 'PENDING_REVIEW').length;
+    const allForType = listProfilesForReview(this.state, {
+      actor: params.actor as AdminActorIdentity,
+      profileType: params.profileType,
+      status: 'ALL',
+      search: undefined,
+    });
+    const pendingCount = allForType.ok
+      ? allForType.data.filter((p) => p.verificationStatus === 'PENDING_REVIEW').length
+      : res.data.filter((p) => p.verificationStatus === 'PENDING_REVIEW').length;
     return {
       ok: true,
       httpStatus: 200,
@@ -454,7 +479,8 @@ export class ProfileReviewAdminService {
 
   // ---------------------------------------------------------------------------
   // Strictly Restricted Full-Admin Financial, Commercial, & System Endpoints
-  // (Explicitly denied to PROFILE_REVIEW_ADMIN with 403 INSUFFICIENT_ADMIN_PERMISSION)
+  // (Explicitly denied to PROFILE_REVIEW_ADMIN with 403 INSUFFICIENT_ADMIN_PERMISSION;
+  //  delegated to durable transactional FirestoreAdminOperationsAdapter whenever active)
   // ---------------------------------------------------------------------------
 
   async adjustWallet(params: {
@@ -462,8 +488,37 @@ export class ProfileReviewAdminService {
     userId: string;
     amountEgp: number;
     idempotencyKey: string;
+    reason?: string;
     nowIso?: string;
-  }): Promise<AdminServiceResult<{ ledgerEntryId: string; duplicate: boolean }>> {
+  }): Promise<
+    AdminServiceResult<{
+      ledgerEntryId: string;
+      duplicate: boolean;
+      bookBalance?: number;
+      reservedBalance?: number;
+      availableBalance?: number;
+    }>
+  > {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.adjustWallet({
+        actor: params.actor,
+        userId: params.userId,
+        amountEgp: params.amountEgp,
+        idempotencyKey: params.idempotencyKey,
+        reason: params.reason,
+        nowIso: params.nowIso,
+      });
+    }
+
     const authz = await this.authorize(params.actor, 'wallet:manage');
     if (!authz.ok) return authz;
 
@@ -482,9 +537,41 @@ export class ProfileReviewAdminService {
     actor: AdminActorIdentity | null | undefined;
     userId: string;
     amountEgp: number;
+    entryType?: AdminLedgerEntryType;
     idempotencyKey: string;
+    note?: string;
     nowIso?: string;
-  }): Promise<AdminServiceResult<{ ledgerEntryId: string; duplicate: boolean }>> {
+  }): Promise<
+    AdminServiceResult<{
+      ledgerEntryId: string;
+      entryType?: AdminLedgerEntryType;
+      duplicate: boolean;
+      bookBalance?: number;
+      reservedBalance?: number;
+      availableBalance?: number;
+    }>
+  > {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.createLedgerEntry({
+        actor: params.actor,
+        userId: params.userId,
+        amountEgp: params.amountEgp,
+        entryType: params.entryType,
+        idempotencyKey: params.idempotencyKey,
+        note: params.note,
+        nowIso: params.nowIso,
+      });
+    }
+
     const authz = await this.authorize(params.actor, 'ledger:manage');
     if (!authz.ok) return authz;
 
@@ -507,7 +594,28 @@ export class ProfileReviewAdminService {
     activityType: JobActivityType | null;
     amountEgp: number;
     nowIso?: string;
-  }): Promise<AdminServiceResult<{ updated: boolean }>> {
+  }): Promise<AdminServiceResult<{ updated: boolean; feeConfig?: unknown }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.updateFeeConfig({
+        actor: params.actor,
+        side: params.side,
+        scope: params.scope,
+        categoryId: params.categoryId,
+        activityType: params.activityType,
+        amountEgp: params.amountEgp,
+        nowIso: params.nowIso,
+      });
+    }
+
     const authz = await this.authorize(params.actor, 'fees:manage');
     if (!authz.ok) return authz;
 
@@ -532,7 +640,28 @@ export class ProfileReviewAdminService {
     defaultCustomerFeeEgp?: number;
     defaultProviderFeeEgp?: number;
     nowIso?: string;
-  }): Promise<AdminServiceResult<{ updated: boolean }>> {
+  }): Promise<AdminServiceResult<{ updated: boolean; settings?: unknown }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.updatePlatformSettings({
+        actor: params.actor,
+        jobOpenWindowMinutes: params.jobOpenWindowMinutes,
+        communicationWindowHours: params.communicationWindowHours,
+        minTopUpEgp: params.minTopUpEgp,
+        defaultCustomerFeeEgp: params.defaultCustomerFeeEgp,
+        defaultProviderFeeEgp: params.defaultProviderFeeEgp,
+        nowIso: params.nowIso,
+      });
+    }
+
     const authz = await this.authorize(params.actor, 'settings:manage');
     if (!authz.ok) return authz;
 
@@ -549,9 +678,53 @@ export class ProfileReviewAdminService {
     return { ok: true, httpStatus: 200, data: { updated: true } };
   }
 
+  async getPaymentConfig(params: {
+    actor: AdminActorIdentity | null | undefined;
+  }): Promise<AdminServiceResult<{ config?: unknown; runtimeStatus: unknown }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.getPaymentConfig({ actor: params.actor });
+    }
+
+    const authz = await this.authorize(params.actor, 'payments:manage');
+    if (!authz.ok) return authz;
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: { runtimeStatus: getPublicPaymobConfigStatus() },
+    };
+  }
+
   async updatePaymentConfig(params: {
     actor: AdminActorIdentity | null | undefined;
-  }): Promise<AdminServiceResult<{ allowed: boolean }>> {
+    patch?: Record<string, unknown>;
+    nowIso?: string;
+  }): Promise<AdminServiceResult<{ allowed: boolean; config?: unknown; runtimeStatus?: unknown }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.updatePaymentConfig({
+        actor: params.actor,
+        patch: params.patch,
+        nowIso: params.nowIso,
+      });
+    }
+
     const authz = await this.authorize(params.actor, 'payments:manage');
     if (!authz.ok) return authz;
     return { ok: true, httpStatus: 200, data: { allowed: true } };
@@ -559,14 +732,36 @@ export class ProfileReviewAdminService {
 
   async runMaintenance(params: {
     actor: AdminActorIdentity | null | undefined;
+    idempotencyKey?: string;
+    batchLimit?: number;
     nowIso?: string;
   }): Promise<
     AdminServiceResult<{
+      runId?: string;
+      duplicate?: boolean;
       expiredJobsCount: number;
       releasedReservationsCount: number;
       expiredCreditsCount: number;
     }>
   > {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.runMaintenance({
+        actor: params.actor,
+        idempotencyKey: params.idempotencyKey,
+        batchLimit: params.batchLimit,
+        nowIso: params.nowIso,
+      });
+    }
+
     const authz = await this.authorize(params.actor, 'maintenance:run');
     if (!authz.ok) return authz;
 
@@ -587,7 +782,28 @@ export class ProfileReviewAdminService {
     visibleReason: string;
     internalNote: string;
     nowIso?: string;
-  }): Promise<AdminServiceResult<{ status: AccountStatus }>> {
+  }): Promise<AdminServiceResult<{ status: AccountStatus; userId?: string }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.updateAccountStatus({
+        actor: params.actor,
+        userId: params.userId,
+        targetRole: params.targetRole,
+        nextStatus: params.nextStatus,
+        visibleReason: params.visibleReason,
+        internalNote: params.internalNote,
+        nowIso: params.nowIso,
+      });
+    }
+
     const authz = await this.authorize(params.actor, 'accounts:manage');
     if (!authz.ok) return authz;
 
@@ -934,7 +1150,8 @@ export function createAdminRouter(
           actor: req.resolvedActor,
           userId: typeof body.userId === 'string' ? body.userId : '',
           amountEgp: Number(body.amountEgp),
-          idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : '',
+          idempotencyKey: readIdempotencyKey(req, body) ?? '',
+          reason: typeof body.reason === 'string' ? body.reason : undefined,
         })
       );
     })
@@ -945,13 +1162,21 @@ export function createAdminRouter(
     requirePermission('ledger:manage'),
     asyncRoute(async (req, res) => {
       const body = (req.body ?? {}) as Record<string, unknown>;
+      const entryType =
+        body.entryType === 'TOP_UP' ||
+        body.entryType === 'ADMIN_ADJUSTMENT' ||
+        body.entryType === 'TECHNICAL_REFUND'
+          ? body.entryType
+          : undefined;
       sendResult(
         res,
         await service.createLedgerEntry({
           actor: req.resolvedActor,
           userId: typeof body.userId === 'string' ? body.userId : '',
           amountEgp: Number(body.amountEgp),
-          idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : '',
+          entryType,
+          idempotencyKey: readIdempotencyKey(req, body) ?? '',
+          note: typeof body.note === 'string' ? body.note : undefined,
         })
       );
     })
@@ -1017,11 +1242,23 @@ export function createAdminRouter(
     })
   );
 
+  router.get(
+    '/payments/config',
+    requirePermission('payments:manage'),
+    asyncRoute(async (req, res) => {
+      sendResult(res, await service.getPaymentConfig({ actor: req.resolvedActor }));
+    })
+  );
+
   router.post(
     '/payments/config',
     requirePermission('payments:manage'),
     asyncRoute(async (req, res) => {
-      sendResult(res, await service.updatePaymentConfig({ actor: req.resolvedActor }));
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      sendResult(
+        res,
+        await service.updatePaymentConfig({ actor: req.resolvedActor, patch: body })
+      );
     })
   );
 
@@ -1029,7 +1266,15 @@ export function createAdminRouter(
     '/maintenance/run',
     requirePermission('maintenance:run'),
     asyncRoute(async (req, res) => {
-      sendResult(res, await service.runMaintenance({ actor: req.resolvedActor }));
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      sendResult(
+        res,
+        await service.runMaintenance({
+          actor: req.resolvedActor,
+          idempotencyKey: readIdempotencyKey(req, body),
+          batchLimit: typeof body.batchLimit === 'number' ? body.batchLimit : undefined,
+        })
+      );
     })
   );
 
@@ -1062,6 +1307,30 @@ export function createAdminRouter(
         code: err.code,
         messageEn: err.messageEn,
         messageAr: err.messageAr,
+      });
+      return;
+    }
+    const rawCode =
+      err && typeof err === 'object' && 'code' in err ? (err as { code?: unknown }).code : undefined;
+    const rawMsg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+    if (
+      rawCode === 14 ||
+      rawCode === 4 ||
+      rawCode === 7 ||
+      rawCode === 16 ||
+      rawCode === 'unavailable' ||
+      rawCode === 'deadline-exceeded' ||
+      rawMsg.includes('unavailable') ||
+      rawMsg.includes('deadline_exceeded') ||
+      rawMsg.includes('permission_denied') ||
+      rawMsg.includes('timed out')
+    ) {
+      const classified = classifyFirestoreError(err);
+      res.status(classified.httpStatus).json({
+        ok: false,
+        code: classified.code,
+        messageEn: classified.messageEn,
+        messageAr: 'خدمة قاعدة البيانات غير متاحة مؤقتاً. يرجى المحاولة مرة أخرى.',
       });
       return;
     }

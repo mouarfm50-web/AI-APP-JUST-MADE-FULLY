@@ -19,6 +19,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
 import {
@@ -86,9 +87,22 @@ interface StoredDocument {
   version: number;
 }
 
+export class OperationCancelledError extends Error {
+  public readonly code = 'cancelled';
+  constructor(message = 'Operation cancelled after scenario timeout or epoch change') {
+    super(message);
+    this.name = 'OperationCancelledError';
+  }
+}
+
+interface OperationExecutionScope {
+  epoch: number;
+  signal: AbortSignal;
+}
+
 interface QueryFilter {
   fieldPath: string;
-  opStr: '==' | 'in';
+  opStr: '==' | 'in' | '<=' | '>=' | '<' | '>';
   value: unknown;
 }
 
@@ -165,6 +179,9 @@ export class IndexValidatingFirestoreEngine
   private readonly simulatedIoMs: number;
   private versionCounter = 1;
   private faultInjector: FaultInjectorFn | null = null;
+  private activeEpoch = 0;
+  private readonly opScopeStorage = new AsyncLocalStorage<OperationExecutionScope>();
+  private cancelledWritesBlocked = 0;
 
   public readonly counters: TelemetryCounters = {
     docReads: 0,
@@ -196,7 +213,44 @@ export class IndexValidatingFirestoreEngine
     this.faultInjector = injector;
   }
 
+  public beginScenarioEpoch(): number {
+    this.activeEpoch += 1;
+    return this.activeEpoch;
+  }
+
+  public endScenarioEpoch(epoch: number): void {
+    if (this.activeEpoch === epoch) {
+      this.activeEpoch += 1;
+    }
+  }
+
+  public getCancelledWritesBlocked(): number {
+    return this.cancelledWritesBlocked;
+  }
+
+  public runInOperationScope<T>(
+    epoch: number,
+    signal: AbortSignal,
+    fn: () => Promise<T>
+  ): Promise<T> {
+    return this.opScopeStorage.run({ epoch, signal }, fn);
+  }
+
+  private assertOperationActive(isWrite = false): void {
+    const scope = this.opScopeStorage.getStore();
+    if (!scope) return;
+    if (scope.signal.aborted || scope.epoch !== this.activeEpoch) {
+      if (isWrite) this.cancelledWritesBlocked += 1;
+      throw new OperationCancelledError(
+        scope.signal.aborted
+          ? 'Worker aborted after operation timeout'
+          : `Stale worker epoch ${scope.epoch} != active epoch ${this.activeEpoch}`
+      );
+    }
+  }
+
   private maybeInjectFault(op: 'read' | 'write' | 'transaction', detail?: string): void {
+    this.assertOperationActive(op === 'write');
     if (!this.faultInjector) return;
     const err = this.faultInjector(op, detail);
     if (err) {
@@ -270,13 +324,18 @@ export class IndexValidatingFirestoreEngine
     orders: QueryOrder[];
   }): string {
     const { collectionGroup, scope, filters, orders } = params;
-    const eqFields = filters.map((f) => f.fieldPath);
+    const eqFields = filters
+      .filter((f) => f.opStr === '==' || f.opStr === 'in')
+      .map((f) => f.fieldPath);
+    const rangeFields = filters
+      .filter((f) => f.opStr === '<=' || f.opStr === '>=' || f.opStr === '<' || f.opStr === '>')
+      .map((f) => f.fieldPath);
     const nonNameOrders = orders.filter((o) => o.fieldPath !== '__name__');
 
     // Case 1: COLLECTION_GROUP queries ALWAYS require either a matching COLLECTION_GROUP
     // fieldOverride (for single-field filter/order) or a COLLECTION_GROUP composite index.
     if (scope === 'COLLECTION_GROUP') {
-      if (eqFields.length === 1 && nonNameOrders.length === 0) {
+      if (eqFields.length === 1 && rangeFields.length === 0 && nonNameOrders.length === 0) {
         const targetField = eqFields[0];
         const hasOverride = this.fieldOverrides.some(
           (ov) =>
@@ -293,9 +352,7 @@ export class IndexValidatingFirestoreEngine
       // Fall through to composite index match for COLLECTION_GROUP
     } else {
       // Case 2: COLLECTION scope single-field automatic index rules
-      // - 0 filters, 0 or 1 orderBy (+ optional __name__ tie-breaker in same direction) -> automatic single-field index
-      // - 1 equality filter, 0 non-__name__ orderBy -> automatic single-field index
-      if (eqFields.length === 0 && nonNameOrders.length <= 1) {
+      if (eqFields.length === 0 && rangeFields.length === 0 && nonNameOrders.length <= 1) {
         const sig =
           nonNameOrders.length === 0
             ? `AUTO_SINGLE:${collectionGroup}:__name__`
@@ -303,16 +360,36 @@ export class IndexValidatingFirestoreEngine
         this.counters.indexHits.set(sig, (this.counters.indexHits.get(sig) ?? 0) + 1);
         return sig;
       }
-      if (eqFields.length === 1 && nonNameOrders.length === 0) {
+      if (eqFields.length === 1 && rangeFields.length === 0 && nonNameOrders.length === 0) {
         const sig = `AUTO_SINGLE:${collectionGroup}:${eqFields[0]}:ASCENDING`;
         this.counters.indexHits.set(sig, (this.counters.indexHits.get(sig) ?? 0) + 1);
         return sig;
       }
+      if (eqFields.length === 0 && rangeFields.length >= 1) {
+        const uniqueRange = new Set(rangeFields);
+        if (
+          uniqueRange.size === 1 &&
+          (nonNameOrders.length === 0 ||
+            (nonNameOrders.length === 1 && nonNameOrders[0].fieldPath === rangeFields[0]))
+        ) {
+          const dir = nonNameOrders[0]?.direction ?? 'ASCENDING';
+          const sig = `AUTO_SINGLE:${collectionGroup}:${rangeFields[0]}:${dir}`;
+          this.counters.indexHits.set(sig, (this.counters.indexHits.get(sig) ?? 0) + 1);
+          return sig;
+        }
+      }
     }
+
+    // Effective trailing order fields: if a range filter exists without explicit orderBy, Firestore orders by the range field ASC.
+    const uniqueRangeFields = Array.from(new Set(rangeFields));
+    const effectiveTrailingOrders: QueryOrder[] =
+      nonNameOrders.length > 0
+        ? nonNameOrders
+        : uniqueRangeFields.map((f) => ({ fieldPath: f, direction: 'ASCENDING' }));
 
     // Case 3: Composite index match against `firestore.indexes.json`
     // Equality fields can appear in any order in the query, but must match the leading
-    // equality prefix of a declared composite index; followed by exact orderBy fields (+ __name__ direction).
+    // equality prefix of a declared composite index; followed by exact orderBy/range fields (+ __name__ direction).
     for (const idx of this.indexes) {
       if (idx.collectionGroup !== collectionGroup || idx.queryScope !== scope) continue;
       const idxFields = idx.fields;
@@ -325,7 +402,15 @@ export class IndexValidatingFirestoreEngine
           ? idxFields[idxFields.length - 1].order
           : 'ASCENDING';
 
-      if (idxWithoutName.length !== eqFields.length + nonNameOrders.length) continue;
+      if (idxWithoutName.length < eqFields.length + effectiveTrailingOrders.length) continue;
+      // For pure equality queries with no orderBy/range (e.g., .count() aggregation on pending queue),
+      // any composite index whose leading equality slots match eqFields satisfies the query!
+      if (
+        effectiveTrailingOrders.length > 0 &&
+        idxWithoutName.length !== eqFields.length + effectiveTrailingOrders.length
+      ) {
+        continue;
+      }
 
       // Leading equality slots (all ASCENDING in Firestore composite indexes)
       const leadingEq = idxWithoutName.slice(0, eqFields.length);
@@ -333,19 +418,27 @@ export class IndexValidatingFirestoreEngine
       if (leadingEq.some((f) => f.order !== 'ASCENDING')) continue;
       if (!eqFields.every((ef) => leadingSet.has(ef))) continue;
 
-      // Trailing orderBy slots must match exact fieldPath & direction
+      // Trailing orderBy/range slots must match exact fieldPath & direction
       const trailingOrders = idxWithoutName.slice(eqFields.length);
       let orderOk = true;
-      for (let i = 0; i < nonNameOrders.length; i += 1) {
+      for (let i = 0; i < effectiveTrailingOrders.length; i += 1) {
         if (
-          trailingOrders[i]?.fieldPath !== nonNameOrders[i].fieldPath ||
-          trailingOrders[i]?.order !== nonNameOrders[i].direction
+          trailingOrders[i]?.fieldPath !== effectiveTrailingOrders[i].fieldPath ||
+          trailingOrders[i]?.order !== effectiveTrailingOrders[i].direction
         ) {
           orderOk = false;
           break;
         }
       }
       if (!orderOk) continue;
+
+      // Verify any range field is present in trailingOrders[0]
+      if (
+        uniqueRangeFields.length > 0 &&
+        !uniqueRangeFields.every((rf) => trailingOrders.some((t) => t.fieldPath === rf))
+      ) {
+        continue;
+      }
 
       // Check __name__ direction if explicitly ordered by __name__
       const explicitNameOrder = orders.find((o) => o.fieldPath === '__name__');
@@ -375,6 +468,7 @@ export class IndexValidatingFirestoreEngine
       path: documentPath,
       get: async (): Promise<FirestoreDocSnapshotLike> => {
         await this.maybeYieldIo();
+        this.assertOperationActive(false);
         this.maybeInjectFault('read', documentPath);
         this.counters.pointGetRpcs += 1;
         this.counters.docReads += 1;
@@ -387,6 +481,7 @@ export class IndexValidatingFirestoreEngine
       },
       set: async (data: Record<string, unknown>, options?: { merge?: boolean }) => {
         await this.maybeYieldIo();
+        this.assertOperationActive(true);
         this.maybeInjectFault('write', documentPath);
         this.counters.docWrites += 1;
         const prev = this.store.get(documentPath);
@@ -399,6 +494,7 @@ export class IndexValidatingFirestoreEngine
 
   public async getAll(...refs: FirestoreDocRefLike[]): Promise<FirestoreDocSnapshotLike[]> {
     await this.maybeYieldIo();
+    this.assertOperationActive(false);
     this.maybeInjectFault('read', 'getAll');
     this.counters.getAllRpcs += 1;
     this.counters.docReads += refs.length;
@@ -412,6 +508,22 @@ export class IndexValidatingFirestoreEngine
     });
   }
 
+  private matchFilter(actual: unknown, filter: QueryFilter): boolean {
+    if (filter.opStr === '==') {
+      return actual === filter.value;
+    }
+    if (filter.opStr === 'in') {
+      return Array.isArray(filter.value) && filter.value.includes(actual);
+    }
+    if (actual === undefined || actual === null) return false;
+    const cmp = compareValues(actual, filter.value);
+    if (filter.opStr === '<=') return cmp <= 0;
+    if (filter.opStr === '>=') return cmp >= 0;
+    if (filter.opStr === '<') return cmp < 0;
+    if (filter.opStr === '>') return cmp > 0;
+    return false;
+  }
+
   private createQueryBuilder(
     pathOrGroup: string,
     scope: 'COLLECTION' | 'COLLECTION_GROUP',
@@ -420,8 +532,31 @@ export class IndexValidatingFirestoreEngine
     startAfterValues: unknown[] | null = null,
     limitCount: number | null = null
   ): FirestoreQueryLike & FirestoreCollectionQueryLike {
+    const collectMatched = (): Array<{ docPath: string; id: string; data: Record<string, unknown> }> => {
+      const matched: Array<{ docPath: string; id: string; data: Record<string, unknown> }> = [];
+      for (const [docPath, stored] of this.store.entries()) {
+        const inScope =
+          scope === 'COLLECTION_GROUP'
+            ? isMemberOfCollectionGroup(docPath, pathOrGroup)
+            : isDirectChildOfCollection(docPath, pathOrGroup);
+        if (!inScope) continue;
+
+        let pass = true;
+        for (const f of filters) {
+          if (!this.matchFilter(stored.data[f.fieldPath], f)) {
+            pass = false;
+            break;
+          }
+        }
+        if (pass) {
+          matched.push({ docPath, id: getDocId(docPath), data: stored.data });
+        }
+      }
+      return matched;
+    };
+
     return {
-      where: (fieldPath: string, opStr: '==' | 'in', value: unknown) =>
+      where: (fieldPath: string, opStr: '==' | 'in' | '<=' | '>=' | '<' | '>', value: unknown) =>
         this.createQueryBuilder(
           pathOrGroup,
           scope,
@@ -443,42 +578,39 @@ export class IndexValidatingFirestoreEngine
         this.createQueryBuilder(pathOrGroup, scope, filters, orders, fieldValues, limitCount),
       limit: (n: number) =>
         this.createQueryBuilder(pathOrGroup, scope, filters, orders, startAfterValues, n),
+      count: () => ({
+        get: async () => {
+          await this.maybeYieldIo();
+          this.assertOperationActive(false);
+          this.maybeInjectFault('read', `count:${pathOrGroup}`);
+          this.counters.queryCalls += 1;
+
+          const collectionGroup =
+            scope === 'COLLECTION_GROUP' ? pathOrGroup : getCollectionGroupId(pathOrGroup);
+          this.validateQueryAgainstIndexes({ collectionGroup, scope, filters, orders });
+
+          const matched = collectMatched();
+          const count = matched.length;
+          // Firestore bills 1 document read per batch of up to 1,000 index entries matched (min 1)
+          const billedReads = Math.max(1, Math.ceil(count / 1000));
+          this.counters.queryDocReads += billedReads;
+          this.counters.docReads += billedReads;
+          return {
+            data: () => ({ count }),
+          };
+        },
+      }),
       get: async (): Promise<FirestoreQuerySnapshotBasic> => {
         await this.maybeYieldIo();
+        this.assertOperationActive(false);
+        this.maybeInjectFault('read', `query:${pathOrGroup}`);
         this.counters.queryCalls += 1;
 
         const collectionGroup =
           scope === 'COLLECTION_GROUP' ? pathOrGroup : getCollectionGroupId(pathOrGroup);
         this.validateQueryAgainstIndexes({ collectionGroup, scope, filters, orders });
 
-        // Collect candidate documents
-        const matched: Array<{ docPath: string; id: string; data: Record<string, unknown> }> = [];
-        for (const [docPath, stored] of this.store.entries()) {
-          const inScope =
-            scope === 'COLLECTION_GROUP'
-              ? isMemberOfCollectionGroup(docPath, pathOrGroup)
-              : isDirectChildOfCollection(docPath, pathOrGroup);
-          if (!inScope) continue;
-
-          let pass = true;
-          for (const f of filters) {
-            const actual = stored.data[f.fieldPath];
-            if (f.opStr === '==') {
-              if (actual !== f.value) {
-                pass = false;
-                break;
-              }
-            } else if (f.opStr === 'in') {
-              if (!Array.isArray(f.value) || !f.value.includes(actual)) {
-                pass = false;
-                break;
-              }
-            }
-          }
-          if (pass) {
-            matched.push({ docPath, id: getDocId(docPath), data: stored.data });
-          }
-        }
+        const matched = collectMatched();
 
         // Apply deterministic ordering (with implicit __name__ ASC fallback when no orderBy)
         const effectiveOrders: QueryOrder[] =
@@ -554,6 +686,7 @@ export class IndexValidatingFirestoreEngine
     let attempt = 0;
 
     while (attempt < MAX_INTERNAL_ATTEMPTS) {
+      this.assertOperationActive(false);
       attempt += 1;
       this.counters.txAttempts += 1;
       if (attempt > 1) this.counters.txRetries += 1;
@@ -572,6 +705,7 @@ export class IndexValidatingFirestoreEngine
             throw new Error('Firestore transactions require all reads to be executed before writes.');
           }
           await this.maybeYieldIo();
+          this.assertOperationActive(false);
           this.counters.txGetRpcs += 1;
           this.counters.docReads += 1;
           attemptReads += 1;
@@ -586,6 +720,7 @@ export class IndexValidatingFirestoreEngine
           };
         },
         set: (ref: FirestoreDocRefLike, data: Record<string, unknown>, options?: { merge?: boolean }) => {
+          this.assertOperationActive(true);
           hasWritten = true;
           stagedWrites.push({
             path: ref.path,
@@ -596,6 +731,7 @@ export class IndexValidatingFirestoreEngine
       };
 
       const result = await updateFunction(tx);
+      this.assertOperationActive(stagedWrites.length > 0);
 
       // If no writes were staged (e.g. idempotent duplicate or domain rejection), commit is a no-op
       if (stagedWrites.length === 0) {
@@ -624,8 +760,12 @@ export class IndexValidatingFirestoreEngine
         }
         // Short jitter before internal retry
         await new Promise((r) => setTimeout(r, 1 + Math.floor(Math.random() * 4)));
+        this.assertOperationActive(false);
         continue;
       }
+
+      // Final fencing check immediately before mutating shared store
+      this.assertOperationActive(true);
 
       // Commit all staged writes atomically
       this.counters.txCommits += 1;
@@ -1048,20 +1188,24 @@ function percentile(sorted: number[], p: number): number {
   return Math.round(sorted[idx] * 100) / 100;
 }
 
-async function runConcurrentScenario(params: {
+export async function runConcurrentScenario(params: {
   name: string;
   concurrency: number;
   totalOps: number;
   db: IndexValidatingFirestoreEngine;
   timeoutMs?: number;
   maxP99Ms?: number;
-  workerFn: (opIndex: number) => Promise<'OK' | 'EXPECTED_CONFLICT' | 'UNEXPECTED_ERROR'>;
+  workerFn: (
+    opIndex: number,
+    signal: AbortSignal
+  ) => Promise<'OK' | 'EXPECTED_CONFLICT' | 'UNEXPECTED_ERROR'>;
   verifyAfter?: (summary: { succeeded: number; expectedConflicts: number }) => string[];
 }): Promise<ScenarioBenchmarkResult> {
   const { name, concurrency, totalOps, db, workerFn } = params;
   const timeoutMs = params.timeoutMs ?? 10_000;
   const maxP99Ms = params.maxP99Ms ?? 2_500;
 
+  const epoch = db.beginScenarioEpoch();
   db.resetCounters();
   const latencies: number[] = [];
   let succeeded = 0;
@@ -1069,6 +1213,7 @@ async function runConcurrentScenario(params: {
   let unexpectedErrors = 0;
   let timeouts = 0;
   let nextIdx = 0;
+  const activeControllers = new Set<AbortController>();
 
   const startHeap = process.memoryUsage().heapUsed;
   const startCpu = process.cpuUsage();
@@ -1081,31 +1226,60 @@ async function runConcurrentScenario(params: {
       if (idx >= totalOps) return;
 
       const t0 = performance.now();
+      const controller = new AbortController();
+      activeControllers.add(controller);
       let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+      let timedOut = false;
+
+      const workerPromise = db
+        .runInOperationScope(epoch, controller.signal, () => workerFn(idx, controller.signal))
+        .catch((err) => {
+          if (timedOut || controller.signal.aborted || err instanceof OperationCancelledError) {
+            return 'TIMEOUT' as const;
+          }
+          throw err;
+        });
+
+      const timeoutPromise = new Promise<'TIMEOUT'>((resolve) => {
+        timeoutHandle = setTimeout(() => {
+          timedOut = true;
+          controller.abort(new OperationCancelledError(`Scenario "${name}" op #${idx} timed out after ${timeoutMs}ms`));
+          resolve('TIMEOUT');
+        }, timeoutMs);
+      });
+
       try {
-        const outcome = await Promise.race([
-          workerFn(idx),
-          new Promise<'TIMEOUT'>((resolve) => {
-            timeoutHandle = setTimeout(() => resolve('TIMEOUT'), timeoutMs);
-          }),
-        ]);
+        const outcome = await Promise.race([workerPromise, timeoutPromise]);
         const dt = performance.now() - t0;
         latencies.push(dt);
         if (outcome === 'OK') succeeded += 1;
         else if (outcome === 'EXPECTED_CONFLICT') expectedConflicts += 1;
         else if (outcome === 'TIMEOUT') timeouts += 1;
         else unexpectedErrors += 1;
-      } catch {
+      } catch (err) {
         latencies.push(performance.now() - t0);
-        unexpectedErrors += 1;
+        if (err instanceof OperationCancelledError || controller.signal.aborted) {
+          timeouts += 1;
+        } else {
+          unexpectedErrors += 1;
+        }
       } finally {
         if (timeoutHandle !== null) clearTimeout(timeoutHandle);
+        activeControllers.delete(controller);
       }
     }
   };
 
-  const workers = Array.from({ length: Math.min(concurrency, totalOps) }, () => runWorker());
-  await Promise.all(workers);
+  try {
+    const workers = Array.from({ length: Math.min(concurrency, totalOps) }, () => runWorker());
+    await Promise.all(workers);
+  } finally {
+    // Fence all still-inflight timed-out workers so they can never mutate shared db or contaminate later scenarios
+    for (const ctrl of activeControllers) {
+      ctrl.abort(new OperationCancelledError(`Scenario "${name}" completed; fencing leftover workers`));
+    }
+    db.endScenarioEpoch(epoch);
+  }
 
   const durationMs = Math.max(0.01, performance.now() - startWall);
   const cpuDiff = process.cpuUsage(startCpu);

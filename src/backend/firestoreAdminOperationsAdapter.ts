@@ -1,0 +1,1548 @@
+/**
+ * Durable Transactional Firestore Adapter for Full-Admin Financial, Commercial,
+ * Account Control, Payment Config, and Maintenance Operations.
+ *
+ * Replaces the legacy process-local in-memory admin mutations in
+ * `ProfileReviewAdminService` with authoritative Firestore `runTransaction()`
+ * operations featuring:
+ * - Transaction-time RBAC re-verification from `/admins/{uid}` + Founder bootstrap check
+ * - Integer minor-unit (piastres) arithmetic for all wallet & ledger calculations
+ * - Deterministic idempotency keys with SHA-256 payload conflict detection (`409`)
+ * - Strict balance solvency (`bookBalance === reservedBalance + availableBalance >= 0`)
+ * - Immutable `/audit_logs/{auditId}` records written atomically with every mutation
+ * - Bounded, index-aligned maintenance queries (reusing verified composite indexes #9 & #13)
+ */
+
+import { createHash } from 'node:crypto';
+import {
+  FOUNDER_SUPER_ADMIN_EMAIL,
+  hasAdminPermission,
+  type AdminActorIdentity,
+  type AdminPermission,
+} from '../domain/profileReview.ts';
+import type {
+  AccountStatus,
+  AdminRole,
+  FeeResolverScope,
+  FeeSide,
+  JobActivityType,
+} from '../domain/types.ts';
+import { runWithContentionRetry } from '../lib/shardedCounters.ts';
+import {
+  getPublicPaymobConfigStatus,
+  type PublicPaymobConfigStatus,
+} from './paymob.ts';
+import type { FirestoreTimestampFactory } from './firestorePaymobAdapter.ts';
+import type { ProfileReviewFirestoreClient } from './firestoreProfileReviewAdapter.ts';
+
+const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+const MAX_WALLET_ADJUSTMENT_EGP = 100_000;
+const MAX_FEE_AMOUNT_EGP = 10_000;
+const ALLOWED_ADMIN_LEDGER_TYPES = new Set([
+  'TOP_UP',
+  'ADMIN_ADJUSTMENT',
+  'TECHNICAL_REFUND',
+] as const);
+
+export type AdminLedgerEntryType = 'TOP_UP' | 'ADMIN_ADJUSTMENT' | 'TECHNICAL_REFUND';
+
+export type AdminOpResult<T> =
+  | { ok: true; httpStatus: number; data: T }
+  | {
+      ok: false;
+      httpStatus: number;
+      code: string;
+      messageEn: string;
+      messageAr: string;
+    };
+
+export interface PersistedPaymentGatewayConfig {
+  cardEnabled: boolean;
+  walletEnabled: boolean;
+  minTopUpEgp: number;
+  maxTopUpEgp: number;
+  sandboxNoticeEn: string;
+  sandboxNoticeAr: string;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface PersistedPlatformSettingsRecord {
+  jobOpenWindowMinutes: number;
+  communicationWindowHours: number;
+  minTopUpEgp: number;
+  defaultCustomerFeeEgp: number;
+  defaultProviderFeeEgp: number;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface PersistedFeeConfigRecord {
+  id: string;
+  side: FeeSide;
+  scope: FeeResolverScope;
+  categoryId: string | null;
+  activityType: JobActivityType | null;
+  amountEgp: number;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface AdminMaintenanceRunResult {
+  runId: string;
+  duplicate: boolean;
+  expiredJobsCount: number;
+  releasedReservationsCount: number;
+  expiredCreditsCount: number;
+}
+
+export interface FirestoreAdminOperationsBackend {
+  adjustWallet(params: {
+    actor: AdminActorIdentity;
+    userId: string;
+    amountEgp: number;
+    idempotencyKey: string;
+    reason?: string;
+    nowIso?: string;
+  }): Promise<
+    AdminOpResult<{
+      ledgerEntryId: string;
+      duplicate: boolean;
+      bookBalance: number;
+      reservedBalance: number;
+      availableBalance: number;
+    }>
+  >;
+
+  createLedgerEntry(params: {
+    actor: AdminActorIdentity;
+    userId: string;
+    amountEgp: number;
+    entryType?: AdminLedgerEntryType;
+    idempotencyKey: string;
+    note?: string;
+    nowIso?: string;
+  }): Promise<
+    AdminOpResult<{
+      ledgerEntryId: string;
+      entryType: AdminLedgerEntryType;
+      duplicate: boolean;
+      bookBalance: number;
+      reservedBalance: number;
+      availableBalance: number;
+    }>
+  >;
+
+  updateFeeConfig(params: {
+    actor: AdminActorIdentity;
+    side: FeeSide;
+    scope: FeeResolverScope;
+    categoryId: string | null;
+    activityType: JobActivityType | null;
+    amountEgp: number;
+    nowIso?: string;
+  }): Promise<AdminOpResult<{ updated: boolean; feeConfig: PersistedFeeConfigRecord }>>;
+
+  updatePlatformSettings(params: {
+    actor: AdminActorIdentity;
+    jobOpenWindowMinutes?: number;
+    communicationWindowHours?: number;
+    minTopUpEgp?: number;
+    defaultCustomerFeeEgp?: number;
+    defaultProviderFeeEgp?: number;
+    nowIso?: string;
+  }): Promise<AdminOpResult<{ updated: boolean; settings: PersistedPlatformSettingsRecord }>>;
+
+  getPaymentConfig(params: {
+    actor: AdminActorIdentity;
+  }): Promise<
+    AdminOpResult<{
+      config: PersistedPaymentGatewayConfig;
+      runtimeStatus: PublicPaymobConfigStatus;
+    }>
+  >;
+
+  updatePaymentConfig(params: {
+    actor: AdminActorIdentity;
+    patch?: Record<string, unknown>;
+    nowIso?: string;
+  }): Promise<
+    AdminOpResult<{
+      allowed: boolean;
+      config: PersistedPaymentGatewayConfig;
+      runtimeStatus: PublicPaymobConfigStatus;
+    }>
+  >;
+
+  runMaintenance(params: {
+    actor: AdminActorIdentity;
+    idempotencyKey?: string;
+    batchLimit?: number;
+    nowIso?: string;
+  }): Promise<AdminOpResult<AdminMaintenanceRunResult>>;
+
+  updateAccountStatus(params: {
+    actor: AdminActorIdentity;
+    userId: string;
+    targetRole: 'CUSTOMER' | 'PROVIDER';
+    nextStatus: AccountStatus;
+    visibleReason: string;
+    internalNote: string;
+    nowIso?: string;
+  }): Promise<AdminOpResult<{ status: AccountStatus; userId: string }>>;
+}
+
+function normalizeEmail(email: string | undefined | null): string {
+  return typeof email === 'string' ? email.trim().toLowerCase() : '';
+}
+
+function toCents(egp: number): number {
+  return Math.round(egp * 100);
+}
+
+function fromCents(cents: number): number {
+  return Math.round(cents) / 100;
+}
+
+function shortSha256(input: string, len = 24): string {
+  return createHash('sha256').update(input).digest('hex').slice(0, len);
+}
+
+function clampString(val: unknown, maxLen: number): string {
+  if (typeof val !== 'string') return '';
+  return val.trim().slice(0, maxLen);
+}
+
+function toIsoString(val: unknown, fallbackIso: string): string {
+  if (typeof val === 'string' && val.trim()) return val;
+  if (val instanceof Date) return val.toISOString();
+  if (
+    typeof val === 'object' &&
+    val !== null &&
+    'toDate' in val &&
+    typeof (val as { toDate: unknown }).toDate === 'function'
+  ) {
+    try {
+      return (val as { toDate: () => Date }).toDate().toISOString();
+    } catch {
+      return fallbackIso;
+    }
+  }
+  return fallbackIso;
+}
+
+function isValidAdminRole(role: unknown): role is AdminRole {
+  return role === 'SUPER_ADMIN' || role === 'ADMIN' || role === 'PROFILE_REVIEW_ADMIN';
+}
+
+function buildFeeConfigDocId(params: {
+  side: FeeSide;
+  scope: FeeResolverScope;
+  categoryId: string | null;
+  activityType: JobActivityType | null;
+}): string {
+  const parts = [
+    'fee',
+    params.side.toLowerCase(),
+    params.scope.toLowerCase(),
+    params.categoryId ? params.categoryId.trim() : 'all',
+    params.activityType ? params.activityType.toLowerCase() : 'all',
+  ];
+  const raw = parts.join('_').replace(/[^a-zA-Z0-9_-]/g, '_');
+  return raw.slice(0, 120);
+}
+
+const DEFAULT_PLATFORM_SETTINGS: Omit<PersistedPlatformSettingsRecord, 'updatedAt' | 'updatedBy'> = {
+  jobOpenWindowMinutes: 30,
+  communicationWindowHours: 24,
+  minTopUpEgp: 50,
+  defaultCustomerFeeEgp: 25,
+  defaultProviderFeeEgp: 35,
+};
+
+const DEFAULT_PAYMENT_GATEWAY_CONFIG: Omit<
+  PersistedPaymentGatewayConfig,
+  'updatedAt' | 'updatedBy'
+> = {
+  cardEnabled: true,
+  walletEnabled: false,
+  minTopUpEgp: 10,
+  maxTopUpEgp: 50_000,
+  sandboxNoticeEn: 'Online card top-ups are processed via Paymob Egypt.',
+  sandboxNoticeAr: 'تتم معالجة شحن المحفظة بالبطاقات عبر Paymob مصر.',
+};
+
+const FORBIDDEN_SECRET_KEYS = new Set([
+  'secretkey',
+  'hmacsecret',
+  'apikey',
+  'paymob_secret_key',
+  'paymob_hmac_secret',
+  'paymob_public_key',
+  'privatekey',
+  'token',
+  'password',
+]);
+
+export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperationsBackend {
+  private readonly db: ProfileReviewFirestoreClient;
+  private readonly toTimestamp: FirestoreTimestampFactory;
+  private readonly envSource: () => Record<string, string | undefined>;
+
+  constructor(options: {
+    db: ProfileReviewFirestoreClient;
+    toTimestamp?: FirestoreTimestampFactory;
+    envSource?: () => Record<string, string | undefined>;
+  }) {
+    this.db = options.db;
+    this.toTimestamp = options.toTimestamp ?? ((iso) => new Date(iso));
+    this.envSource = options.envSource ?? (() => process.env);
+  }
+
+  /**
+   * Re-verifies admin identity and permission inside the same Firestore transaction
+   * so revoked/downgraded admins cannot execute mutations during a race.
+   */
+  private async verifyActorInTx(
+    tx: { get(ref: ReturnType<ProfileReviewFirestoreClient['doc']>): Promise<{ exists: boolean; data(): Record<string, unknown> | undefined }> },
+    actor: AdminActorIdentity,
+    requiredPermission: AdminPermission
+  ): Promise<
+    | { ok: true; actorId: string; role: AdminRole; email: string }
+    | { ok: false; httpStatus: number; code: string; messageEn: string; messageAr: string }
+  > {
+    if (!actor || !actor.uid || !VALID_ID_REGEX.test(actor.uid)) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        code: 'UNAUTHENTICATED',
+        messageEn: 'Authentication is required for administrative actions.',
+        messageAr: 'يجب تسجيل الدخول لتنفيذ الإجراءات الإدارية.',
+      };
+    }
+
+    const email = normalizeEmail(actor.email);
+    if (!actor.emailVerified) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'EMAIL_NOT_VERIFIED',
+        messageEn: 'Administrative access requires a verified email address.',
+        messageAr: 'يتطلب الوصول الإداري التحقق من البريد الإلكتروني.',
+      };
+    }
+
+    const adminRef = this.db.doc(`admins/${actor.uid}`);
+    const adminSnap = await tx.get(adminRef);
+    const adminData = adminSnap.exists ? adminSnap.data() : undefined;
+
+    let resolvedRole: AdminRole | null = null;
+    if (adminData) {
+      const status = typeof adminData.status === 'string' ? adminData.status : 'ACTIVE';
+      const candidateRole = adminData.adminRole ?? adminData.role;
+      if (status === 'ACTIVE' && isValidAdminRole(candidateRole)) {
+        resolvedRole = candidateRole;
+      }
+    }
+    if (!resolvedRole && email === FOUNDER_SUPER_ADMIN_EMAIL) {
+      resolvedRole = 'SUPER_ADMIN';
+    }
+
+    if (!resolvedRole) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'FORBIDDEN_ADMIN_ACCESS',
+        messageEn: 'Account does not hold an active administrative role.',
+        messageAr: 'هذا الحساب لا يمتلك صلاحية إدارية نشطة.',
+      };
+    }
+
+    if (!hasAdminPermission(resolvedRole, requiredPermission)) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'INSUFFICIENT_ADMIN_PERMISSION',
+        messageEn: `Role ${resolvedRole} is not permitted to perform ${requiredPermission}.`,
+        messageAr: 'دورك الإداري لا يسمح بتنفيذ هذا الإجراء.',
+      };
+    }
+
+    return { ok: true, actorId: actor.uid, role: resolvedRole, email };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 1 & 2. Atomic Wallet Adjustment & Explicit Ledger Entry
+  // ---------------------------------------------------------------------------
+
+  async adjustWallet(params: {
+    actor: AdminActorIdentity;
+    userId: string;
+    amountEgp: number;
+    idempotencyKey: string;
+    reason?: string;
+    nowIso?: string;
+  }): Promise<
+    AdminOpResult<{
+      ledgerEntryId: string;
+      duplicate: boolean;
+      bookBalance: number;
+      reservedBalance: number;
+      availableBalance: number;
+    }>
+  > {
+    const res = await this.executeWalletLedgerTx({
+      actor: params.actor,
+      requiredPermission: 'wallet:manage',
+      userId: params.userId,
+      amountEgp: params.amountEgp,
+      entryType: 'ADMIN_ADJUSTMENT',
+      idempotencyKey: params.idempotencyKey,
+      note:
+        clampString(params.reason, 200) ||
+        `Admin wallet adjustment (${params.amountEgp >= 0 ? '+' : ''}${params.amountEgp} EGP)`,
+      httpSuccessStatus: 200,
+      nowIso: params.nowIso,
+    });
+    if (!res.ok) return res;
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: {
+        ledgerEntryId: res.data.ledgerEntryId,
+        duplicate: res.data.duplicate,
+        bookBalance: res.data.bookBalance,
+        reservedBalance: res.data.reservedBalance,
+        availableBalance: res.data.availableBalance,
+      },
+    };
+  }
+
+  async createLedgerEntry(params: {
+    actor: AdminActorIdentity;
+    userId: string;
+    amountEgp: number;
+    entryType?: AdminLedgerEntryType;
+    idempotencyKey: string;
+    note?: string;
+    nowIso?: string;
+  }): Promise<
+    AdminOpResult<{
+      ledgerEntryId: string;
+      entryType: AdminLedgerEntryType;
+      duplicate: boolean;
+      bookBalance: number;
+      reservedBalance: number;
+      availableBalance: number;
+    }>
+  > {
+    const entryType: AdminLedgerEntryType = params.entryType ?? 'ADMIN_ADJUSTMENT';
+    if (!ALLOWED_ADMIN_LEDGER_TYPES.has(entryType)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_LEDGER_ENTRY_TYPE',
+        messageEn: 'Allowed admin ledger entry types are TOP_UP, ADMIN_ADJUSTMENT, TECHNICAL_REFUND.',
+        messageAr: 'أنواع القيود الإدارية المسموحة هي TOP_UP و ADMIN_ADJUSTMENT و TECHNICAL_REFUND.',
+      };
+    }
+
+    if (entryType === 'TOP_UP' && params.amountEgp <= 0) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_AMOUNT',
+        messageEn: 'TOP_UP ledger entries must have a positive amount.',
+        messageAr: 'يجب أن يكون مبلغ قيد الشحن موجباً.',
+      };
+    }
+
+    return this.executeWalletLedgerTx({
+      actor: params.actor,
+      requiredPermission: 'ledger:manage',
+      userId: params.userId,
+      amountEgp: params.amountEgp,
+      entryType,
+      idempotencyKey: params.idempotencyKey,
+      note:
+        clampString(params.note, 200) ||
+        `Admin ${entryType} ledger entry (${params.amountEgp >= 0 ? '+' : ''}${params.amountEgp} EGP)`,
+      httpSuccessStatus: 201,
+      nowIso: params.nowIso,
+    });
+  }
+
+  private async executeWalletLedgerTx(params: {
+    actor: AdminActorIdentity;
+    requiredPermission: AdminPermission;
+    userId: string;
+    amountEgp: number;
+    entryType: AdminLedgerEntryType;
+    idempotencyKey: string;
+    note: string;
+    httpSuccessStatus: number;
+    nowIso?: string;
+  }): Promise<
+    AdminOpResult<{
+      ledgerEntryId: string;
+      entryType: AdminLedgerEntryType;
+      duplicate: boolean;
+      bookBalance: number;
+      reservedBalance: number;
+      availableBalance: number;
+    }>
+  > {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const userId = clampString(params.userId, 128);
+    if (!userId || !VALID_ID_REGEX.test(userId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_USER_ID',
+        messageEn: 'A valid target userId is required.',
+        messageAr: 'يجب إدخال معرف مستخدم صالح.',
+      };
+    }
+
+    const idempotencyKey = clampString(params.idempotencyKey, 128);
+    if (idempotencyKey.length < 3) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'MISSING_IDEMPOTENCY_KEY',
+        messageEn: 'A non-empty idempotencyKey (min 3 characters) is mandatory for financial mutations.',
+        messageAr: 'مفتاح عدم التكرار (idempotencyKey) مطلوب لجميع العمليات المالية.',
+      };
+    }
+
+    const amountNum = Number(params.amountEgp);
+    const amountCents = toCents(amountNum);
+    if (
+      !Number.isFinite(amountNum) ||
+      !Number.isInteger(amountCents) ||
+      amountCents === 0 ||
+      Math.abs(amountNum) > MAX_WALLET_ADJUSTMENT_EGP
+    ) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_AMOUNT',
+        messageEn: `Amount must be a finite non-zero EGP value within [-${MAX_WALLET_ADJUSTMENT_EGP}, +${MAX_WALLET_ADJUSTMENT_EGP}].`,
+        messageAr: 'يجب أن يكون المبلغ قيمة صحيحة غير صفرية ضمن النطاق المسموح.',
+      };
+    }
+
+    const normalizedAmountEgp = fromCents(amountCents);
+    const ledgerEntryId = `led_adm_${shortSha256(`${userId}:${idempotencyKey}`, 28)}`;
+    const auditId = `aud_admled_${shortSha256(`${userId}:${idempotencyKey}`, 24)}`;
+
+    const userRef = this.db.doc(`users/${userId}`);
+    const walletRef = this.db.doc(`wallets/${userId}`);
+    const ledgerRef = this.db.doc(`wallets/${userId}/ledgers/${ledgerEntryId}`);
+    const auditRef = this.db.doc(`audit_logs/${auditId}`);
+
+    const retryRes = await runWithContentionRetry(
+      () =>
+        this.db.runTransaction(async (tx) => {
+          // Phase 1: All reads BEFORE writes
+          const authz = await this.verifyActorInTx(tx, params.actor, params.requiredPermission);
+          if (!authz.ok) return authz;
+
+          const [userSnap, walletSnap, ledgerSnap] = await Promise.all([
+            tx.get(userRef),
+            tx.get(walletRef),
+            tx.get(ledgerRef),
+          ]);
+
+          if (!userSnap.exists) {
+            return {
+              ok: false as const,
+              httpStatus: 404,
+              code: 'TARGET_ACCOUNT_NOT_FOUND',
+              messageEn: `Target user "${userId}" was not found.`,
+              messageAr: 'الحساب المستهدف غير موجود.',
+            };
+          }
+
+          const prevWallet = walletSnap.exists ? walletSnap.data() ?? {} : {};
+          const prevBookRaw = Number(prevWallet.bookBalance ?? 0);
+          const prevReservedRaw = Number(prevWallet.reservedBalance ?? 0);
+          const prevAvailableRaw = walletSnap.exists
+            ? Number(prevWallet.availableBalance ?? prevBookRaw - prevReservedRaw)
+            : 0;
+
+          if (
+            !Number.isFinite(prevBookRaw) ||
+            !Number.isFinite(prevReservedRaw) ||
+            !Number.isFinite(prevAvailableRaw)
+          ) {
+            return {
+              ok: false as const,
+              httpStatus: 500,
+              code: 'WALLET_CORRUPTION',
+              messageEn: 'Target wallet contains non-finite balances.',
+              messageAr: 'تم اكتشاف أرصدة محفظة غير صالحة.',
+            };
+          }
+
+          const prevBookCents = toCents(prevBookRaw);
+          const prevReservedCents = toCents(prevReservedRaw);
+          const prevAvailableCents = toCents(prevAvailableRaw);
+
+          // Idempotent replay vs conflict check
+          if (ledgerSnap.exists) {
+            const existing = ledgerSnap.data() ?? {};
+            const existingAmountCents = toCents(Number(existing.amount ?? 0));
+            const existingEntryType = String(existing.entryType ?? '');
+            if (
+              existingAmountCents !== amountCents ||
+              existingEntryType !== params.entryType
+            ) {
+              return {
+                ok: false as const,
+                httpStatus: 409,
+                code: 'IDEMPOTENCY_KEY_CONFLICT',
+                messageEn: `Idempotency key "${idempotencyKey}" was already used with a different amount or entryType.`,
+                messageAr: 'مفتاح عدم التكرار مستخدم مسبقاً ببيانات مختلفة.',
+              };
+            }
+            return {
+              ok: true as const,
+              httpStatus: 200,
+              data: {
+                ledgerEntryId,
+                entryType: params.entryType,
+                duplicate: true,
+                bookBalance: fromCents(prevBookCents),
+                reservedBalance: fromCents(prevReservedCents),
+                availableBalance: fromCents(prevAvailableCents),
+              },
+            };
+          }
+
+          const nextBookCents = prevBookCents + amountCents;
+          const nextReservedCents = prevReservedCents;
+          const nextAvailableCents = prevAvailableCents + amountCents;
+
+          if (
+            nextAvailableCents < 0 ||
+            nextBookCents < 0 ||
+            nextReservedCents < 0 ||
+            nextBookCents !== nextReservedCents + nextAvailableCents
+          ) {
+            return {
+              ok: false as const,
+              httpStatus: 400,
+              code: 'INSUFFICIENT_AVAILABLE_BALANCE',
+              messageEn: `Adjustment (${normalizedAmountEgp} EGP) would violate wallet solvency (availableBalance=${fromCents(prevAvailableCents)} EGP).`,
+              messageAr: 'لا يمكن خصم مبلغ يتجاوز الرصيد المتاح في المحفظة.',
+            };
+          }
+
+          const nextBook = fromCents(nextBookCents);
+          const nextReserved = fromCents(nextReservedCents);
+          const nextAvailable = fromCents(nextAvailableCents);
+
+          // Phase 2: Atomic writes
+          tx.set(walletRef, {
+            ownerId: userId,
+            currency: 'EGP',
+            bookBalance: nextBook,
+            reservedBalance: nextReserved,
+            availableBalance: nextAvailable,
+            updatedAt: this.toTimestamp(nowIso),
+          });
+
+          tx.set(ledgerRef, {
+            id: ledgerEntryId,
+            ownerId: userId,
+            entryType: params.entryType,
+            amount: normalizedAmountEgp,
+            idempotencyKey,
+            note: params.note.slice(0, 240),
+            createdAt: this.toTimestamp(nowIso),
+          });
+
+          tx.set(auditRef, {
+            id: auditId,
+            actorId: authz.actorId,
+            action:
+              params.requiredPermission === 'wallet:manage'
+                ? 'ADMIN_WALLET_ADJUST'
+                : 'ADMIN_LEDGER_ENTRY_CREATE',
+            targetType: 'WALLET',
+            targetId: userId,
+            summary: `${params.entryType} ${normalizedAmountEgp >= 0 ? '+' : ''}${normalizedAmountEgp} EGP on wallet ${userId} (key=${idempotencyKey}; book=${nextBook}, available=${nextAvailable}).`,
+            createdAt: this.toTimestamp(nowIso),
+          });
+
+          return {
+            ok: true as const,
+            httpStatus: params.httpSuccessStatus,
+            data: {
+              ledgerEntryId,
+              entryType: params.entryType,
+              duplicate: false,
+              bookBalance: nextBook,
+              reservedBalance: nextReserved,
+              availableBalance: nextAvailable,
+            },
+          };
+        }),
+      { maxAttempts: 5, baseDelayMs: 25, maxDelayMs: 600 }
+    );
+
+    return retryRes.value;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. Durable Fee Configuration Upsert
+  // ---------------------------------------------------------------------------
+
+  async updateFeeConfig(params: {
+    actor: AdminActorIdentity;
+    side: FeeSide;
+    scope: FeeResolverScope;
+    categoryId: string | null;
+    activityType: JobActivityType | null;
+    amountEgp: number;
+    nowIso?: string;
+  }): Promise<AdminOpResult<{ updated: boolean; feeConfig: PersistedFeeConfigRecord }>> {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    if (params.side !== 'CUSTOMER' && params.side !== 'PROVIDER') {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_FEE_SIDE',
+        messageEn: 'side must be CUSTOMER or PROVIDER.',
+        messageAr: 'يجب أن يكون الطرف CUSTOMER أو PROVIDER.',
+      };
+    }
+
+    if (
+      params.scope !== 'GENERAL_DEFAULT' &&
+      params.scope !== 'ACTIVITY_DEFAULT' &&
+      params.scope !== 'PARENT_OVERRIDE' &&
+      params.scope !== 'CATEGORY_OVERRIDE'
+    ) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_FEE_SCOPE',
+        messageEn: 'Invalid fee resolver scope.',
+        messageAr: 'نطاق تسعير الرسوم غير صالح.',
+      };
+    }
+
+    const amountNum = Number(params.amountEgp);
+    if (!Number.isFinite(amountNum) || amountNum < 0 || amountNum > MAX_FEE_AMOUNT_EGP) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_FEE_AMOUNT',
+        messageEn: `Fee amount must be between 0 and ${MAX_FEE_AMOUNT_EGP} EGP.`,
+        messageAr: `يجب أن تكون قيمة الرسم بين 0 و ${MAX_FEE_AMOUNT_EGP} ج.م.`,
+      };
+    }
+
+    if (
+      (params.scope === 'CATEGORY_OVERRIDE' || params.scope === 'PARENT_OVERRIDE') &&
+      (!params.categoryId || !VALID_ID_REGEX.test(params.categoryId))
+    ) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_CATEGORY_ID',
+        messageEn: `Scope ${params.scope} requires a valid categoryId.`,
+        messageAr: 'هذا النطاق يتطلب معرف فئة صالح.',
+      };
+    }
+
+    if (
+      params.scope === 'ACTIVITY_DEFAULT' &&
+      params.activityType !== 'SERVICES' &&
+      params.activityType !== 'PRODUCTS_AND_GOODS'
+    ) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_ACTIVITY_TYPE',
+        messageEn: 'Scope ACTIVITY_DEFAULT requires activityType SERVICES or PRODUCTS_AND_GOODS.',
+        messageAr: 'نطاق النشاط يتطلب نوع نشاط صالح.',
+      };
+    }
+
+    const normalizedAmountEgp = fromCents(toCents(amountNum));
+    const docId = buildFeeConfigDocId(params);
+    const feeRef = this.db.doc(`fee_configs/${docId}`);
+    const auditId = `aud_fee_${shortSha256(`${docId}:${nowIso}:${normalizedAmountEgp}`, 24)}`;
+    const auditRef = this.db.doc(`audit_logs/${auditId}`);
+
+    const retryRes = await runWithContentionRetry(
+      () =>
+        this.db.runTransaction(async (tx) => {
+          const authz = await this.verifyActorInTx(tx, params.actor, 'fees:manage');
+          if (!authz.ok) return authz;
+
+          const existingSnap = await tx.get(feeRef);
+          const prevAmount = existingSnap.exists ? existingSnap.data()?.amountEgp : undefined;
+
+          const record: PersistedFeeConfigRecord = {
+            id: docId,
+            side: params.side,
+            scope: params.scope,
+            categoryId: params.categoryId,
+            activityType: params.activityType,
+            amountEgp: normalizedAmountEgp,
+            updatedAt: nowIso,
+            updatedBy: authz.actorId,
+          };
+
+          tx.set(feeRef, {
+            ...record,
+            updatedAt: this.toTimestamp(nowIso),
+          });
+
+          tx.set(auditRef, {
+            id: auditId,
+            actorId: authz.actorId,
+            action: 'ADMIN_FEE_CONFIG_UPDATE',
+            targetType: 'FEE_CONFIG',
+            targetId: docId,
+            summary: `Updated fee ${docId} (${params.side}/${params.scope}): ${prevAmount ?? 'unset'} -> ${normalizedAmountEgp} EGP.`,
+            createdAt: this.toTimestamp(nowIso),
+          });
+
+          return {
+            ok: true as const,
+            httpStatus: 200,
+            data: { updated: true, feeConfig: record },
+          };
+        }),
+      { maxAttempts: 5, baseDelayMs: 25, maxDelayMs: 600 }
+    );
+
+    return retryRes.value;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. Durable Platform Settings Update
+  // ---------------------------------------------------------------------------
+
+  async updatePlatformSettings(params: {
+    actor: AdminActorIdentity;
+    jobOpenWindowMinutes?: number;
+    communicationWindowHours?: number;
+    minTopUpEgp?: number;
+    defaultCustomerFeeEgp?: number;
+    defaultProviderFeeEgp?: number;
+    nowIso?: string;
+  }): Promise<AdminOpResult<{ updated: boolean; settings: PersistedPlatformSettingsRecord }>> {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const hasAnyField =
+      params.jobOpenWindowMinutes !== undefined ||
+      params.communicationWindowHours !== undefined ||
+      params.minTopUpEgp !== undefined ||
+      params.defaultCustomerFeeEgp !== undefined ||
+      params.defaultProviderFeeEgp !== undefined;
+
+    if (!hasAnyField) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'EMPTY_SETTINGS_PATCH',
+        messageEn: 'At least one platform setting field must be provided.',
+        messageAr: 'يجب تحديد إعداد واحد على الأقل للتحديث.',
+      };
+    }
+
+    const validateRange = (
+      val: number | undefined,
+      min: number,
+      max: number,
+      field: string
+    ): string | null => {
+      if (val === undefined) return null;
+      if (!Number.isFinite(val) || val < min || val > max) {
+        return `${field} must be between ${min} and ${max}.`;
+      }
+      return null;
+    };
+
+    const validationError =
+      validateRange(params.jobOpenWindowMinutes, 5, 1440, 'jobOpenWindowMinutes') ??
+      validateRange(params.communicationWindowHours, 1, 168, 'communicationWindowHours') ??
+      validateRange(params.minTopUpEgp, 1, 50_000, 'minTopUpEgp') ??
+      validateRange(params.defaultCustomerFeeEgp, 0, MAX_FEE_AMOUNT_EGP, 'defaultCustomerFeeEgp') ??
+      validateRange(params.defaultProviderFeeEgp, 0, MAX_FEE_AMOUNT_EGP, 'defaultProviderFeeEgp');
+
+    if (validationError) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_PLATFORM_SETTING',
+        messageEn: validationError,
+        messageAr: 'قيمة أحد إعدادات المنصة غير صالحة.',
+      };
+    }
+
+    const settingsRef = this.db.doc('platform_settings/global');
+    const auditId = `aud_set_${shortSha256(`${nowIso}:${JSON.stringify(params)}`, 24)}`;
+    const auditRef = this.db.doc(`audit_logs/${auditId}`);
+
+    const retryRes = await runWithContentionRetry(
+      () =>
+        this.db.runTransaction(async (tx) => {
+          const authz = await this.verifyActorInTx(tx, params.actor, 'settings:manage');
+          if (!authz.ok) return authz;
+
+          const snap = await tx.get(settingsRef);
+          const current = snap.exists ? snap.data() ?? {} : {};
+
+          const merged: PersistedPlatformSettingsRecord = {
+            jobOpenWindowMinutes: Math.round(
+              params.jobOpenWindowMinutes ??
+                Number(current.jobOpenWindowMinutes ?? DEFAULT_PLATFORM_SETTINGS.jobOpenWindowMinutes)
+            ),
+            communicationWindowHours: Math.round(
+              params.communicationWindowHours ??
+                Number(
+                  current.communicationWindowHours ??
+                    DEFAULT_PLATFORM_SETTINGS.communicationWindowHours
+                )
+            ),
+            minTopUpEgp: fromCents(
+              toCents(
+                params.minTopUpEgp ??
+                  Number(current.minTopUpEgp ?? DEFAULT_PLATFORM_SETTINGS.minTopUpEgp)
+              )
+            ),
+            defaultCustomerFeeEgp: fromCents(
+              toCents(
+                params.defaultCustomerFeeEgp ??
+                  Number(
+                    current.defaultCustomerFeeEgp ?? DEFAULT_PLATFORM_SETTINGS.defaultCustomerFeeEgp
+                  )
+              )
+            ),
+            defaultProviderFeeEgp: fromCents(
+              toCents(
+                params.defaultProviderFeeEgp ??
+                  Number(
+                    current.defaultProviderFeeEgp ?? DEFAULT_PLATFORM_SETTINGS.defaultProviderFeeEgp
+                  )
+              )
+            ),
+            updatedAt: nowIso,
+            updatedBy: authz.actorId,
+          };
+
+          tx.set(settingsRef, {
+            ...merged,
+            updatedAt: this.toTimestamp(nowIso),
+          });
+
+          tx.set(auditRef, {
+            id: auditId,
+            actorId: authz.actorId,
+            action: 'ADMIN_PLATFORM_SETTINGS_UPDATE',
+            targetType: 'PLATFORM_SETTINGS',
+            targetId: 'global',
+            summary: `Updated platform settings: openWindow=${merged.jobOpenWindowMinutes}m, commWindow=${merged.communicationWindowHours}h, minTopUp=${merged.minTopUpEgp}, custFee=${merged.defaultCustomerFeeEgp}, provFee=${merged.defaultProviderFeeEgp}.`,
+            createdAt: this.toTimestamp(nowIso),
+          });
+
+          return {
+            ok: true as const,
+            httpStatus: 200,
+            data: { updated: true, settings: merged },
+          };
+        }),
+      { maxAttempts: 5, baseDelayMs: 25, maxDelayMs: 600 }
+    );
+
+    return retryRes.value;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 5. Durable Non-Secret Payment Gateway Configuration (GET + POST)
+  // ---------------------------------------------------------------------------
+
+  async getPaymentConfig(params: {
+    actor: AdminActorIdentity;
+  }): Promise<
+    AdminOpResult<{
+      config: PersistedPaymentGatewayConfig;
+      runtimeStatus: PublicPaymobConfigStatus;
+    }>
+  > {
+    const configRef = this.db.doc('platform_settings/payment_config');
+    const retryRes = await runWithContentionRetry(
+      () =>
+        this.db.runTransaction(async (tx) => {
+          const authz = await this.verifyActorInTx(tx, params.actor, 'payments:manage');
+          if (!authz.ok) return authz;
+
+          const snap = await tx.get(configRef);
+          const raw = snap.exists ? snap.data() ?? {} : {};
+          const nowIso = new Date().toISOString();
+          const config: PersistedPaymentGatewayConfig = {
+            cardEnabled:
+              typeof raw.cardEnabled === 'boolean'
+                ? raw.cardEnabled
+                : DEFAULT_PAYMENT_GATEWAY_CONFIG.cardEnabled,
+            walletEnabled:
+              typeof raw.walletEnabled === 'boolean'
+                ? raw.walletEnabled
+                : DEFAULT_PAYMENT_GATEWAY_CONFIG.walletEnabled,
+            minTopUpEgp: Number.isFinite(Number(raw.minTopUpEgp))
+              ? fromCents(toCents(Number(raw.minTopUpEgp)))
+              : DEFAULT_PAYMENT_GATEWAY_CONFIG.minTopUpEgp,
+            maxTopUpEgp: Number.isFinite(Number(raw.maxTopUpEgp))
+              ? fromCents(toCents(Number(raw.maxTopUpEgp)))
+              : DEFAULT_PAYMENT_GATEWAY_CONFIG.maxTopUpEgp,
+            sandboxNoticeEn:
+              typeof raw.sandboxNoticeEn === 'string' && raw.sandboxNoticeEn.trim()
+                ? raw.sandboxNoticeEn
+                : DEFAULT_PAYMENT_GATEWAY_CONFIG.sandboxNoticeEn,
+            sandboxNoticeAr:
+              typeof raw.sandboxNoticeAr === 'string' && raw.sandboxNoticeAr.trim()
+                ? raw.sandboxNoticeAr
+                : DEFAULT_PAYMENT_GATEWAY_CONFIG.sandboxNoticeAr,
+            updatedAt: toIsoString(raw.updatedAt, nowIso),
+            updatedBy: typeof raw.updatedBy === 'string' ? raw.updatedBy : 'system_default',
+          };
+
+          return {
+            ok: true as const,
+            httpStatus: 200,
+            data: {
+              config,
+              runtimeStatus: getPublicPaymobConfigStatus(this.envSource()),
+            },
+          };
+        }),
+      { maxAttempts: 3, baseDelayMs: 20, maxDelayMs: 300 }
+    );
+    return retryRes.value;
+  }
+
+  async updatePaymentConfig(params: {
+    actor: AdminActorIdentity;
+    patch?: Record<string, unknown>;
+    nowIso?: string;
+  }): Promise<
+    AdminOpResult<{
+      allowed: boolean;
+      config: PersistedPaymentGatewayConfig;
+      runtimeStatus: PublicPaymobConfigStatus;
+    }>
+  > {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const patch = params.patch ?? {};
+
+    // Reject any attempt to store secrets in Firestore
+    for (const key of Object.keys(patch)) {
+      if (FORBIDDEN_SECRET_KEYS.has(key.toLowerCase())) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: 'SECRET_FIELD_FORBIDDEN',
+          messageEn: `Payment secret field "${key}" must never be stored in Firestore; configure secrets via Secret Manager / server environment only.`,
+          messageAr: 'يُمنع حفظ المفاتيح السرية لبوابة الدفع في قاعدة البيانات.',
+        };
+      }
+    }
+
+    const configRef = this.db.doc('platform_settings/payment_config');
+    const auditId = `aud_paycfg_${shortSha256(`${nowIso}:${JSON.stringify(patch)}`, 24)}`;
+    const auditRef = this.db.doc(`audit_logs/${auditId}`);
+
+    const retryRes = await runWithContentionRetry(
+      () =>
+        this.db.runTransaction(async (tx) => {
+          const authz = await this.verifyActorInTx(tx, params.actor, 'payments:manage');
+          if (!authz.ok) return authz;
+
+          const snap = await tx.get(configRef);
+          const current = snap.exists ? snap.data() ?? {} : {};
+
+          const nextMin =
+            patch.minTopUpEgp !== undefined
+              ? Number(patch.minTopUpEgp)
+              : Number(current.minTopUpEgp ?? DEFAULT_PAYMENT_GATEWAY_CONFIG.minTopUpEgp);
+          const nextMax =
+            patch.maxTopUpEgp !== undefined
+              ? Number(patch.maxTopUpEgp)
+              : Number(current.maxTopUpEgp ?? DEFAULT_PAYMENT_GATEWAY_CONFIG.maxTopUpEgp);
+
+          if (
+            !Number.isFinite(nextMin) ||
+            !Number.isFinite(nextMax) ||
+            nextMin < 1 ||
+            nextMax > 50_000 ||
+            nextMin > nextMax
+          ) {
+            return {
+              ok: false as const,
+              httpStatus: 400,
+              code: 'INVALID_PAYMENT_CONFIG',
+              messageEn: 'minTopUpEgp and maxTopUpEgp must be finite values with 1 <= min <= max <= 50000.',
+              messageAr: 'حدود الشحن غير صالحة.',
+            };
+          }
+
+          const merged: PersistedPaymentGatewayConfig = {
+            cardEnabled:
+              typeof patch.cardEnabled === 'boolean'
+                ? patch.cardEnabled
+                : typeof current.cardEnabled === 'boolean'
+                ? current.cardEnabled
+                : DEFAULT_PAYMENT_GATEWAY_CONFIG.cardEnabled,
+            walletEnabled:
+              typeof patch.walletEnabled === 'boolean'
+                ? patch.walletEnabled
+                : typeof current.walletEnabled === 'boolean'
+                ? current.walletEnabled
+                : DEFAULT_PAYMENT_GATEWAY_CONFIG.walletEnabled,
+            minTopUpEgp: fromCents(toCents(nextMin)),
+            maxTopUpEgp: fromCents(toCents(nextMax)),
+            sandboxNoticeEn:
+              typeof patch.sandboxNoticeEn === 'string' && patch.sandboxNoticeEn.trim()
+                ? clampString(patch.sandboxNoticeEn, 240)
+                : typeof current.sandboxNoticeEn === 'string' && current.sandboxNoticeEn.trim()
+                ? current.sandboxNoticeEn
+                : DEFAULT_PAYMENT_GATEWAY_CONFIG.sandboxNoticeEn,
+            sandboxNoticeAr:
+              typeof patch.sandboxNoticeAr === 'string' && patch.sandboxNoticeAr.trim()
+                ? clampString(patch.sandboxNoticeAr, 240)
+                : typeof current.sandboxNoticeAr === 'string' && current.sandboxNoticeAr.trim()
+                ? current.sandboxNoticeAr
+                : DEFAULT_PAYMENT_GATEWAY_CONFIG.sandboxNoticeAr,
+            updatedAt: nowIso,
+            updatedBy: authz.actorId,
+          };
+
+          const hasMutablePatch =
+            patch.cardEnabled !== undefined ||
+            patch.walletEnabled !== undefined ||
+            patch.minTopUpEgp !== undefined ||
+            patch.maxTopUpEgp !== undefined ||
+            patch.sandboxNoticeEn !== undefined ||
+            patch.sandboxNoticeAr !== undefined;
+
+          if (hasMutablePatch) {
+            tx.set(configRef, {
+              ...merged,
+              updatedAt: this.toTimestamp(nowIso),
+            });
+
+            tx.set(auditRef, {
+              id: auditId,
+              actorId: authz.actorId,
+              action: 'ADMIN_PAYMENT_CONFIG_UPDATE',
+              targetType: 'PAYMENT_CONFIG',
+              targetId: 'payment_config',
+              summary: `Updated non-secret payment config: cardEnabled=${merged.cardEnabled}, walletEnabled=${merged.walletEnabled}, range=${merged.minTopUpEgp}-${merged.maxTopUpEgp} EGP.`,
+              createdAt: this.toTimestamp(nowIso),
+            });
+          }
+
+          return {
+            ok: true as const,
+            httpStatus: 200,
+            data: {
+              allowed: true,
+              config: merged,
+              runtimeStatus: getPublicPaymobConfigStatus(this.envSource()),
+            },
+          };
+        }),
+      { maxAttempts: 5, baseDelayMs: 25, maxDelayMs: 600 }
+    );
+
+    return retryRes.value;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 6. Durable Account Status Control (Suspend / Reactivate)
+  // ---------------------------------------------------------------------------
+
+  async updateAccountStatus(params: {
+    actor: AdminActorIdentity;
+    userId: string;
+    targetRole: 'CUSTOMER' | 'PROVIDER';
+    nextStatus: AccountStatus;
+    visibleReason: string;
+    internalNote: string;
+    nowIso?: string;
+  }): Promise<AdminOpResult<{ status: AccountStatus; userId: string }>> {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const userId = clampString(params.userId, 128);
+    if (!userId || !VALID_ID_REGEX.test(userId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_USER_ID',
+        messageEn: 'A valid target userId is required.',
+        messageAr: 'معرف المستخدم غير صالح.',
+      };
+    }
+
+    if (params.nextStatus !== 'ACTIVE' && params.nextStatus !== 'SUSPENDED') {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_ACCOUNT_STATUS',
+        messageEn: 'nextStatus must be ACTIVE or SUSPENDED.',
+        messageAr: 'حالة الحساب يجب أن تكون ACTIVE أو SUSPENDED.',
+      };
+    }
+
+    const visibleReason = clampString(params.visibleReason, 300);
+    const internalNote = clampString(params.internalNote, 500);
+    if (params.nextStatus === 'SUSPENDED' && visibleReason.length < 3) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'MISSING_SUSPENSION_REASON',
+        messageEn: 'Suspending an account requires a visibleReason (at least 3 characters).',
+        messageAr: 'إيقاف الحساب يتطلب توضيح السبب.',
+      };
+    }
+
+    const userRef = this.db.doc(`users/${userId}`);
+    const targetAdminRef = this.db.doc(`admins/${userId}`);
+    const targetPrivateRef = this.db.doc(`users/${userId}/private/info`);
+    const auditId = `aud_acc_${shortSha256(`${userId}:${params.nextStatus}:${nowIso}`, 24)}`;
+    const auditRef = this.db.doc(`audit_logs/${auditId}`);
+
+    const retryRes = await runWithContentionRetry(
+      () =>
+        this.db.runTransaction(async (tx) => {
+          const authz = await this.verifyActorInTx(tx, params.actor, 'accounts:manage');
+          if (!authz.ok) return authz;
+
+          const [userSnap, targetAdminSnap, targetPrivateSnap] = await Promise.all([
+            tx.get(userRef),
+            tx.get(targetAdminRef),
+            tx.get(targetPrivateRef),
+          ]);
+
+          if (!userSnap.exists) {
+            return {
+              ok: false as const,
+              httpStatus: 404,
+              code: 'TARGET_ACCOUNT_NOT_FOUND',
+              messageEn: `Target user "${userId}" was not found.`,
+              messageAr: 'الحساب المستهدف غير موجود.',
+            };
+          }
+
+          const userData = userSnap.data() ?? {};
+          const targetEmail = normalizeEmail(
+            typeof targetPrivateSnap.data()?.email === 'string'
+              ? String(targetPrivateSnap.data()?.email)
+              : typeof userData.email === 'string'
+              ? String(userData.email)
+              : ''
+          );
+          const targetAdminData = targetAdminSnap.exists ? targetAdminSnap.data() : undefined;
+          const targetAdminRole = targetAdminData?.adminRole ?? targetAdminData?.role;
+
+          if (
+            targetEmail === FOUNDER_SUPER_ADMIN_EMAIL ||
+            targetAdminRole === 'SUPER_ADMIN' ||
+            userId === authz.actorId
+          ) {
+            return {
+              ok: false as const,
+              httpStatus: 403,
+              code: 'FORBIDDEN_ACCOUNT_CONTROL',
+              messageEn: 'Cannot suspend or change status of the Founder, SUPER_ADMIN, or yourself.',
+              messageAr: 'لا يمكن إيقاف حساب المؤسس أو المدير الأعلى أو حسابك الشخصي.',
+            };
+          }
+
+          const actualRole = String(userData.role ?? '');
+          if (actualRole !== 'CUSTOMER' && actualRole !== 'PROVIDER') {
+            return {
+              ok: false as const,
+              httpStatus: 400,
+              code: 'INVALID_TARGET_ROLE',
+              messageEn: `Target account role "${actualRole}" cannot be modified via customer/provider status control.`,
+              messageAr: 'لا يمكن تعديل حالة هذا الحساب عبر هذا المسار.',
+            };
+          }
+
+          const updatedUser: Record<string, unknown> = {
+            ...userData,
+            accountStatus: params.nextStatus,
+            updatedAt: this.toTimestamp(nowIso),
+          };
+          if (params.nextStatus === 'SUSPENDED') {
+            updatedUser.isAvailable = false;
+            updatedUser.suspensionReason = visibleReason;
+          } else {
+            delete updatedUser.suspensionReason;
+          }
+
+          tx.set(userRef, updatedUser, { merge: false });
+
+          tx.set(auditRef, {
+            id: auditId,
+            actorId: authz.actorId,
+            action:
+              params.nextStatus === 'SUSPENDED'
+                ? 'ADMIN_ACCOUNT_SUSPEND'
+                : 'ADMIN_ACCOUNT_REACTIVATE',
+            targetType: 'USER',
+            targetId: userId,
+            summary: `Changed ${actualRole} ${userId} accountStatus ${String(userData.accountStatus ?? 'ACTIVE')} -> ${params.nextStatus}. Visible: ${visibleReason || 'n/a'}. Internal: ${internalNote || 'n/a'}.`,
+            createdAt: this.toTimestamp(nowIso),
+          });
+
+          return {
+            ok: true as const,
+            httpStatus: 200,
+            data: { status: params.nextStatus, userId },
+          };
+        }),
+      { maxAttempts: 5, baseDelayMs: 25, maxDelayMs: 600 }
+    );
+
+    return retryRes.value;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 7. Bounded Non-Destructive Maintenance Runner
+  //    Uses verified composite indexes:
+  //    - jobs(status ASC, updatedAt ASC, __name__ ASC) [Index #9]
+  //    - promotions(status ASC, validTo ASC, __name__ ASC) [Index #13]
+  // ---------------------------------------------------------------------------
+
+  async runMaintenance(params: {
+    actor: AdminActorIdentity;
+    idempotencyKey?: string;
+    batchLimit?: number;
+    nowIso?: string;
+  }): Promise<AdminOpResult<AdminMaintenanceRunResult>> {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const nowMs = Date.parse(nowIso);
+    if (!Number.isFinite(nowMs)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_TIMESTAMP',
+        messageEn: 'Invalid maintenance reference timestamp.',
+        messageAr: 'طابع الوقت غير صالح.',
+      };
+    }
+
+    const batchLimit = Math.max(1, Math.min(50, Math.round(params.batchLimit ?? 25)));
+    const idemKey = clampString(params.idempotencyKey, 128);
+    const runId = idemKey
+      ? `maint_${shortSha256(idemKey, 24)}`
+      : `maint_${shortSha256(`${params.actor.uid}:${nowIso}`, 24)}`;
+    const runRef = this.db.doc(`maintenance_runs/${runId}`);
+
+    // Pre-check authorization & idempotent replay in a lightweight transaction
+    const authAndReplay = await this.db.runTransaction(async (tx) => {
+      const authz = await this.verifyActorInTx(tx, params.actor, 'maintenance:run');
+      if (!authz.ok) return authz;
+      const runSnap = await tx.get(runRef);
+      if (idemKey && runSnap.exists) {
+        const d = runSnap.data() ?? {};
+        return {
+          ok: true as const,
+          replay: true as const,
+          actorId: authz.actorId,
+          result: {
+            runId,
+            duplicate: true,
+            expiredJobsCount: Number(d.expiredJobsCount ?? 0),
+            releasedReservationsCount: Number(d.releasedReservationsCount ?? 0),
+            expiredCreditsCount: Number(d.expiredCreditsCount ?? 0),
+          },
+        };
+      }
+      return { ok: true as const, replay: false as const, actorId: authz.actorId };
+    });
+
+    if (!authAndReplay.ok) return authAndReplay;
+    if (authAndReplay.replay) {
+      return { ok: true, httpStatus: 200, data: authAndReplay.result };
+    }
+
+    let expiredJobsCount = 0;
+    let releasedReservationsCount = 0;
+    let expiredCreditsCount = 0;
+
+    // 7A. Expire stale OPEN jobs & atomically release active customer Match Fee reservations
+    const openJobsSnap = await this.db
+      .collection('jobs')
+      .where('status', '==', 'OPEN')
+      .orderBy('updatedAt', 'asc')
+      .limit(batchLimit)
+      .get();
+
+    for (const jobDoc of openJobsSnap.docs) {
+      const jd = jobDoc.data() ?? {};
+      const expiresAtIso =
+        typeof jd.expiresAt === 'string' || jd.expiresAt instanceof Date || (jd.expiresAt && typeof jd.expiresAt === 'object')
+          ? toIsoString(jd.expiresAt, '')
+          : '';
+      const createdAtIso = toIsoString(jd.createdAt, nowIso);
+      const openWindowMins = Number(jd.openWindowMinutes ?? 30);
+      const effectiveExpiryMs = expiresAtIso
+        ? Date.parse(expiresAtIso)
+        : Date.parse(createdAtIso) + Math.max(1, openWindowMins) * 60_000;
+
+      if (!Number.isFinite(effectiveExpiryMs) || effectiveExpiryMs > nowMs) {
+        continue;
+      }
+
+      const jobRef = this.db.doc(`jobs/${jobDoc.id}`);
+      const resvRef = this.db.doc(`job_reservations/${jobDoc.id}`);
+      const customerId = typeof jd.customerId === 'string' ? jd.customerId : '';
+
+      const txOutcome = await runWithContentionRetry(
+        () =>
+          this.db.runTransaction(async (tx) => {
+            const freshJobSnap = await tx.get(jobRef);
+            if (!freshJobSnap.exists) return { expired: false, released: false };
+            const freshJob = freshJobSnap.data() ?? {};
+            if (freshJob.status !== 'OPEN') return { expired: false, released: false };
+
+            const targetCustId =
+              typeof freshJob.customerId === 'string' && VALID_ID_REGEX.test(freshJob.customerId)
+                ? freshJob.customerId
+                : customerId;
+            const walletRef = targetCustId ? this.db.doc(`wallets/${targetCustId}`) : null;
+            const [resvSnap, walletSnap] = await Promise.all([
+              tx.get(resvRef),
+              walletRef ? tx.get(walletRef) : Promise.resolve(null),
+            ]);
+
+            let released = false;
+            if (resvSnap.exists) {
+              const rd = resvSnap.data() ?? {};
+              if (rd.status === 'ACTIVE') {
+                const amountCents = toCents(Number(rd.reservedAmountEgp ?? 0));
+                if (walletRef && walletSnap && walletSnap.exists && amountCents > 0) {
+                  const wd = walletSnap.data() ?? {};
+                  const prevBookCents = toCents(Number(wd.bookBalance ?? 0));
+                  const prevReservedCents = toCents(Number(wd.reservedBalance ?? 0));
+                  const prevAvailableCents = toCents(
+                    Number(wd.availableBalance ?? fromCents(prevBookCents - prevReservedCents))
+                  );
+                  const releaseCents = Math.min(prevReservedCents, amountCents);
+                  if (releaseCents > 0) {
+                    const nextReservedCents = prevReservedCents - releaseCents;
+                    const nextAvailableCents = prevAvailableCents + releaseCents;
+                    if (prevBookCents === nextReservedCents + nextAvailableCents) {
+                      tx.set(walletRef, {
+                        ...wd,
+                        ownerId: targetCustId,
+                        currency: 'EGP',
+                        bookBalance: fromCents(prevBookCents),
+                        reservedBalance: fromCents(nextReservedCents),
+                        availableBalance: fromCents(nextAvailableCents),
+                        updatedAt: this.toTimestamp(nowIso),
+                      });
+                    }
+                  }
+                }
+                tx.set(resvRef, {
+                  ...rd,
+                  status: 'RELEASED',
+                  releasedAt: this.toTimestamp(nowIso),
+                  releaseReason: 'JOB_EXPIRED_MAINTENANCE',
+                  updatedAt: this.toTimestamp(nowIso),
+                });
+                released = true;
+              }
+            }
+
+            tx.set(jobRef, {
+              ...freshJob,
+              status: 'EXPIRED',
+              updatedAt: this.toTimestamp(nowIso),
+            });
+
+            return { expired: true, released };
+          }),
+        { maxAttempts: 3, baseDelayMs: 20, maxDelayMs: 300 }
+      );
+
+      if (txOutcome.value.expired) expiredJobsCount += 1;
+      if (txOutcome.value.released) releasedReservationsCount += 1;
+    }
+
+    // 7B. Expire stale ACTIVE promotions using verified composite index #13
+    const expiredPromosSnap = await this.db
+      .collection('promotions')
+      .where('status', '==', 'ACTIVE')
+      .where('validTo', '<=', this.toTimestamp(nowIso))
+      .orderBy('validTo', 'asc')
+      .limit(batchLimit)
+      .get();
+
+    for (const promoDoc of expiredPromosSnap.docs) {
+      const promoRef = this.db.doc(`promotions/${promoDoc.id}`);
+      const promoOutcome = await runWithContentionRetry(
+        () =>
+          this.db.runTransaction(async (tx) => {
+            const freshSnap = await tx.get(promoRef);
+            if (!freshSnap.exists) return false;
+            const pd = freshSnap.data() ?? {};
+            if (pd.status !== 'ACTIVE') return false;
+            tx.set(promoRef, {
+              ...pd,
+              status: 'EXPIRED',
+              updatedAt: this.toTimestamp(nowIso),
+            });
+            return true;
+          }),
+        { maxAttempts: 3, baseDelayMs: 20, maxDelayMs: 300 }
+      );
+      if (promoOutcome.value) expiredCreditsCount += 1;
+    }
+
+    // 7C. Record durable maintenance run + immutable audit log
+    const auditId = `aud_maint_${shortSha256(`${runId}:${nowIso}`, 24)}`;
+    const auditRef = this.db.doc(`audit_logs/${auditId}`);
+    await this.db.runTransaction(async (tx) => {
+      tx.set(runRef, {
+        id: runId,
+        actorId: authAndReplay.actorId,
+        idempotencyKey: idemKey || runId,
+        expiredJobsCount,
+        releasedReservationsCount,
+        expiredCreditsCount,
+        executedAt: this.toTimestamp(nowIso),
+      });
+      tx.set(auditRef, {
+        id: auditId,
+        actorId: authAndReplay.actorId,
+        action: 'ADMIN_MAINTENANCE_RUN',
+        targetType: 'SYSTEM',
+        targetId: runId,
+        summary: `Maintenance run ${runId}: expiredJobs=${expiredJobsCount}, releasedReservations=${releasedReservationsCount}, expiredPromotions=${expiredCreditsCount}.`,
+        createdAt: this.toTimestamp(nowIso),
+      });
+    });
+
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: {
+        runId,
+        duplicate: false,
+        expiredJobsCount,
+        releasedReservationsCount,
+        expiredCreditsCount,
+      },
+    };
+  }
+}

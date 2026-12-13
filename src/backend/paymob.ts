@@ -17,8 +17,91 @@ import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
  *   Blaze Firestore Admin SDK implementation can be attached without modifying business logic.
  */
 
-export type PaymobPaymentStatus = 'PENDING' | 'PAID' | 'FAILED' | 'VOIDED' | 'REFUNDED';
+export type PaymobPaymentStatus =
+  | 'PENDING'
+  | 'PAID'
+  | 'FAILED'
+  | 'CANCELLED'
+  | 'EXPIRED'
+  | 'VOIDED'
+  | 'REFUNDED';
 export type PaymobMode = 'SANDBOX' | 'LIVE';
+
+export interface PaymobStateTransitionDecision {
+  action: 'APPLY' | 'NOOP_DUPLICATE' | 'NOOP_STALE' | 'REJECT';
+  httpStatus?: number;
+  reason?: string;
+}
+
+/**
+ * Authoritative Paymob payment lifecycle state machine.
+ * Enforces deterministic transitions across PENDING, PAID, FAILED, CANCELLED,
+ * EXPIRED, VOIDED, and REFUNDED so delayed/out-of-order events can never corrupt
+ * wallet solvency or trigger double credits / double reversals.
+ */
+export function evaluatePaymobStateTransition(
+  currentStatus: PaymobPaymentStatus,
+  nextStatus: PaymobPaymentStatus
+): PaymobStateTransitionDecision {
+  if (currentStatus === 'PENDING') {
+    if (nextStatus === 'PENDING') {
+      return { action: 'NOOP_DUPLICATE', reason: 'Payment is already PENDING.' };
+    }
+    if (nextStatus === 'REFUNDED') {
+      return {
+        action: 'REJECT',
+        httpStatus: 409,
+        reason: 'Cannot refund a payment that was never settled (PENDING).',
+      };
+    }
+    return { action: 'APPLY' };
+  }
+
+  if (currentStatus === 'PAID') {
+    if (nextStatus === 'PAID') {
+      return { action: 'NOOP_DUPLICATE', reason: 'Payment is already PAID.' };
+    }
+    if (nextStatus === 'REFUNDED' || nextStatus === 'VOIDED') {
+      return { action: 'APPLY' };
+    }
+    // Stale delayed PENDING / FAILED / CANCELLED / EXPIRED after settlement MUST NOT downgrade PAID
+    return {
+      action: 'NOOP_STALE',
+      reason: `Ignoring stale ${nextStatus} event for already settled PAID payment.`,
+    };
+  }
+
+  if (
+    currentStatus === 'FAILED' ||
+    currentStatus === 'CANCELLED' ||
+    currentStatus === 'EXPIRED'
+  ) {
+    if (nextStatus === currentStatus) {
+      return { action: 'NOOP_DUPLICATE', reason: `Payment is already ${currentStatus}.` };
+    }
+    return {
+      action: 'REJECT',
+      httpStatus: 409,
+      reason: `Cannot transition terminal payment status ${currentStatus} to ${nextStatus}.`,
+    };
+  }
+
+  // REFUNDED or VOIDED (terminal post-settlement or voided states)
+  if (nextStatus === currentStatus) {
+    return { action: 'NOOP_DUPLICATE', reason: `Payment is already ${currentStatus}.` };
+  }
+  if (nextStatus === 'PAID' || nextStatus === 'PENDING') {
+    return {
+      action: 'NOOP_STALE',
+      reason: `Ignoring stale ${nextStatus} event for already ${currentStatus} payment.`,
+    };
+  }
+  return {
+    action: 'REJECT',
+    httpStatus: 409,
+    reason: `Cannot transition terminal reversed payment status ${currentStatus} to ${nextStatus}.`,
+  };
+}
 
 export interface PaymobChannelDescriptor {
   kind: 'CARD' | 'WALLET' | 'CUSTOM';
@@ -125,10 +208,26 @@ export interface ServerWalletCreditEntry {
   createdAt: string;
 }
 
+export interface PaymobReadinessCheckResult {
+  ok: boolean;
+  code?:
+    | 'FIRESTORE_PERMISSION_DENIED'
+    | 'INVALID_CREDENTIALS'
+    | 'DATABASE_MISMATCH'
+    | 'FIRESTORE_UNAVAILABLE'
+    | 'TRANSACTION_TIMEOUT'
+    | 'PERSISTENCE_REQUIRED';
+  httpStatus?: number;
+  projectId?: string;
+  databaseId?: string;
+  messageEn?: string;
+}
+
 export interface PaymobPersistenceAdapter {
   saveTransaction(tx: PaymentTransactionRecord): Promise<void>;
   saveWalletCredit(credit: ServerWalletCreditEntry): Promise<void>;
   loadTransaction?(paymentId: string): Promise<PaymentTransactionRecord | undefined>;
+  checkReadiness?(): Promise<PaymobReadinessCheckResult>;
   listUserPaymentTransactions?(params: {
     userId: string;
     pageSize?: number;
@@ -138,9 +237,11 @@ export interface PaymobPersistenceAdapter {
     paymentId: string;
     specialReference: string;
     fallbackUserId?: string;
+    claimedUserId?: string;
     mode: PaymobMode;
     amountEgp: number;
     amountCents: number;
+    refundedAmountCents?: number;
     nextStatus: PaymobPaymentStatus;
     paymobTransactionId: string;
     paymobOrderId?: string;
@@ -157,11 +258,21 @@ export interface PaymobPersistenceAdapter {
         transaction: PaymentTransactionRecord;
         duplicate: boolean;
         credited: boolean;
+        reversed?: boolean;
+        recoveredReversalEgp?: number;
+        unrecoveredShortfallEgp?: number;
         ledgerEntry?: ServerWalletCreditEntry;
+        reversalLedgerEntry?: ServerWalletCreditEntry;
       }
     | {
         ok: false;
-        code: 'AMOUNT_MISMATCH' | 'MISSING_PAYMENT_REFERENCE' | 'INVALID_STATE';
+        code:
+          | 'AMOUNT_MISMATCH'
+          | 'ORDER_MISMATCH'
+          | 'OWNERSHIP_MISMATCH'
+          | 'PARTIAL_REFUND_UNSUPPORTED'
+          | 'MISSING_PAYMENT_REFERENCE'
+          | 'INVALID_STATE';
         httpStatus: number;
         messageEn: string;
         messageAr: string;
@@ -172,6 +283,7 @@ export interface PaymobPersistenceAdapter {
 export interface PaymobRawTransactionObj {
   id: string | number;
   amount_cents: number | string;
+  refunded_amount_cents?: number | string;
   created_at: string;
   currency: string;
   error_occured: boolean | string;
@@ -183,6 +295,9 @@ export interface PaymobRawTransactionObj {
   is_refunded: boolean | string;
   is_standalone_payment: boolean | string;
   is_voided: boolean | string;
+  is_canceled?: boolean | string;
+  is_cancelled?: boolean | string;
+  is_expired?: boolean | string;
   order?: {
     id?: string | number;
     merchant_order_id?: string | null;
@@ -220,9 +335,14 @@ export type PaymobServiceErrorCode =
   | 'INVALID_WEBHOOK_SIGNATURE'
   | 'UNSUPPORTED_CURRENCY'
   | 'AMOUNT_MISMATCH'
+  | 'ORDER_MISMATCH'
+  | 'OWNERSHIP_MISMATCH'
+  | 'PARTIAL_REFUND_UNSUPPORTED'
   | 'INTEGRATION_MISMATCH'
   | 'MISSING_PAYMENT_REFERENCE'
-  | 'INVALID_STATE';
+  | 'INVALID_STATE'
+  | 'PERSISTENCE_UNAVAILABLE'
+  | 'PERSISTENCE_REQUIRED';
 
 export type PaymobResult<T> =
   | { ok: true; data: T }
@@ -714,6 +834,22 @@ export class PaymobPaymentService {
     return Boolean(this.persistence);
   }
 
+  async checkPersistenceReadiness(): Promise<PaymobReadinessCheckResult> {
+    if (!this.persistence) {
+      return {
+        ok: true,
+        messageEn: 'Running with explicit local in-memory persistence.',
+      };
+    }
+    if (this.persistence.checkReadiness) {
+      return this.persistence.checkReadiness();
+    }
+    return {
+      ok: true,
+      messageEn: 'Custom persistence adapter attached.',
+    };
+  }
+
   getTransaction(paymentId: string): PaymentTransactionRecord | undefined {
     return this.transactionsById.get(paymentId);
   }
@@ -1020,8 +1156,12 @@ export class PaymobPaymentService {
       status: PaymobPaymentStatus;
       duplicate: boolean;
       credited: boolean;
+      reversed?: boolean;
+      recoveredReversalEgp?: number;
+      unrecoveredShortfallEgp?: number;
       amountEgp: number;
       ledgerEntry?: ServerWalletCreditEntry;
+      reversalLedgerEntry?: ServerWalletCreditEntry;
     }>
   > {
     const nowIso = params.nowIso ?? new Date().toISOString();
@@ -1093,12 +1233,26 @@ export class PaymobPaymentService {
       };
     }
     const amountEgp = Math.round((amountCents / 100) * 100) / 100;
+    const refundedAmountCentsRaw =
+      obj.refunded_amount_cents !== undefined && obj.refunded_amount_cents !== null
+        ? Math.round(Number(obj.refunded_amount_cents))
+        : undefined;
+    const refundedAmountCents =
+      refundedAmountCentsRaw !== undefined && Number.isFinite(refundedAmountCentsRaw) && refundedAmountCentsRaw > 0
+        ? refundedAmountCentsRaw
+        : undefined;
 
     // Resolve internal payment record via special_reference / merchant_order_id / extras / txId
     const extras = (obj.payment_key_claims?.extra ?? {}) as Record<string, unknown>;
     const merchantOrderId =
       typeof obj.order === 'object' && obj.order !== null && typeof obj.order.merchant_order_id === 'string'
         ? obj.order.merchant_order_id.trim()
+        : '';
+    const incomingOrderId =
+      typeof obj.order === 'object' && obj.order !== null && obj.order.id !== undefined
+        ? String(obj.order.id).trim()
+        : typeof obj.order === 'string' || typeof obj.order === 'number'
+        ? String(obj.order).trim()
         : '';
     const extraPaymentId = typeof extras.paymentId === 'string' ? extras.paymentId.trim() : '';
     const extraUserId = typeof extras.userId === 'string' ? extras.userId.trim() : '';
@@ -1139,14 +1293,78 @@ export class PaymobPaymentService {
       }
     }
 
-    if (existing && existing.amountCents !== amountCents) {
-      return {
-        ok: false,
-        code: 'AMOUNT_MISMATCH',
-        httpStatus: 400,
-        messageEn: `Webhook amount (${amountCents} piastres) does not match intention amount (${existing.amountCents} piastres).`,
-        messageAr: 'قيمة المبلغ في إشعار الدفع لا تطابق قيمة نية الدفع الأصلية.',
-      };
+    const isSuccess = parseBoolFlag(obj.success);
+    const isPending = parseBoolFlag(obj.pending);
+    const isError = parseBoolFlag(obj.error_occured);
+    const isVoided = parseBoolFlag(obj.is_voided);
+    const isRefunded = parseBoolFlag(obj.is_refunded);
+    const txnResponseCode = String(obj.data?.txn_response_code ?? '').trim().toUpperCase();
+    const isCancelled =
+      parseBoolFlag(obj.is_canceled) ||
+      parseBoolFlag(obj.is_cancelled) ||
+      (!isSuccess && txnResponseCode.includes('CANCEL'));
+    const isExpired =
+      parseBoolFlag(obj.is_expired) || (!isSuccess && txnResponseCode.includes('EXPIRE'));
+
+    let nextStatus: PaymobPaymentStatus;
+    if (isRefunded) {
+      nextStatus = 'REFUNDED';
+    } else if (isVoided) {
+      nextStatus = 'VOIDED';
+    } else if (isCancelled) {
+      nextStatus = 'CANCELLED';
+    } else if (isExpired) {
+      nextStatus = 'EXPIRED';
+    } else if (isPending) {
+      nextStatus = 'PENDING';
+    } else if (isSuccess && !isError) {
+      nextStatus = 'PAID';
+    } else {
+      nextStatus = 'FAILED';
+    }
+
+    // Pre-tx validations when in-memory record is known (atomic Firestore path also enforces inside tx!)
+    if (existing && !hasAtomicSettlement) {
+      if (
+        nextStatus === 'REFUNDED' &&
+        ((refundedAmountCents !== undefined && refundedAmountCents < existing.amountCents) ||
+          amountCents < existing.amountCents)
+      ) {
+        return {
+          ok: false,
+          code: 'PARTIAL_REFUND_UNSUPPORTED',
+          httpStatus: 422,
+          messageEn: `Partial refund (${refundedAmountCents ?? amountCents} piastres of ${existing.amountCents} piastres) is not supported; manual finance handling required.`,
+          messageAr: 'الاسترداد الجزئي غير مدعوم آلياً ويتطلب معالجة مالية يدوية.',
+        };
+      }
+      if (existing.amountCents !== amountCents) {
+        return {
+          ok: false,
+          code: 'AMOUNT_MISMATCH',
+          httpStatus: 400,
+          messageEn: `Webhook amount (${amountCents} piastres) does not match intention amount (${existing.amountCents} piastres).`,
+          messageAr: 'قيمة المبلغ في إشعار الدفع لا تطابق قيمة نية الدفع الأصلية.',
+        };
+      }
+      if (existing.paymobOrderId && incomingOrderId && existing.paymobOrderId !== incomingOrderId) {
+        return {
+          ok: false,
+          code: 'ORDER_MISMATCH',
+          httpStatus: 400,
+          messageEn: `Webhook order ID (${incomingOrderId}) does not match stored Paymob order ID (${existing.paymobOrderId}).`,
+          messageAr: 'رقم طلب Paymob في إشعار الدفع لا يطابق رقم الطلب المحفوظ.',
+        };
+      }
+      if (existing.userId && extraUserId && existing.userId !== extraUserId) {
+        return {
+          ok: false,
+          code: 'OWNERSHIP_MISMATCH',
+          httpStatus: 400,
+          messageEn: `Webhook owner (${extraUserId}) does not match stored payment owner (${existing.userId}).`,
+          messageAr: 'صاحب المعاملة في إشعار الدفع لا يطابق صاحب سجل الدفع الأصلي.',
+        };
+      }
     }
 
     if (!existing) {
@@ -1168,8 +1386,7 @@ export class PaymobPaymentService {
           messageAr: 'تعذر ربط إشعار الدفع بمعاملة أو حساب مستخدم صالح.',
         };
       }
-      const recoveredId =
-        candidatePaymentId || `pay_tx_${paymobTxId}`;
+      const recoveredId = candidatePaymentId || `pay_tx_${paymobTxId}`;
       existing = {
         id: recoveredId,
         userId: extraUserId,
@@ -1180,37 +1397,13 @@ export class PaymobPaymentService {
         currency: 'EGP',
         status: 'PENDING',
         specialReference: recoveredId,
-        paymobOrderId:
-          typeof obj.order === 'object' && obj.order !== null && obj.order.id !== undefined
-            ? String(obj.order.id)
-            : typeof obj.order === 'string' || typeof obj.order === 'number'
-            ? String(obj.order)
-            : undefined,
+        paymobOrderId: incomingOrderId || undefined,
         integrationIdUsed: incomingIntegration || undefined,
         idempotencyKey: `paymob_tx_${paymobTxId}`,
         credited: false,
         createdAt: nowIso,
         updatedAt: nowIso,
       };
-    }
-
-    const isSuccess = parseBoolFlag(obj.success);
-    const isPending = parseBoolFlag(obj.pending);
-    const isError = parseBoolFlag(obj.error_occured);
-    const isVoided = parseBoolFlag(obj.is_voided);
-    const isRefunded = parseBoolFlag(obj.is_refunded);
-
-    let nextStatus: PaymobPaymentStatus;
-    if (isRefunded) {
-      nextStatus = 'REFUNDED';
-    } else if (isVoided) {
-      nextStatus = 'VOIDED';
-    } else if (isPending) {
-      nextStatus = 'PENDING';
-    } else if (isSuccess && !isError) {
-      nextStatus = 'PAID';
-    } else {
-      nextStatus = 'FAILED';
     }
 
     const idempotencyKey = `paymob_tx_${paymobTxId}`;
@@ -1221,23 +1414,19 @@ export class PaymobPaymentService {
         paymentId: existing.id,
         specialReference: existing.specialReference,
         fallbackUserId: existing.userId,
+        claimedUserId: extraUserId || undefined,
         mode: existing.mode,
         amountEgp,
         amountCents,
+        refundedAmountCents,
         nextStatus,
         paymobTransactionId: paymobTxId,
-        paymobOrderId:
-          existing.paymobOrderId ??
-          (typeof obj.order === 'object' && obj.order !== null && obj.order.id !== undefined
-            ? String(obj.order.id)
-            : typeof obj.order === 'string' || typeof obj.order === 'number'
-            ? String(obj.order)
-            : undefined),
+        paymobOrderId: incomingOrderId || existing.paymobOrderId,
         integrationIdUsed: incomingIntegration || existing.integrationIdUsed,
         idempotencyKey,
         failureReason:
-          nextStatus === 'FAILED'
-            ? sanitizeText(obj.data?.message, 'Transaction declined by payment gateway', 160)
+          nextStatus === 'FAILED' || nextStatus === 'CANCELLED' || nextStatus === 'EXPIRED'
+            ? sanitizeText(obj.data?.message, `Payment ${nextStatus.toLowerCase()}`, 160)
             : undefined,
         sourceType: obj.source_data?.type ? sanitizeText(obj.source_data.type, '', 32) : undefined,
         sourceSubType: obj.source_data?.sub_type
@@ -1258,6 +1447,12 @@ export class PaymobPaymentService {
       if (atomicRes.ledgerEntry) {
         this.walletCreditsByIdempotencyKey.set(idempotencyKey, atomicRes.ledgerEntry);
       }
+      if (atomicRes.reversalLedgerEntry) {
+        this.walletCreditsByIdempotencyKey.set(
+          atomicRes.reversalLedgerEntry.idempotencyKey,
+          atomicRes.reversalLedgerEntry
+        );
+      }
 
       return {
         ok: true,
@@ -1267,8 +1462,44 @@ export class PaymobPaymentService {
           status: committed.status,
           duplicate: atomicRes.duplicate,
           credited: atomicRes.credited,
+          reversed: atomicRes.reversed,
+          recoveredReversalEgp: atomicRes.recoveredReversalEgp,
+          unrecoveredShortfallEgp: atomicRes.unrecoveredShortfallEgp,
           amountEgp: committed.amountEgp,
           ledgerEntry: atomicRes.ledgerEntry,
+          reversalLedgerEntry: atomicRes.reversalLedgerEntry,
+        },
+      };
+    }
+
+    // In-memory state-machine evaluation (mirrors Firestore atomic settlement rules)
+    const transition = evaluatePaymobStateTransition(existing.status, nextStatus);
+    if (transition.action === 'REJECT') {
+      return {
+        ok: false,
+        code: 'INVALID_STATE',
+        httpStatus: transition.httpStatus ?? 409,
+        messageEn:
+          transition.reason ?? `Cannot transition payment status ${existing.status} to ${nextStatus}.`,
+        messageAr: 'انتقال حالة عملية الدفع غير مسموح به.',
+      };
+    }
+
+    if (transition.action === 'NOOP_DUPLICATE' || transition.action === 'NOOP_STALE') {
+      const existingCredit =
+        this.walletCreditsByIdempotencyKey.get(idempotencyKey) ??
+        (existing.ledgerEntryId ? this.getCreditByPaymentId(existing.id) : undefined);
+      return {
+        ok: true,
+        data: {
+          paymentId: existing.id,
+          paymobTransactionId: paymobTxId,
+          status: existing.status,
+          duplicate: true,
+          credited: false,
+          reversed: false,
+          amountEgp: existing.amountEgp,
+          ledgerEntry: existingCredit,
         },
       };
     }
@@ -1286,31 +1517,17 @@ export class PaymobPaymentService {
           status: existing.status,
           duplicate: true,
           credited: false,
+          reversed: false,
           amountEgp: existing.amountEgp,
           ledgerEntry: this.walletCreditsByIdempotencyKey.get(idempotencyKey),
         },
       };
     }
 
-    if (existing.status === 'PAID' && (nextStatus === 'PENDING' || nextStatus === 'FAILED')) {
-      return {
-        ok: true,
-        data: {
-          paymentId: existing.id,
-          paymobTransactionId: paymobTxId,
-          status: existing.status,
-          duplicate: true,
-          credited: false,
-          amountEgp: existing.amountEgp,
-          ledgerEntry: existing.ledgerEntryId
-            ? this.getCreditByPaymentId(existing.id)
-            : undefined,
-        },
-      };
-    }
-
     let createdCredit: ServerWalletCreditEntry | undefined;
+    let reversalLedgerEntry: ServerWalletCreditEntry | undefined;
     let newlyCredited = false;
+    let reversed = false;
 
     if (nextStatus === 'PAID' && !existing.credited) {
       const existingCredit = this.walletCreditsByIdempotencyKey.get(idempotencyKey);
@@ -1334,23 +1551,43 @@ export class PaymobPaymentService {
       }
     }
 
+    if (
+      existing.status === 'PAID' &&
+      existing.credited &&
+      (nextStatus === 'REFUNDED' || nextStatus === 'VOIDED')
+    ) {
+      const revIdemKey = `paymob_rev_${existing.id}`;
+      if (!this.walletCreditsByIdempotencyKey.has(revIdemKey)) {
+        reversalLedgerEntry = {
+          id: `led_payrev_${existing.id.slice(0, 80)}`,
+          userId: existing.userId,
+          paymentId: existing.id,
+          paymobTransactionId: paymobTxId,
+          idempotencyKey: revIdemKey,
+          amountEgp: -existing.amountEgp,
+          currency: 'EGP',
+          noteAr: `عكس شحن Paymob (${nextStatus} · #${paymobTxId})`,
+          noteEn: `Paymob ${nextStatus.toLowerCase()} reversal (${existing.mode} · tx #${paymobTxId})`,
+          createdAt: nowIso,
+        };
+        this.walletCreditsByIdempotencyKey.set(revIdemKey, reversalLedgerEntry);
+        reversed = true;
+      }
+    }
+
     const updatedRecord: PaymentTransactionRecord = {
       ...existing,
       status: nextStatus,
       paymobTransactionId: paymobTxId,
-      paymobOrderId:
-        existing.paymobOrderId ??
-        (typeof obj.order === 'object' && obj.order !== null && obj.order.id !== undefined
-          ? String(obj.order.id)
-          : undefined),
+      paymobOrderId: existing.paymobOrderId ?? (incomingOrderId || undefined),
       integrationIdUsed: incomingIntegration || existing.integrationIdUsed,
       idempotencyKey,
       credited: existing.credited || newlyCredited,
       ledgerEntryId: existing.ledgerEntryId ?? createdCredit?.id,
       failureReason:
-        nextStatus === 'FAILED'
-          ? sanitizeText(obj.data?.message, 'Transaction declined by payment gateway', 160)
-          : undefined,
+        nextStatus === 'FAILED' || nextStatus === 'CANCELLED' || nextStatus === 'EXPIRED'
+          ? sanitizeText(obj.data?.message, `Payment ${nextStatus.toLowerCase()}`, 160)
+          : existing.failureReason,
       sourceType: obj.source_data?.type ? sanitizeText(obj.source_data.type, '', 32) : existing.sourceType,
       sourceSubType: obj.source_data?.sub_type
         ? sanitizeText(obj.source_data.sub_type, '', 32)
@@ -1361,16 +1598,20 @@ export class PaymobPaymentService {
       updatedAt: nowIso,
     };
 
-    this.transactionsById.set(updatedRecord.id, updatedRecord);
-    this.paymentIdBySpecialRef.set(updatedRecord.specialReference, updatedRecord.id);
-    this.paymentIdByPaymobTxId.set(paymobTxId, updatedRecord.id);
-
+    // Persist before mutating local memory caches so failed writes never pollute memory
     if (this.persistence) {
       await this.persistence.saveTransaction(updatedRecord);
       if (newlyCredited && createdCredit) {
         await this.persistence.saveWalletCredit(createdCredit);
       }
+      if (reversed && reversalLedgerEntry) {
+        await this.persistence.saveWalletCredit(reversalLedgerEntry);
+      }
     }
+
+    this.transactionsById.set(updatedRecord.id, updatedRecord);
+    this.paymentIdBySpecialRef.set(updatedRecord.specialReference, updatedRecord.id);
+    this.paymentIdByPaymobTxId.set(paymobTxId, updatedRecord.id);
 
     return {
       ok: true,
@@ -1378,10 +1619,14 @@ export class PaymobPaymentService {
         paymentId: updatedRecord.id,
         paymobTransactionId: paymobTxId,
         status: updatedRecord.status,
-        duplicate: !newlyCredited && nextStatus === 'PAID',
+        duplicate: !newlyCredited && !reversed && nextStatus === 'PAID',
         credited: newlyCredited,
+        reversed,
+        recoveredReversalEgp: reversed ? existing.amountEgp : 0,
+        unrecoveredShortfallEgp: 0,
         amountEgp: updatedRecord.amountEgp,
         ledgerEntry: createdCredit,
+        reversalLedgerEntry,
       },
     };
   }

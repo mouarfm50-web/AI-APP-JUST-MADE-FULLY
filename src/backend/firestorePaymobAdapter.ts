@@ -19,12 +19,14 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import type {
-  PaymobMode,
-  PaymobPaymentStatus,
-  PaymobPersistenceAdapter,
-  PaymentTransactionRecord,
-  ServerWalletCreditEntry,
+import {
+  evaluatePaymobStateTransition,
+  type PaymobMode,
+  type PaymobPaymentStatus,
+  type PaymobPersistenceAdapter,
+  type PaymobReadinessCheckResult,
+  type PaymentTransactionRecord,
+  type ServerWalletCreditEntry,
 } from './paymob.ts';
 import { runWithContentionRetry } from '../lib/shardedCounters.ts';
 
@@ -103,9 +105,11 @@ export interface AtomicWebhookSettlementInput {
   paymentId: string;
   specialReference: string;
   fallbackUserId?: string;
+  claimedUserId?: string;
   mode: PaymobMode;
   amountEgp: number;
   amountCents: number;
+  refundedAmountCents?: number;
   nextStatus: PaymobPaymentStatus;
   paymobTransactionId: string;
   paymobOrderId?: string;
@@ -124,7 +128,11 @@ export type AtomicWebhookSettlementResult =
       transaction: PaymentTransactionRecord;
       duplicate: boolean;
       credited: boolean;
+      reversed?: boolean;
+      recoveredReversalEgp?: number;
+      unrecoveredShortfallEgp?: number;
       ledgerEntry?: ServerWalletCreditEntry;
+      reversalLedgerEntry?: ServerWalletCreditEntry;
       walletSnapshot?: {
         bookBalance: number;
         reservedBalance: number;
@@ -133,7 +141,13 @@ export type AtomicWebhookSettlementResult =
     }
   | {
       ok: false;
-      code: 'AMOUNT_MISMATCH' | 'MISSING_PAYMENT_REFERENCE' | 'INVALID_STATE';
+      code:
+        | 'AMOUNT_MISMATCH'
+        | 'ORDER_MISMATCH'
+        | 'OWNERSHIP_MISMATCH'
+        | 'PARTIAL_REFUND_UNSUPPORTED'
+        | 'MISSING_PAYMENT_REFERENCE'
+        | 'INVALID_STATE';
       httpStatus: number;
       messageEn: string;
       messageAr: string;
@@ -145,6 +159,14 @@ const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
+}
+
+function toCents(egp: number): number {
+  return Math.round(egp * 100);
+}
+
+function fromCents(cents: number): number {
+  return Math.round(cents) / 100;
 }
 
 function toIsoString(val: unknown, fallbackIso: string): string {
@@ -265,6 +287,8 @@ export function fromFirestorePaymentTransactionDoc(
   const status: PaymobPaymentStatus =
     statusRaw === 'PAID' ||
     statusRaw === 'FAILED' ||
+    statusRaw === 'CANCELLED' ||
+    statusRaw === 'EXPIRED' ||
     statusRaw === 'VOIDED' ||
     statusRaw === 'REFUNDED'
       ? statusRaw
@@ -310,13 +334,62 @@ export function fromFirestorePaymentTransactionDoc(
 export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapter {
   private readonly db: FirestoreClientLike;
   private readonly toTimestamp: FirestoreTimestampFactory;
+  private readonly projectId?: string;
+  private readonly databaseId?: string;
+  private readonly readinessTimeoutMs: number;
 
   constructor(options: {
     db: FirestoreClientLike;
     toTimestamp?: FirestoreTimestampFactory;
+    projectId?: string;
+    databaseId?: string;
+    readinessTimeoutMs?: number;
   }) {
     this.db = options.db;
     this.toTimestamp = options.toTimestamp ?? ((iso) => new Date(iso));
+    this.projectId = options.projectId;
+    this.databaseId = options.databaseId;
+    this.readinessTimeoutMs = Math.max(100, options.readinessTimeoutMs ?? 5_000);
+  }
+
+  /**
+   * Live Firestore readiness probe used by startup validation and `/readyz`.
+   * Performs a single lightweight document read against the configured named database
+   * to verify network reachability, valid ADC credentials, IAM access, and database existence.
+   */
+  async checkReadiness(): Promise<PaymobReadinessCheckResult> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const probePromise = this.db.doc('_system_health/webhook_readiness').get();
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error(`Firestore readiness probe timed out after ${this.readinessTimeoutMs}ms.`);
+          (err as { code?: number }).code = 4; // gRPC DEADLINE_EXCEEDED
+          reject(err);
+        }, this.readinessTimeoutMs);
+        if (typeof timer.unref === 'function') timer.unref();
+      });
+
+      await Promise.race([probePromise, timeoutPromise]);
+      return {
+        ok: true,
+        projectId: this.projectId,
+        databaseId: this.databaseId,
+        messageEn: 'Firestore durable persistence is reachable and ready.',
+      };
+    } catch (err) {
+      const classified = classifyFirestoreError(err);
+      return {
+        ok: false,
+        code: classified.code,
+        httpStatus: classified.httpStatus,
+        projectId: this.projectId,
+        databaseId: this.databaseId,
+        messageEn: classified.messageEn,
+      };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   async loadTransaction(paymentId: string): Promise<PaymentTransactionRecord | undefined> {
@@ -625,298 +698,522 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
       };
     }
 
+    const reversalLedgerId = `led_payrev_${input.paymentId.slice(0, 80)}`;
+    if (!VALID_ID_REGEX.test(reversalLedgerId)) {
+      return {
+        ok: false,
+        code: 'INVALID_STATE',
+        httpStatus: 400,
+        messageEn: 'Invalid reversal ledger identifier.',
+        messageAr: 'معرف قيد عكس العملية غير صالح.',
+      };
+    }
+
     const retryRes = await runWithContentionRetry(
       () =>
         this.db.runTransaction(async (tx): Promise<AtomicWebhookSettlementResult> => {
           // Phase 1: Read payment transaction first to determine authoritative owner userId
           const paymentSnap = await tx.get(paymentRef);
-      let existing: PaymentTransactionRecord | undefined;
+          let existing: PaymentTransactionRecord | undefined;
 
-      if (paymentSnap.exists) {
-        const raw = paymentSnap.data();
-        if (raw) {
-          existing = fromFirestorePaymentTransactionDoc(paymentSnap.id, raw, input.nowIso);
-        }
-      }
+          if (paymentSnap.exists) {
+            const raw = paymentSnap.data();
+            if (raw) {
+              existing = fromFirestorePaymentTransactionDoc(paymentSnap.id, raw, input.nowIso);
+            }
+          }
 
-      if (existing && existing.amountCents !== input.amountCents) {
-        return {
-          ok: false,
-          code: 'AMOUNT_MISMATCH',
-          httpStatus: 400,
-          messageEn: `Webhook amount (${input.amountCents} piastres) does not match stored payment amount (${existing.amountCents} piastres).`,
-          messageAr: 'قيمة المبلغ في إشعار الدفع لا تطابق المبلغ المحفوظ في قاعدة البيانات.',
-        };
-      }
+          // Detect partial refund BEFORE generic amount mismatch so ops gets explicit 422
+          if (
+            existing &&
+            input.nextStatus === 'REFUNDED' &&
+            ((input.refundedAmountCents !== undefined &&
+              input.refundedAmountCents > 0 &&
+              input.refundedAmountCents < existing.amountCents) ||
+              input.amountCents < existing.amountCents)
+          ) {
+            const alertId = `aud_paypart_${existing.id.slice(0, 48)}_${input.paymobTransactionId.slice(0, 28)}`;
+            const alertRef = this.db.doc(`audit_logs/${alertId}`);
+            tx.set(alertRef, {
+              id: alertId,
+              actorId: 'paymob_webhook_system',
+              action: 'PAYMOB_PARTIAL_REFUND_REJECTED',
+              targetType: 'PAYMENT_TRANSACTION',
+              targetId: existing.id,
+              summary: `Rejected unsupported partial refund (${input.refundedAmountCents ?? input.amountCents} piastres of ${existing.amountCents} piastres) on tx #${input.paymobTransactionId} for user ${existing.userId}. Manual finance resolution required.`,
+              createdAt: this.toTimestamp(input.nowIso),
+            });
+            return {
+              ok: false,
+              code: 'PARTIAL_REFUND_UNSUPPORTED',
+              httpStatus: 422,
+              messageEn: `Partial refund (${input.refundedAmountCents ?? input.amountCents} piastres of ${existing.amountCents} piastres) is not supported; manual finance handling required.`,
+              messageAr: 'الاسترداد الجزئي غير مدعوم آلياً ويتطلب معالجة مالية يدوية.',
+            };
+          }
 
-      const resolvedUserId = existing?.userId || input.fallbackUserId || '';
-      if (!resolvedUserId || !VALID_ID_REGEX.test(resolvedUserId)) {
-        return {
-          ok: false,
-          code: 'MISSING_PAYMENT_REFERENCE',
-          httpStatus: 400,
-          messageEn: 'Cannot resolve target wallet owner from stored payment record or webhook.',
-          messageAr: 'تعذر تحديد صاحب المحفظة من سجل الدفع أو إشعار Paymob.',
-        };
-      }
+          if (existing && existing.amountCents !== input.amountCents) {
+            return {
+              ok: false,
+              code: 'AMOUNT_MISMATCH',
+              httpStatus: 400,
+              messageEn: `Webhook amount (${input.amountCents} piastres) does not match stored payment amount (${existing.amountCents} piastres).`,
+              messageAr: 'قيمة المبلغ في إشعار الدفع لا تطابق المبلغ المحفوظ في قاعدة البيانات.',
+            };
+          }
 
-      // Phase 2: Complete all remaining reads BEFORE any write (Firestore transaction rule)
-      const walletRef = this.db.doc(`wallets/${resolvedUserId}`);
-      const ledgerRef = this.db.doc(`wallets/${resolvedUserId}/ledgers/${ledgerEntryId}`);
-      const [walletSnap, ledgerSnap] = await Promise.all([tx.get(walletRef), tx.get(ledgerRef)]);
+          if (
+            existing &&
+            existing.paymobOrderId &&
+            input.paymobOrderId &&
+            existing.paymobOrderId !== input.paymobOrderId
+          ) {
+            return {
+              ok: false,
+              code: 'ORDER_MISMATCH',
+              httpStatus: 400,
+              messageEn: `Webhook order ID (${input.paymobOrderId}) does not match stored Paymob order ID (${existing.paymobOrderId}).`,
+              messageAr: 'رقم طلب Paymob في إشعار الدفع لا يطابق رقم الطلب المحفوظ.',
+            };
+          }
 
-      const baseRecord: PaymentTransactionRecord = existing ?? {
-        id: input.paymentId,
-        userId: resolvedUserId,
-        provider: 'PAYMOB',
-        mode: input.mode,
-        amountEgp: round2(input.amountEgp),
-        amountCents: Math.round(input.amountCents),
-        currency: 'EGP',
-        status: 'PENDING',
-        specialReference: input.specialReference || input.paymentId,
-        paymobOrderId: input.paymobOrderId,
-        integrationIdUsed: input.integrationIdUsed,
-        idempotencyKey: input.idempotencyKey,
-        credited: false,
-        createdAt: input.nowIso,
-        updatedAt: input.nowIso,
-      };
+          if (
+            existing &&
+            existing.userId &&
+            input.claimedUserId &&
+            existing.userId !== input.claimedUserId
+          ) {
+            return {
+              ok: false,
+              code: 'OWNERSHIP_MISMATCH',
+              httpStatus: 400,
+              messageEn: `Webhook owner (${input.claimedUserId}) does not match stored payment owner (${existing.userId}).`,
+              messageAr: 'صاحب المعاملة في إشعار الدفع لا يطابق صاحب سجل الدفع الأصلي.',
+            };
+          }
 
-      const prevWalletData = walletSnap.exists ? walletSnap.data() ?? {} : {};
-      const prevBookRaw = Number(prevWalletData.bookBalance ?? 0);
-      const prevReservedRaw = Number(prevWalletData.reservedBalance ?? 0);
-      const prevAvailableRaw = walletSnap.exists
-        ? Number(prevWalletData.availableBalance ?? prevBookRaw - prevReservedRaw)
-        : 0;
-      if (
-        !Number.isFinite(prevBookRaw) ||
-        !Number.isFinite(prevReservedRaw) ||
-        !Number.isFinite(prevAvailableRaw)
-      ) {
-        return {
-          ok: false,
-          code: 'INVALID_STATE',
-          httpStatus: 500,
-          messageEn: 'Corrupted non-finite wallet balance detected before settlement.',
-          messageAr: 'تم اكتشاف رصيد محفظة غير صالح قبل تسوية العملية.',
-        };
-      }
-      const prevBook = round2(prevBookRaw);
-      const prevReserved = round2(prevReservedRaw);
-      const prevAvailable = round2(prevAvailableRaw);
+          const resolvedUserId = existing?.userId || input.fallbackUserId || '';
+          if (!resolvedUserId || !VALID_ID_REGEX.test(resolvedUserId)) {
+            return {
+              ok: false,
+              code: 'MISSING_PAYMENT_REFERENCE',
+              httpStatus: 400,
+              messageEn: 'Cannot resolve target wallet owner from stored payment record or webhook.',
+              messageAr: 'تعذر تحديد صاحب المحفظة من سجل الدفع أو إشعار Paymob.',
+            };
+          }
 
-      // Idempotency guard 1: Already credited & PAID replay -> ZERO writes
-      if (
-        input.nextStatus === 'PAID' &&
-        (baseRecord.credited || ledgerSnap.exists || Boolean(baseRecord.ledgerEntryId))
-      ) {
-        const existingCredit: ServerWalletCreditEntry | undefined = ledgerSnap.exists
-          ? this.readCreditFromSnapshot(ledgerSnap, resolvedUserId, baseRecord.id, input.paymobTransactionId)
-          : undefined;
-        return {
-          ok: true,
-          transaction: baseRecord,
-          duplicate: true,
-          credited: false,
-          ledgerEntry: existingCredit,
-          walletSnapshot: {
-            bookBalance: prevBook,
-            reservedBalance: prevReserved,
-            availableBalance: prevAvailable,
-          },
-        };
-      }
+          // Phase 2: Complete all remaining reads BEFORE any write (Firestore transaction rule)
+          const walletRef = this.db.doc(`wallets/${resolvedUserId}`);
+          const ledgerRef = this.db.doc(`wallets/${resolvedUserId}/ledgers/${ledgerEntryId}`);
+          const reversalLedgerRef = this.db.doc(
+            `wallets/${resolvedUserId}/ledgers/${reversalLedgerId}`
+          );
+          const [walletSnap, ledgerSnap, reversalLedgerSnap] = await Promise.all([
+            tx.get(walletRef),
+            tx.get(ledgerRef),
+            tx.get(reversalLedgerRef),
+          ]);
 
-      // Guard 2: Stale/out-of-order downgrade of an already PAID record -> ZERO writes
-      if (
-        baseRecord.status === 'PAID' &&
-        (input.nextStatus === 'PENDING' || input.nextStatus === 'FAILED')
-      ) {
-        return {
-          ok: true,
-          transaction: baseRecord,
-          duplicate: true,
-          credited: false,
-          walletSnapshot: {
-            bookBalance: prevBook,
-            reservedBalance: prevReserved,
-            availableBalance: prevAvailable,
-          },
-        };
-      }
-
-      // Guard 3: Terminal non-PAID state replay (e.g. duplicate FAILED/VOIDED/REFUNDED webhook) -> ZERO writes
-      if (
-        existing &&
-        (baseRecord.status === 'FAILED' ||
-          baseRecord.status === 'VOIDED' ||
-          baseRecord.status === 'REFUNDED') &&
-        baseRecord.status === input.nextStatus &&
-        baseRecord.paymobTransactionId === input.paymobTransactionId
-      ) {
-        return {
-          ok: true,
-          transaction: baseRecord,
-          duplicate: true,
-          credited: false,
-          walletSnapshot: {
-            bookBalance: prevBook,
-            reservedBalance: prevReserved,
-            availableBalance: prevAvailable,
-          },
-        };
-      }
-
-      // Guard 4: Terminal FAILED/VOIDED/REFUNDED cannot transition to PAID on same payment record
-      if (
-        existing &&
-        (baseRecord.status === 'FAILED' ||
-          baseRecord.status === 'VOIDED' ||
-          baseRecord.status === 'REFUNDED') &&
-        input.nextStatus === 'PAID'
-      ) {
-        return {
-          ok: false,
-          code: 'INVALID_STATE',
-          httpStatus: 409,
-          messageEn: `Cannot transition terminal payment status ${baseRecord.status} to PAID.`,
-          messageAr: 'لا يمكن تحويل معاملة منتهية إلى حالة مدفوعة.',
-        };
-      }
-
-      // Phase 3: Atomic writes
-      let createdCredit: ServerWalletCreditEntry | undefined;
-      let newlyCredited = false;
-      let finalWalletSnapshot = {
-        bookBalance: prevBook,
-        reservedBalance: prevReserved,
-        availableBalance: prevAvailable,
-      };
-
-      if (input.nextStatus === 'PAID' && !baseRecord.credited && !ledgerSnap.exists) {
-        const nextBook = round2(prevBook + baseRecord.amountEgp);
-        const nextReserved = round2(prevReserved);
-        const nextAvailable = round2(nextBook - nextReserved);
-
-        if (
-          !Number.isFinite(baseRecord.amountEgp) ||
-          baseRecord.amountEgp <= 0 ||
-          !Number.isFinite(nextBook) ||
-          !Number.isFinite(nextReserved) ||
-          !Number.isFinite(nextAvailable) ||
-          nextBook < 0 ||
-          nextReserved < 0 ||
-          nextAvailable < 0 ||
-          Math.abs(nextBook - round2(nextReserved + nextAvailable)) > 0.001
-        ) {
-          return {
-            ok: false,
-            code: 'INVALID_STATE',
-            httpStatus: 500,
-            messageEn: 'Wallet balance invariant check failed before committing credit.',
-            messageAr: 'تعذر التحقق من توازن المحفظة قبل إضافة الرصيد.',
+          const baseRecord: PaymentTransactionRecord = existing ?? {
+            id: input.paymentId,
+            userId: resolvedUserId,
+            provider: 'PAYMOB',
+            mode: input.mode,
+            amountEgp: fromCents(Math.round(input.amountCents)),
+            amountCents: Math.round(input.amountCents),
+            currency: 'EGP',
+            status: 'PENDING',
+            specialReference: input.specialReference || input.paymentId,
+            paymobOrderId: input.paymobOrderId,
+            integrationIdUsed: input.integrationIdUsed,
+            idempotencyKey: input.idempotencyKey,
+            credited: false,
+            createdAt: input.nowIso,
+            updatedAt: input.nowIso,
           };
-        }
 
-        const noteAr = `شحن المحفظة عبر Paymob (${
-          baseRecord.mode === 'SANDBOX' ? 'وضع التجربة' : 'مباشر'
-        } · #${input.paymobTransactionId})`;
-        const noteEn = `Paymob wallet top-up (${baseRecord.mode} · tx #${input.paymobTransactionId})`;
+          const prevWalletData = walletSnap.exists ? walletSnap.data() ?? {} : {};
+          const prevBookRaw = Number(prevWalletData.bookBalance ?? 0);
+          const prevReservedRaw = Number(prevWalletData.reservedBalance ?? 0);
+          const prevAvailableRaw = walletSnap.exists
+            ? Number(prevWalletData.availableBalance ?? prevBookRaw - prevReservedRaw)
+            : 0;
+          if (
+            !Number.isFinite(prevBookRaw) ||
+            !Number.isFinite(prevReservedRaw) ||
+            !Number.isFinite(prevAvailableRaw)
+          ) {
+            return {
+              ok: false,
+              code: 'INVALID_STATE',
+              httpStatus: 500,
+              messageEn: 'Corrupted non-finite wallet balance detected before settlement.',
+              messageAr: 'تم اكتشاف رصيد محفظة غير صالح قبل تسوية العملية.',
+            };
+          }
+          const prevBookCents = toCents(prevBookRaw);
+          const prevReservedCents = toCents(prevReservedRaw);
+          const prevAvailableCents = toCents(prevAvailableRaw);
+          const prevBook = fromCents(prevBookCents);
+          const prevReserved = fromCents(prevReservedCents);
+          const prevAvailable = fromCents(prevAvailableCents);
 
-        createdCredit = {
-          id: ledgerEntryId,
-          userId: resolvedUserId,
-          paymentId: baseRecord.id,
-          paymobTransactionId: input.paymobTransactionId,
-          idempotencyKey: input.idempotencyKey,
-          amountEgp: baseRecord.amountEgp,
-          currency: 'EGP',
-          noteAr,
-          noteEn,
-          createdAt: input.nowIso,
-        };
+          if (
+            prevBookCents < 0 ||
+            prevReservedCents < 0 ||
+            prevAvailableCents < 0 ||
+            prevBookCents !== prevReservedCents + prevAvailableCents
+          ) {
+            return {
+              ok: false,
+              code: 'INVALID_STATE',
+              httpStatus: 500,
+              messageEn: 'Corrupted wallet balance invariant detected before settlement.',
+              messageAr: 'تم اكتشاف خلل في توازن المحفظة قبل تسوية العملية.',
+            };
+          }
 
-        // Write updated WalletAccount (matches `isValidWalletAccount` in firestore.rules)
-        tx.set(walletRef, {
-          ownerId: resolvedUserId,
-          currency: 'EGP',
-          bookBalance: nextBook,
-          reservedBalance: nextReserved,
-          availableBalance: nextAvailable,
-          updatedAt: this.toTimestamp(input.nowIso),
-        });
+          // Evaluate authoritative state machine when a stored record exists
+          if (existing) {
+            const transition = evaluatePaymobStateTransition(baseRecord.status, input.nextStatus);
+            if (transition.action === 'REJECT') {
+              return {
+                ok: false,
+                code: 'INVALID_STATE',
+                httpStatus: transition.httpStatus ?? 409,
+                messageEn:
+                  transition.reason ??
+                  `Cannot transition payment status ${baseRecord.status} to ${input.nextStatus}.`,
+                messageAr: 'انتقال حالة عملية الدفع غير مسموح به.',
+              };
+            }
 
-        // Write append-only WalletLedgerEntry (matches `isValidWalletLedgerEntry` in firestore.rules)
-        tx.set(ledgerRef, {
-          id: ledgerEntryId,
-          ownerId: resolvedUserId,
-          entryType: 'TOP_UP',
-          amount: baseRecord.amountEgp,
-          idempotencyKey: input.idempotencyKey.slice(0, 128),
-          note: noteEn.slice(0, 240),
-          createdAt: this.toTimestamp(input.nowIso),
-        });
+            if (transition.action === 'NOOP_DUPLICATE' || transition.action === 'NOOP_STALE') {
+              const existingCredit: ServerWalletCreditEntry | undefined = ledgerSnap.exists
+                ? this.readCreditFromSnapshot(
+                    ledgerSnap,
+                    resolvedUserId,
+                    baseRecord.id,
+                    input.paymobTransactionId
+                  )
+                : undefined;
+              const existingReversal: ServerWalletCreditEntry | undefined = reversalLedgerSnap.exists
+                ? this.readCreditFromSnapshot(
+                    reversalLedgerSnap,
+                    resolvedUserId,
+                    baseRecord.id,
+                    input.paymobTransactionId
+                  )
+                : undefined;
+              return {
+                ok: true,
+                transaction: baseRecord,
+                duplicate: true,
+                credited: false,
+                reversed: false,
+                recoveredReversalEgp: 0,
+                unrecoveredShortfallEgp: 0,
+                ledgerEntry: existingCredit,
+                reversalLedgerEntry: existingReversal,
+                walletSnapshot: {
+                  bookBalance: prevBook,
+                  reservedBalance: prevReserved,
+                  availableBalance: prevAvailable,
+                },
+              };
+            }
+          } else {
+            // New (cold-webhook) record cannot immediately arrive as REFUNDED without prior settlement
+            if (input.nextStatus === 'REFUNDED') {
+              return {
+                ok: false,
+                code: 'INVALID_STATE',
+                httpStatus: 409,
+                messageEn: 'Cannot refund a payment that was never settled.',
+                messageAr: 'لا يمكن استرداد عملية دفع لم تتم تسويتها.',
+              };
+            }
+          }
 
-        newlyCredited = true;
-        finalWalletSnapshot = {
-          bookBalance: nextBook,
-          reservedBalance: nextReserved,
-          availableBalance: nextAvailable,
-        };
-      }
+          // Secondary idempotency guard: PAID replay where credit ledger already exists -> ZERO writes
+          if (
+            input.nextStatus === 'PAID' &&
+            (baseRecord.credited || ledgerSnap.exists || Boolean(baseRecord.ledgerEntryId))
+          ) {
+            const existingCredit: ServerWalletCreditEntry | undefined = ledgerSnap.exists
+              ? this.readCreditFromSnapshot(
+                  ledgerSnap,
+                  resolvedUserId,
+                  baseRecord.id,
+                  input.paymobTransactionId
+                )
+              : undefined;
+            return {
+              ok: true,
+              transaction: baseRecord,
+              duplicate: true,
+              credited: false,
+              reversed: false,
+              ledgerEntry: existingCredit,
+              walletSnapshot: {
+                bookBalance: prevBook,
+                reservedBalance: prevReserved,
+                availableBalance: prevAvailable,
+              },
+            };
+          }
 
-      // Post-settlement reversal (PAID -> REFUNDED/VOIDED): preserve wallet solvency invariants
-      // and write an immutable reconciliation audit log entry atomically inside the same tx.
-      if (
-        baseRecord.credited &&
-        (input.nextStatus === 'REFUNDED' || input.nextStatus === 'VOIDED')
-      ) {
-        const reversalAuditId = `aud_payrev_${baseRecord.id.slice(0, 48)}_${input.paymobTransactionId.slice(0, 32)}`;
-        const auditRef = this.db.doc(`audit_logs/${reversalAuditId}`);
-        tx.set(auditRef, {
-          id: reversalAuditId,
-          actorId: 'paymob_webhook_system',
-          action: 'PAYMOB_POST_SETTLEMENT_REVERSAL',
-          targetType: 'PAYMENT_TRANSACTION',
-          targetId: baseRecord.id,
-          summary: `Post-settlement ${input.nextStatus} received for credited payment ${baseRecord.id} (tx #${input.paymobTransactionId}, ${baseRecord.amountEgp} EGP, user ${resolvedUserId}). Manual finance reconciliation required; wallet solvency preserved.`,
-          createdAt: this.toTimestamp(input.nowIso),
-        });
-      }
+          // Phase 3: Atomic writes (integer minor-unit arithmetic)
+          let createdCredit: ServerWalletCreditEntry | undefined;
+          let createdReversal: ServerWalletCreditEntry | undefined;
+          let newlyCredited = false;
+          let reversed = false;
+          let recoveredReversalEgp = 0;
+          let unrecoveredShortfallEgp = 0;
+          let finalWalletSnapshot = {
+            bookBalance: prevBook,
+            reservedBalance: prevReserved,
+            availableBalance: prevAvailable,
+          };
 
-      const updatedRecord: PaymentTransactionRecord = {
-        ...baseRecord,
-        status: input.nextStatus,
-        paymobTransactionId: input.paymobTransactionId,
-        paymobOrderId: baseRecord.paymobOrderId ?? input.paymobOrderId,
-        integrationIdUsed: input.integrationIdUsed ?? baseRecord.integrationIdUsed,
-        idempotencyKey: input.idempotencyKey,
-        credited: baseRecord.credited || newlyCredited,
-        ledgerEntryId: baseRecord.ledgerEntryId ?? createdCredit?.id,
-        failureReason:
-          input.nextStatus === 'FAILED'
-            ? clampString(input.failureReason, 200) ?? 'Transaction declined by payment gateway'
-            : baseRecord.failureReason,
-        sourceType: input.sourceType ?? baseRecord.sourceType,
-        sourceSubType: input.sourceSubType ?? baseRecord.sourceSubType,
-        sourcePanLast4: input.sourcePanLast4 ?? baseRecord.sourcePanLast4,
-        updatedAt: input.nowIso,
-      };
+          if (input.nextStatus === 'PAID' && !baseRecord.credited && !ledgerSnap.exists) {
+            const creditCents = baseRecord.amountCents;
+            const nextBookCents = prevBookCents + creditCents;
+            const nextReservedCents = prevReservedCents;
+            const nextAvailableCents = prevAvailableCents + creditCents;
 
-      // Write PaymentTransaction (strictly filtered to blueprint/rules keys)
-      tx.set(paymentRef, toFirestorePaymentTransactionDoc(updatedRecord, this.toTimestamp), {
-        merge: false,
-      });
+            if (
+              !Number.isInteger(creditCents) ||
+              creditCents <= 0 ||
+              nextBookCents < 0 ||
+              nextReservedCents < 0 ||
+              nextAvailableCents < 0 ||
+              nextBookCents !== nextReservedCents + nextAvailableCents
+            ) {
+              return {
+                ok: false,
+                code: 'INVALID_STATE',
+                httpStatus: 500,
+                messageEn: 'Wallet balance invariant check failed before committing credit.',
+                messageAr: 'تعذر التحقق من توازن المحفظة قبل إضافة الرصيد.',
+              };
+            }
 
-      return {
-        ok: true,
-        transaction: updatedRecord,
-        duplicate: false,
-        credited: newlyCredited,
-        ledgerEntry: createdCredit,
-        walletSnapshot: finalWalletSnapshot,
-      };
+            const nextBook = fromCents(nextBookCents);
+            const nextReserved = fromCents(nextReservedCents);
+            const nextAvailable = fromCents(nextAvailableCents);
+            const creditAmountEgp = fromCents(creditCents);
+
+            const noteAr = `شحن المحفظة عبر Paymob (${
+              baseRecord.mode === 'SANDBOX' ? 'وضع التجربة' : 'مباشر'
+            } · #${input.paymobTransactionId})`;
+            const noteEn = `Paymob wallet top-up (${baseRecord.mode} · tx #${input.paymobTransactionId})`;
+
+            createdCredit = {
+              id: ledgerEntryId,
+              userId: resolvedUserId,
+              paymentId: baseRecord.id,
+              paymobTransactionId: input.paymobTransactionId,
+              idempotencyKey: input.idempotencyKey,
+              amountEgp: creditAmountEgp,
+              currency: 'EGP',
+              noteAr,
+              noteEn,
+              createdAt: input.nowIso,
+            };
+
+            tx.set(walletRef, {
+              ownerId: resolvedUserId,
+              currency: 'EGP',
+              bookBalance: nextBook,
+              reservedBalance: nextReserved,
+              availableBalance: nextAvailable,
+              updatedAt: this.toTimestamp(input.nowIso),
+            });
+
+            tx.set(ledgerRef, {
+              id: ledgerEntryId,
+              ownerId: resolvedUserId,
+              entryType: 'TOP_UP',
+              amount: creditAmountEgp,
+              idempotencyKey: input.idempotencyKey.slice(0, 128),
+              note: noteEn.slice(0, 240),
+              createdAt: this.toTimestamp(input.nowIso),
+            });
+
+            newlyCredited = true;
+            finalWalletSnapshot = {
+              bookBalance: nextBook,
+              reservedBalance: nextReserved,
+              availableBalance: nextAvailable,
+            };
+          }
+
+          // Post-settlement full financial reversal (PAID -> REFUNDED | VOIDED):
+          // Policy: DEBIT_AVAILABLE_AND_RECORD_SHORTFALL
+          // - Never touches reservedBalance (active job Match Fee reservations remain intact).
+          // - Debits up to availableBalance in integer piastres and appends a deterministic
+          //   TECHNICAL_REFUND ledger entry (`led_payrev_<paymentId>`).
+          // - If availableBalance < reversal amount (e.g. funds already reserved or consumed),
+          //   recovers whatever is available and writes an immutable `reversal_shortfalls/{paymentId}`
+          //   debt record + audit log so solvency (`book == reserved + available >= 0`) strictly holds.
+          if (
+            baseRecord.status === 'PAID' &&
+            baseRecord.credited &&
+            (input.nextStatus === 'REFUNDED' || input.nextStatus === 'VOIDED')
+          ) {
+            if (!reversalLedgerSnap.exists) {
+              const reversalCents = baseRecord.amountCents;
+              const recoverableCents = Math.min(prevAvailableCents, reversalCents);
+              const shortfallCents = reversalCents - recoverableCents;
+              const nextBookCents = prevBookCents - recoverableCents;
+              const nextReservedCents = prevReservedCents;
+              const nextAvailableCents = prevAvailableCents - recoverableCents;
+
+              if (
+                nextBookCents < 0 ||
+                nextReservedCents < 0 ||
+                nextAvailableCents < 0 ||
+                nextBookCents !== nextReservedCents + nextAvailableCents
+              ) {
+                return {
+                  ok: false,
+                  code: 'INVALID_STATE',
+                  httpStatus: 500,
+                  messageEn: 'Wallet balance invariant check failed before committing reversal.',
+                  messageAr: 'تعذر التحقق من توازن المحفظة قبل تنفيذ عكس العملية.',
+                };
+              }
+
+              const nextBook = fromCents(nextBookCents);
+              const nextReserved = fromCents(nextReservedCents);
+              const nextAvailable = fromCents(nextAvailableCents);
+              recoveredReversalEgp = fromCents(recoverableCents);
+              unrecoveredShortfallEgp = fromCents(shortfallCents);
+
+              if (recoverableCents > 0) {
+                const revIdemKey = `paymob_rev_${baseRecord.id}`;
+                const revNoteEn =
+                  shortfallCents > 0
+                    ? `Paymob ${input.nextStatus} partial-recovery debit (${recoveredReversalEgp}/${baseRecord.amountEgp} EGP; shortfall ${unrecoveredShortfallEgp} EGP · tx #${input.paymobTransactionId})`
+                    : `Paymob ${input.nextStatus} full wallet reversal (-${recoveredReversalEgp} EGP · tx #${input.paymobTransactionId})`;
+                const revNoteAr = `عكس شحن Paymob (${input.nextStatus} · -${recoveredReversalEgp} ج.م · #${input.paymobTransactionId})`;
+
+                createdReversal = {
+                  id: reversalLedgerId,
+                  userId: resolvedUserId,
+                  paymentId: baseRecord.id,
+                  paymobTransactionId: input.paymobTransactionId,
+                  idempotencyKey: revIdemKey,
+                  amountEgp: -recoveredReversalEgp,
+                  currency: 'EGP',
+                  noteAr: revNoteAr,
+                  noteEn: revNoteEn,
+                  createdAt: input.nowIso,
+                };
+
+                tx.set(walletRef, {
+                  ownerId: resolvedUserId,
+                  currency: 'EGP',
+                  bookBalance: nextBook,
+                  reservedBalance: nextReserved,
+                  availableBalance: nextAvailable,
+                  updatedAt: this.toTimestamp(input.nowIso),
+                });
+
+                tx.set(reversalLedgerRef, {
+                  id: reversalLedgerId,
+                  ownerId: resolvedUserId,
+                  entryType: 'TECHNICAL_REFUND',
+                  amount: -recoveredReversalEgp,
+                  idempotencyKey: revIdemKey.slice(0, 128),
+                  note: revNoteEn.slice(0, 240),
+                  createdAt: this.toTimestamp(input.nowIso),
+                });
+
+                finalWalletSnapshot = {
+                  bookBalance: nextBook,
+                  reservedBalance: nextReserved,
+                  availableBalance: nextAvailable,
+                };
+              }
+
+              if (shortfallCents > 0) {
+                const shortfallRef = this.db.doc(`reversal_shortfalls/${baseRecord.id}`);
+                tx.set(shortfallRef, {
+                  id: baseRecord.id,
+                  paymentId: baseRecord.id,
+                  userId: resolvedUserId,
+                  reversalType: input.nextStatus,
+                  requestedAmountEgp: baseRecord.amountEgp,
+                  recoveredAmountEgp: recoveredReversalEgp,
+                  shortfallAmountEgp: unrecoveredShortfallEgp,
+                  status: 'OPEN_SHORTFALL',
+                  paymobTransactionId: input.paymobTransactionId,
+                  createdAt: this.toTimestamp(input.nowIso),
+                  updatedAt: this.toTimestamp(input.nowIso),
+                });
+              }
+
+              const reversalAuditId = `aud_payrev_${baseRecord.id.slice(0, 48)}_${input.paymobTransactionId.slice(0, 28)}`;
+              const auditRef = this.db.doc(`audit_logs/${reversalAuditId}`);
+              tx.set(auditRef, {
+                id: reversalAuditId,
+                actorId: 'paymob_webhook_system',
+                action:
+                  shortfallCents > 0
+                    ? 'PAYMOB_REVERSAL_WITH_SHORTFALL'
+                    : 'PAYMOB_POST_SETTLEMENT_REVERSAL',
+                targetType: 'PAYMENT_TRANSACTION',
+                targetId: baseRecord.id,
+                summary: `Post-settlement ${input.nextStatus} for payment ${baseRecord.id} (tx #${input.paymobTransactionId}, user ${resolvedUserId}): reversed ${recoveredReversalEgp} EGP of ${baseRecord.amountEgp} EGP (shortfall: ${unrecoveredShortfallEgp} EGP).`,
+                createdAt: this.toTimestamp(input.nowIso),
+              });
+
+              reversed = true;
+            }
+          }
+
+          const updatedRecord: PaymentTransactionRecord = {
+            ...baseRecord,
+            status: input.nextStatus,
+            paymobTransactionId: input.paymobTransactionId,
+            paymobOrderId: baseRecord.paymobOrderId ?? input.paymobOrderId,
+            integrationIdUsed: input.integrationIdUsed ?? baseRecord.integrationIdUsed,
+            idempotencyKey: input.idempotencyKey,
+            credited: baseRecord.credited || newlyCredited,
+            ledgerEntryId: baseRecord.ledgerEntryId ?? createdCredit?.id,
+            failureReason:
+              input.nextStatus === 'FAILED' ||
+              input.nextStatus === 'CANCELLED' ||
+              input.nextStatus === 'EXPIRED'
+                ? clampString(input.failureReason, 200) ??
+                  `Payment ${input.nextStatus.toLowerCase()}`
+                : baseRecord.failureReason,
+            sourceType: input.sourceType ?? baseRecord.sourceType,
+            sourceSubType: input.sourceSubType ?? baseRecord.sourceSubType,
+            sourcePanLast4: input.sourcePanLast4 ?? baseRecord.sourcePanLast4,
+            updatedAt: input.nowIso,
+          };
+
+          // Write PaymentTransaction (strictly filtered to blueprint/rules keys)
+          tx.set(paymentRef, toFirestorePaymentTransactionDoc(updatedRecord, this.toTimestamp), {
+            merge: false,
+          });
+
+          return {
+            ok: true,
+            transaction: updatedRecord,
+            duplicate: false,
+            credited: newlyCredited,
+            reversed,
+            recoveredReversalEgp,
+            unrecoveredShortfallEgp,
+            ledgerEntry: createdCredit,
+            reversalLedgerEntry: createdReversal,
+            walletSnapshot: finalWalletSnapshot,
+          };
         }),
       { maxAttempts: 5, baseDelayMs: 25, maxDelayMs: 600 }
     );
@@ -992,15 +1289,220 @@ export function resolveFirestoreRuntimeTarget(
   return { projectId, firestoreDatabaseId };
 }
 
+export type WebhookPersistenceMode = 'FIRESTORE' | 'LOCAL_MEMORY_TEST';
+
+export interface WebhookPersistencePolicy {
+  strictDurableRequired: boolean;
+  persistenceEnabled: boolean;
+  allowInMemoryFallback: boolean;
+  mode: WebhookPersistenceMode;
+  durable: boolean;
+  expectedDatabaseId?: string;
+}
+
+export type WebhookPersistenceStartupErrorCode =
+  | 'PERSISTENCE_REQUIRED'
+  | 'MISSING_FIRESTORE_CONFIG'
+  | 'DATABASE_MISMATCH'
+  | 'INVALID_CREDENTIALS'
+  | 'FIRESTORE_PERMISSION_DENIED'
+  | 'FIRESTORE_UNAVAILABLE'
+  | 'TRANSACTION_TIMEOUT'
+  | 'ADMIN_SDK_MISSING';
+
+export class WebhookPersistenceStartupError extends Error {
+  readonly code: WebhookPersistenceStartupErrorCode;
+  readonly httpStatus: number;
+
+  constructor(code: WebhookPersistenceStartupErrorCode, message: string, httpStatus = 503) {
+    super(message);
+    this.name = 'WebhookPersistenceStartupError';
+    this.code = code;
+    this.httpStatus = httpStatus;
+  }
+}
+
+export interface ClassifiedFirestoreError {
+  code:
+    | 'FIRESTORE_PERMISSION_DENIED'
+    | 'INVALID_CREDENTIALS'
+    | 'DATABASE_MISMATCH'
+    | 'FIRESTORE_UNAVAILABLE'
+    | 'TRANSACTION_TIMEOUT';
+  httpStatus: number;
+  retryable: boolean;
+  messageEn: string;
+}
+
+/**
+ * Classifies low-level Firestore / gRPC / ADC exceptions into deterministic
+ * operational error codes so webhook handlers and `/readyz` fail closed with
+ * accurate HTTP status codes (never silently returning 200 or falling back to memory).
+ */
+export function classifyFirestoreError(err: unknown): ClassifiedFirestoreError {
+  const errObj = (err && typeof err === 'object' ? err : {}) as {
+    code?: number | string;
+    message?: string;
+    details?: string;
+  };
+  const rawCode = errObj.code;
+  const rawMsg = `${errObj.message ?? ''} ${errObj.details ?? ''} ${String(err ?? '')}`.toLowerCase();
+
+  if (
+    rawCode === 7 ||
+    rawCode === 'permission-denied' ||
+    rawCode === 'PERMISSION_DENIED' ||
+    rawMsg.includes('permission_denied') ||
+    rawMsg.includes('missing or insufficient permissions')
+  ) {
+    return {
+      code: 'FIRESTORE_PERMISSION_DENIED',
+      httpStatus: 503,
+      retryable: false,
+      messageEn:
+        'Firestore access denied (IAM permission missing for the configured service account).',
+    };
+  }
+
+  if (
+    rawCode === 16 ||
+    rawCode === 'unauthenticated' ||
+    rawCode === 'UNAUTHENTICATED' ||
+    rawMsg.includes('could not load the default credentials') ||
+    rawMsg.includes('invalid_grant') ||
+    rawMsg.includes('unable to detect a project id') ||
+    rawMsg.includes('unauthenticated') ||
+    rawMsg.includes('invalid credentials')
+  ) {
+    return {
+      code: 'INVALID_CREDENTIALS',
+      httpStatus: 503,
+      retryable: false,
+      messageEn: 'Invalid or missing Google Application Default Credentials for Firestore.',
+    };
+  }
+
+  if (
+    rawCode === 5 ||
+    rawCode === 'not-found' ||
+    rawCode === 'NOT_FOUND' ||
+    (rawMsg.includes('database') && (rawMsg.includes('does not exist') || rawMsg.includes('not found')))
+  ) {
+    return {
+      code: 'DATABASE_MISMATCH',
+      httpStatus: 503,
+      retryable: false,
+      messageEn: 'Configured Firestore database ID was not found in the target GCP project.',
+    };
+  }
+
+  if (
+    rawCode === 4 ||
+    rawCode === 'deadline-exceeded' ||
+    rawCode === 'DEADLINE_EXCEEDED' ||
+    rawMsg.includes('deadline_exceeded') ||
+    rawMsg.includes('timed out') ||
+    rawMsg.includes('timeout')
+  ) {
+    return {
+      code: 'TRANSACTION_TIMEOUT',
+      httpStatus: 503,
+      retryable: true,
+      messageEn: 'Firestore transaction or readiness probe timed out.',
+    };
+  }
+
+  return {
+    code: 'FIRESTORE_UNAVAILABLE',
+    httpStatus: 503,
+    retryable: true,
+    messageEn: 'Firestore persistence backend is temporarily unavailable.',
+  };
+}
+
+/**
+ * Resolves the mandatory persistence policy for webhook execution.
+ *
+ * Fail-closed rules:
+ * - In staging, production, Cloud Run (`K_SERVICE`), or when `WEBHOOK_STRICT_PERSISTENCE=true`,
+ *   durable Firestore persistence is MANDATORY and in-memory fallback is STRICTLY FORBIDDEN.
+ * - Explicit local-only memory mode is allowed ONLY in non-strict dev/test environments when
+ *   `ENABLE_FIRESTORE_PERSISTENCE !== 'true'` (or `ALLOW_IN_MEMORY_PERSISTENCE=true`).
+ */
+export function resolveWebhookPersistencePolicy(
+  env: Record<string, string | undefined> = process.env
+): WebhookPersistencePolicy {
+  const nodeEnv = (env.NODE_ENV ?? '').trim().toLowerCase();
+  const appEnv = (env.APP_ENV ?? '').trim().toLowerCase();
+  const isCloudRun = Boolean((env.K_SERVICE ?? '').trim());
+  const explicitStrict = (env.WEBHOOK_STRICT_PERSISTENCE ?? '').trim().toLowerCase() === 'true';
+  const allowMemExplicit = (env.ALLOW_IN_MEMORY_PERSISTENCE ?? '').trim().toLowerCase() === 'true';
+
+  const strictDurableRequired =
+    explicitStrict ||
+    isCloudRun ||
+    appEnv === 'staging' ||
+    appEnv === 'production' ||
+    nodeEnv === 'production';
+
+  const rawEnableFs = (env.ENABLE_FIRESTORE_PERSISTENCE ?? '').trim().toLowerCase();
+  const expectedDatabaseId = (env.EXPECTED_FIRESTORE_DATABASE_ID ?? '').trim() || undefined;
+
+  if (strictDurableRequired) {
+    if (allowMemExplicit) {
+      throw new WebhookPersistenceStartupError(
+        'PERSISTENCE_REQUIRED',
+        'ALLOW_IN_MEMORY_PERSISTENCE=true is forbidden when strict durable webhook persistence is required (staging/production/Cloud Run).'
+      );
+    }
+    if (rawEnableFs === 'false') {
+      throw new WebhookPersistenceStartupError(
+        'PERSISTENCE_REQUIRED',
+        'ENABLE_FIRESTORE_PERSISTENCE=false is forbidden in strict/staging/production webhook mode. Durable Firestore persistence is mandatory.'
+      );
+    }
+    return {
+      strictDurableRequired: true,
+      persistenceEnabled: true,
+      allowInMemoryFallback: false,
+      mode: 'FIRESTORE',
+      durable: true,
+      expectedDatabaseId,
+    };
+  }
+
+  const persistenceEnabled = rawEnableFs === 'true';
+  if (persistenceEnabled) {
+    return {
+      strictDurableRequired: false,
+      persistenceEnabled: true,
+      allowInMemoryFallback: false,
+      mode: 'FIRESTORE',
+      durable: true,
+      expectedDatabaseId,
+    };
+  }
+
+  return {
+    strictDurableRequired: false,
+    persistenceEnabled: false,
+    allowInMemoryFallback: true,
+    mode: 'LOCAL_MEMORY_TEST',
+    durable: false,
+    expectedDatabaseId,
+  };
+}
+
 /**
  * Lazily initializes `FirestorePaymobPersistenceAdapter` using `firebase-admin`
  * and Application Default Credentials (NO static JSON service-account keys).
  *
- * Remains completely inactive (`returns null`) unless `ENABLE_FIRESTORE_PERSISTENCE === 'true'`,
- * ensuring AI Studio preview containers never attempt unauthorized Admin SDK calls.
+ * Remains inactive (`returns null`) ONLY in non-strict dev/test environments when
+ * `ENABLE_FIRESTORE_PERSISTENCE !== 'true'`.
  */
 export async function createLazyFirestoreAdapterFromEnv(
-  env: Record<string, string | undefined> = process.env
+  env: Record<string, string | undefined> = process.env,
+  configPath?: string
 ): Promise<{
   adapter: FirestorePaymobPersistenceAdapter;
   target: FirestoreRuntimeTarget;
@@ -1008,14 +1510,23 @@ export async function createLazyFirestoreAdapterFromEnv(
   const enabled = (env.ENABLE_FIRESTORE_PERSISTENCE ?? 'false').trim().toLowerCase() === 'true';
   if (!enabled) return null;
 
-  const target = resolveFirestoreRuntimeTarget(env);
+  const target = resolveFirestoreRuntimeTarget(env, configPath);
   if (!target) {
-    throw new Error(
+    throw new WebhookPersistenceStartupError(
+      'MISSING_FIRESTORE_CONFIG',
       'ENABLE_FIRESTORE_PERSISTENCE=true requires FIRESTORE_PROJECT_ID (or firebase-applet-config.json) with a valid projectId.'
     );
   }
 
-  // Dynamic import so preview builds do not require `firebase-admin` until deployed to Cloud Run
+  const expectedDb = (env.EXPECTED_FIRESTORE_DATABASE_ID ?? '').trim();
+  if (expectedDb && target.firestoreDatabaseId !== expectedDb) {
+    throw new WebhookPersistenceStartupError(
+      'DATABASE_MISMATCH',
+      `Configured Firestore databaseId "${target.firestoreDatabaseId}" does not match EXPECTED_FIRESTORE_DATABASE_ID "${expectedDb}".`
+    );
+  }
+
+  // Dynamic import so preview builds do not require `firebase-admin` until enabled
   const adminAppModName = 'firebase-admin/app';
   const adminFsModName = 'firebase-admin/firestore';
 
@@ -1033,27 +1544,110 @@ export async function createLazyFirestoreAdapterFromEnv(
     appMod = (await import(adminAppModName)) as typeof appMod;
     fsMod = (await import(adminFsModName)) as typeof fsMod;
   } catch (err) {
-    throw new Error(
-      `ENABLE_FIRESTORE_PERSISTENCE=true requires the "firebase-admin" package in the Cloud Run container: ${
+    throw new WebhookPersistenceStartupError(
+      'ADMIN_SDK_MISSING',
+      `ENABLE_FIRESTORE_PERSISTENCE=true requires the "firebase-admin" package in the container: ${
         err instanceof Error ? err.message : String(err)
       }`
     );
   }
 
-  const app = appMod.getApps().length
-    ? appMod.getApp()
-    : appMod.initializeApp({ projectId: target.projectId });
+  let db: FirestoreClientLike;
+  try {
+    const app = appMod.getApps().length
+      ? appMod.getApp()
+      : appMod.initializeApp({ projectId: target.projectId });
 
-  const db = (
-    target.firestoreDatabaseId && target.firestoreDatabaseId !== '(default)'
-      ? fsMod.getFirestore(app, target.firestoreDatabaseId)
-      : fsMod.getFirestore(app)
-  ) as FirestoreClientLike;
+    db = (
+      target.firestoreDatabaseId && target.firestoreDatabaseId !== '(default)'
+        ? fsMod.getFirestore(app, target.firestoreDatabaseId)
+        : fsMod.getFirestore(app)
+    ) as FirestoreClientLike;
+  } catch (err) {
+    const classified = classifyFirestoreError(err);
+    throw new WebhookPersistenceStartupError(classified.code, classified.messageEn);
+  }
 
   const adapter = new FirestorePaymobPersistenceAdapter({
     db,
     toTimestamp: (iso) => fsMod.Timestamp.fromDate(new Date(iso)),
+    projectId: target.projectId,
+    databaseId: target.firestoreDatabaseId,
   });
 
   return { adapter, target };
+}
+
+/**
+ * Authoritative webhook persistence bootstrapper used by `WEBHOOK_ONLY_MODE`.
+ * Enforces strict fail-closed initialization in staging/production/Cloud Run, verifies
+ * database ID alignment, and runs a live startup readiness probe unless explicitly skipped.
+ */
+export async function initializeWebhookPersistenceFromEnv(
+  env: Record<string, string | undefined> = process.env,
+  options?: {
+    configPath?: string;
+    adapterFactory?: (
+      env: Record<string, string | undefined>
+    ) => Promise<{
+      adapter: FirestorePaymobPersistenceAdapter;
+      target: FirestoreRuntimeTarget;
+    } | null>;
+    runReadinessProbe?: boolean;
+  }
+): Promise<{
+  policy: WebhookPersistencePolicy;
+  adapter?: FirestorePaymobPersistenceAdapter;
+  target?: FirestoreRuntimeTarget;
+}> {
+  const policy = resolveWebhookPersistencePolicy(env);
+  if (!policy.persistenceEnabled) {
+    return { policy };
+  }
+
+  const normalizedEnv: Record<string, string | undefined> = {
+    ...env,
+    ENABLE_FIRESTORE_PERSISTENCE: 'true',
+  };
+
+  const binding = options?.adapterFactory
+    ? await options.adapterFactory(normalizedEnv)
+    : await createLazyFirestoreAdapterFromEnv(normalizedEnv, options?.configPath);
+
+  if (!binding) {
+    throw new WebhookPersistenceStartupError(
+      'PERSISTENCE_REQUIRED',
+      'Durable Firestore persistence adapter failed to initialize.'
+    );
+  }
+
+  if (
+    policy.expectedDatabaseId &&
+    binding.target.firestoreDatabaseId !== policy.expectedDatabaseId
+  ) {
+    throw new WebhookPersistenceStartupError(
+      'DATABASE_MISMATCH',
+      `Firestore database mismatch: got "${binding.target.firestoreDatabaseId}", expected "${policy.expectedDatabaseId}".`
+    );
+  }
+
+  const skipStartupProbe =
+    (env.SKIP_STARTUP_FIRESTORE_PROBE ?? 'false').trim().toLowerCase() === 'true';
+  const shouldProbe = options?.runReadinessProbe ?? (policy.strictDurableRequired && !skipStartupProbe);
+
+  if (shouldProbe) {
+    const readiness = await binding.adapter.checkReadiness();
+    if (!readiness.ok) {
+      throw new WebhookPersistenceStartupError(
+        (readiness.code as WebhookPersistenceStartupErrorCode) ?? 'FIRESTORE_UNAVAILABLE',
+        readiness.messageEn ?? 'Firestore startup readiness probe failed.'
+      );
+    }
+  }
+
+  return {
+    policy,
+    adapter: binding.adapter,
+    target: binding.target,
+  };
 }

@@ -15,6 +15,8 @@ import type {
   ProfileTargetType,
 } from './types';
 
+export const FOUNDER_SUPER_ADMIN_EMAIL = 'coolmou245@gmail.com';
+
 export type AdminPermission =
   | 'profile:read'
   | 'profile:review'

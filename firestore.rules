@@ -438,7 +438,7 @@ service cloud.firestore {
             'id', 'customerId', 'craftId', 'activityType', 'regionId',
             'lat', 'lng', 'geohash5', 'geohash6',
             'title', 'description', 'budgetText', 'status', 'customerGrossFee',
-            'providerGrossFee', 'openWindowMinutes', 'createdAt', 'updatedAt'
+            'providerGrossFee', 'openWindowMinutes', 'expiresAt', 'createdAt', 'updatedAt'
           ]) &&
           isValidId(d.id) &&
           isValidId(d.customerId) &&
@@ -456,6 +456,7 @@ service cloud.firestore {
           d.customerGrossFee is number && d.customerGrossFee >= 0 && d.customerGrossFee <= 10000 &&
           d.providerGrossFee is number && d.providerGrossFee >= 0 && d.providerGrossFee <= 10000 &&
           d.openWindowMinutes is number && d.openWindowMinutes >= 1 && d.openWindowMinutes <= 1440 &&
+          (!('expiresAt' in d) || d.expiresAt is timestamp) &&
           d.createdAt is timestamp &&
           d.updatedAt is timestamp;
       }
@@ -470,13 +471,25 @@ service cloud.firestore {
         resource.data.status == 'OPEN' ||
         isFullAdmin()
       );
-      allow create: if isValidId(jobId) && isVerified() && (isActiveAccount() || isFullAdmin()) &&
+      // SECURITY: Clients may ONLY create DRAFT jobs with zero fees.
+      // Publishing an OPEN job requires atomic Match Fee reservation via trusted backend POST /api/jobs/publish.
+      allow create: if isValidId(jobId) && isVerified() &&
         isValidJobRequest(request.resource.data) &&
         request.resource.data.id == jobId &&
-        request.resource.data.customerId == request.auth.uid &&
-        request.resource.data.status in ['DRAFT', 'OPEN'] &&
         request.resource.data.createdAt == request.time &&
-        request.resource.data.updatedAt == request.time;
+        request.resource.data.updatedAt == request.time && (
+          (isFullAdmin() && request.resource.data.status in ['DRAFT', 'OPEN']) ||
+          (
+            isActiveAccount() &&
+            request.resource.data.customerId == request.auth.uid &&
+            request.resource.data.status == 'DRAFT' &&
+            request.resource.data.customerGrossFee == 0 &&
+            request.resource.data.providerGrossFee == 0
+          )
+        );
+      // SECURITY: Clients may ONLY edit content of their own DRAFT jobs.
+      // Clients CANNOT transition DRAFT->OPEN, tamper with fees/openWindowMinutes, or
+      // transition OPEN->EXPIRED without going through trusted backend reservation release.
       allow update: if isValidId(jobId) && isVerified() && isValidJobRequest(request.resource.data) &&
         request.resource.data.id == resource.data.id &&
         request.resource.data.customerId == resource.data.customerId &&
@@ -487,11 +500,13 @@ service cloud.firestore {
             isActiveAccount() &&
             resource.data.status == 'DRAFT' &&
             resource.data.customerId == request.auth.uid &&
-            request.resource.data.status in ['DRAFT', 'OPEN'] &&
+            request.resource.data.status == 'DRAFT' &&
+            request.resource.data.customerGrossFee == resource.data.customerGrossFee &&
+            request.resource.data.providerGrossFee == resource.data.providerGrossFee &&
+            request.resource.data.openWindowMinutes == resource.data.openWindowMinutes &&
             request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-              'title', 'description', 'budgetText', 'status',
-              'lat', 'lng', 'geohash5', 'geohash6',
-              'customerGrossFee', 'providerGrossFee', 'openWindowMinutes', 'updatedAt'
+              'title', 'description', 'budgetText',
+              'lat', 'lng', 'geohash5', 'geohash6', 'updatedAt'
             ])
           ) ||
           (
@@ -501,13 +516,6 @@ service cloud.firestore {
             request.resource.data.status == 'MATCHED' &&
             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt']) &&
             existsAfter(/databases/$(database)/documents/matches/$(jobId))
-          ) ||
-          (
-            isActiveAccount() &&
-            resource.data.status == 'OPEN' &&
-            resource.data.customerId == request.auth.uid &&
-            request.resource.data.status == 'EXPIRED' &&
-            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
           )
         );
       allow delete: if isValidId(jobId) && isVerified() && resource.data.status == 'DRAFT' && (
@@ -848,7 +856,7 @@ service cloud.firestore {
           d.amountEgp is number && d.amountEgp >= 1 && d.amountEgp <= 50000 &&
           d.amountCents is int && d.amountCents >= 100 && d.amountCents <= 5000000 &&
           d.currency == 'EGP' &&
-          d.status in ['PENDING', 'PAID', 'FAILED', 'VOIDED', 'REFUNDED'] &&
+          d.status in ['PENDING', 'PAID', 'FAILED', 'CANCELLED', 'EXPIRED', 'VOIDED', 'REFUNDED'] &&
           isValidId(d.specialReference) &&
           (!('intentionId' in d) || (d.intentionId is string && d.intentionId.size() <= 128)) &&
           (!('paymobOrderId' in d) || (d.paymobOrderId is string && d.paymobOrderId.size() <= 128)) &&
@@ -889,13 +897,52 @@ service cloud.firestore {
         request.resource.data.createdAt == resource.data.createdAt &&
         request.resource.data.updatedAt == request.time &&
         (
-          (resource.data.status == 'PENDING' && request.resource.data.status in ['PENDING', 'PAID', 'FAILED', 'VOIDED']) ||
+          (resource.data.status == 'PENDING' && request.resource.data.status in ['PENDING', 'PAID', 'FAILED', 'CANCELLED', 'EXPIRED', 'VOIDED']) ||
           (resource.data.status == 'PAID' && request.resource.data.status in ['VOIDED', 'REFUNDED'])
         ) &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'status', 'intentionId', 'paymobOrderId', 'paymobTransactionId',
           'idempotencyKey', 'ledgerEntryId', 'credited', 'failureReason', 'updatedAt'
         ]);
+      allow delete: if false;
+    }
+
+    // Durable Fee Configurations — signed-in read, strictly full-admin/backend write
+    match /fee_configs/{feeId} {
+      allow get, list: if isSignedIn();
+      allow create, update: if isValidId(feeId) && isFullAdmin();
+      allow delete: if false;
+    }
+
+    // Authoritative Job Match Fee Reservations — owner or full-admin read, strictly trusted-backend/full-admin write
+    match /job_reservations/{reservationId} {
+      allow get: if isValidId(reservationId) && isSignedIn() && (
+        resource.data.customerId == request.auth.uid ||
+        isFullAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.customerId == request.auth.uid ||
+        isFullAdmin()
+      );
+      allow create, update: if isValidId(reservationId) && isFullAdmin();
+      allow delete: if false;
+    }
+
+    // Trusted backend idempotency records for atomic job publishing
+    match /job_publish_idempotency/{keyId} {
+      allow get, list, create, update: if isFullAdmin();
+      allow delete: if false;
+    }
+
+    // Durable maintenance execution audit records
+    match /maintenance_runs/{runId} {
+      allow get, list, create, update: if isFullAdmin();
+      allow delete: if false;
+    }
+
+    // Financial shortfall records created when a post-settlement refund/void exceeds available balance
+    match /reversal_shortfalls/{shortfallId} {
+      allow get, list, create, update: if isFullAdmin();
       allow delete: if false;
     }
   }

@@ -107,7 +107,11 @@ class MockProfileReviewFirestore implements ProfileReviewFirestoreClient {
   }
 
   collection(collectionPath: string): FirestoreQueryLike {
-    const filters: Array<{ field: string; op: '==' | 'in'; value: unknown }> = [];
+    const filters: Array<{
+      field: string;
+      op: '==' | 'in' | '<=' | '>=' | '<' | '>';
+      value: unknown;
+    }> = [];
     let orderField: string | null = null;
     let orderDir: 'asc' | 'desc' = 'asc';
     let limitCount: number | null = null;

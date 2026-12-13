@@ -55,20 +55,51 @@ import {
 } from './firestorePaymobAdapter.ts';
 import { runWithContentionRetry } from '../lib/shardedCounters.ts';
 
+import {
+  FirestoreAdminOperationsAdapter,
+  type FirestoreAdminOperationsBackend,
+} from './firestoreAdminOperationsAdapter.ts';
+
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 const DEFAULT_FOUNDER_EMAIL = 'coolmou245@gmail.com';
 const MAX_QUERY_LIMIT = 50;
 const GET_ALL_BATCH_SIZE = 100;
 
+export function normalizeEmail(email: string | null | undefined): string {
+  if (typeof email !== 'string') return '';
+  return email.trim().toLowerCase().slice(0, 200);
+}
+
+export class DuplicateEmailConflictError extends Error {
+  readonly code = 'DUPLICATE_EMAIL_CONFLICT';
+  readonly httpStatus = 409;
+  readonly normalizedEmail: string;
+
+  constructor(normalizedEmail: string) {
+    super(`Multiple user accounts share the same private email "${normalizedEmail}".`);
+    this.name = 'DuplicateEmailConflictError';
+    this.normalizedEmail = normalizedEmail;
+  }
+}
+
 export interface FirestoreQuerySnapshotLike {
   readonly docs: ReadonlyArray<FirestoreDocSnapshotLike>;
 }
 
+export interface FirestoreAggregateCountSnapshotLike {
+  data(): { count: number };
+}
+
 export interface FirestoreQueryLike {
-  where(fieldPath: string, opStr: '==' | 'in', value: unknown): FirestoreQueryLike;
+  where(
+    fieldPath: string,
+    opStr: '==' | 'in' | '<=' | '>=' | '<' | '>',
+    value: unknown
+  ): FirestoreQueryLike;
   orderBy(fieldPath: string, directionStr?: 'asc' | 'desc'): FirestoreQueryLike;
   startAfter?(...fieldValues: unknown[]): FirestoreQueryLike;
   limit(limitCount: number): FirestoreQueryLike;
+  count?(): { get(): Promise<FirestoreAggregateCountSnapshotLike> };
   get(): Promise<FirestoreQuerySnapshotLike>;
 }
 
@@ -216,6 +247,8 @@ export interface ProfileReviewPersistenceBackend {
       duplicate?: boolean;
     }>
   >;
+
+  getAdminOperationsAdapter?(): FirestoreAdminOperationsBackend;
 }
 
 function toIsoString(val: unknown, fallbackIso: string): string {
@@ -306,7 +339,7 @@ export function toFirestoreAdminRecordDoc(
 ): Record<string, unknown> {
   const doc: Record<string, unknown> = {
     uid: record.uid,
-    email: record.email.trim().slice(0, 200),
+    email: normalizeEmail(record.email),
     adminRole: record.adminRole,
     status: record.status,
     grantedAt: toTimestamp(record.grantedAt),
@@ -344,7 +377,7 @@ export function toFirestoreAdminRoleHistoryDoc(
     id: entry.id,
     action: entry.action,
     targetUserId: entry.targetUserId,
-    targetEmail: entry.targetEmail.trim().slice(0, 200),
+    targetEmail: normalizeEmail(entry.targetEmail),
     previousRole: entry.previousRole,
     newRole: entry.newRole,
     actorId: entry.actorId,
@@ -681,6 +714,7 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
   private readonly founderEmail: string;
   private readonly lookupTargetAuthUser?: TargetAuthStatusLookup;
   private readonly lookupTargetByEmail?: TargetEmailToUidLookup;
+  private readonly adminOpsAdapter: FirestoreAdminOperationsAdapter;
 
   constructor(options: {
     db: ProfileReviewFirestoreClient;
@@ -691,11 +725,56 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
   }) {
     this.db = options.db;
     this.toTimestamp = options.toTimestamp ?? ((iso) => new Date(iso));
-    this.founderEmail = (options.founderSuperAdminEmail ?? DEFAULT_FOUNDER_EMAIL)
-      .trim()
-      .toLowerCase();
+    this.founderEmail = normalizeEmail(options.founderSuperAdminEmail ?? DEFAULT_FOUNDER_EMAIL);
     this.lookupTargetAuthUser = options.lookupTargetAuthUser;
     this.lookupTargetByEmail = options.lookupTargetByEmail;
+    this.adminOpsAdapter = new FirestoreAdminOperationsAdapter({
+      db: this.db,
+      toTimestamp: this.toTimestamp,
+    });
+  }
+
+  getAdminOperationsAdapter(): FirestoreAdminOperationsBackend {
+    return this.adminOpsAdapter;
+  }
+
+  getDb(): ProfileReviewFirestoreClient {
+    return this.db;
+  }
+
+  getToTimestamp(): FirestoreTimestampFactory {
+    return this.toTimestamp;
+  }
+
+  /**
+   * Computes the TRUE global pending-review queue count for the requested profile types
+   * (independent of pagination pageSize/cursor). Uses Firestore server-side `.count()`
+   * aggregation when available, falling back to an indexed pending-queue count query.
+   */
+  private async computeGlobalPendingCount(rolesToQuery: ProfileTargetType[]): Promise<number> {
+    const counts = await Promise.all(
+      rolesToQuery.map(async (role) => {
+        const statusField = role === 'PROVIDER' ? 'kycStatus' : 'profileReviewStatus';
+        const baseQuery = this.db
+          .collection('users')
+          .where('role', '==', role)
+          .where(statusField, '==', 'PENDING_REVIEW');
+
+        if (typeof baseQuery.count === 'function') {
+          const agg = await baseQuery.count().get();
+          const n = Number(agg.data().count ?? 0);
+          return Number.isFinite(n) && n >= 0 ? n : 0;
+        }
+
+        const snap = await baseQuery
+          .orderBy('createdAt', 'desc')
+          .orderBy('__name__', 'desc')
+          .limit(1000)
+          .get();
+        return snap.docs.length;
+      })
+    );
+    return counts.reduce((sum, c) => sum + c, 0);
   }
 
   /**
@@ -839,12 +918,28 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
     const searchRaw = (params.search ?? '').trim();
     const search = searchRaw.toLowerCase();
 
+    const rolesToQuery: ProfileTargetType[] =
+      typeFilter === 'ALL' ? ['PROVIDER', 'CUSTOMER'] : [typeFilter];
+
     // Fast path 1: Exact UID or email search resolves in O(1) reads without scanning queues
     if (searchRaw && !params.cursor) {
       let directUid: string | null = null;
       let preloadedUserSnap: FirestoreDocSnapshotLike | null = null;
       if (searchRaw.includes('@')) {
-        directUid = await this.resolveUidByEmailFastPath(search);
+        try {
+          directUid = await this.resolveUidByEmailFastPath(search);
+        } catch (err) {
+          if (err instanceof DuplicateEmailConflictError) {
+            return {
+              ok: false,
+              httpStatus: 409,
+              code: err.code,
+              messageEn: err.message,
+              messageAr: 'يوجد أكثر من حساب مسجل بنفس البريد الإلكتروني. يرجى المراجعة الإدارية.',
+            };
+          }
+          throw err;
+        }
       } else if (VALID_ID_REGEX.test(searchRaw)) {
         const directSnap = await this.db.doc(`users/${searchRaw}`).get();
         if (directSnap.exists && directSnap.data()) {
@@ -855,7 +950,10 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
 
       if (directUid) {
         const [uSnap, pSnap] = preloadedUserSnap
-          ? [preloadedUserSnap, await this.db.doc(`users/${directUid}/private/info`).get()]
+          ? await Promise.all([
+              Promise.resolve(preloadedUserSnap),
+              this.db.doc(`users/${directUid}/private/info`).get(),
+            ])
           : await this.batchGetDocs([
               this.db.doc(`users/${directUid}`),
               this.db.doc(`users/${directUid}/private/info`),
@@ -873,15 +971,13 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
             const matchesStatus =
               statusFilter === 'ALL' || summary.verificationStatus === statusFilter;
             const profiles = matchesType && matchesStatus ? [summary] : [];
-            const pendingCount = profiles.filter(
-              (p) => p.verificationStatus === 'PENDING_REVIEW'
-            ).length;
             return {
               ok: true,
               httpStatus: 200,
               data: {
                 profiles,
-                pendingCount,
+                pendingCount: profiles.filter((p) => p.verificationStatus === 'PENDING_REVIEW')
+                  .length,
                 nextCursor: null,
                 hasMore: false,
                 pageSize: safePageSize,
@@ -892,26 +988,28 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
       }
     }
 
-    const rolesToQuery: ProfileTargetType[] =
-      typeFilter === 'ALL' ? ['PROVIDER', 'CUSTOMER'] : [typeFilter];
     const decodedCursor = decodeFirestoreCursor(params.cursor);
     const perRoleLimit = safePageSize + 1;
 
-    // Parallel indexed queries matching composite indexes #16, #25, and #30 with __name__ tie-breaker
-    const roleSnaps = await Promise.all(
-      rolesToQuery.map((role) => {
-        let q = this.db.collection('users').where('role', '==', role);
-        if (statusFilter !== 'ALL') {
-          const statusField = role === 'PROVIDER' ? 'kycStatus' : 'profileReviewStatus';
-          q = q.where(statusField, '==', statusFilter);
-        }
-        q = q.orderBy('createdAt', 'desc').orderBy('__name__', 'desc');
-        if (decodedCursor && q.startAfter) {
-          q = q.startAfter(this.toTimestamp(decodedCursor.createdAt), decodedCursor.id);
-        }
-        return q.limit(perRoleLimit).get();
-      })
-    );
+    // Parallel indexed queries matching composite indexes #16, #25, and #30 with __name__ tie-breaker,
+    // alongside global pending-queue count across ALL pages (never page-local!).
+    const [roleSnaps, globalPendingCount] = await Promise.all([
+      Promise.all(
+        rolesToQuery.map((role) => {
+          let q = this.db.collection('users').where('role', '==', role);
+          if (statusFilter !== 'ALL') {
+            const statusField = role === 'PROVIDER' ? 'kycStatus' : 'profileReviewStatus';
+            q = q.where(statusField, '==', statusFilter);
+          }
+          q = q.orderBy('createdAt', 'desc').orderBy('__name__', 'desc');
+          if (decodedCursor && q.startAfter) {
+            q = q.startAfter(this.toTimestamp(decodedCursor.createdAt), decodedCursor.id);
+          }
+          return q.limit(perRoleLimit).get();
+        })
+      ),
+      this.computeGlobalPendingCount(rolesToQuery),
+    ]);
 
     const combinedUserDocs: Array<{
       id: string;
@@ -982,13 +1080,12 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
         ? encodeFirestoreCursor({ createdAt: lastPageDoc.createdAtIso, id: lastPageDoc.id })
         : null;
 
-    const pendingCount = filtered.filter((p) => p.verificationStatus === 'PENDING_REVIEW').length;
     return {
       ok: true,
       httpStatus: 200,
       data: {
         profiles: filtered,
-        pendingCount,
+        pendingCount: globalPendingCount,
         nextCursor,
         hasMore,
         pageSize: safePageSize,
@@ -1536,15 +1633,29 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
 
   /**
    * O(1) email-to-UID resolution using Auth lookup (0 Firestore reads) or
-   * the dedicated `private.email` COLLECTION_GROUP single-field index (1 Firestore read).
+   * the dedicated `private.email` COLLECTION_GROUP single-field index (<=2 docs).
+   *
+   * Security guarantees:
+   * - Consistently normalizes email (`trim().toLowerCase()`).
+   * - Validates Auth-resolved UID against `users/{uid}` before returning; falls back
+   *   to Firestore `collectionGroup('private')` if Auth is unavailable or mismatched.
+   * - Queries `.limit(2)` on `collectionGroup('private')` and FAILS CLOSED with
+   *   `DuplicateEmailConflictError` (409) if two distinct UIDs share the same `private.email`,
+   *   preventing cross-user account exposure or misdirected admin role assignment.
    */
-  private async resolveUidByEmailFastPath(normalizedEmail: string): Promise<string | null> {
+  private async resolveUidByEmailFastPath(rawEmail: string): Promise<string | null> {
+    const normalizedEmail = normalizeEmail(rawEmail);
     if (!normalizedEmail || !normalizedEmail.includes('@')) return null;
 
     if (this.lookupTargetByEmail) {
       try {
         const uid = await this.lookupTargetByEmail(normalizedEmail);
-        if (uid && VALID_ID_REGEX.test(uid)) return uid;
+        if (uid && VALID_ID_REGEX.test(uid)) {
+          const userSnap = await this.db.doc(`users/${uid}`).get();
+          if (userSnap.exists) {
+            return uid;
+          }
+        }
       } catch {
         // Fall through to Firestore collectionGroup lookup if Auth lookup is unavailable
       }
@@ -1554,13 +1665,21 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
       const cgSnap = await this.db
         .collectionGroup('private')
         .where('email', '==', normalizedEmail)
-        .limit(1)
+        .limit(2)
         .get();
       if (cgSnap.docs.length > 0) {
-        const data = cgSnap.docs[0].data();
-        if (data && typeof data.uid === 'string' && VALID_ID_REGEX.test(data.uid)) {
-          return data.uid;
+        const matchedUids = new Set<string>();
+        for (const doc of cgSnap.docs) {
+          const data = doc.data();
+          if (data && typeof data.uid === 'string' && VALID_ID_REGEX.test(data.uid)) {
+            matchedUids.add(data.uid);
+          }
         }
+        if (matchedUids.size > 1) {
+          throw new DuplicateEmailConflictError(normalizedEmail);
+        }
+        const [singleUid] = Array.from(matchedUids);
+        if (singleUid) return singleUid;
       }
     }
 
@@ -1583,7 +1702,20 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
     if (qRaw) {
       let directUid: string | null = null;
       if (qRaw.includes('@')) {
-        directUid = await this.resolveUidByEmailFastPath(q);
+        try {
+          directUid = await this.resolveUidByEmailFastPath(q);
+        } catch (err) {
+          if (err instanceof DuplicateEmailConflictError) {
+            return {
+              ok: false,
+              httpStatus: 409,
+              code: err.code,
+              messageEn: err.message,
+              messageAr: 'يوجد أكثر من حساب مسجل بنفس البريد الإلكتروني. لا يمكن تعيين الدور قبل حل التعارض.',
+            };
+          }
+          throw err;
+        }
       } else if (VALID_ID_REGEX.test(qRaw)) {
         const snap = await this.db.doc(`users/${qRaw}`).get();
         if (snap.exists && snap.data()) directUid = qRaw;
@@ -1768,17 +1900,21 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
     const docs = [...providersSnap.docs, ...customersSnap.docs];
     const privates = await this.batchGetDocs(docs.map((d) => this.db.doc(`users/${d.id}/private/info`)));
 
+    const matchedUids: string[] = [];
     for (let i = 0; i < docs.length; i += 1) {
       const uid = docs[i].id;
       const email =
         privates[i]?.exists && typeof privates[i].data()?.email === 'string'
-          ? String(privates[i].data()?.email).trim().toLowerCase()
+          ? normalizeEmail(String(privates[i].data()?.email))
           : '';
       if (uid.toLowerCase() === needle || (email && email === needle)) {
-        return uid;
+        matchedUids.push(uid);
       }
     }
-    return null;
+    if (matchedUids.length > 1) {
+      throw new DuplicateEmailConflictError(needle);
+    }
+    return matchedUids[0] ?? null;
   }
 
   /**
@@ -1862,7 +1998,21 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
       };
     }
 
-    const targetUid = await this.resolveTargetUid(params.targetIdentifier);
+    let targetUid: string | null;
+    try {
+      targetUid = await this.resolveTargetUid(params.targetIdentifier);
+    } catch (err) {
+      if (err instanceof DuplicateEmailConflictError) {
+        return {
+          ok: false,
+          httpStatus: 409,
+          code: err.code,
+          messageEn: err.message,
+          messageAr: 'يوجد أكثر من حساب مسجل بنفس البريد الإلكتروني. لا يمكن تعيين الدور قبل حل التعارض.',
+        };
+      }
+      throw err;
+    }
     if (!targetUid) {
       return {
         ok: false,

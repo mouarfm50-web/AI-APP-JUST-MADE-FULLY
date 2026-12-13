@@ -398,7 +398,7 @@
         "amountEgp": { "type": "number" },
         "amountCents": { "type": "integer" },
         "currency": { "type": "string", "enum": ["EGP"] },
-        "status": { "type": "string", "enum": ["PENDING", "PAID", "FAILED", "VOIDED", "REFUNDED"] },
+        "status": { "type": "string", "enum": ["PENDING", "PAID", "FAILED", "CANCELLED", "EXPIRED", "VOIDED", "REFUNDED"] },
         "specialReference": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "intentionId": { "type": "string", "maxLength": 128 },
         "paymobOrderId": { "type": "string", "maxLength": 128 },
@@ -425,6 +425,87 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "FeeConfigRecord": {
+      "title": "FeeConfigRecord",
+      "description": "Durable server-managed Match Fee configuration rule.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "side": { "type": "string", "enum": ["CUSTOMER", "PROVIDER"] },
+        "scope": { "type": "string", "enum": ["GENERAL_DEFAULT", "ACTIVITY_DEFAULT", "PARENT_OVERRIDE", "CATEGORY_OVERRIDE"] },
+        "categoryId": { "type": ["string", "null"] },
+        "activityType": { "type": ["string", "null"] },
+        "amountEgp": { "type": "number" },
+        "updatedBy": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "side", "scope", "amountEgp", "updatedAt"]
+    },
+    "JobReservationRecord": {
+      "title": "JobReservationRecord",
+      "description": "Server-managed customer Match Fee reservation bound atomically to an OPEN job.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "jobId": { "type": "string", "maxLength": 128 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["ACTIVE", "CONSUMED", "RELEASED"] },
+        "reservedAmountEgp": { "type": "number" },
+        "grossFeeEgp": { "type": "number" },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "jobId", "customerId", "status", "reservedAmountEgp", "grossFeeEgp", "createdAt", "updatedAt"]
+    },
+    "JobPublishIdempotency": {
+      "title": "JobPublishIdempotency",
+      "description": "Server-managed idempotency guard for atomic job publishing.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "customerId": { "type": "string" },
+        "jobId": { "type": "string" },
+        "idempotencyKey": { "type": "string" },
+        "payloadHash": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "customerId", "jobId", "idempotencyKey", "payloadHash", "createdAt"]
+    },
+    "MaintenanceRunRecord": {
+      "title": "MaintenanceRunRecord",
+      "description": "Durable audit record of bounded maintenance batch execution.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "actorId": { "type": "string" },
+        "idempotencyKey": { "type": "string" },
+        "expiredJobsCount": { "type": "integer" },
+        "releasedReservationsCount": { "type": "integer" },
+        "expiredCreditsCount": { "type": "integer" },
+        "executedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "actorId", "expiredJobsCount", "releasedReservationsCount", "expiredCreditsCount", "executedAt"]
+    },
+    "ReversalShortfallRecord": {
+      "title": "ReversalShortfallRecord",
+      "description": "Immutable shortfall debt record when a Paymob refund/void exceeds available wallet balance.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "paymentId": { "type": "string" },
+        "userId": { "type": "string" },
+        "reversalType": { "type": "string", "enum": ["REFUNDED", "VOIDED"] },
+        "requestedAmountEgp": { "type": "number" },
+        "recoveredAmountEgp": { "type": "number" },
+        "shortfallAmountEgp": { "type": "number" },
+        "status": { "type": "string", "enum": ["OPEN_SHORTFALL", "SETTLED"] },
+        "paymobTransactionId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "paymentId", "userId", "reversalType", "requestedAmountEgp", "recoveredAmountEgp", "shortfallAmountEgp", "status", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -462,7 +543,15 @@
     },
     "/jobs/{jobId}": {
       "schema": { "$ref": "#/entities/JobRequest" },
-      "description": "Job request cards with immutable publish-time commercial snapshots."
+      "description": "Job request cards with immutable publish-time commercial snapshots (OPEN publishing via trusted backend only)."
+    },
+    "/job_reservations/{reservationId}": {
+      "schema": { "$ref": "#/entities/JobReservationRecord" },
+      "description": "Server-managed customer Match Fee reservations bound atomically to OPEN jobs."
+    },
+    "/job_publish_idempotency/{keyId}": {
+      "schema": { "$ref": "#/entities/JobPublishIdempotency" },
+      "description": "Trusted backend idempotency records preventing duplicate job publishing and reservations."
     },
     "/matches/{matchId}": {
       "schema": { "$ref": "#/entities/MatchRecord" },
@@ -490,7 +579,19 @@
     },
     "/platform_settings/{settingId}": {
       "schema": { "$ref": "#/entities/PlatformSettings" },
-      "description": "Global platform configuration (full-admin writes only)."
+      "description": "Global platform configuration and non-secret payment gateway settings (full-admin writes only)."
+    },
+    "/fee_configs/{feeId}": {
+      "schema": { "$ref": "#/entities/FeeConfigRecord" },
+      "description": "Durable Match Fee configuration overrides managed by full admins."
+    },
+    "/maintenance_runs/{runId}": {
+      "schema": { "$ref": "#/entities/MaintenanceRunRecord" },
+      "description": "Durable execution logs for bounded financial and job-expiry maintenance runs."
+    },
+    "/reversal_shortfalls/{shortfallId}": {
+      "schema": { "$ref": "#/entities/ReversalShortfallRecord" },
+      "description": "Immutable shortfall records when a Paymob refund/void exceeds available wallet balance."
     },
     "/audit_logs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLog" },

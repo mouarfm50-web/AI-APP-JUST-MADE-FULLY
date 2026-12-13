@@ -12,7 +12,12 @@ import {
   PaymobPaymentService,
   type PaymobBillingDataInput,
 } from './src/backend/paymob.ts';
-import { createLazyFirestoreAdapterFromEnv } from './src/backend/firestorePaymobAdapter.ts';
+import {
+  classifyFirestoreError,
+  createLazyFirestoreAdapterFromEnv,
+  initializeWebhookPersistenceFromEnv,
+  type WebhookPersistenceMode,
+} from './src/backend/firestorePaymobAdapter.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -372,8 +377,21 @@ export function createPaymobRouter(
   return router;
 }
 
+export interface WebhookOnlyAppOptions {
+  /** When true (staging/production/Cloud Run), refuses webhook settlement & marks /readyz 503 if durable Firestore adapter is missing. */
+  strictPersistence?: boolean;
+  persistenceMode?: WebhookPersistenceMode;
+  readinessProbe?: () => Promise<{
+    ok: boolean;
+    code?: string;
+    messageEn?: string;
+    databaseId?: string;
+  }>;
+}
+
 export function createWebhookOnlyApp(
-  service: PaymobPaymentService = new PaymobPaymentService()
+  service: PaymobPaymentService = new PaymobPaymentService(),
+  options?: WebhookOnlyAppOptions
 ): Express {
   const app = express();
   app.set('trust proxy', 1);
@@ -386,31 +404,136 @@ export function createWebhookOnlyApp(
     next();
   });
 
-  // Minimal readiness probe only (no secrets, no raw IDs, no sensitive metadata)
+  const strictPersistence = Boolean(options?.strictPersistence);
+  const resolvePersistenceMeta = () => {
+    const durable = service.hasPersistentAdapter();
+    const persistenceMode: WebhookPersistenceMode =
+      options?.persistenceMode ?? (durable ? 'FIRESTORE' : 'LOCAL_MEMORY_TEST');
+    return {
+      durable,
+      persistence: durable ? 'firestore' : 'memory',
+      persistenceMode,
+    } as const;
+  };
+
+  // Process liveness probe (checks process + Paymob env config; never leaks secrets or raw IDs)
   app.get('/healthz', (_req: Request, res: Response) => {
     const cfg = service.getPublicConfigStatus();
-    res.status(cfg.configured ? 200 : 503).json({
-      ok: cfg.configured,
+    const meta = resolvePersistenceMeta();
+    const liveOk = cfg.configured && (!strictPersistence || meta.durable);
+    res.status(liveOk ? 200 : 503).json({
+      ok: liveOk,
       service: 'sanayee-paymob-webhook-only',
       mode: cfg.mode,
       configured: cfg.configured,
-      persistence: service.hasPersistentAdapter() ? 'firestore' : 'memory',
+      persistence: meta.persistence,
+      persistenceMode: meta.persistenceMode,
+      durable: meta.durable,
     });
   });
+
+  // Payment-processing readiness probe (verifies durable persistence requirement + live Firestore reachability)
+  app.get(
+    '/readyz',
+    asyncRoute(async (_req: Request, res: Response) => {
+      const cfg = service.getPublicConfigStatus();
+      const meta = resolvePersistenceMeta();
+
+      if (!cfg.configured) {
+        res.status(503).json({
+          ok: false,
+          ready: false,
+          code: 'PAYMOB_NOT_CONFIGURED',
+          service: 'sanayee-paymob-webhook-only',
+          mode: cfg.mode,
+          persistence: meta.persistence,
+          persistenceMode: meta.persistenceMode,
+          durable: meta.durable,
+          reason: 'Paymob server credentials are incomplete.',
+        });
+        return;
+      }
+
+      if (strictPersistence && !meta.durable) {
+        res.status(503).json({
+          ok: false,
+          ready: false,
+          code: 'PERSISTENCE_REQUIRED',
+          service: 'sanayee-paymob-webhook-only',
+          mode: cfg.mode,
+          persistence: meta.persistence,
+          persistenceMode: meta.persistenceMode,
+          durable: false,
+          reason: 'Strict webhook mode requires durable Firestore persistence.',
+        });
+        return;
+      }
+
+      const probe = options?.readinessProbe
+        ? await options.readinessProbe()
+        : await service.checkPersistenceReadiness();
+
+      if (!probe.ok) {
+        res.status(503).json({
+          ok: false,
+          ready: false,
+          code: probe.code ?? 'FIRESTORE_UNAVAILABLE',
+          service: 'sanayee-paymob-webhook-only',
+          mode: cfg.mode,
+          persistence: meta.persistence,
+          persistenceMode: meta.persistenceMode,
+          durable: meta.durable,
+          reason: probe.messageEn ?? 'Durable persistence readiness check failed.',
+        });
+        return;
+      }
+
+      res.status(200).json({
+        ok: true,
+        ready: true,
+        service: 'sanayee-paymob-webhook-only',
+        mode: cfg.mode,
+        persistence: meta.persistence,
+        persistenceMode: meta.persistenceMode,
+        durable: meta.durable,
+      });
+    })
+  );
 
   // Expose ONLY Paymob Transaction Processed Webhook (mandatory HMAC-SHA512 inside handleWebhook)
   app.post(
     '/api/payments/paymob/webhook',
     asyncRoute(async (req: Request, res: Response) => {
+      if (strictPersistence && !service.hasPersistentAdapter()) {
+        res.status(503).json({
+          ok: false,
+          code: 'PERSISTENCE_REQUIRED',
+          messageEn: 'Durable Firestore persistence is required for webhook settlement.',
+        });
+        return;
+      }
+
       const queryHmac = typeof req.query.hmac === 'string' ? req.query.hmac : '';
       const headerHmac =
         typeof req.headers['x-paymob-hmac'] === 'string' ? req.headers['x-paymob-hmac'] : '';
       const receivedHmac = (queryHmac || headerHmac).trim();
 
-      const result = await service.handleWebhook({
-        body: req.body,
-        receivedHmac,
-      });
+      let result;
+      try {
+        result = await service.handleWebhook({
+          body: req.body,
+          receivedHmac,
+        });
+      } catch (err) {
+        const classified = classifyFirestoreError(err);
+        res.status(classified.httpStatus).json({
+          ok: false,
+          code:
+            classified.code === 'FIRESTORE_UNAVAILABLE' ? 'SERVICE_UNAVAILABLE' : classified.code,
+          messageEn: classified.messageEn,
+        });
+        return;
+      }
 
       if (!result.ok) {
         res.status(result.httpStatus).json({
@@ -429,8 +552,12 @@ export function createWebhookOnlyApp(
         status: result.data.status,
         duplicate: result.data.duplicate,
         credited: result.data.credited,
+        reversed: Boolean(result.data.reversed),
+        recoveredReversalEgp: result.data.recoveredReversalEgp ?? 0,
+        unrecoveredShortfallEgp: result.data.unrecoveredShortfallEgp ?? 0,
         amountEgp: result.data.amountEgp,
         ledgerEntryId: result.data.ledgerEntry?.id ?? null,
+        reversalLedgerEntryId: result.data.reversalLedgerEntry?.id ?? null,
       });
     })
   );
@@ -449,6 +576,7 @@ export function createApiApp(
   service: PaymobPaymentService = new PaymobPaymentService(),
   options?: {
     adminRouter?: express.Router;
+    jobsRouter?: express.Router;
     paymobOptions?: PaymobRouterOptions;
   }
 ): Express {
@@ -465,6 +593,9 @@ export function createApiApp(
   if (options?.adminRouter) {
     app.use('/api/admin', options.adminRouter);
   }
+  if (options?.jobsRouter) {
+    app.use('/api/jobs', options.jobsRouter);
+  }
   app.use(sanitizedJsonErrorHandler);
   return app;
 }
@@ -472,11 +603,6 @@ export function createApiApp(
 async function startServer(): Promise<void> {
   const PORT = Number(process.env.PORT ?? 3000) || 3000;
   const webhookOnly = (process.env.WEBHOOK_ONLY_MODE ?? 'false').trim().toLowerCase() === 'true';
-
-  const firestoreBinding = await createLazyFirestoreAdapterFromEnv(process.env);
-  const service = new PaymobPaymentService({
-    persistence: firestoreBinding?.adapter,
-  });
 
   const attachShutdownHandlers = (server: ReturnType<Express['listen']>) => {
     const shutdown = (signal: string) => {
@@ -499,17 +625,47 @@ async function startServer(): Promise<void> {
       process.exit(1);
     }
 
-    const app = createWebhookOnlyApp(service);
+    let webhookPersistence;
+    try {
+      webhookPersistence = await initializeWebhookPersistenceFromEnv(process.env);
+    } catch (err) {
+      const code =
+        err && typeof err === 'object' && 'code' in err
+          ? String((err as { code?: unknown }).code ?? 'PERSISTENCE_INIT_FAILED')
+          : 'PERSISTENCE_INIT_FAILED';
+      console.error(
+        `WEBHOOK_ONLY_MODE persistence startup failed (${code}): ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+      process.exit(1);
+    }
+
+    const webhookService = new PaymobPaymentService({
+      persistence: webhookPersistence.adapter,
+    });
+
+    const app = createWebhookOnlyApp(webhookService, {
+      strictPersistence: webhookPersistence.policy.strictDurableRequired,
+      persistenceMode: webhookPersistence.policy.mode,
+    });
     const server = app.listen(PORT, '0.0.0.0', () => {
       console.log(
         `Sanayee Paymob webhook-only listener running on http://0.0.0.0:${PORT} ` +
           `(mode=${configValidation.data.sandboxMode ? 'SANDBOX' : 'LIVE'}, ` +
-          `persistence=${firestoreBinding ? 'firestore' : 'memory'})`
+          `persistence=${webhookPersistence.adapter ? 'firestore' : 'memory'}, ` +
+          `persistenceMode=${webhookPersistence.policy.mode}, ` +
+          `strict=${webhookPersistence.policy.strictDurableRequired})`
       );
     });
     attachShutdownHandlers(server);
     return;
   }
+
+  const firestoreBinding = await createLazyFirestoreAdapterFromEnv(process.env);
+  const service = new PaymobPaymentService({
+    persistence: firestoreBinding?.adapter,
+  });
 
   // Lazy-load Profile Review Admin modules ONLY in full API mode so Dockerfile.webhook
   // remains strictly isolated to Paymob webhook files.
@@ -522,10 +678,12 @@ async function startServer(): Promise<void> {
       validateAdminRuntimeSecurityConfig,
     },
     { createLazyProfileReviewFirestoreAdapterFromEnv },
+    { createJobsRouter, FirestoreJobService },
   ] = await Promise.all([
     import('./src/backend/profileReviewAdmin.ts'),
     import('./src/backend/firebaseAdminAuth.ts'),
     import('./src/backend/firestoreProfileReviewAdapter.ts'),
+    import('./src/backend/firestoreJobService.ts'),
   ]);
 
   let adminConfig;
@@ -578,8 +736,18 @@ async function startServer(): Promise<void> {
   const adminService = new ProfileReviewAdminService({
     persistence: profileReviewPersistence,
   });
+  const jobsRouter = profileReviewPersistence
+    ? createJobsRouter(
+        new FirestoreJobService({
+          db: profileReviewPersistence.getDb(),
+          toTimestamp: profileReviewPersistence.getToTimestamp(),
+        }),
+        { resolveActor }
+      )
+    : undefined;
   const app = createApiApp(service, {
     adminRouter: createAdminRouter(adminService, { resolveActor }),
+    jobsRouter,
     paymobOptions:
       adminConfig.authMode === 'firebase'
         ? {

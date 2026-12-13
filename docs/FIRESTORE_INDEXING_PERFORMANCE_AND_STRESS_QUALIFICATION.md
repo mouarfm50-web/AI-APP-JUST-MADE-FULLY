@@ -5,7 +5,7 @@
 **Firebase / GCP Project ID:** `scenic-slate-d4cnq`  
 **Named Firestore Database ID:** `ai-studio-remixsanayeecraf-80c59a5b-b59d-4fbd-8780-44e112b992d0`  
 **Bootstrap Founder Super Admin Email:** `coolmou245@gmail.com`  
-**Qualification Verdict:** **CONDITIONAL PASS** (All implemented code, hardening fixes, 67/67 automated tests, ESLint rules audit, TypeScript compilation, production Vite bundle, and 30/30 local synthetic stress/resilience gates pass; live Cloud Firestore staging verification, Firebase Emulator verification, index/rule deployment, and GitHub push remain blocked by container infrastructure and pending Founder staging actions.)
+**Qualification Verdict:** **CONDITIONAL PASS** (All Critical Architecture Closure work — Priorities 1–5 — plus `103/103` automated tests across 13 suites, ESLint rules audit, TypeScript compilation, production Vite bundle, `bun audit` 0 vulnerabilities, isolated Node 22 fail-closed webhook boot checks, and `14/14` local synthetic stress/resilience scenarios across 30 runs pass; live Cloud Firestore staging verification, Firebase Emulator verification, index/rule deployment, and GitHub push remain blocked by container infrastructure and pending Founder staging actions.)
 
 > **STRICT HONESTY & ENVIRONMENT DISCLOSURE:**  
 > All stress, concurrency, burst, outage, timeout, revocation, pagination, and soak benchmarks in this report executed inside `LOCAL_SYNTHETIC_INDEX_VALIDATING_MOCK (NOT CLOUD FIRESTORE)` using the real `firestore.indexes.json` file and real backend adapters (`FirestorePaymobPersistenceAdapter`, `FirestoreProfileReviewPersistenceAdapter`, `PaymobPaymentService`). They do **not** measure real Google Cloud Firestore multi-region network RTT, server tablet splits, or live GCP billing. Real Cloud Firestore verification requires a Founder-owned Blaze project with a dedicated least-privilege staging service account.
@@ -31,17 +31,58 @@
 
 ---
 
-## 2. Classification of All 30 Composite Indexes + 1 Field Override (`firestore.indexes.json`)
+## 2. Priority 5E — Complete 6-Category Audit of All 30 Composite Indexes + 1 Field Override (`firestore.indexes.json`)
 
-Every entry in `firestore.indexes.json` is strictly classified into the 5 required buckets below:
+Every single entry in `/firestore.indexes.json` was verified line-by-line against actual query implementations (`src/lib/firebase.ts`, `src/backend/*.ts`, `scripts/firestoreStressSuite.ts`) and reconciled into the 6 required categories:
 
-| Bucket | Count | Exact Entries (`firestore.indexes.json` Index #) |
+### 2.1 Category Summary
+
+| Category | Count | Meaning |
 | :--- | :---: | :--- |
-| **1. Active query (currently exercised by implemented backend/client queries)** | **16 composite + 1 override** | **#2** `jobs(customerId, status, createdAt DESC)`, **#4** `jobs(status, regionId, craftId, createdAt DESC)`, **#5** `jobs(status, regionId, createdAt DESC)`, **#6** `jobs(status, geohash5, createdAt DESC)`, **#7** `jobs(status, geohash5, craftId, createdAt DESC)`, **#11** `matches(providerId, createdAt DESC)`, **#12** `promotions(targetUserId, status, validTo ASC)`, **#15** `reviews(providerId, isHidden, createdAt DESC)`, **#16** `users(role, kycStatus, createdAt DESC)`, **#22** `ledgers(entryType, createdAt DESC)`, **#23** `payment_transactions(userId, createdAt DESC)`, **#24** `payment_transactions(status, createdAt DESC)`, **#25** `users(role, profileReviewStatus, createdAt DESC)`, **#26** `profile_reviews(profileId, createdAt DESC)`, **#28** `profile_review_notes(profileId, createdAt DESC)`, **#30** `users(role, createdAt DESC)`, **Override #1** `private.email (COLLECTION & COLLECTION_GROUP ASC)`. |
-| **2. Existing scheduled or backend operation (maintenance, compliance, or audit ops)** | **8 composite** | **#1** `jobs(customerId, createdAt DESC)` (customer history), **#3** `jobs(status, expiresAt ASC)` (scheduled expiry maintenance), **#10** `matches(customerId, createdAt DESC)` (customer match history), **#13** `promotions(status, validTo ASC)` (scheduled credit expiry), **#14** `reservations(customerId, status, createdAt DESC)` (active hold reconciliation), **#20** `audit_logs(actorId, createdAt DESC)` (admin audit filter), **#21** `audit_logs(targetType, createdAt DESC)` (entity audit filter), **#29** `admin_role_history(targetUserId, createdAt DESC)` (per-user role audit). |
-| **3. Reserved for a documented future feature** | **6 composite** | **#8** `jobs(status, geohash5, activityType, createdAt DESC)` (activity-filtered spatial feed), **#9** `users(role, kycStatus, isAvailable, geohash5)` (server-side provider broadcast fan-out), **#17** `users(accountStatus, createdAt DESC)` (suspended accounts directory), **#18** `kyc_tasks(providerId, status, createdAt DESC)` (persisted KYC correction tasks), **#19** `notifications(userId, read, createdAt DESC)` (in-app unread notification inbox), **#27** `profile_reviews(reviewerId, createdAt DESC)` (reviewer productivity audit). |
-| **4. Redundant or unjustified** | **0** | None. Every composite index has a unique leading prefix/filter shape and documented consumer. |
-| **5. Not yet verified against real Cloud Firestore** | **All 30 composite + 1 override** | **All 31 definitions** have been validated locally by `IndexValidatingFirestoreEngine` and JSON/rules parity tests, **NOT YET deployed or verified against live Cloud Firestore** (`scenic-slate-d4cnq` / `ai-studio-remixsanayeecraf-80c59a5b-b59d-4fbd-8780-44e112b992d0`). |
+| **1. Harness-exercised** | **18 composite + 1 fieldOverride** | Directly executed and index-signature validated in `scripts/firestoreStressSuite.ts` and/or backend Firestore regression suites (`adminOperationsClosure.test.ts`, `firestoreProfileReviewAdapter.test.ts`, `firestorePaymobAdapter.test.ts`). |
+| **2. Structurally reviewed** | **9 composite** | Verified field-for-field against active client/backend queries or `firestore.rules` scopes (`src/lib/firebase.ts`, `firestore.rules`), not directly invoked in the synthetic stress harness. |
+| **3. Required but not exercised** | **0** | Zero missing or unindexed active production queries discovered. |
+| **4. Planned** | **3 composite** | Forward-declared for documented upcoming admin/promotion query paths. |
+| **5. Redundant** | **0** | Zero duplicate or redundant index definitions (`scalability.test.ts` enforces exact 30-index parity). |
+| **6. Unverified (Live Cloud Firestore / Emulator)** | **All 30 composite + 1 fieldOverride** | Validated locally against `IndexValidatingFirestoreEngine` only; **NOT YET deployed or verified against live Cloud Firestore or Firebase Local Emulator**. |
+
+### 2.2 Complete 30-Index + 1-FieldOverride Reconciliation Table (Exact Order of `firestore.indexes.json`)
+
+| # | Collection / Scope | Exact Indexed Fields (`firestore.indexes.json`) | Category | Actual Consumer / Notes |
+| :---: | :--- | :--- | :--- | :--- |
+| 1 | `jobs` (`COLLECTION`) | `customerId ASC, createdAt DESC, __name__ DESC` | Structurally reviewed | Customer job history without status filter (`src/lib/firebase.ts`) |
+| 2 | `jobs` (`COLLECTION`) | `customerId ASC, status ASC, createdAt DESC, __name__ DESC` | **Harness-exercised** | Customer job list filtered by status (56 stress hits) |
+| 3 | `jobs` (`COLLECTION`) | `status ASC, regionId ASC, createdAt DESC, __name__ DESC` | **Harness-exercised** | Regional open job feed (150 stress hits) |
+| 4 | `jobs` (`COLLECTION`) | `status ASC, regionId ASC, craftId ASC, createdAt DESC, __name__ DESC` | **Harness-exercised** | Regional + craft open job feed (56 stress hits) |
+| 5 | `jobs` (`COLLECTION`) | `status ASC, regionId ASC, craftId ASC, activityType ASC, createdAt DESC, __name__ DESC` | Structurally reviewed | Regional + craft + activityType matching filter |
+| 6 | `jobs` (`COLLECTION`) | `status ASC, geohash5 ASC, createdAt DESC, __name__ DESC` | **Harness-exercised** | Spatial geohash5 open job feed (156 stress hits) |
+| 7 | `jobs` (`COLLECTION`) | `status ASC, geohash5 ASC, craftId ASC, createdAt DESC, __name__ DESC` | **Harness-exercised** | Spatial geohash5 + craft open job feed (56 stress hits) |
+| 8 | `jobs` (`COLLECTION`) | `status ASC, geohash5 ASC, craftId ASC, activityType ASC, createdAt DESC, __name__ DESC` | Structurally reviewed | Spatial geohash5 + craft + activityType matching filter |
+| 9 | `jobs` (`COLLECTION`) | `status ASC, updatedAt ASC, __name__ ASC` | **Harness-exercised** | Scheduled stale-job expiry scan (`FirestoreAdminOperationsAdapter.runMaintenance`, `adminOperationsClosure.test.ts`) |
+| 10 | `matches` (`COLLECTION`) | `customerId ASC, createdAt DESC, __name__ DESC` | Structurally reviewed | Customer match history (`src/lib/firebase.ts`) |
+| 11 | `matches` (`COLLECTION`) | `providerId ASC, createdAt DESC, __name__ DESC` | **Harness-exercised** | Provider match history (56 stress hits) |
+| 12 | `promotions` (`COLLECTION`) | `targetUserId ASC, status ASC, validTo ASC, __name__ ASC` | **Harness-exercised** | User active promo lookup (56 stress hits) |
+| 13 | `promotions` (`COLLECTION`) | `status ASC, validTo ASC, __name__ ASC` | **Harness-exercised** | Scheduled promo expiration (`FirestoreAdminOperationsAdapter.runMaintenance`, `adminOperationsClosure.test.ts`) |
+| 14 | `promotions` (`COLLECTION`) | `code ASC, status ASC, targetUserId ASC, __name__ ASC` | Planned | Documented promo-code redemption lookup |
+| 15 | `reviews` (`COLLECTION`) | `providerId ASC, isHidden ASC, createdAt DESC, __name__ DESC` | **Harness-exercised** | Public provider reviews (56 stress hits) |
+| 16 | `users` (`COLLECTION`) | `role ASC, kycStatus ASC, createdAt DESC, __name__ DESC` | **Harness-exercised** | Provider KYC review queue + `computeGlobalPendingCount` (996 stress hits) |
+| 17 | `users` (`COLLECTION`) | `accountStatus ASC, createdAt DESC, __name__ DESC` | Structurally reviewed | Admin suspended/banned accounts filter |
+| 18 | `users` (`COLLECTION`) | `role ASC, kycStatus ASC, accountStatus ASC, isAvailable ASC, __name__ ASC` | Structurally reviewed | Approved available provider eligibility query |
+| 19 | `users` (`COLLECTION`) | `role ASC, kycStatus ASC, accountStatus ASC, isAvailable ASC, geohash5 ASC, __name__ ASC` | Structurally reviewed | Spatial geohash5 approved available provider discovery |
+| 20 | `audit_logs` (`COLLECTION`) | `action ASC, createdAt DESC, __name__ DESC` | Structurally reviewed | Admin audit log filter by action type |
+| 21 | `audit_logs` (`COLLECTION`) | `targetType ASC, createdAt DESC, __name__ DESC` | Structurally reviewed | `PROFILE_REVIEW_ADMIN` scoped audit log query enforced by `firestore.rules` |
+| 22 | `ledgers` (`COLLECTION`) | `entryType ASC, createdAt DESC, __name__ DESC` | **Harness-exercised** | Filtered wallet ledger history (170 stress hits) |
+| 23 | `payment_transactions` (`COLLECTION`) | `userId ASC, createdAt DESC, __name__ DESC` | **Harness-exercised** | User payment history (`listUserTransactionsAsync`, 194 stress hits) |
+| 24 | `payment_transactions` (`COLLECTION`) | `status ASC, createdAt DESC, __name__ DESC` | **Harness-exercised** | Admin/reconciliation payment status filter (90 stress hits) |
+| 25 | `users` (`COLLECTION`) | `role ASC, profileReviewStatus ASC, createdAt DESC, __name__ DESC` | **Harness-exercised** | Customer profile review queue + `computeGlobalPendingCount` (876 stress hits) |
+| 26 | `profile_reviews` (`COLLECTION`) | `profileId ASC, createdAt DESC, __name__ DESC` | **Harness-exercised** | Profile review decision timeline (50 stress hits) |
+| 27 | `profile_reviews` (`COLLECTION`) | `decisionType ASC, createdAt DESC, __name__ DESC` | Planned | Decision-filtered profile review analytics/audit |
+| 28 | `profile_review_notes` (`COLLECTION`) | `profileId ASC, createdAt DESC, __name__ DESC` | **Harness-exercised** | Internal reviewer notes timeline (50 stress hits) |
+| 29 | `admin_role_history` (`COLLECTION`) | `targetUserId ASC, createdAt DESC, __name__ DESC` | Planned | Per-user admin role history view |
+| 30 | `users` (`COLLECTION`) | `role ASC, createdAt DESC, __name__ DESC` | **Harness-exercised** | Unfiltered role queue pagination (356 stress hits) |
+| Override #1 | `private` (`COLLECTION` & `COLLECTION_GROUP`) | `email ASC` | **Harness-exercised** | Backend exact-email resolution fallback + duplicate-email conflict detection (238 stress hits) |
+
+*Note: All 30 composite indexes + 1 `fieldOverride` are simultaneously classified as **Unverified (Live Cloud Firestore / Emulator)** until deployed to `scenic-slate-d4cnq`.*
 
 ---
 
@@ -145,16 +186,17 @@ Every entry in `firestore.indexes.json` is strictly classified into the 5 requir
 | `13_deep_pagination_identical_timestamps` (240 mixed-case UIDs, 16 pages, 0 skips/dups) | 1 | 1 | 47.64 | 20.96 | 20.96 | 20.96 | 0 | 0 | 0 | 64 | 744.00 | 0.00 | $446.40 | **PASS** |
 | `14_multi_cycle_soak_and_invariants` (600 mixed ops + 1,000-wallet invariant audit) | 40 | 600 | 1,028.90 | 37.14 | 64.42 | 68.64 | 0 | 0 | 0 | 1,200 | 14.00 | 0.75 | $9.75 | **PASS** |
 
-- **Result:** `allGatesPassed=true`, `totalUnexpectedErrors=0`, `verifiedIndexSignatures=21`.
+- **Priority 5B Worker Cancellation & Scenario-Epoch Fencing (`scripts/firestoreStressSuite.ts`):** Added `AsyncLocalStorage`-backed scenario epochs (`beginScenarioEpoch` / `endScenarioEpoch`) paired with per-worker `AbortController`/`AbortSignal` cancellation (`runInOperationScope`, `OperationCancelledError`, `getCancelledWritesBlocked`). When a worker times out, its `AbortSignal` fires immediately and any delayed read/write/transaction commit from a cancelled worker or stale epoch is rejected before mutating shared DB state, preventing cross-scenario contamination (proven in `src/backend/edgeCasesClosure.test.ts`).
+- **Latest Closure Verification Run (`npx tsx scripts/firestoreStressSuite.ts --levels=10,50,100 --io-ms=0`):** `allGatesPassed=true`, `14/14` scenarios (30 total runs), `totalUnexpectedErrors=0`, `totalMissingIndexErrors=0`, `verifiedIndexSignatures=21` (highlights at conc=100: `1_profile_review_queue_pagination` 150.55 ops/s p99=731.58ms with global `pendingCount`, `2_simultaneous_decisions_distinct_accounts` 9,838 ops/s p99=10.36ms, `3_concurrent_decisions_same_account` 1 winner / 99 expected conflicts p99=12.38ms, `6_payment_lookups_and_webhook_idempotency` 1,032 ops/s 99 expected dupes p99=192.39ms, `9_burst_spike_hot_document` conc=200 517.71 ops/s p99=385.78ms, `14_multi_cycle_soak_and_invariants` 600 ops 1,045.64 ops/s p99=70.77ms).
 
 ---
 
-## 5. Remaining Architectural & Operational Risks (Tracked Honestly)
+## 5. Architectural Risk Closure Status & Remaining External Blockers
 
-1. **7 Legacy Full-Admin Endpoints in `profileReviewAdmin.ts` Are In-Memory Only (`adjustWallet`, `createLedgerEntry`, `updateFeeConfig`, `updatePlatformSettings`, `runMaintenance`, `updateAccountStatus`, `getPaymentConfig`):** When `ENABLE_FIRESTORE_PERSISTENCE=true`, profile review & role management persist durably to Firestore, whereas these 7 full-admin financial/config routes still operate on in-memory `MarketplaceState`. **Status:** Documented architectural boundary; must be migrated to Firestore adapters before enabling full-admin financial controls in hosted Cloud Run.
-2. **Client-Direct `jobs` Creation in `firestore.rules`:** Current rules allow authenticated customers to create `jobs` with `status == 'OPEN'` without server-side Match Fee reservation. In production, publishing and First-Valid-Accept settlement must move exclusively behind trusted backend APIs (already modeled in `src/backend/trustedOperations.ts`).
-3. **Historical Reference Files in `public/assets/aistudio/`:** Vite copies `public/` verbatim into `dist/` on build. Founder-uploaded historical reference docs/SQL files in `public/assets/aistudio/` should be excluded or relocated outside `public/` before public production hosting so internal engineering blueprints are not served as public static files.
-4. **External Cloud Verification & Git Push Blocked in Container:**
-   - **Live Cloud Firestore (`scenic-slate-d4cnq`)**: Blocked by IAM (`7 PERMISSION_DENIED` on shared AI Studio sandbox SA — do NOT grant broad IAM roles to the shared sandbox SA; use a dedicated least-privilege staging SA).
-   - **Firebase Local Emulator**: Blocked (no Java JRE installed in container).
-   - **GitHub Push**: Blocked (no `.git` directory or GitHub credentials in container).
+1. **7 Legacy Full-Admin Endpoints — CLOSED LOCALLY:** Migrated to transactional `FirestoreAdminOperationsAdapter` (`src/backend/firestoreAdminOperationsAdapter.ts`) with transaction-time RBAC, integer piastres arithmetic, idempotency conflict handling, and immutable audit logs (see `docs/CRITICAL_ARCHITECTURE_CLOSURE_REPORT.md` §2).
+2. **Client-Direct `OPEN` `jobs` Creation — CLOSED LOCALLY:** Authoritative `FirestoreJobService` (`src/backend/firestoreJobService.ts`) handles atomic `publishJob`, `cancelJob`, `expireJob`, and `acceptJobForMatch`; `firestore.rules` now restricts direct client job creation to zero-fee `DRAFT` documents only (`npx eslint firestore.rules` passes with 0 errors).
+3. **Historical Reference Files in `public/assets/aistudio/` — CLOSED LOCALLY:** All 47 historical Founder files relocated intact to `docs/archive/aistudio/`; `public/` and `dist/assets/aistudio` contain zero exposed internal files.
+4. **External Cloud Verification & Git Push (Remaining Environment Blockers):**
+   - **Live Cloud Firestore (`scenic-slate-d4cnq`)**: `BLOCKED BY ENVIRONMENT` / `REQUIRES FOUNDER ACTION` (`7 PERMISSION_DENIED` on shared AI Studio sandbox SA — confirmed via live `firebase-admin/firestore` probe; use dedicated least-privilege staging SA).
+   - **Firebase Local Emulator**: `BLOCKED BY ENVIRONMENT` (no Java JRE installed in container).
+   - **GitHub Push**: `BLOCKED BY ENVIRONMENT` / `REQUIRES FOUNDER ACTION` (no `.git` directory or GitHub credentials in container).
