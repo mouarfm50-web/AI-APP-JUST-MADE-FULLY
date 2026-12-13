@@ -1,0 +1,1063 @@
+import express, { type NextFunction, type Request, type Response } from 'express';
+import {
+  adminSetAccountStatus,
+  adminUpdatePlatformSettings,
+  adminUpsertFeeConfig,
+  runFinancialMaintenance,
+  topUpWallet,
+  type EngineResult,
+} from '../domain/engine.ts';
+import {
+  addProfileInternalReviewNote,
+  assignProfileReviewAdminRole,
+  authorizeAdminActor,
+  decideProfileReview,
+  getProfileReviewHistory,
+  listProfilesForReview,
+  revokeProfileReviewAdminRole,
+  searchAssignableAccounts,
+  type AdminActorIdentity,
+  type AdminPermission,
+  type AssignableAccountSummary,
+  type ReviewableProfileSummary,
+} from '../domain/profileReview.ts';
+import { createInitialMarketplaceState } from '../domain/seed.ts';
+import type {
+  AccountStatus,
+  AdminRole,
+  AdminRoleAssignment,
+  AdminRoleHistoryEntry,
+  CorrectionFieldKey,
+  FeeResolverScope,
+  FeeSide,
+  JobActivityType,
+  KycReviewTask,
+  KycStatus,
+  MarketplaceState,
+  ProfileReviewDecisionType,
+  ProfileReviewNote,
+  ProfileReviewRecord,
+  ProfileTargetType,
+} from '../domain/types.ts';
+import {
+  AdminAuthError,
+  createLocalDevActorResolver,
+} from './firebaseAdminAuth.ts';
+import type {
+  ProfileReviewPersistenceBackend,
+  ResolvedAdminActor,
+} from './firestoreProfileReviewAdapter.ts';
+
+const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+
+export interface AdminServiceError {
+  ok: false;
+  httpStatus: number;
+  code: string;
+  messageEn: string;
+  messageAr: string;
+}
+
+export interface AdminServiceSuccess<T> {
+  ok: true;
+  httpStatus: number;
+  data: T;
+}
+
+export type AdminServiceResult<T> = AdminServiceSuccess<T> | AdminServiceError;
+
+export interface AdminRouterOptions {
+  /**
+   * Production hook to extract a verified identity (e.g. Firebase Auth Bearer ID token).
+   * SECURITY: Must NEVER trust a client-supplied role claim — role is always resolved
+   * server-side from authoritative state or Firestore `/admins/{uid}`.
+   */
+  resolveActor?: (req: Request) => Promise<AdminActorIdentity | null> | AdminActorIdentity | null;
+}
+
+export interface ProfileReviewAdminServiceOptions {
+  initialState?: MarketplaceState;
+  persistence?: ProfileReviewPersistenceBackend;
+}
+
+function mapEngineErrorToHttpStatus(code: string): number {
+  switch (code) {
+    case 'UNAUTHENTICATED':
+    case 'INVALID_AUTH_TOKEN':
+    case 'TOKEN_EXPIRED':
+    case 'TOKEN_REVOKED':
+      return 401;
+    case 'EMAIL_NOT_VERIFIED':
+    case 'FORBIDDEN_ADMIN_ACCESS':
+    case 'INSUFFICIENT_ADMIN_PERMISSION':
+    case 'SUPER_ADMIN_REQUIRED':
+    case 'ROLE_ESCALATION_BLOCKED':
+    case 'SELF_OR_FOUNDER_ASSIGNMENT_FORBIDDEN':
+    case 'FORBIDDEN_ACCOUNT_CONTROL':
+      return 403;
+    case 'PROFILE_NOT_FOUND':
+    case 'TARGET_ACCOUNT_NOT_FOUND':
+    case 'ROLE_ASSIGNMENT_NOT_FOUND':
+      return 404;
+    case 'CONCURRENT_REVIEW_CONFLICT':
+    case 'ROLE_ALREADY_ASSIGNED':
+    case 'IDEMPOTENCY_KEY_CONFLICT':
+      return 409;
+    default:
+      return 400;
+  }
+}
+
+function toServiceFailure(res: Extract<EngineResult<unknown>, { ok: false }>): AdminServiceError {
+  return {
+    ok: false,
+    httpStatus: mapEngineErrorToHttpStatus(res.code),
+    code: res.code,
+    messageEn: res.messageEn,
+    messageAr: res.messageAr,
+  };
+}
+
+function isServiceOptions(
+  input: MarketplaceState | ProfileReviewAdminServiceOptions | undefined
+): input is ProfileReviewAdminServiceOptions {
+  return Boolean(
+    input &&
+      typeof input === 'object' &&
+      ('persistence' in input || 'initialState' in input) &&
+      !('customers' in input)
+  );
+}
+
+/**
+ * Authoritative server-side service for Profile Review Administration and
+ * Founder/Super Admin role management.
+ *
+ * Supports two cleanly separated persistence backends:
+ * 1. `FirestoreProfileReviewPersistenceAdapter` (transactional Firestore persistence
+ *    for hosted/staging/production environments).
+ * 2. Pure domain in-memory `MarketplaceState` (for local Preview and deterministic tests).
+ *
+ * Security guarantees:
+ * - Every operation re-validates actor authentication, verified email, active role,
+ *   and granular permission against current authoritative records (immediate revocation).
+ * - Optimistic `expectedVersion` + atomic transactions/locks prevent conflicting
+ *   concurrent review decisions.
+ * - Financial, Ledger, Fee, Settings, Payment, Maintenance, and Account Control
+ *   operations strictly require full ADMIN / SUPER_ADMIN permissions and return 403
+ *   to PROFILE_REVIEW_ADMIN.
+ */
+export class ProfileReviewAdminService {
+  private state: MarketplaceState;
+  private readonly persistence?: ProfileReviewPersistenceBackend;
+  private profileLocks = new Map<string, Promise<unknown>>();
+
+  constructor(input?: MarketplaceState | ProfileReviewAdminServiceOptions) {
+    if (isServiceOptions(input)) {
+      this.state = input.initialState ?? createInitialMarketplaceState();
+      this.persistence = input.persistence;
+    } else {
+      this.state = input ?? createInitialMarketplaceState();
+    }
+  }
+
+  hasPersistentAdapter(): boolean {
+    return Boolean(this.persistence);
+  }
+
+  getState(): MarketplaceState {
+    return this.state;
+  }
+
+  async authorize(
+    actor: AdminActorIdentity | null | undefined,
+    permission: AdminPermission
+  ): Promise<AdminServiceResult<ResolvedAdminActor>> {
+    if (this.persistence) {
+      return this.persistence.authorize(actor, permission);
+    }
+    const res = authorizeAdminActor(this.state, actor, permission);
+    if (!res.ok) return toServiceFailure(res);
+    return { ok: true, httpStatus: 200, data: res.data };
+  }
+
+  /**
+   * Serializes concurrent review mutations targeting the same profileId in in-memory mode
+   * so optimistic version checks are atomic even under parallel async requests.
+   */
+  private async withProfileLock<T>(profileId: string, fn: () => Promise<T> | T): Promise<T> {
+    const previous = this.profileLocks.get(profileId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => gate);
+    this.profileLocks.set(profileId, tail);
+
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.profileLocks.get(profileId) === tail) {
+        this.profileLocks.delete(profileId);
+      }
+    }
+  }
+
+  async listProfiles(params: {
+    actor: AdminActorIdentity | null | undefined;
+    profileType?: 'ALL' | ProfileTargetType;
+    status?: 'ALL' | KycStatus;
+    search?: string;
+  }): Promise<
+    AdminServiceResult<{
+      profiles: ReviewableProfileSummary[];
+      pendingCount: number;
+    }>
+  > {
+    if (this.persistence) {
+      return this.persistence.listProfiles(params);
+    }
+    const res = listProfilesForReview(this.state, {
+      actor: params.actor as AdminActorIdentity,
+      profileType: params.profileType,
+      status: params.status,
+      search: params.search,
+    });
+    if (!res.ok) return toServiceFailure(res);
+    const pendingCount = res.data.filter((p) => p.verificationStatus === 'PENDING_REVIEW').length;
+    return { ok: true, httpStatus: 200, data: { profiles: res.data, pendingCount } };
+  }
+
+  async getProfileDetails(params: {
+    actor: AdminActorIdentity | null | undefined;
+    profileId: string;
+  }): Promise<
+    AdminServiceResult<{
+      profile: ReviewableProfileSummary;
+      decisions: ProfileReviewRecord[];
+      notes: ProfileReviewNote[];
+      tasks: KycReviewTask[];
+    }>
+  > {
+    if (this.persistence) {
+      return this.persistence.getProfileDetails(params);
+    }
+    const listRes = listProfilesForReview(this.state, {
+      actor: params.actor as AdminActorIdentity,
+    });
+    if (!listRes.ok) return toServiceFailure(listRes);
+
+    const profile = listRes.data.find((p) => p.profileId === params.profileId);
+    if (!profile) {
+      return {
+        ok: false,
+        httpStatus: 404,
+        code: 'PROFILE_NOT_FOUND',
+        messageAr: 'الملف المطلوب غير موجود.',
+        messageEn: 'Profile not found.',
+      };
+    }
+
+    const histRes = getProfileReviewHistory(this.state, {
+      actor: params.actor as AdminActorIdentity,
+      profileId: params.profileId,
+    });
+    if (!histRes.ok) return toServiceFailure(histRes);
+
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: {
+        profile,
+        decisions: histRes.data.decisions,
+        notes: histRes.data.notes,
+        tasks: histRes.data.tasks,
+      },
+    };
+  }
+
+  async submitReviewDecision(params: {
+    actor: AdminActorIdentity | null | undefined;
+    profileId: string;
+    profileType: ProfileTargetType;
+    decisionType: ProfileReviewDecisionType;
+    reason?: string;
+    internalNote?: string;
+    requestedFields?: Partial<Record<CorrectionFieldKey, string>>;
+    expectedVersion?: number;
+    idempotencyKey?: string;
+    nowIso?: string;
+  }): Promise<
+    AdminServiceResult<{
+      reviewRecord: ProfileReviewRecord;
+      newStatus: KycStatus;
+      newVersion: number;
+      duplicate?: boolean;
+    }>
+  > {
+    if (this.persistence) {
+      return this.persistence.submitReviewDecision(params);
+    }
+    return this.withProfileLock(params.profileId, () => {
+      const res = decideProfileReview(this.state, {
+        actor: params.actor as AdminActorIdentity,
+        profileId: params.profileId,
+        profileType: params.profileType,
+        decisionType: params.decisionType,
+        reason: params.reason,
+        internalNote: params.internalNote,
+        requestedFields: params.requestedFields,
+        expectedVersion: params.expectedVersion,
+        nowIso: params.nowIso,
+      });
+      if (!res.ok) return toServiceFailure(res);
+      this.state = res.state;
+      return { ok: true, httpStatus: 200, data: res.data };
+    });
+  }
+
+  async addInternalNote(params: {
+    actor: AdminActorIdentity | null | undefined;
+    profileId: string;
+    profileType: ProfileTargetType;
+    note: string;
+    idempotencyKey?: string;
+    nowIso?: string;
+  }): Promise<AdminServiceResult<{ reviewNote: ProfileReviewNote; duplicate?: boolean }>> {
+    if (this.persistence) {
+      return this.persistence.addInternalNote(params);
+    }
+    return this.withProfileLock(params.profileId, () => {
+      const res = addProfileInternalReviewNote(this.state, {
+        actor: params.actor as AdminActorIdentity,
+        profileId: params.profileId,
+        profileType: params.profileType,
+        note: params.note,
+        nowIso: params.nowIso,
+      });
+      if (!res.ok) return toServiceFailure(res);
+      this.state = res.state;
+      return { ok: true, httpStatus: 201, data: res.data };
+    });
+  }
+
+  async searchAssignableAccounts(params: {
+    actor: AdminActorIdentity | null | undefined;
+    query: string;
+  }): Promise<AdminServiceResult<{ accounts: AssignableAccountSummary[] }>> {
+    if (this.persistence) {
+      return this.persistence.searchAssignableAccounts(params);
+    }
+    const res = searchAssignableAccounts(this.state, {
+      actor: params.actor as AdminActorIdentity,
+      query: params.query,
+    });
+    if (!res.ok) return toServiceFailure(res);
+    return { ok: true, httpStatus: 200, data: { accounts: res.data } };
+  }
+
+  async listRoleAssignments(actor: AdminActorIdentity | null | undefined): Promise<
+    AdminServiceResult<{
+      activeAssignments: AdminRoleAssignment[];
+      allAssignments: AdminRoleAssignment[];
+      history: AdminRoleHistoryEntry[];
+    }>
+  > {
+    if (this.persistence) {
+      return this.persistence.listRoleAssignments(actor);
+    }
+    const authz = await this.authorize(actor, 'roles:read');
+    if (!authz.ok) return authz;
+
+    const allAssignments = this.state.adminRoleAssignments ?? [];
+    const activeAssignments = allAssignments.filter((a) => a.status === 'ACTIVE');
+    const history = this.state.adminRoleHistory ?? [];
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: { activeAssignments, allAssignments, history },
+    };
+  }
+
+  async assignProfileReviewAdmin(params: {
+    actor: AdminActorIdentity | null | undefined;
+    targetIdentifier: string;
+    targetRole?: AdminRole;
+    reason?: string;
+    idempotencyKey?: string;
+    nowIso?: string;
+  }): Promise<
+    AdminServiceResult<{
+      assignment: AdminRoleAssignment;
+      historyEntry: AdminRoleHistoryEntry;
+      duplicate?: boolean;
+    }>
+  > {
+    if (this.persistence) {
+      return this.persistence.assignProfileReviewAdmin(params);
+    }
+    const res = assignProfileReviewAdminRole(this.state, {
+      actor: params.actor as AdminActorIdentity,
+      targetIdentifier: params.targetIdentifier,
+      targetRole: params.targetRole,
+      reason: params.reason,
+      nowIso: params.nowIso,
+    });
+    if (!res.ok) return toServiceFailure(res);
+    this.state = res.state;
+    return { ok: true, httpStatus: 201, data: res.data };
+  }
+
+  async revokeProfileReviewAdmin(params: {
+    actor: AdminActorIdentity | null | undefined;
+    targetUserId: string;
+    reason: string;
+    idempotencyKey?: string;
+    nowIso?: string;
+  }): Promise<
+    AdminServiceResult<{
+      assignment: AdminRoleAssignment;
+      historyEntry: AdminRoleHistoryEntry;
+      duplicate?: boolean;
+    }>
+  > {
+    if (this.persistence) {
+      return this.persistence.revokeProfileReviewAdmin(params);
+    }
+    const res = revokeProfileReviewAdminRole(this.state, {
+      actor: params.actor as AdminActorIdentity,
+      targetUserId: params.targetUserId,
+      reason: params.reason,
+      nowIso: params.nowIso,
+    });
+    if (!res.ok) return toServiceFailure(res);
+    this.state = res.state;
+    return { ok: true, httpStatus: 200, data: res.data };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Strictly Restricted Full-Admin Financial, Commercial, & System Endpoints
+  // (Explicitly denied to PROFILE_REVIEW_ADMIN with 403 INSUFFICIENT_ADMIN_PERMISSION)
+  // ---------------------------------------------------------------------------
+
+  async adjustWallet(params: {
+    actor: AdminActorIdentity | null | undefined;
+    userId: string;
+    amountEgp: number;
+    idempotencyKey: string;
+    nowIso?: string;
+  }): Promise<AdminServiceResult<{ ledgerEntryId: string; duplicate: boolean }>> {
+    const authz = await this.authorize(params.actor, 'wallet:manage');
+    if (!authz.ok) return authz;
+
+    const res = topUpWallet(this.state, {
+      userId: params.userId,
+      amountEgp: params.amountEgp,
+      idempotencyKey: params.idempotencyKey,
+      nowIso: params.nowIso,
+    });
+    if (!res.ok) return toServiceFailure(res);
+    this.state = res.state;
+    return { ok: true, httpStatus: 200, data: res.data };
+  }
+
+  async createLedgerEntry(params: {
+    actor: AdminActorIdentity | null | undefined;
+    userId: string;
+    amountEgp: number;
+    idempotencyKey: string;
+    nowIso?: string;
+  }): Promise<AdminServiceResult<{ ledgerEntryId: string; duplicate: boolean }>> {
+    const authz = await this.authorize(params.actor, 'ledger:manage');
+    if (!authz.ok) return authz;
+
+    const res = topUpWallet(this.state, {
+      userId: params.userId,
+      amountEgp: params.amountEgp,
+      idempotencyKey: params.idempotencyKey,
+      nowIso: params.nowIso,
+    });
+    if (!res.ok) return toServiceFailure(res);
+    this.state = res.state;
+    return { ok: true, httpStatus: 201, data: res.data };
+  }
+
+  async updateFeeConfig(params: {
+    actor: AdminActorIdentity | null | undefined;
+    side: FeeSide;
+    scope: FeeResolverScope;
+    categoryId: string | null;
+    activityType: JobActivityType | null;
+    amountEgp: number;
+    nowIso?: string;
+  }): Promise<AdminServiceResult<{ updated: boolean }>> {
+    const authz = await this.authorize(params.actor, 'fees:manage');
+    if (!authz.ok) return authz;
+
+    const res = adminUpsertFeeConfig(this.state, {
+      side: params.side,
+      scope: params.scope,
+      categoryId: params.categoryId,
+      activityType: params.activityType,
+      amountEgp: params.amountEgp,
+      nowIso: params.nowIso,
+    });
+    if (!res.ok) return toServiceFailure(res);
+    this.state = res.state;
+    return { ok: true, httpStatus: 200, data: { updated: true } };
+  }
+
+  async updatePlatformSettings(params: {
+    actor: AdminActorIdentity | null | undefined;
+    jobOpenWindowMinutes?: number;
+    communicationWindowHours?: number;
+    minTopUpEgp?: number;
+    defaultCustomerFeeEgp?: number;
+    defaultProviderFeeEgp?: number;
+    nowIso?: string;
+  }): Promise<AdminServiceResult<{ updated: boolean }>> {
+    const authz = await this.authorize(params.actor, 'settings:manage');
+    if (!authz.ok) return authz;
+
+    const res = adminUpdatePlatformSettings(this.state, {
+      jobOpenWindowMinutes: params.jobOpenWindowMinutes,
+      communicationWindowHours: params.communicationWindowHours,
+      minTopUpEgp: params.minTopUpEgp,
+      defaultCustomerFeeEgp: params.defaultCustomerFeeEgp,
+      defaultProviderFeeEgp: params.defaultProviderFeeEgp,
+      nowIso: params.nowIso,
+    });
+    if (!res.ok) return toServiceFailure(res);
+    this.state = res.state;
+    return { ok: true, httpStatus: 200, data: { updated: true } };
+  }
+
+  async updatePaymentConfig(params: {
+    actor: AdminActorIdentity | null | undefined;
+  }): Promise<AdminServiceResult<{ allowed: boolean }>> {
+    const authz = await this.authorize(params.actor, 'payments:manage');
+    if (!authz.ok) return authz;
+    return { ok: true, httpStatus: 200, data: { allowed: true } };
+  }
+
+  async runMaintenance(params: {
+    actor: AdminActorIdentity | null | undefined;
+    nowIso?: string;
+  }): Promise<
+    AdminServiceResult<{
+      expiredJobsCount: number;
+      releasedReservationsCount: number;
+      expiredCreditsCount: number;
+    }>
+  > {
+    const authz = await this.authorize(params.actor, 'maintenance:run');
+    if (!authz.ok) return authz;
+
+    const res = runFinancialMaintenance(this.state, {
+      actorId: authz.data.actorId,
+      nowIso: params.nowIso,
+    });
+    if (!res.ok) return toServiceFailure(res);
+    this.state = res.state;
+    return { ok: true, httpStatus: 200, data: res.data };
+  }
+
+  async updateAccountStatus(params: {
+    actor: AdminActorIdentity | null | undefined;
+    userId: string;
+    targetRole: 'CUSTOMER' | 'PROVIDER';
+    nextStatus: AccountStatus;
+    visibleReason: string;
+    internalNote: string;
+    nowIso?: string;
+  }): Promise<AdminServiceResult<{ status: AccountStatus }>> {
+    const authz = await this.authorize(params.actor, 'accounts:manage');
+    if (!authz.ok) return authz;
+
+    const res = adminSetAccountStatus(this.state, {
+      userId: params.userId,
+      targetRole: params.targetRole,
+      nextStatus: params.nextStatus,
+      visibleReason: params.visibleReason,
+      internalNote: params.internalNote,
+      nowIso: params.nowIso,
+    });
+    if (!res.ok) return toServiceFailure(res);
+    this.state = res.state;
+    return { ok: true, httpStatus: 200, data: { status: params.nextStatus } };
+  }
+}
+
+interface AuthenticatedAdminRequest extends Request {
+  resolvedActor?: AdminActorIdentity | null;
+}
+
+function readIdempotencyKey(req: Request, body: Record<string, unknown>): string | undefined {
+  if (typeof body.idempotencyKey === 'string' && body.idempotencyKey.trim()) {
+    return body.idempotencyKey.trim();
+  }
+  const headerVal = req.headers['x-idempotency-key'];
+  if (typeof headerVal === 'string' && headerVal.trim()) {
+    return headerVal.trim();
+  }
+  return undefined;
+}
+
+export function createAdminRouter(
+  service: ProfileReviewAdminService = new ProfileReviewAdminService(),
+  options: AdminRouterOptions = {}
+): express.Router {
+  const router = express.Router();
+  const resolveActor = options.resolveActor ?? createLocalDevActorResolver();
+
+  router.use((_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
+  // Extract verified actor identity once per request (never trusts client-claimed roles)
+  router.use(async (req: AuthenticatedAdminRequest, res: Response, next: NextFunction) => {
+    try {
+      req.resolvedActor = await resolveActor(req);
+      next();
+    } catch (err) {
+      if (err instanceof AdminAuthError) {
+        res.status(err.httpStatus).json({
+          ok: false,
+          code: err.code,
+          messageEn: err.messageEn,
+          messageAr: err.messageAr,
+        });
+        return;
+      }
+      next(err);
+    }
+  });
+
+  const requirePermission = (permission: AdminPermission) => {
+    return async (req: AuthenticatedAdminRequest, res: Response, next: NextFunction) => {
+      try {
+        const authz = await service.authorize(req.resolvedActor, permission);
+        if (!authz.ok) {
+          res.status(authz.httpStatus).json({
+            ok: false,
+            code: authz.code,
+            messageEn: authz.messageEn,
+            messageAr: authz.messageAr,
+          });
+          return;
+        }
+        next();
+      } catch (err) {
+        next(err);
+      }
+    };
+  };
+
+  const sendResult = <T>(res: Response, result: AdminServiceResult<T>) => {
+    if (!result.ok) {
+      res.status(result.httpStatus).json({
+        ok: false,
+        code: result.code,
+        messageEn: result.messageEn,
+        messageAr: result.messageAr,
+      });
+      return;
+    }
+    res.status(result.httpStatus).json({ ok: true, ...result.data });
+  };
+
+  const asyncRoute =
+    (handler: (req: AuthenticatedAdminRequest, res: Response) => Promise<void>) =>
+    (req: AuthenticatedAdminRequest, res: Response, next: NextFunction) => {
+      void handler(req, res).catch(next);
+    };
+
+  // ===========================================================================
+  // 1. Profile Review Administration Routes (PROFILE_REVIEW_ADMIN, ADMIN, SUPER_ADMIN)
+  // ===========================================================================
+
+  router.get(
+    '/profiles',
+    requirePermission('profile:read'),
+    asyncRoute(async (req, res) => {
+      const rawType = typeof req.query.type === 'string' ? req.query.type.toUpperCase() : 'ALL';
+      const profileType: 'ALL' | ProfileTargetType =
+        rawType === 'CUSTOMER' || rawType === 'PROVIDER' ? rawType : 'ALL';
+
+      const rawStatus =
+        typeof req.query.status === 'string' ? req.query.status.toUpperCase() : 'ALL';
+      const validStatuses: ReadonlyArray<KycStatus> = [
+        'DRAFT',
+        'PENDING_REVIEW',
+        'APPROVED',
+        'REJECTED',
+        'SUSPENDED',
+      ];
+      const status: 'ALL' | KycStatus = validStatuses.includes(rawStatus as KycStatus)
+        ? (rawStatus as KycStatus)
+        : 'ALL';
+
+      const search = typeof req.query.search === 'string' ? req.query.search : '';
+      sendResult(
+        res,
+        await service.listProfiles({
+          actor: req.resolvedActor,
+          profileType,
+          status,
+          search,
+        })
+      );
+    })
+  );
+
+  router.get(
+    '/profiles/:profileId',
+    requirePermission('profile:read'),
+    asyncRoute(async (req, res) => {
+      const profileId = String(req.params.profileId ?? '').trim();
+      if (!VALID_ID_REGEX.test(profileId)) {
+        res.status(400).json({ ok: false, code: 'INVALID_INPUT', messageEn: 'Invalid profileId.' });
+        return;
+      }
+      sendResult(
+        res,
+        await service.getProfileDetails({
+          actor: req.resolvedActor,
+          profileId,
+        })
+      );
+    })
+  );
+
+  router.post(
+    '/profiles/:profileId/decision',
+    requirePermission('profile:review'),
+    asyncRoute(async (req, res) => {
+      const profileId = String(req.params.profileId ?? '').trim();
+      if (!VALID_ID_REGEX.test(profileId)) {
+        res.status(400).json({ ok: false, code: 'INVALID_INPUT', messageEn: 'Invalid profileId.' });
+        return;
+      }
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const profileType = body.profileType;
+      const decisionType = body.decisionType;
+
+      if (profileType !== 'CUSTOMER' && profileType !== 'PROVIDER') {
+        res.status(400).json({
+          ok: false,
+          code: 'INVALID_PROFILE_TYPE',
+          messageEn: 'profileType must be CUSTOMER or PROVIDER.',
+        });
+        return;
+      }
+
+      if (
+        decisionType !== 'APPROVED' &&
+        decisionType !== 'REJECTED' &&
+        decisionType !== 'CHANGES_REQUESTED'
+      ) {
+        res.status(400).json({
+          ok: false,
+          code: 'INVALID_DECISION_TYPE',
+          messageEn: 'decisionType must be APPROVED, REJECTED, or CHANGES_REQUESTED.',
+        });
+        return;
+      }
+
+      const expectedVersion =
+        typeof body.expectedVersion === 'number' && Number.isInteger(body.expectedVersion)
+          ? body.expectedVersion
+          : undefined;
+
+      const requestedFields =
+        body.requestedFields && typeof body.requestedFields === 'object'
+          ? (body.requestedFields as Partial<Record<CorrectionFieldKey, string>>)
+          : undefined;
+
+      const result = await service.submitReviewDecision({
+        actor: req.resolvedActor,
+        profileId,
+        profileType,
+        decisionType,
+        reason: typeof body.reason === 'string' ? body.reason : undefined,
+        internalNote: typeof body.internalNote === 'string' ? body.internalNote : undefined,
+        requestedFields,
+        expectedVersion,
+        idempotencyKey: readIdempotencyKey(req, body),
+      });
+      sendResult(res, result);
+    })
+  );
+
+  router.post(
+    '/profiles/:profileId/notes',
+    requirePermission('profile:note'),
+    asyncRoute(async (req, res) => {
+      const profileId = String(req.params.profileId ?? '').trim();
+      if (!VALID_ID_REGEX.test(profileId)) {
+        res.status(400).json({ ok: false, code: 'INVALID_INPUT', messageEn: 'Invalid profileId.' });
+        return;
+      }
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const profileType = body.profileType;
+      if (profileType !== 'CUSTOMER' && profileType !== 'PROVIDER') {
+        res.status(400).json({
+          ok: false,
+          code: 'INVALID_PROFILE_TYPE',
+          messageEn: 'profileType must be CUSTOMER or PROVIDER.',
+        });
+        return;
+      }
+
+      const result = await service.addInternalNote({
+        actor: req.resolvedActor,
+        profileId,
+        profileType,
+        note: typeof body.note === 'string' ? body.note : '',
+        idempotencyKey: readIdempotencyKey(req, body),
+      });
+      sendResult(res, result);
+    })
+  );
+
+  // ===========================================================================
+  // 2. Founder / Super Admin Role Management Routes (SUPER_ADMIN ONLY)
+  // ===========================================================================
+
+  router.get(
+    '/roles/search',
+    requirePermission('roles:read'),
+    asyncRoute(async (req, res) => {
+      const query = typeof req.query.q === 'string' ? req.query.q : '';
+      sendResult(
+        res,
+        await service.searchAssignableAccounts({
+          actor: req.resolvedActor,
+          query,
+        })
+      );
+    })
+  );
+
+  router.get(
+    '/roles',
+    requirePermission('roles:read'),
+    asyncRoute(async (req, res) => {
+      sendResult(res, await service.listRoleAssignments(req.resolvedActor));
+    })
+  );
+
+  router.post(
+    '/roles/assign',
+    requirePermission('roles:assign'),
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const targetIdentifier =
+        typeof body.targetIdentifier === 'string' ? body.targetIdentifier : '';
+      const targetRole =
+        typeof body.targetRole === 'string' ? (body.targetRole as AdminRole) : undefined;
+      const reason = typeof body.reason === 'string' ? body.reason : undefined;
+
+      sendResult(
+        res,
+        await service.assignProfileReviewAdmin({
+          actor: req.resolvedActor,
+          targetIdentifier,
+          targetRole,
+          reason,
+          idempotencyKey: readIdempotencyKey(req, body),
+        })
+      );
+    })
+  );
+
+  router.post(
+    '/roles/revoke',
+    requirePermission('roles:revoke'),
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const targetUserId =
+        typeof body.targetUserId === 'string' ? body.targetUserId.trim() : '';
+      const reason = typeof body.reason === 'string' ? body.reason : '';
+
+      if (!VALID_ID_REGEX.test(targetUserId)) {
+        res
+          .status(400)
+          .json({ ok: false, code: 'INVALID_INPUT', messageEn: 'Invalid targetUserId.' });
+        return;
+      }
+
+      sendResult(
+        res,
+        await service.revokeProfileReviewAdmin({
+          actor: req.resolvedActor,
+          targetUserId,
+          reason,
+          idempotencyKey: readIdempotencyKey(req, body),
+        })
+      );
+    })
+  );
+
+  // ===========================================================================
+  // 3. Strictly Restricted Full-Admin Financial, Commercial & System Routes
+  // (All denied to PROFILE_REVIEW_ADMIN via server-side RBAC middleware)
+  // ===========================================================================
+
+  router.post(
+    '/wallet/adjust',
+    requirePermission('wallet:manage'),
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      sendResult(
+        res,
+        await service.adjustWallet({
+          actor: req.resolvedActor,
+          userId: typeof body.userId === 'string' ? body.userId : '',
+          amountEgp: Number(body.amountEgp),
+          idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : '',
+        })
+      );
+    })
+  );
+
+  router.post(
+    '/ledger/entry',
+    requirePermission('ledger:manage'),
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      sendResult(
+        res,
+        await service.createLedgerEntry({
+          actor: req.resolvedActor,
+          userId: typeof body.userId === 'string' ? body.userId : '',
+          amountEgp: Number(body.amountEgp),
+          idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : '',
+        })
+      );
+    })
+  );
+
+  router.post(
+    '/fees',
+    requirePermission('fees:manage'),
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const side: FeeSide = body.side === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER';
+      const scope: FeeResolverScope =
+        body.scope === 'PARENT_OVERRIDE' ||
+        body.scope === 'CATEGORY_OVERRIDE' ||
+        body.scope === 'ACTIVITY_DEFAULT'
+          ? body.scope
+          : 'GENERAL_DEFAULT';
+      const categoryId = typeof body.categoryId === 'string' ? body.categoryId : null;
+      const activityType: JobActivityType | null =
+        body.activityType === 'SERVICES' || body.activityType === 'PRODUCTS_AND_GOODS'
+          ? body.activityType
+          : null;
+      sendResult(
+        res,
+        await service.updateFeeConfig({
+          actor: req.resolvedActor,
+          side,
+          scope,
+          categoryId,
+          activityType,
+          amountEgp: Number(body.amountEgp),
+        })
+      );
+    })
+  );
+
+  router.post(
+    '/settings',
+    requirePermission('settings:manage'),
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      sendResult(
+        res,
+        await service.updatePlatformSettings({
+          actor: req.resolvedActor,
+          jobOpenWindowMinutes:
+            typeof body.jobOpenWindowMinutes === 'number' ? body.jobOpenWindowMinutes : undefined,
+          communicationWindowHours:
+            typeof body.communicationWindowHours === 'number'
+              ? body.communicationWindowHours
+              : undefined,
+          minTopUpEgp: typeof body.minTopUpEgp === 'number' ? body.minTopUpEgp : undefined,
+          defaultCustomerFeeEgp:
+            typeof body.defaultCustomerFeeEgp === 'number'
+              ? body.defaultCustomerFeeEgp
+              : undefined,
+          defaultProviderFeeEgp:
+            typeof body.defaultProviderFeeEgp === 'number'
+              ? body.defaultProviderFeeEgp
+              : undefined,
+        })
+      );
+    })
+  );
+
+  router.post(
+    '/payments/config',
+    requirePermission('payments:manage'),
+    asyncRoute(async (req, res) => {
+      sendResult(res, await service.updatePaymentConfig({ actor: req.resolvedActor }));
+    })
+  );
+
+  router.post(
+    '/maintenance/run',
+    requirePermission('maintenance:run'),
+    asyncRoute(async (req, res) => {
+      sendResult(res, await service.runMaintenance({ actor: req.resolvedActor }));
+    })
+  );
+
+  router.post(
+    '/accounts/status',
+    requirePermission('accounts:manage'),
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const targetRole = body.targetRole === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER';
+      const nextStatus: AccountStatus = body.nextStatus === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE';
+      sendResult(
+        res,
+        await service.updateAccountStatus({
+          actor: req.resolvedActor,
+          userId: typeof body.userId === 'string' ? body.userId : '',
+          targetRole,
+          nextStatus,
+          visibleReason: typeof body.visibleReason === 'string' ? body.visibleReason : '',
+          internalNote: typeof body.internalNote === 'string' ? body.internalNote : '',
+        })
+      );
+    })
+  );
+
+  // Sanitized error handler for persistence/runtime failures (never leaks stack traces or secrets)
+  router.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof AdminAuthError) {
+      res.status(err.httpStatus).json({
+        ok: false,
+        code: err.code,
+        messageEn: err.messageEn,
+        messageAr: err.messageAr,
+      });
+      return;
+    }
+    res.status(500).json({
+      ok: false,
+      code: 'ADMIN_BACKEND_ERROR',
+      messageEn: 'An internal administrative backend error occurred. Please retry.',
+      messageAr: 'حدث خطأ داخلي في الخادم الإداري. يرجى المحاولة مرة أخرى.',
+    });
+  });
+
+  return router;
+}

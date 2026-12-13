@@ -39,7 +39,7 @@ import {
 
 export interface TrustedActorContext {
   uid: string;
-  role: 'CUSTOMER' | 'PROVIDER' | 'ADMIN' | 'SYSTEM';
+  role: 'CUSTOMER' | 'PROVIDER' | 'PROFILE_REVIEW_ADMIN' | 'ADMIN' | 'SUPER_ADMIN' | 'SYSTEM';
   emailVerified: boolean;
 }
 
@@ -86,7 +86,7 @@ export const TRUSTED_BACKEND_BOUNDARY_MATRIX: TrustedBackendBoundaryEntry[] = [
   {
     operation: 'Paymob Wallet Top-Up Settlement',
     trustZone: 'TRUSTED_BACKEND_ONLY',
-    firestoreRuleEnforced: '/wallets/{userId} & /ledgers/{entryId}: allow write if isAdmin()',
+    firestoreRuleEnforced: '/wallets/{userId} & /ledgers/{entryId}: allow write if isFullAdmin()',
     idempotencyMechanism: 'Deterministic idempotencyKey = paymob_tx_${txId}',
     containmentControl: 'HMAC-SHA512 timingSafeEqual + EGP currency + success===true check',
     deploymentStatus: 'IMPLEMENTED BUT NOT DEPLOYED',
@@ -94,7 +94,7 @@ export const TRUSTED_BACKEND_BOUNDARY_MATRIX: TrustedBackendBoundaryEntry[] = [
   {
     operation: 'Atomic First-Valid-Accept + Dual-Side Financial Settlement',
     trustZone: 'TRUSTED_BACKEND_ONLY',
-    firestoreRuleEnforced: '/matches/{jobId} atomic create + wallet admin-only writes',
+    firestoreRuleEnforced: '/matches/{jobId} atomic create + wallet full-admin-only writes',
     idempotencyMechanism: 'Deterministic /matches/{jobId} doc ID + match_fee_{side}_{matchId}',
     containmentControl: 'Full-jitter contention retry + sharded provider counters + book===reserved+available check',
     deploymentStatus: 'IMPLEMENTED BUT NOT DEPLOYED',
@@ -102,7 +102,7 @@ export const TRUSTED_BACKEND_BOUNDARY_MATRIX: TrustedBackendBoundaryEntry[] = [
   {
     operation: 'Scheduled Financial Maintenance (Expiry & Reservation Release)',
     trustZone: 'TRUSTED_BACKEND_ONLY',
-    firestoreRuleEnforced: 'System/Admin privileged status transition & reservation release',
+    firestoreRuleEnforced: 'System/Full-Admin privileged status transition & reservation release',
     idempotencyMechanism: 'Status-guarded transitions (OPEN -> EXPIRED, ACTIVE -> RELEASED)',
     containmentControl: 'Bounded batch size + CRON_SHARED_SECRET / Cloud Scheduler OIDC auth',
     deploymentStatus: 'IMPLEMENTED BUT NOT DEPLOYED',
@@ -110,23 +110,41 @@ export const TRUSTED_BACKEND_BOUNDARY_MATRIX: TrustedBackendBoundaryEntry[] = [
   {
     operation: 'Bulk Promotion Credit Campaigns',
     trustZone: 'TRUSTED_BACKEND_ONLY',
-    firestoreRuleEnforced: '/promotions/{promoId}: allow create/update if isAdmin()',
+    firestoreRuleEnforced: '/promotions/{promoId}: allow create/update if isFullAdmin()',
     idempotencyMechanism: 'Duplicate recipient+code exclusion per campaign',
     containmentControl: 'Chunked <=400 writes/batch + maxFinancialExposureEgp cap + audit log',
     deploymentStatus: 'IMPLEMENTED BUT NOT DEPLOYED',
   },
   {
+    operation: 'Profile Review Administration (PROFILE_REVIEW_ADMIN)',
+    trustZone: 'TRUSTED_BACKEND_ONLY',
+    firestoreRuleEnforced:
+      '/users/{userId} restricted review fields + append-only /profile_reviews & /profile_review_notes; zero financial/settings/role-management access',
+    idempotencyMechanism: 'Optimistic concurrency lock (reviewVersion === expectedVersion) + append-only review record',
+    containmentControl:
+      'Active PROFILE_REVIEW_ADMIN role lookup + emailVerified === true + immediate revocation enforcement',
+    deploymentStatus: 'IMPLEMENTED BUT NOT DEPLOYED',
+  },
+  {
+    operation: 'Founder / Super Admin Role Assignment & Revocation',
+    trustZone: 'TRUSTED_BACKEND_ONLY',
+    firestoreRuleEnforced: '/admins/{adminId} & /admin_role_history/{entryId}: write if isSuperAdmin()',
+    idempotencyMechanism: 'Per-user role assignment doc + append-only role history & audit log',
+    containmentControl: 'No self-assignment, no role escalation above PROFILE_REVIEW_ADMIN, mandatory revocation reason',
+    deploymentStatus: 'IMPLEMENTED BUT NOT DEPLOYED',
+  },
+  {
     operation: 'KYC Approval / Rejection & Account Suspension',
     trustZone: 'TRUSTED_BACKEND_ONLY',
-    firestoreRuleEnforced: '/users/{userId}: role/accountStatus/kycStatus immutable for non-admins',
+    firestoreRuleEnforced: '/users/{userId}: role/accountStatus immutable for PROFILE_REVIEW_ADMIN & non-admins',
     idempotencyMechanism: 'State transition guard + mandatory audit_logs append',
-    containmentControl: 'Verified Admin RBAC + emailVerified === true enforcement',
+    containmentControl: 'Verified Admin RBAC (PROFILE_REVIEW_ADMIN restricted to KYC review only; account suspension requires ADMIN/SUPER_ADMIN)',
     deploymentStatus: 'IMPLEMENTED BUT NOT DEPLOYED',
   },
   {
     operation: 'Sharded Provider Counter Aggregation & Increment',
     trustZone: 'TRUSTED_BACKEND_ONLY',
-    firestoreRuleEnforced: '/users/{userId}/counter_shards/{shardId}: admin/backend write only',
+    firestoreRuleEnforced: '/users/{userId}/counter_shards/{shardId}: full-admin/backend write only',
     idempotencyMechanism: 'Random/seeded shard routing across 10 shards',
     containmentControl: 'Eliminates 1 write/sec single-document contention on users/{providerId}',
     deploymentStatus: 'IMPLEMENTED BUT NOT DEPLOYED',
@@ -449,14 +467,16 @@ export function executeTrustedFinancialMaintenance(
   expiredCreditsCount: number;
 }> {
   if (
-    (params.actor.role !== 'ADMIN' && params.actor.role !== 'SYSTEM') ||
+    (params.actor.role !== 'SUPER_ADMIN' &&
+      params.actor.role !== 'ADMIN' &&
+      params.actor.role !== 'SYSTEM') ||
     !params.actor.emailVerified
   ) {
     return {
       ok: false,
       code: 'FORBIDDEN_MAINTENANCE_CALLER',
       messageAr: 'تشغيل الصيانة المالية مقصور على النظام أو المسؤول المعتمد.',
-      messageEn: 'Financial maintenance is restricted to verified ADMIN or SYSTEM actors.',
+      messageEn: 'Financial maintenance is restricted to verified ADMIN, SUPER_ADMIN, or SYSTEM actors.',
     };
   }
 
@@ -493,12 +513,15 @@ export function executeTrustedBulkPromotionGrant(
   estimatedExposureEgp: number;
   writeBatchChunks: number;
 }> {
-  if (params.actor.role !== 'ADMIN' || !params.actor.emailVerified) {
+  if (
+    (params.actor.role !== 'SUPER_ADMIN' && params.actor.role !== 'ADMIN') ||
+    !params.actor.emailVerified
+  ) {
     return {
       ok: false,
       code: 'ADMIN_REQUIRED',
       messageAr: 'منح الأرصدة الجماعية متاح فقط للمسؤول المعتمد.',
-      messageEn: 'Bulk promotion credit campaigns require a verified ADMIN actor.',
+      messageEn: 'Bulk promotion credit campaigns require a verified ADMIN or SUPER_ADMIN actor.',
     };
   }
 
@@ -581,16 +604,31 @@ export function executeTrustedKycOrAccountTransition(
         nowIso?: string;
       }
 ): EngineResult<{ status: string }> {
-  if (params.actor.role !== 'ADMIN' || !params.actor.emailVerified) {
-    return {
-      ok: false,
-      code: 'ADMIN_REQUIRED',
-      messageAr: 'تعديل حالة التوثيق أو الحساب مقصور على المسؤول المعتمد.',
-      messageEn: 'KYC and account status transitions require a verified ADMIN actor.',
-    };
-  }
+  const isFullAdminActor =
+    (params.actor.role === 'ADMIN' || params.actor.role === 'SUPER_ADMIN') &&
+    params.actor.emailVerified;
+  const isProfileReviewActor =
+    params.actor.role === 'PROFILE_REVIEW_ADMIN' && params.actor.emailVerified;
 
   if (params.kind === 'KYC') {
+    if (isProfileReviewActor && params.action === 'SUSPEND') {
+      return {
+        ok: false,
+        code: 'FORBIDDEN_ACCOUNT_CONTROL',
+        messageAr: 'مشرف مراجعة الملفات لا يملك صلاحية إيقاف الحسابات.',
+        messageEn: 'PROFILE_REVIEW_ADMIN is not permitted to suspend user accounts.',
+      };
+    }
+
+    if (!isFullAdminActor && !isProfileReviewActor) {
+      return {
+        ok: false,
+        code: 'ADMIN_REQUIRED',
+        messageAr: 'تعديل حالة التوثيق مقصور على مشرف مراجعة الملفات أو المسؤول المعتمد.',
+        messageEn: 'KYC review transitions require a verified PROFILE_REVIEW_ADMIN, ADMIN, or SUPER_ADMIN actor.',
+      };
+    }
+
     const res = adminReviewKyc(state, {
       providerId: params.providerId,
       action: params.action,
@@ -600,6 +638,15 @@ export function executeTrustedKycOrAccountTransition(
     });
     if (!res.ok) return res;
     return { ok: true, state: res.state, data: { status: res.data.kycStatus } };
+  }
+
+  if (!isFullAdminActor) {
+    return {
+      ok: false,
+      code: isProfileReviewActor ? 'FORBIDDEN_ACCOUNT_CONTROL' : 'ADMIN_REQUIRED',
+      messageAr: 'تعديل حالة الحساب (إيقاف/تفعيل) مقصور على المسؤول المعتمد فقط.',
+      messageEn: 'Account suspension and reactivation require a verified ADMIN or SUPER_ADMIN actor.',
+    };
   }
 
   const res = adminSetAccountStatus(state, {

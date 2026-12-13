@@ -3,9 +3,11 @@ import express, { type Express, type Request, type Response } from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  loadPaymobConfigFromEnv,
   PaymobPaymentService,
   type PaymobBillingDataInput,
 } from './src/backend/paymob.ts';
+import { createLazyFirestoreAdapterFromEnv } from './src/backend/firestorePaymobAdapter.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -231,9 +233,16 @@ export function createWebhookOnlyApp(
     next();
   });
 
-  // Minimal health probe only (no secrets, no config metadata)
+  // Minimal readiness probe only (no secrets, no raw IDs, no sensitive metadata)
   app.get('/healthz', (_req: Request, res: Response) => {
-    res.json({ ok: true, service: 'sanayee-paymob-webhook-only' });
+    const cfg = service.getPublicConfigStatus();
+    res.status(cfg.configured ? 200 : 503).json({
+      ok: cfg.configured,
+      service: 'sanayee-paymob-webhook-only',
+      mode: cfg.mode,
+      configured: cfg.configured,
+      persistence: service.hasPersistentAdapter() ? 'firestore' : 'memory',
+    });
   });
 
   // Expose ONLY Paymob Transaction Processed Webhook (mandatory HMAC-SHA512 inside handleWebhook)
@@ -278,7 +287,10 @@ export function createWebhookOnlyApp(
   return app;
 }
 
-export function createApiApp(service: PaymobPaymentService = new PaymobPaymentService()): Express {
+export function createApiApp(
+  service: PaymobPaymentService = new PaymobPaymentService(),
+  options?: { adminRouter?: express.Router }
+): Express {
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
@@ -289,6 +301,9 @@ export function createApiApp(service: PaymobPaymentService = new PaymobPaymentSe
   });
 
   app.use('/api/payments/paymob', createPaymobRouter(service));
+  if (options?.adminRouter) {
+    app.use('/api/admin', options.adminRouter);
+  }
   return app;
 }
 
@@ -296,15 +311,114 @@ async function startServer(): Promise<void> {
   const PORT = Number(process.env.PORT ?? 3000) || 3000;
   const webhookOnly = (process.env.WEBHOOK_ONLY_MODE ?? 'false').trim().toLowerCase() === 'true';
 
+  const firestoreBinding = await createLazyFirestoreAdapterFromEnv(process.env);
+  const service = new PaymobPaymentService({
+    persistence: firestoreBinding?.adapter,
+  });
+
+  const attachShutdownHandlers = (server: ReturnType<Express['listen']>) => {
+    const shutdown = (signal: string) => {
+      console.log(`Received ${signal}; shutting down gracefully...`);
+      server.close(() => {
+        process.exit(0);
+      });
+      setTimeout(() => process.exit(1), 10_000).unref();
+    };
+    process.once('SIGTERM', () => shutdown('SIGTERM'));
+    process.once('SIGINT', () => shutdown('SIGINT'));
+  };
+
   if (webhookOnly) {
-    const app = createWebhookOnlyApp();
-    app.listen(PORT, '0.0.0.0', () => {
-      console.log(`Sanayee Paymob webhook-only listener running on http://0.0.0.0:${PORT}`);
+    const configValidation = loadPaymobConfigFromEnv(process.env);
+    if (!configValidation.ok) {
+      console.error(
+        `WEBHOOK_ONLY_MODE startup failed (${configValidation.code}): ${configValidation.messageEn}`
+      );
+      process.exit(1);
+    }
+
+    const app = createWebhookOnlyApp(service);
+    const server = app.listen(PORT, '0.0.0.0', () => {
+      console.log(
+        `Sanayee Paymob webhook-only listener running on http://0.0.0.0:${PORT} ` +
+          `(mode=${configValidation.data.sandboxMode ? 'SANDBOX' : 'LIVE'}, ` +
+          `persistence=${firestoreBinding ? 'firestore' : 'memory'})`
+      );
     });
+    attachShutdownHandlers(server);
     return;
   }
 
-  const app = createApiApp();
+  // Lazy-load Profile Review Admin modules ONLY in full API mode so Dockerfile.webhook
+  // remains strictly isolated to Paymob webhook files.
+  const [
+    { createAdminRouter, ProfileReviewAdminService },
+    {
+      createFirebaseAdminIdTokenVerifier,
+      createFirebaseBearerActorResolver,
+      createLocalDevActorResolver,
+      validateAdminRuntimeSecurityConfig,
+    },
+    { createLazyProfileReviewFirestoreAdapterFromEnv },
+  ] = await Promise.all([
+    import('./src/backend/profileReviewAdmin.ts'),
+    import('./src/backend/firebaseAdminAuth.ts'),
+    import('./src/backend/firestoreProfileReviewAdapter.ts'),
+  ]);
+
+  let adminConfig;
+  try {
+    adminConfig = validateAdminRuntimeSecurityConfig(process.env);
+  } catch (err) {
+    console.error(
+      `Admin backend security configuration failed: ${err instanceof Error ? err.message : String(err)}`
+    );
+    process.exit(1);
+  }
+
+  let profileReviewPersistence;
+  if (adminConfig.persistenceEnabled) {
+    try {
+      const prBinding = await createLazyProfileReviewFirestoreAdapterFromEnv(process.env);
+      profileReviewPersistence = prBinding?.adapter;
+    } catch (err) {
+      console.error(
+        `Profile Review Firestore adapter initialization failed: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+      process.exit(1);
+    }
+  }
+
+  let resolveActor;
+  if (adminConfig.authMode === 'firebase') {
+    try {
+      const verifier = await createFirebaseAdminIdTokenVerifier({
+        projectId: adminConfig.target!.projectId,
+      });
+      resolveActor = createFirebaseBearerActorResolver({
+        verifier,
+        checkRevoked: adminConfig.checkRevoked,
+      });
+    } catch (err) {
+      console.error(
+        `Firebase Admin Auth initialization failed: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+      process.exit(1);
+    }
+  } else {
+    resolveActor = createLocalDevActorResolver();
+  }
+
+  const adminService = new ProfileReviewAdminService({
+    persistence: profileReviewPersistence,
+  });
+  const app = createApiApp(service, {
+    adminRouter: createAdminRouter(adminService, { resolveActor }),
+  });
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
@@ -327,9 +441,15 @@ async function startServer(): Promise<void> {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Sanayee server listening on http://0.0.0.0:${PORT}`);
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(
+      `Sanayee server listening on http://0.0.0.0:${PORT} ` +
+        `(paymobPersistence=${firestoreBinding ? 'firestore' : 'memory'}, ` +
+        `adminPersistence=${adminService.hasPersistentAdapter() ? 'firestore' : 'memory'}, ` +
+        `adminAuth=${adminConfig.authMode})`
+    );
   });
+  attachShutdownHandlers(server);
 }
 
 const isDirectExecution =

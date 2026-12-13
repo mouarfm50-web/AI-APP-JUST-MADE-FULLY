@@ -1,0 +1,34 @@
+# Isolated Paymob Egypt Webhook-Only Cloud Run Image
+# Exposes ONLY:
+#   - GET  /healthz
+#   - POST /api/payments/paymob/webhook (mandatory HMAC-SHA512 verification)
+# All other routes (SPA, intention creation, config, user/status queries) return HTTP 404.
+# Uses Node.js 22 native TypeScript execution (`node server.ts`) with non-root user.
+
+FROM node:22-slim AS runtime
+
+WORKDIR /app
+
+# Minimal production dependencies needed for webhook-only Express server + Cloud Run ADC Firestore
+COPY package.json ./
+RUN npm install --omit=dev --no-audit --no-fund \
+  && npm install --no-save --no-audit --no-fund firebase-admin@^13.0.0 \
+  && npm cache clean --force
+
+# Copy ONLY backend server, Paymob adapter/service, and Firebase target metadata (never frontend bundle or .env)
+COPY server.ts ./server.ts
+COPY firebase-applet-config.json ./firebase-applet-config.json
+COPY src/backend/paymob.ts ./src/backend/paymob.ts
+COPY src/backend/firestorePaymobAdapter.ts ./src/backend/firestorePaymobAdapter.ts
+
+ENV NODE_ENV=production
+ENV PORT=8080
+ENV WEBHOOK_ONLY_MODE=true
+ENV PAYMOB_SANDBOX_MODE=true
+
+# Drop privileges to non-root node user
+USER node
+
+EXPOSE 8080
+
+CMD ["node", "server.ts"]

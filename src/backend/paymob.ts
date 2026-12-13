@@ -128,6 +128,40 @@ export interface ServerWalletCreditEntry {
 export interface PaymobPersistenceAdapter {
   saveTransaction(tx: PaymentTransactionRecord): Promise<void>;
   saveWalletCredit(credit: ServerWalletCreditEntry): Promise<void>;
+  loadTransaction?(paymentId: string): Promise<PaymentTransactionRecord | undefined>;
+  settleWebhookTransactionAtomic?(input: {
+    paymentId: string;
+    specialReference: string;
+    fallbackUserId?: string;
+    mode: PaymobMode;
+    amountEgp: number;
+    amountCents: number;
+    nextStatus: PaymobPaymentStatus;
+    paymobTransactionId: string;
+    paymobOrderId?: string;
+    integrationIdUsed?: string;
+    idempotencyKey: string;
+    failureReason?: string;
+    sourceType?: string;
+    sourceSubType?: string;
+    sourcePanLast4?: string;
+    nowIso: string;
+  }): Promise<
+    | {
+        ok: true;
+        transaction: PaymentTransactionRecord;
+        duplicate: boolean;
+        credited: boolean;
+        ledgerEntry?: ServerWalletCreditEntry;
+      }
+    | {
+        ok: false;
+        code: 'AMOUNT_MISMATCH' | 'MISSING_PAYMENT_REFERENCE' | 'INVALID_STATE';
+        httpStatus: number;
+        messageEn: string;
+        messageAr: string;
+      }
+  >;
 }
 
 export interface PaymobRawTransactionObj {
@@ -182,7 +216,8 @@ export type PaymobServiceErrorCode =
   | 'UNSUPPORTED_CURRENCY'
   | 'AMOUNT_MISMATCH'
   | 'INTEGRATION_MISMATCH'
-  | 'MISSING_PAYMENT_REFERENCE';
+  | 'MISSING_PAYMENT_REFERENCE'
+  | 'INVALID_STATE';
 
 export type PaymobResult<T> =
   | { ok: true; data: T }
@@ -665,6 +700,10 @@ export class PaymobPaymentService {
     return getPublicPaymobConfigStatus(this.envSource());
   }
 
+  hasPersistentAdapter(): boolean {
+    return Boolean(this.persistence);
+  }
+
   getTransaction(paymentId: string): PaymentTransactionRecord | undefined {
     return this.transactionsById.get(paymentId);
   }
@@ -1018,6 +1057,25 @@ export class PaymobPaymentService {
         ? this.transactionsById.get(this.paymentIdByPaymobTxId.get(paymobTxId)!)
         : undefined);
 
+    // Stateless multi-instance lookup (e.g. Cloud Run WEBHOOK_ONLY_MODE container)
+    if (!existing && this.persistence?.loadTransaction) {
+      const lookupIds = [specialRef, extraPaymentId].filter(
+        (id): id is string => Boolean(id) && VALID_ID_REGEX.test(id)
+      );
+      for (const id of lookupIds) {
+        const loaded = await this.persistence.loadTransaction(id);
+        if (loaded) {
+          existing = loaded;
+          this.transactionsById.set(loaded.id, loaded);
+          this.paymentIdBySpecialRef.set(loaded.specialReference, loaded.id);
+          if (loaded.paymobTransactionId) {
+            this.paymentIdByPaymobTxId.set(loaded.paymobTransactionId, loaded.id);
+          }
+          break;
+        }
+      }
+    }
+
     if (existing && existing.amountCents !== amountCents) {
       return {
         ok: false,
@@ -1084,6 +1142,64 @@ export class PaymobPaymentService {
     }
 
     const idempotencyKey = `paymob_tx_${paymobTxId}`;
+
+    // Atomic transactional settlement path (e.g. Firestore runTransaction on Cloud Run)
+    if (this.persistence?.settleWebhookTransactionAtomic) {
+      const atomicRes = await this.persistence.settleWebhookTransactionAtomic({
+        paymentId: existing.id,
+        specialReference: existing.specialReference,
+        fallbackUserId: existing.userId,
+        mode: existing.mode,
+        amountEgp,
+        amountCents,
+        nextStatus,
+        paymobTransactionId: paymobTxId,
+        paymobOrderId:
+          existing.paymobOrderId ??
+          (typeof obj.order === 'object' && obj.order !== null && obj.order.id !== undefined
+            ? String(obj.order.id)
+            : typeof obj.order === 'string' || typeof obj.order === 'number'
+            ? String(obj.order)
+            : undefined),
+        integrationIdUsed: incomingIntegration || existing.integrationIdUsed,
+        idempotencyKey,
+        failureReason:
+          nextStatus === 'FAILED'
+            ? sanitizeText(obj.data?.message, 'Transaction declined by payment gateway', 160)
+            : undefined,
+        sourceType: obj.source_data?.type ? sanitizeText(obj.source_data.type, '', 32) : undefined,
+        sourceSubType: obj.source_data?.sub_type
+          ? sanitizeText(obj.source_data.sub_type, '', 32)
+          : undefined,
+        sourcePanLast4: obj.source_data?.pan ? sanitizeText(obj.source_data.pan, '', 12) : undefined,
+        nowIso,
+      });
+
+      if (!atomicRes.ok) {
+        return atomicRes;
+      }
+
+      const committed = atomicRes.transaction;
+      this.transactionsById.set(committed.id, committed);
+      this.paymentIdBySpecialRef.set(committed.specialReference, committed.id);
+      this.paymentIdByPaymobTxId.set(paymobTxId, committed.id);
+      if (atomicRes.ledgerEntry) {
+        this.walletCreditsByIdempotencyKey.set(idempotencyKey, atomicRes.ledgerEntry);
+      }
+
+      return {
+        ok: true,
+        data: {
+          paymentId: committed.id,
+          paymobTransactionId: paymobTxId,
+          status: committed.status,
+          duplicate: atomicRes.duplicate,
+          credited: atomicRes.credited,
+          amountEgp: committed.amountEgp,
+          ledgerEntry: atomicRes.ledgerEntry,
+        },
+      };
+    }
 
     if (
       existing.credited &&

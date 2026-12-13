@@ -130,15 +130,35 @@ export async function testFirestoreConnection(): Promise<boolean> {
   }
 }
 
-export async function checkIsVerifiedAdmin(user: User | null): Promise<boolean> {
-  if (!user || !user.emailVerified) return false;
-  if (user.email === BOOTSTRAP_ADMIN_EMAIL) return true;
+export async function resolveVerifiedAdminRole(
+  user: User | null
+): Promise<'SUPER_ADMIN' | 'ADMIN' | 'PROFILE_REVIEW_ADMIN' | null> {
+  if (!user || !user.emailVerified) return null;
+  if (user.email?.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) {
+    return 'SUPER_ADMIN';
+  }
   try {
     const snap = await getDoc(doc(db, 'admins', user.uid));
-    return snap.exists();
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    if (data.status && data.status !== 'ACTIVE') return null;
+    if (
+      data.adminRole === 'SUPER_ADMIN' ||
+      data.adminRole === 'ADMIN' ||
+      data.adminRole === 'PROFILE_REVIEW_ADMIN'
+    ) {
+      return data.adminRole;
+    }
+    // Legacy admin record without explicit adminRole defaults to ADMIN
+    return 'ADMIN';
   } catch {
-    return false;
+    return null;
   }
+}
+
+export async function checkIsVerifiedAdmin(user: User | null): Promise<boolean> {
+  const role = await resolveVerifiedAdminRole(user);
+  return role === 'SUPER_ADMIN' || role === 'ADMIN';
 }
 
 export async function signInWithGoogle(): Promise<{ user: User | null; error?: string }> {
@@ -1085,6 +1105,206 @@ export async function acceptJobAtomicallyInFirestore(params: {
   } catch (error) {
     try {
       handleFirestoreError(error, OperationType.WRITE, `jobs/${params.jobId}`);
+    } catch (wrapped) {
+      return {
+        synced: false,
+        reason: 'ERROR',
+        errorMessage: wrapped instanceof Error ? wrapped.message : String(error),
+      };
+    }
+  }
+}
+
+// =============================================================================
+// Profile Review Administration & Founder Role Management Firestore Helpers
+// =============================================================================
+
+export async function assignProfileReviewAdminInFirestore(payload: {
+  targetUserId: string;
+  targetEmail: string;
+  historyId: string;
+  reason: string;
+}): Promise<CloudSyncResult> {
+  const user = auth.currentUser;
+  if (!user) return { synced: false, reason: 'UNAUTHENTICATED' };
+  if (!user.emailVerified) return { synced: false, reason: 'UNVERIFIED_EMAIL' };
+
+  const role = await resolveVerifiedAdminRole(user);
+  if (role !== 'SUPER_ADMIN') {
+    return { synced: false, reason: 'REQUIRES_ADMIN_OR_BACKEND' };
+  }
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'admins', payload.targetUserId), {
+      uid: payload.targetUserId,
+      email: payload.targetEmail.slice(0, 200),
+      adminRole: 'PROFILE_REVIEW_ADMIN',
+      status: 'ACTIVE',
+      grantedBy: user.uid,
+      grantedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'admin_role_history', payload.historyId), {
+      id: payload.historyId,
+      action: 'ASSIGNED',
+      targetUserId: payload.targetUserId,
+      targetEmail: payload.targetEmail.slice(0, 200),
+      previousRole: 'NONE',
+      newRole: 'PROFILE_REVIEW_ADMIN',
+      actorId: user.uid,
+      actorRole: 'SUPER_ADMIN',
+      reason: payload.reason.slice(0, 300),
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+    return { synced: true, count: 2 };
+  } catch (error) {
+    try {
+      handleFirestoreError(error, OperationType.WRITE, `admins/${payload.targetUserId}`);
+    } catch (wrapped) {
+      return {
+        synced: false,
+        reason: 'ERROR',
+        errorMessage: wrapped instanceof Error ? wrapped.message : String(error),
+      };
+    }
+  }
+}
+
+export async function revokeProfileReviewAdminInFirestore(payload: {
+  targetUserId: string;
+  targetEmail: string;
+  historyId: string;
+  reason: string;
+}): Promise<CloudSyncResult> {
+  const user = auth.currentUser;
+  if (!user) return { synced: false, reason: 'UNAUTHENTICATED' };
+  if (!user.emailVerified) return { synced: false, reason: 'UNVERIFIED_EMAIL' };
+
+  const role = await resolveVerifiedAdminRole(user);
+  if (role !== 'SUPER_ADMIN') {
+    return { synced: false, reason: 'REQUIRES_ADMIN_OR_BACKEND' };
+  }
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'admins', payload.targetUserId), {
+      status: 'REVOKED',
+      revokedBy: user.uid,
+      revokedAt: serverTimestamp(),
+      revokeReason: payload.reason.slice(0, 300),
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'admin_role_history', payload.historyId), {
+      id: payload.historyId,
+      action: 'REVOKED',
+      targetUserId: payload.targetUserId,
+      targetEmail: payload.targetEmail.slice(0, 200),
+      previousRole: 'PROFILE_REVIEW_ADMIN',
+      newRole: 'NONE',
+      actorId: user.uid,
+      actorRole: 'SUPER_ADMIN',
+      reason: payload.reason.slice(0, 300),
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+    return { synced: true, count: 2 };
+  } catch (error) {
+    try {
+      handleFirestoreError(error, OperationType.UPDATE, `admins/${payload.targetUserId}`);
+    } catch (wrapped) {
+      return {
+        synced: false,
+        reason: 'ERROR',
+        errorMessage: wrapped instanceof Error ? wrapped.message : String(error),
+      };
+    }
+  }
+}
+
+export async function recordProfileReviewDecisionInFirestore(payload: {
+  reviewId: string;
+  profileId: string;
+  profileOwnerId: string;
+  profileType: 'CUSTOMER' | 'PROVIDER';
+  previousStatus: 'DRAFT' | 'PENDING_REVIEW' | 'APPROVED' | 'REJECTED' | 'SUSPENDED';
+  newStatus: 'DRAFT' | 'PENDING_REVIEW' | 'APPROVED' | 'REJECTED' | 'SUSPENDED';
+  decisionType: 'APPROVED' | 'REJECTED' | 'CHANGES_REQUESTED';
+  reason?: string | null;
+  internalNote?: string | null;
+  reviewRound: number;
+  previousVersion: number;
+  newVersion: number;
+}): Promise<CloudSyncResult> {
+  const user = auth.currentUser;
+  if (!user) return { synced: false, reason: 'UNAUTHENTICATED' };
+  if (!user.emailVerified) return { synced: false, reason: 'UNVERIFIED_EMAIL' };
+
+  const role = await resolveVerifiedAdminRole(user);
+  if (!role) return { synced: false, reason: 'REQUIRES_ADMIN_OR_BACKEND' };
+
+  try {
+    await setDoc(doc(db, 'profile_reviews', payload.reviewId), {
+      id: payload.reviewId,
+      profileId: payload.profileId,
+      profileOwnerId: payload.profileOwnerId,
+      profileType: payload.profileType,
+      reviewerId: user.uid,
+      reviewerRole: role,
+      previousStatus: payload.previousStatus,
+      newStatus: payload.newStatus,
+      decisionType: payload.decisionType,
+      ...(payload.reason ? { reason: payload.reason.slice(0, 500) } : {}),
+      ...(payload.internalNote ? { internalNote: payload.internalNote.slice(0, 1000) } : {}),
+      reviewRound: payload.reviewRound,
+      previousVersion: payload.previousVersion,
+      newVersion: payload.newVersion,
+      createdAt: serverTimestamp(),
+    });
+    return { synced: true, count: 1 };
+  } catch (error) {
+    try {
+      handleFirestoreError(error, OperationType.CREATE, `profile_reviews/${payload.reviewId}`);
+    } catch (wrapped) {
+      return {
+        synced: false,
+        reason: 'ERROR',
+        errorMessage: wrapped instanceof Error ? wrapped.message : String(error),
+      };
+    }
+  }
+}
+
+export async function recordProfileReviewNoteInFirestore(payload: {
+  noteId: string;
+  profileId: string;
+  profileOwnerId: string;
+  profileType: 'CUSTOMER' | 'PROVIDER';
+  note: string;
+}): Promise<CloudSyncResult> {
+  const user = auth.currentUser;
+  if (!user) return { synced: false, reason: 'UNAUTHENTICATED' };
+  if (!user.emailVerified) return { synced: false, reason: 'UNVERIFIED_EMAIL' };
+
+  const role = await resolveVerifiedAdminRole(user);
+  if (!role) return { synced: false, reason: 'REQUIRES_ADMIN_OR_BACKEND' };
+
+  try {
+    await setDoc(doc(db, 'profile_review_notes', payload.noteId), {
+      id: payload.noteId,
+      profileId: payload.profileId,
+      profileOwnerId: payload.profileOwnerId,
+      profileType: payload.profileType,
+      reviewerId: user.uid,
+      reviewerRole: role,
+      note: payload.note.slice(0, 1000),
+      createdAt: serverTimestamp(),
+    });
+    return { synced: true, count: 1 };
+  } catch (error) {
+    try {
+      handleFirestoreError(error, OperationType.CREATE, `profile_review_notes/${payload.noteId}`);
     } catch (wrapped) {
       return {
         synced: false,

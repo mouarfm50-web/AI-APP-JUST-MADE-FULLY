@@ -2,14 +2,112 @@
   "entities": {
     "AdminRecord": {
       "title": "AdminRecord",
-      "description": "Authorized platform administrator identity record.",
+      "description": "Authorized platform administrator identity and tiered role assignment record.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "email": { "type": "string", "format": "email", "maxLength": 200 },
-        "grantedAt": { "type": "string", "format": "date-time" }
+        "adminRole": { "type": "string", "enum": ["SUPER_ADMIN", "ADMIN", "PROFILE_REVIEW_ADMIN"] },
+        "status": { "type": "string", "enum": ["ACTIVE", "REVOKED"] },
+        "grantedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "grantedAt": { "type": "string", "format": "date-time" },
+        "revokedBy": { "type": "string", "maxLength": 128 },
+        "revokedAt": { "type": "string", "format": "date-time" },
+        "revokeReason": { "type": "string", "maxLength": 300 },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["uid", "email", "grantedAt"]
+      "required": ["uid", "email", "adminRole", "status", "grantedAt"]
+    },
+    "AdminRoleHistoryEntry": {
+      "title": "AdminRoleHistoryEntry",
+      "description": "Immutable append-only audit record for administrative role assignment and revocation events.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "enum": ["ASSIGNED", "REVOKED"] },
+        "targetUserId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetEmail": { "type": "string", "format": "email", "maxLength": 200 },
+        "previousRole": { "type": "string", "enum": ["NONE", "SUPER_ADMIN", "ADMIN", "PROFILE_REVIEW_ADMIN"] },
+        "newRole": { "type": "string", "enum": ["NONE", "SUPER_ADMIN", "ADMIN", "PROFILE_REVIEW_ADMIN"] },
+        "actorId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorRole": { "type": "string", "enum": ["SUPER_ADMIN"] },
+        "reason": { "type": "string", "minLength": 3, "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "action",
+        "targetUserId",
+        "targetEmail",
+        "previousRole",
+        "newRole",
+        "actorId",
+        "actorRole",
+        "reason",
+        "createdAt"
+      ]
+    },
+    "ProfileReviewRecord": {
+      "title": "ProfileReviewRecord",
+      "description": "Immutable append-only decision record for customer and provider profile reviews.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "profileId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "profileOwnerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "profileType": { "type": "string", "enum": ["CUSTOMER", "PROVIDER"] },
+        "reviewerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reviewerRole": { "type": "string", "enum": ["SUPER_ADMIN", "ADMIN", "PROFILE_REVIEW_ADMIN"] },
+        "previousStatus": { "type": "string", "enum": ["DRAFT", "PENDING_REVIEW", "APPROVED", "REJECTED", "SUSPENDED"] },
+        "newStatus": { "type": "string", "enum": ["DRAFT", "PENDING_REVIEW", "APPROVED", "REJECTED", "SUSPENDED"] },
+        "decisionType": { "type": "string", "enum": ["APPROVED", "REJECTED", "CHANGES_REQUESTED"] },
+        "reason": { "type": "string", "maxLength": 500 },
+        "internalNote": { "type": "string", "maxLength": 1000 },
+        "reviewRound": { "type": "integer" },
+        "previousVersion": { "type": "integer" },
+        "newVersion": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "profileId",
+        "profileOwnerId",
+        "profileType",
+        "reviewerId",
+        "reviewerRole",
+        "previousStatus",
+        "newStatus",
+        "decisionType",
+        "reviewRound",
+        "previousVersion",
+        "newVersion",
+        "createdAt"
+      ]
+    },
+    "ProfileReviewNote": {
+      "title": "ProfileReviewNote",
+      "description": "Immutable append-only internal reviewer note on a user profile (never exposed to end users).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "profileId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "profileOwnerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "profileType": { "type": "string", "enum": ["CUSTOMER", "PROVIDER"] },
+        "reviewerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reviewerRole": { "type": "string", "enum": ["SUPER_ADMIN", "ADMIN", "PROFILE_REVIEW_ADMIN"] },
+        "note": { "type": "string", "minLength": 3, "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "profileId",
+        "profileOwnerId",
+        "profileType",
+        "reviewerId",
+        "reviewerRole",
+        "note",
+        "createdAt"
+      ]
     },
     "UserProfile": {
       "title": "UserProfile",
@@ -21,6 +119,10 @@
         "role": { "type": "string", "enum": ["CUSTOMER", "PROVIDER", "ADMIN"] },
         "accountStatus": { "type": "string", "enum": ["ACTIVE", "SUSPENDED"] },
         "kycStatus": { "type": "string", "enum": ["DRAFT", "PENDING_REVIEW", "APPROVED", "REJECTED", "SUSPENDED"] },
+        "profileReviewStatus": { "type": "string", "enum": ["DRAFT", "PENDING_REVIEW", "APPROVED", "REJECTED", "SUSPENDED"] },
+        "kycRejectionReason": { "type": "string", "maxLength": 500 },
+        "reviewRound": { "type": "integer" },
+        "reviewVersion": { "type": "integer" },
         "providerType": { "type": "string", "enum": ["CRAFTSMAN", "SHOP_STORE", "TRADER_MERCHANT", "SERVICE_PROVIDER", "HYBRID"] },
         "activityType": { "type": "string", "enum": ["SERVICES", "PRODUCTS_AND_GOODS", "BOTH"] },
         "isAvailable": { "type": "boolean" },
@@ -58,6 +160,9 @@
         "baseAddress": { "type": "string", "maxLength": 300 },
         "nationalIdFrontUrl": { "type": "string", "maxLength": 500 },
         "nationalIdBackUrl": { "type": "string", "maxLength": 500 },
+        "storefrontPhotoUrl": { "type": "string", "maxLength": 500 },
+        "profilePhotoUrl": { "type": "string", "maxLength": 500 },
+        "verificationDocUrl": { "type": "string", "maxLength": 500 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "updatedAt"]
@@ -325,7 +430,19 @@
   "firestore": {
     "/admins/{adminId}": {
       "schema": { "$ref": "#/entities/AdminRecord" },
-      "description": "Admin role membership lookup documents."
+      "description": "Tiered admin role membership lookup documents (managed exclusively by Super Admin)."
+    },
+    "/admin_role_history/{entryId}": {
+      "schema": { "$ref": "#/entities/AdminRoleHistoryEntry" },
+      "description": "Append-only administrative role assignment and revocation history (Super Admin only)."
+    },
+    "/profile_reviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/ProfileReviewRecord" },
+      "description": "Append-only customer and provider profile review decision records."
+    },
+    "/profile_review_notes/{noteId}": {
+      "schema": { "$ref": "#/entities/ProfileReviewNote" },
+      "description": "Append-only internal reviewer notes on profiles (never readable by end users)."
     },
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
@@ -333,7 +450,7 @@
     },
     "/users/{userId}/private/{docId}": {
       "schema": { "$ref": "#/entities/UserPrivateInfo" },
-      "description": "Owner/admin isolated PII records."
+      "description": "Owner/admin isolated PII records (read-only for Profile Review Admins)."
     },
     "/users/{userId}/counter_shards/{shardId}": {
       "schema": { "$ref": "#/entities/ProviderCounterShard" },
@@ -357,15 +474,15 @@
     },
     "/wallets/{userId}": {
       "schema": { "$ref": "#/entities/WalletAccount" },
-      "description": "Operational EGP wallet summaries (admin/backend-managed writes)."
+      "description": "Operational EGP wallet summaries (full-admin/backend-managed writes only)."
     },
     "/wallets/{userId}/ledgers/{entryId}": {
       "schema": { "$ref": "#/entities/WalletLedgerEntry" },
-      "description": "Append-only operational wallet ledger entries (admin/backend-managed writes)."
+      "description": "Append-only operational wallet ledger entries (full-admin/backend-managed writes only)."
     },
     "/promotions/{promoId}": {
       "schema": { "$ref": "#/entities/PromotionCredit" },
-      "description": "Admin-issued single and bulk promotional platform credits."
+      "description": "Full-admin-issued single and bulk promotional platform credits."
     },
     "/reviews/{reviewId}": {
       "schema": { "$ref": "#/entities/MatchReview" },
@@ -373,11 +490,11 @@
     },
     "/platform_settings/{settingId}": {
       "schema": { "$ref": "#/entities/PlatformSettings" },
-      "description": "Global platform configuration."
+      "description": "Global platform configuration (full-admin writes only)."
     },
     "/audit_logs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLog" },
-      "description": "Immutable audit trail for admin and financial actions."
+      "description": "Immutable audit trail for admin, profile review, and financial actions."
     },
     "/payment_transactions/{paymentId}": {
       "schema": { "$ref": "#/entities/PaymentTransaction" },

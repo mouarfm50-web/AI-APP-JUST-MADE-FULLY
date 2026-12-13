@@ -1,0 +1,2162 @@
+/**
+ * Transactional Firestore Persistence Adapter for Profile Review Administration.
+ *
+ * Architectural & Security Guarantees:
+ * - Strictly reuses existing `firebase-blueprint.json` & `firestore.rules` collections
+ *   (ZERO duplicate collections or competing sources of truth):
+ *   - `/admins/{adminId}` (`AdminRecord`)
+ *   - `/admin_role_history/{entryId}` (`AdminRoleHistoryEntry`, append-only)
+ *   - `/profile_reviews/{reviewId}` (`ProfileReviewRecord`, append-only)
+ *   - `/profile_review_notes/{noteId}` (`ProfileReviewNote`, append-only)
+ *   - `/users/{userId}` (`UserProfile`) + `/users/{userId}/private/info` (`UserPrivateInfo`)
+ *   - `/audit_logs/{logId}` (`AuditLog`, append-only)
+ * - Uses atomic Firestore `runTransaction()` (strict read-before-write) for every
+ *   multi-document state change (role assign, role revoke, review decision, internal note).
+ * - Resolves effective permissions authoritatively from persisted `/admins/{uid}` inside
+ *   transactions so revoked reviewers are blocked immediately, even mid-flight.
+ * - Enforces optimistic concurrency (`expectedVersion === reviewVersion`) and optional
+ *   idempotency keys (`prev_idem_*`, `pnote_idem_*`, `rolehist_idem_*`) to prevent
+ *   duplicate or conflicting decisions.
+ * - Preserves Blueprint §D.5 provider document validation on approval and never exposes
+ *   internal review notes to user profile documents.
+ * - Lazy runtime activation via Application Default Credentials (NO static JSON keys).
+ */
+
+import crypto from 'node:crypto';
+import {
+  hasAdminPermission,
+  type AdminActorIdentity,
+  type AdminPermission,
+  type AssignableAccountSummary,
+  type ReviewableProfileSummary,
+} from '../domain/profileReview.ts';
+import type {
+  AdminRole,
+  AdminRoleAssignment,
+  AdminRoleHistoryEntry,
+  CorrectionFieldKey,
+  KycReviewTask,
+  KycStatus,
+  ProfileReviewDecisionType,
+  ProfileReviewNote,
+  ProfileReviewRecord,
+  ProfileTargetType,
+} from '../domain/types.ts';
+import {
+  resolveFirestoreRuntimeTarget,
+  type FirestoreDocRefLike,
+  type FirestoreDocSnapshotLike,
+  type FirestoreRuntimeTarget,
+  type FirestoreTimestampFactory,
+  type FirestoreTransactionLike,
+} from './firestorePaymobAdapter.ts';
+
+const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+const DEFAULT_FOUNDER_EMAIL = 'coolmou245@gmail.com';
+const MAX_QUERY_LIMIT = 100;
+
+export interface FirestoreQuerySnapshotLike {
+  readonly docs: ReadonlyArray<FirestoreDocSnapshotLike>;
+}
+
+export interface FirestoreQueryLike {
+  where(fieldPath: string, opStr: '==' | 'in', value: unknown): FirestoreQueryLike;
+  orderBy(fieldPath: string, directionStr?: 'asc' | 'desc'): FirestoreQueryLike;
+  limit(limitCount: number): FirestoreQueryLike;
+  get(): Promise<FirestoreQuerySnapshotLike>;
+}
+
+export interface ProfileReviewFirestoreClient {
+  doc(documentPath: string): FirestoreDocRefLike;
+  collection(collectionPath: string): FirestoreQueryLike;
+  runTransaction<T>(updateFunction: (tx: FirestoreTransactionLike) => Promise<T>): Promise<T>;
+}
+
+export type AdapterErrorResult = {
+  ok: false;
+  httpStatus: number;
+  code: string;
+  messageEn: string;
+  messageAr: string;
+};
+
+export type AdapterSuccessResult<T> = {
+  ok: true;
+  httpStatus: number;
+  data: T;
+};
+
+export type AdapterResult<T> = AdapterSuccessResult<T> | AdapterErrorResult;
+
+export interface ResolvedAdminActor {
+  role: AdminRole;
+  actorId: string;
+  actorName: string;
+  email: string;
+}
+
+export interface TargetAuthStatusLookup {
+  (uid: string): Promise<{ emailVerified: boolean; disabled: boolean } | null>;
+}
+
+export interface ProfileReviewPersistenceBackend {
+  authorize(
+    actor: AdminActorIdentity | null | undefined,
+    permission: AdminPermission
+  ): Promise<AdapterResult<ResolvedAdminActor>>;
+
+  listProfiles(params: {
+    actor: AdminActorIdentity | null | undefined;
+    profileType?: 'ALL' | ProfileTargetType;
+    status?: 'ALL' | KycStatus;
+    search?: string;
+  }): Promise<AdapterResult<{ profiles: ReviewableProfileSummary[]; pendingCount: number }>>;
+
+  getProfileDetails(params: {
+    actor: AdminActorIdentity | null | undefined;
+    profileId: string;
+  }): Promise<
+    AdapterResult<{
+      profile: ReviewableProfileSummary;
+      decisions: ProfileReviewRecord[];
+      notes: ProfileReviewNote[];
+      tasks: KycReviewTask[];
+    }>
+  >;
+
+  submitReviewDecision(params: {
+    actor: AdminActorIdentity | null | undefined;
+    profileId: string;
+    profileType: ProfileTargetType;
+    decisionType: ProfileReviewDecisionType;
+    reason?: string;
+    internalNote?: string;
+    requestedFields?: Partial<Record<CorrectionFieldKey, string>>;
+    expectedVersion?: number;
+    idempotencyKey?: string;
+    nowIso?: string;
+  }): Promise<
+    AdapterResult<{
+      reviewRecord: ProfileReviewRecord;
+      newStatus: KycStatus;
+      newVersion: number;
+      duplicate?: boolean;
+    }>
+  >;
+
+  addInternalNote(params: {
+    actor: AdminActorIdentity | null | undefined;
+    profileId: string;
+    profileType: ProfileTargetType;
+    note: string;
+    idempotencyKey?: string;
+    nowIso?: string;
+  }): Promise<AdapterResult<{ reviewNote: ProfileReviewNote; duplicate?: boolean }>>;
+
+  searchAssignableAccounts(params: {
+    actor: AdminActorIdentity | null | undefined;
+    query: string;
+  }): Promise<AdapterResult<{ accounts: AssignableAccountSummary[] }>>;
+
+  listRoleAssignments(actor: AdminActorIdentity | null | undefined): Promise<
+    AdapterResult<{
+      activeAssignments: AdminRoleAssignment[];
+      allAssignments: AdminRoleAssignment[];
+      history: AdminRoleHistoryEntry[];
+    }>
+  >;
+
+  assignProfileReviewAdmin(params: {
+    actor: AdminActorIdentity | null | undefined;
+    targetIdentifier: string;
+    targetRole?: AdminRole;
+    reason?: string;
+    idempotencyKey?: string;
+    nowIso?: string;
+  }): Promise<
+    AdapterResult<{
+      assignment: AdminRoleAssignment;
+      historyEntry: AdminRoleHistoryEntry;
+      duplicate?: boolean;
+    }>
+  >;
+
+  revokeProfileReviewAdmin(params: {
+    actor: AdminActorIdentity | null | undefined;
+    targetUserId: string;
+    reason: string;
+    idempotencyKey?: string;
+    nowIso?: string;
+  }): Promise<
+    AdapterResult<{
+      assignment: AdminRoleAssignment;
+      historyEntry: AdminRoleHistoryEntry;
+      duplicate?: boolean;
+    }>
+  >;
+}
+
+function toIsoString(val: unknown, fallbackIso: string): string {
+  if (typeof val === 'string' && val.trim()) return val;
+  if (val instanceof Date) return val.toISOString();
+  if (
+    typeof val === 'object' &&
+    val !== null &&
+    'toDate' in val &&
+    typeof (val as { toDate: unknown }).toDate === 'function'
+  ) {
+    try {
+      return (val as { toDate: () => Date }).toDate().toISOString();
+    } catch {
+      return fallbackIso;
+    }
+  }
+  return fallbackIso;
+}
+
+function clampString(value: string | null | undefined, maxLen: number): string | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  return trimmed.slice(0, maxLen);
+}
+
+function generateId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`;
+}
+
+function deterministicId(prefix: string, scope: string, idempotencyKey: string): string {
+  const digest = crypto
+    .createHash('sha256')
+    .update(`${scope}:${idempotencyKey.trim()}`)
+    .digest('hex')
+    .slice(0, 24);
+  return `${prefix}_idem_${digest}`;
+}
+
+function normalizeIdempotencyKey(key: string | undefined): string | null {
+  if (typeof key !== 'string') return null;
+  const trimmed = key.trim();
+  if (trimmed.length < 3 || trimmed.length > 128) return null;
+  return trimmed;
+}
+
+function parseKycStatus(raw: unknown, fallback: KycStatus): KycStatus {
+  const s = String(raw ?? '');
+  if (
+    s === 'DRAFT' ||
+    s === 'PENDING_REVIEW' ||
+    s === 'APPROVED' ||
+    s === 'REJECTED' ||
+    s === 'SUSPENDED'
+  ) {
+    return s;
+  }
+  return fallback;
+}
+
+function parseAdminRole(raw: unknown): AdminRole | null {
+  if (raw === 'SUPER_ADMIN' || raw === 'ADMIN' || raw === 'PROFILE_REVIEW_ADMIN') {
+    return raw;
+  }
+  return null;
+}
+
+// =============================================================================
+// Blueprint-Exact Firestore Serializers (Matches firebase-blueprint.json & firestore.rules)
+// =============================================================================
+
+export function toFirestoreAdminRecordDoc(
+  record: {
+    uid: string;
+    email: string;
+    adminRole: AdminRole;
+    status: 'ACTIVE' | 'REVOKED';
+    grantedBy?: string | null;
+    grantedAt: string;
+    revokedBy?: string | null;
+    revokedAt?: string | null;
+    revokeReason?: string | null;
+    updatedAt: string;
+  },
+  toTimestamp: FirestoreTimestampFactory = (iso) => new Date(iso)
+): Record<string, unknown> {
+  const doc: Record<string, unknown> = {
+    uid: record.uid,
+    email: record.email.trim().slice(0, 200),
+    adminRole: record.adminRole,
+    status: record.status,
+    grantedAt: toTimestamp(record.grantedAt),
+    updatedAt: toTimestamp(record.updatedAt),
+  };
+  const grantedBy = clampString(record.grantedBy, 128);
+  if (grantedBy && VALID_ID_REGEX.test(grantedBy)) doc.grantedBy = grantedBy;
+
+  if (record.status === 'REVOKED') {
+    const revokedBy = clampString(record.revokedBy, 128);
+    if (revokedBy && VALID_ID_REGEX.test(revokedBy)) doc.revokedBy = revokedBy;
+    if (record.revokedAt) doc.revokedAt = toTimestamp(record.revokedAt);
+    const revokeReason = clampString(record.revokeReason, 300);
+    if (revokeReason) doc.revokeReason = revokeReason;
+  }
+  return doc;
+}
+
+export function toFirestoreAdminRoleHistoryDoc(
+  entry: {
+    id: string;
+    action: 'ASSIGNED' | 'REVOKED';
+    targetUserId: string;
+    targetEmail: string;
+    previousRole: AdminRole | 'NONE';
+    newRole: AdminRole | 'NONE';
+    actorId: string;
+    actorRole: 'SUPER_ADMIN';
+    reason: string;
+    createdAt: string;
+  },
+  toTimestamp: FirestoreTimestampFactory = (iso) => new Date(iso)
+): Record<string, unknown> {
+  return {
+    id: entry.id,
+    action: entry.action,
+    targetUserId: entry.targetUserId,
+    targetEmail: entry.targetEmail.trim().slice(0, 200),
+    previousRole: entry.previousRole,
+    newRole: entry.newRole,
+    actorId: entry.actorId,
+    actorRole: entry.actorRole,
+    reason: entry.reason.trim().slice(0, 300),
+    createdAt: toTimestamp(entry.createdAt),
+  };
+}
+
+export function toFirestoreProfileReviewRecordDoc(
+  rec: ProfileReviewRecord,
+  toTimestamp: FirestoreTimestampFactory = (iso) => new Date(iso)
+): Record<string, unknown> {
+  const doc: Record<string, unknown> = {
+    id: rec.id,
+    profileId: rec.profileId,
+    profileOwnerId: rec.profileOwnerId,
+    profileType: rec.profileType,
+    reviewerId: rec.reviewerId,
+    reviewerRole: rec.reviewerRole,
+    previousStatus: rec.previousStatus,
+    newStatus: rec.newStatus,
+    decisionType: rec.decisionType,
+    reviewRound: Math.max(1, Math.round(rec.reviewRound)),
+    previousVersion: Math.max(1, Math.round(rec.previousVersion)),
+    newVersion: Math.max(2, Math.round(rec.newVersion)),
+    createdAt: toTimestamp(rec.createdAt),
+  };
+  const reason = clampString(rec.reason, 500);
+  if (reason) doc.reason = reason;
+  const internalNote = clampString(rec.internalNote, 1000);
+  if (internalNote) doc.internalNote = internalNote;
+  return doc;
+}
+
+export function toFirestoreProfileReviewNoteDoc(
+  note: ProfileReviewNote,
+  toTimestamp: FirestoreTimestampFactory = (iso) => new Date(iso)
+): Record<string, unknown> {
+  return {
+    id: note.id,
+    profileId: note.profileId,
+    profileOwnerId: note.profileOwnerId,
+    profileType: note.profileType,
+    reviewerId: note.reviewerId,
+    reviewerRole: note.reviewerRole,
+    note: note.note.trim().slice(0, 1000),
+    createdAt: toTimestamp(note.createdAt),
+  };
+}
+
+export function toFirestoreAuditLogDoc(
+  entry: {
+    id: string;
+    actorId: string;
+    action: string;
+    targetType: string;
+    targetId: string;
+    summary: string;
+    createdAt: string;
+  },
+  toTimestamp: FirestoreTimestampFactory = (iso) => new Date(iso)
+): Record<string, unknown> {
+  return {
+    id: entry.id,
+    actorId: entry.actorId,
+    action: entry.action.trim().slice(0, 80),
+    targetType: entry.targetType.trim().slice(0, 60),
+    targetId: entry.targetId.trim().slice(0, 128),
+    summary: entry.summary.trim().slice(0, 400),
+    createdAt: toTimestamp(entry.createdAt),
+  };
+}
+
+// =============================================================================
+// Deserializers
+// =============================================================================
+
+function fromFirestoreProfileReviewDoc(
+  docId: string,
+  data: Record<string, unknown>,
+  fallbackIso: string
+): ProfileReviewRecord {
+  const decisionRaw = String(data.decisionType ?? 'APPROVED');
+  const decisionType: ProfileReviewDecisionType =
+    decisionRaw === 'REJECTED' || decisionRaw === 'CHANGES_REQUESTED'
+      ? decisionRaw
+      : 'APPROVED';
+  const reviewerRole = parseAdminRole(data.reviewerRole) ?? 'PROFILE_REVIEW_ADMIN';
+  const profileType: ProfileTargetType = data.profileType === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER';
+  const reviewerId = String(data.reviewerId ?? '');
+
+  return {
+    id: typeof data.id === 'string' && data.id ? data.id : docId,
+    profileId: String(data.profileId ?? ''),
+    profileOwnerId: String(data.profileOwnerId ?? data.profileId ?? ''),
+    profileType,
+    reviewerId,
+    reviewerName: reviewerId,
+    reviewerRole,
+    previousStatus: parseKycStatus(data.previousStatus, 'PENDING_REVIEW'),
+    newStatus: parseKycStatus(data.newStatus, 'PENDING_REVIEW'),
+    decisionType,
+    reason: typeof data.reason === 'string' ? data.reason : null,
+    internalNote: typeof data.internalNote === 'string' ? data.internalNote : null,
+    reviewRound: Number(data.reviewRound ?? 1),
+    previousVersion: Number(data.previousVersion ?? 1),
+    newVersion: Number(data.newVersion ?? 2),
+    createdAt: toIsoString(data.createdAt, fallbackIso),
+  };
+}
+
+function fromFirestoreProfileReviewNoteDoc(
+  docId: string,
+  data: Record<string, unknown>,
+  fallbackIso: string
+): ProfileReviewNote {
+  const reviewerId = String(data.reviewerId ?? '');
+  return {
+    id: typeof data.id === 'string' && data.id ? data.id : docId,
+    profileId: String(data.profileId ?? ''),
+    profileOwnerId: String(data.profileOwnerId ?? data.profileId ?? ''),
+    profileType: data.profileType === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER',
+    reviewerId,
+    reviewerName: reviewerId,
+    reviewerRole: parseAdminRole(data.reviewerRole) ?? 'PROFILE_REVIEW_ADMIN',
+    note: String(data.note ?? ''),
+    createdAt: toIsoString(data.createdAt, fallbackIso),
+  };
+}
+
+function fromFirestoreAdminRoleHistoryDoc(
+  docId: string,
+  data: Record<string, unknown>,
+  fallbackIso: string
+): AdminRoleHistoryEntry {
+  const action = data.action === 'REVOKED' ? 'REVOKED' : 'ASSIGNED';
+  const prevRole = parseAdminRole(data.previousRole) ?? 'NONE';
+  const newRole = parseAdminRole(data.newRole) ?? 'NONE';
+  const actorId = String(data.actorId ?? '');
+  const targetEmail = String(data.targetEmail ?? '');
+  return {
+    id: typeof data.id === 'string' && data.id ? data.id : docId,
+    action,
+    targetUserId: String(data.targetUserId ?? ''),
+    targetEmail,
+    targetName: targetEmail,
+    previousRole: prevRole,
+    newRole,
+    actorId,
+    actorName: actorId,
+    actorRole: 'SUPER_ADMIN',
+    reason: String(data.reason ?? ''),
+    createdAt: toIsoString(data.createdAt, fallbackIso),
+  };
+}
+
+function fromFirestoreAdminRecordDoc(
+  docId: string,
+  data: Record<string, unknown>,
+  userProfile?: Record<string, unknown>,
+  fallbackIso: string = new Date().toISOString()
+): AdminRoleAssignment {
+  const uid = typeof data.uid === 'string' && data.uid ? data.uid : docId;
+  const email = String(data.email ?? '');
+  const displayName =
+    typeof userProfile?.displayName === 'string' && userProfile.displayName.trim()
+      ? userProfile.displayName.trim()
+      : email || uid;
+  const baseUserRole: 'CUSTOMER' | 'PROVIDER' =
+    userProfile?.role === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER';
+  const status = data.status === 'REVOKED' ? 'REVOKED' : 'ACTIVE';
+  const adminRole = parseAdminRole(data.adminRole) ?? 'ADMIN';
+  const grantedBy = typeof data.grantedBy === 'string' ? data.grantedBy : 'super_admin';
+  const revokedBy = typeof data.revokedBy === 'string' ? data.revokedBy : null;
+
+  return {
+    userId: uid,
+    email,
+    fullNameAr: displayName,
+    fullNameEn: displayName,
+    baseUserRole,
+    adminRole,
+    status,
+    assignedById: grantedBy,
+    assignedByName: grantedBy,
+    assignedAt: toIsoString(data.grantedAt, fallbackIso),
+    revokedById: revokedBy,
+    revokedByName: revokedBy,
+    revokedAt: data.revokedAt ? toIsoString(data.revokedAt, fallbackIso) : null,
+    revokeReason: typeof data.revokeReason === 'string' ? data.revokeReason : null,
+    updatedAt: toIsoString(data.updatedAt ?? data.grantedAt, fallbackIso),
+  };
+}
+
+function buildReviewableProfileSummary(
+  uid: string,
+  userData: Record<string, unknown>,
+  privateData: Record<string, unknown> | undefined,
+  fallbackIso: string
+): ReviewableProfileSummary {
+  const profileType: ProfileTargetType = userData.role === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER';
+  const displayName =
+    typeof userData.displayName === 'string' && userData.displayName.trim()
+      ? userData.displayName.trim()
+      : uid;
+  const accountStatus = userData.accountStatus === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE';
+  const reviewRound = Math.max(1, Number(userData.reviewRound ?? 1));
+  const reviewVersion = Math.max(1, Number(userData.reviewVersion ?? 1));
+  const email = typeof privateData?.email === 'string' ? privateData.email : '';
+  const phone = typeof privateData?.phone === 'string' ? privateData.phone : '';
+  const address = typeof privateData?.baseAddress === 'string' ? privateData.baseAddress : null;
+  const lat = typeof userData.lat === 'number' ? userData.lat : null;
+  const lng = typeof userData.lng === 'number' ? userData.lng : null;
+  const coordinates = lat !== null && lng !== null ? { lat, lng } : null;
+
+  if (profileType === 'PROVIDER') {
+    const providerType =
+      typeof userData.providerType === 'string' ? userData.providerType : 'CRAFTSMAN';
+    const requiresStorefront =
+      providerType === 'SHOP_STORE' ||
+      providerType === 'TRADER_MERCHANT' ||
+      providerType === 'HYBRID';
+    const storefrontUrl =
+      typeof privateData?.storefrontPhotoUrl === 'string' ? privateData.storefrontPhotoUrl : null;
+
+    return {
+      profileId: uid,
+      profileOwnerId: uid,
+      profileType: 'PROVIDER',
+      fullNameAr: displayName,
+      fullNameEn: displayName,
+      email,
+      phone,
+      accountStatus,
+      verificationStatus: parseKycStatus(userData.kycStatus, 'PENDING_REVIEW'),
+      rejectionReason:
+        typeof userData.kycRejectionReason === 'string' ? userData.kycRejectionReason : null,
+      delayReason: null,
+      reviewRound,
+      reviewVersion,
+      documents: [
+        {
+          key: 'national_id_front_url',
+          labelAr: 'وجه البطاقة المصرية',
+          labelEn: 'National ID Front',
+          url:
+            typeof privateData?.nationalIdFrontUrl === 'string'
+              ? privateData.nationalIdFrontUrl
+              : null,
+          required: true,
+        },
+        {
+          key: 'national_id_back_url',
+          labelAr: 'ظهر البطاقة المصرية',
+          labelEn: 'National ID Back',
+          url:
+            typeof privateData?.nationalIdBackUrl === 'string'
+              ? privateData.nationalIdBackUrl
+              : null,
+          required: true,
+        },
+        ...(requiresStorefront || storefrontUrl
+          ? [
+              {
+                key: 'storefront_photo_url',
+                labelAr: 'صورة واجهة النشاط',
+                labelEn: 'Storefront Photo',
+                url: storefrontUrl,
+                required: requiresStorefront,
+              },
+            ]
+          : []),
+      ],
+      address,
+      coordinates,
+      providerType,
+      activityType: typeof userData.activityType === 'string' ? userData.activityType : null,
+      openTask: null,
+      createdAt: toIsoString(userData.createdAt, fallbackIso),
+    };
+  }
+
+  return {
+    profileId: uid,
+    profileOwnerId: uid,
+    profileType: 'CUSTOMER',
+    fullNameAr: displayName,
+    fullNameEn: displayName,
+    email,
+    phone,
+    accountStatus,
+    verificationStatus: parseKycStatus(userData.profileReviewStatus, 'PENDING_REVIEW'),
+    rejectionReason:
+      typeof userData.kycRejectionReason === 'string' ? userData.kycRejectionReason : null,
+    delayReason: null,
+    reviewRound,
+    reviewVersion,
+    documents: [
+      {
+        key: 'profile_photo_url',
+        labelAr: 'صورة الملف الشخصي',
+        labelEn: 'Profile Photo',
+        url: typeof privateData?.profilePhotoUrl === 'string' ? privateData.profilePhotoUrl : null,
+        required: false,
+      },
+      {
+        key: 'verification_doc_url',
+        labelAr: 'مستند التحقق المرفق',
+        labelEn: 'Verification Document',
+        url:
+          typeof privateData?.verificationDocUrl === 'string'
+            ? privateData.verificationDocUrl
+            : null,
+        required: false,
+      },
+    ],
+    address,
+    coordinates,
+    providerType: null,
+    activityType: null,
+    openTask: null,
+    createdAt: toIsoString(userData.createdAt, fallbackIso),
+  };
+}
+
+// =============================================================================
+// FirestoreProfileReviewPersistenceAdapter
+// =============================================================================
+
+export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPersistenceBackend {
+  private readonly db: ProfileReviewFirestoreClient;
+  private readonly toTimestamp: FirestoreTimestampFactory;
+  private readonly founderEmail: string;
+  private readonly lookupTargetAuthUser?: TargetAuthStatusLookup;
+
+  constructor(options: {
+    db: ProfileReviewFirestoreClient;
+    toTimestamp?: FirestoreTimestampFactory;
+    founderSuperAdminEmail?: string;
+    lookupTargetAuthUser?: TargetAuthStatusLookup;
+  }) {
+    this.db = options.db;
+    this.toTimestamp = options.toTimestamp ?? ((iso) => new Date(iso));
+    this.founderEmail = (options.founderSuperAdminEmail ?? DEFAULT_FOUNDER_EMAIL)
+      .trim()
+      .toLowerCase();
+    this.lookupTargetAuthUser = options.lookupTargetAuthUser;
+  }
+
+  /**
+   * Authoritatively resolves an actor's role from a pre-read `/admins/{uid}` snapshot
+   * (plus Founder bootstrap email parity with `firestore.rules`).
+   */
+  private evaluateAdminActorFromSnapshot(
+    actor: AdminActorIdentity | null | undefined,
+    adminSnap: FirestoreDocSnapshotLike | null,
+    permission: AdminPermission
+  ): AdapterResult<ResolvedAdminActor> {
+    if (!actor || !actor.uid || !VALID_ID_REGEX.test(actor.uid)) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        code: 'UNAUTHENTICATED',
+        messageEn: 'Authentication is required for this administrative action.',
+        messageAr: 'يجب تسجيل الدخول للوصول إلى هذا الإجراء الإداري.',
+      };
+    }
+
+    if (!actor.emailVerified) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'EMAIL_NOT_VERIFIED',
+        messageEn: 'A verified email address is required for administrative access.',
+        messageAr: 'يتطلب هذا الإجراء بريداً إلكترونياً موثقاً.',
+      };
+    }
+
+    const normalizedEmail = (actor.email ?? '').trim().toLowerCase();
+    let resolvedRole: AdminRole | null = null;
+    let resolvedEmail = actor.email?.trim() ?? '';
+
+    if (adminSnap?.exists) {
+      const data = adminSnap.data() ?? {};
+      const status = typeof data.status === 'string' ? data.status : 'ACTIVE';
+      if (status === 'ACTIVE') {
+        resolvedRole = parseAdminRole(data.adminRole) ?? 'ADMIN';
+        if (!resolvedEmail && typeof data.email === 'string') {
+          resolvedEmail = data.email;
+        }
+      } else {
+        // Explicit REVOKED record immediately denies access (unless Founder bootstrap)
+        resolvedRole = null;
+      }
+    }
+
+    // Founder bootstrap parity with `firestore.rules` (`request.auth.token.email == 'coolmou245@gmail.com'`)
+    if (!resolvedRole && normalizedEmail && normalizedEmail === this.founderEmail) {
+      resolvedRole = 'SUPER_ADMIN';
+    }
+
+    if (!resolvedRole) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'FORBIDDEN_ADMIN_ACCESS',
+        messageEn: 'You do not hold an active administrative role.',
+        messageAr: 'غير مصرح لك بالوصول إلى صلاحيات الإدارة.',
+      };
+    }
+
+    if (!hasAdminPermission(resolvedRole, permission)) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'INSUFFICIENT_ADMIN_PERMISSION',
+        messageEn: `Role ${resolvedRole} is not permitted to perform ${permission}.`,
+        messageAr: `دورك الحالي (${resolvedRole}) لا يملك صلاحية (${permission}).`,
+      };
+    }
+
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: {
+        role: resolvedRole,
+        actorId: actor.uid,
+        actorName: actor.displayName?.trim() || resolvedEmail || actor.uid,
+        email: resolvedEmail,
+      },
+    };
+  }
+
+  async authorize(
+    actor: AdminActorIdentity | null | undefined,
+    permission: AdminPermission
+  ): Promise<AdapterResult<ResolvedAdminActor>> {
+    if (!actor || !actor.uid || !VALID_ID_REGEX.test(actor.uid)) {
+      return this.evaluateAdminActorFromSnapshot(actor, null, permission);
+    }
+    const adminSnap = await this.db.doc(`admins/${actor.uid}`).get();
+    return this.evaluateAdminActorFromSnapshot(actor, adminSnap, permission);
+  }
+
+  async listProfiles(params: {
+    actor: AdminActorIdentity | null | undefined;
+    profileType?: 'ALL' | ProfileTargetType;
+    status?: 'ALL' | KycStatus;
+    search?: string;
+  }): Promise<AdapterResult<{ profiles: ReviewableProfileSummary[]; pendingCount: number }>> {
+    const authz = await this.authorize(params.actor, 'profile:read');
+    if (!authz.ok) return authz;
+
+    const nowIso = new Date().toISOString();
+    const typeFilter = params.profileType ?? 'ALL';
+    const statusFilter = params.status ?? 'ALL';
+    const rolesToQuery: ProfileTargetType[] =
+      typeFilter === 'ALL' ? ['PROVIDER', 'CUSTOMER'] : [typeFilter];
+
+    const userDocs: Array<{ id: string; data: Record<string, unknown> }> = [];
+    for (const role of rolesToQuery) {
+      let q = this.db.collection('users').where('role', '==', role);
+      if (statusFilter !== 'ALL') {
+        const statusField = role === 'PROVIDER' ? 'kycStatus' : 'profileReviewStatus';
+        q = q.where(statusField, '==', statusFilter);
+      }
+      q = q.orderBy('createdAt', 'desc').limit(50);
+      const snap = await q.get();
+      for (const doc of snap.docs) {
+        const data = doc.data();
+        if (data) userDocs.push({ id: doc.id, data });
+      }
+    }
+
+    const privateSnaps = await Promise.all(
+      userDocs.map((u) => this.db.doc(`users/${u.id}/private/info`).get())
+    );
+
+    const summaries = userDocs.map((u, i) =>
+      buildReviewableProfileSummary(
+        u.id,
+        u.data,
+        privateSnaps[i]?.exists ? privateSnaps[i].data() : undefined,
+        nowIso
+      )
+    );
+
+    const search = (params.search ?? '').trim().toLowerCase();
+    const filtered = search
+      ? summaries.filter(
+          (item) =>
+            item.profileId.toLowerCase().includes(search) ||
+            item.fullNameEn.toLowerCase().includes(search) ||
+            item.email.toLowerCase().includes(search) ||
+            item.phone.toLowerCase().includes(search)
+        )
+      : summaries;
+
+    filtered.sort((a, b) => {
+      const aPend = a.verificationStatus === 'PENDING_REVIEW' ? 0 : 1;
+      const bPend = b.verificationStatus === 'PENDING_REVIEW' ? 0 : 1;
+      if (aPend !== bPend) return aPend - bPend;
+      return Date.parse(b.createdAt) - Date.parse(a.createdAt);
+    });
+
+    const pendingCount = filtered.filter((p) => p.verificationStatus === 'PENDING_REVIEW').length;
+    return { ok: true, httpStatus: 200, data: { profiles: filtered, pendingCount } };
+  }
+
+  async getProfileDetails(params: {
+    actor: AdminActorIdentity | null | undefined;
+    profileId: string;
+  }): Promise<
+    AdapterResult<{
+      profile: ReviewableProfileSummary;
+      decisions: ProfileReviewRecord[];
+      notes: ProfileReviewNote[];
+      tasks: KycReviewTask[];
+    }>
+  > {
+    const authz = await this.authorize(params.actor, 'profile:history');
+    if (!authz.ok) return authz;
+
+    if (!VALID_ID_REGEX.test(params.profileId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_INPUT',
+        messageEn: 'Invalid profileId.',
+        messageAr: 'معرف الملف غير صالح.',
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const [userSnap, privateSnap, reviewsSnap, notesSnap] = await Promise.all([
+      this.db.doc(`users/${params.profileId}`).get(),
+      this.db.doc(`users/${params.profileId}/private/info`).get(),
+      this.db
+        .collection('profile_reviews')
+        .where('profileId', '==', params.profileId)
+        .orderBy('createdAt', 'desc')
+        .limit(50)
+        .get(),
+      this.db
+        .collection('profile_review_notes')
+        .where('profileId', '==', params.profileId)
+        .orderBy('createdAt', 'desc')
+        .limit(50)
+        .get(),
+    ]);
+
+    if (!userSnap.exists || !userSnap.data()) {
+      return {
+        ok: false,
+        httpStatus: 404,
+        code: 'PROFILE_NOT_FOUND',
+        messageEn: 'Profile not found.',
+        messageAr: 'الملف المطلوب غير موجود.',
+      };
+    }
+
+    const userData = userSnap.data()!;
+    if (userData.role !== 'CUSTOMER' && userData.role !== 'PROVIDER') {
+      return {
+        ok: false,
+        httpStatus: 404,
+        code: 'PROFILE_NOT_FOUND',
+        messageEn: 'Target account is not a reviewable customer or provider profile.',
+        messageAr: 'الحساب المطلوب ليس ملف عميل أو مقدم خدمة.',
+      };
+    }
+
+    const profile = buildReviewableProfileSummary(
+      userSnap.id,
+      userData,
+      privateSnap.exists ? privateSnap.data() : undefined,
+      nowIso
+    );
+    const decisions = reviewsSnap.docs
+      .filter((d) => Boolean(d.data()))
+      .map((d) => fromFirestoreProfileReviewDoc(d.id, d.data()!, nowIso));
+    const notes = notesSnap.docs
+      .filter((d) => Boolean(d.data()))
+      .map((d) => fromFirestoreProfileReviewNoteDoc(d.id, d.data()!, nowIso));
+
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: { profile, decisions, notes, tasks: [] },
+    };
+  }
+
+  /**
+   * Atomically persists a profile review decision in a single Firestore transaction:
+   * - Re-verifies active reviewer permissions from `/admins/{actorUid}` inside the transaction.
+   * - Checks idempotency key (if supplied) so duplicate retries create zero extra records.
+   * - Enforces optimistic concurrency (`expectedVersion === currentVersion`) -> 409 on conflict.
+   * - Validates Blueprint §D.5 provider KYC documents before allowing `APPROVED`.
+   * - Updates ONLY review-scoped fields on `/users/{profileId}` (preserving `role`, `accountStatus`, etc.).
+   * - Appends immutable `/profile_reviews/{reviewId}` and `/audit_logs/{auditId}` atomically.
+   */
+  async submitReviewDecision(params: {
+    actor: AdminActorIdentity | null | undefined;
+    profileId: string;
+    profileType: ProfileTargetType;
+    decisionType: ProfileReviewDecisionType;
+    reason?: string;
+    internalNote?: string;
+    requestedFields?: Partial<Record<CorrectionFieldKey, string>>;
+    expectedVersion?: number;
+    idempotencyKey?: string;
+    nowIso?: string;
+  }): Promise<
+    AdapterResult<{
+      reviewRecord: ProfileReviewRecord;
+      newStatus: KycStatus;
+      newVersion: number;
+      duplicate?: boolean;
+    }>
+  > {
+    if (!params.actor || !params.actor.uid || !VALID_ID_REGEX.test(params.actor.uid)) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        code: 'UNAUTHENTICATED',
+        messageEn: 'Authentication is required for this administrative action.',
+        messageAr: 'يجب تسجيل الدخول للوصول إلى هذا الإجراء الإداري.',
+      };
+    }
+    if (!VALID_ID_REGEX.test(params.profileId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_INPUT',
+        messageEn: 'Invalid profileId.',
+        messageAr: 'معرف الملف غير صالح.',
+      };
+    }
+
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const reason = (params.reason ?? '').trim();
+    const internalNote = (params.internalNote ?? '').trim() || null;
+
+    if (
+      (params.decisionType === 'REJECTED' || params.decisionType === 'CHANGES_REQUESTED') &&
+      reason.length < 3
+    ) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'REASON_REQUIRED',
+        messageEn:
+          params.decisionType === 'REJECTED'
+            ? 'A clear rejection reason (3+ chars) is mandatory.'
+            : 'A clear change-request explanation (3+ chars) is mandatory.',
+        messageAr:
+          params.decisionType === 'REJECTED'
+            ? 'يجب إدخال سبب واضح للرفض (3 أحرف على الأقل).'
+            : 'يجب إدخال شرح واضح للتعديلات المطلوبة (3 أحرف على الأقل).',
+      };
+    }
+
+    const idemKey = normalizeIdempotencyKey(params.idempotencyKey);
+    const reviewId = idemKey
+      ? deterministicId('prev', `decision:${params.profileId}`, idemKey)
+      : generateId('prev');
+    const auditId = idemKey
+      ? deterministicId('aud', `decision:${params.profileId}`, idemKey)
+      : generateId('aud');
+
+    const actorAdminRef = this.db.doc(`admins/${params.actor.uid}`);
+    const userRef = this.db.doc(`users/${params.profileId}`);
+    const privateRef = this.db.doc(`users/${params.profileId}/private/info`);
+    const reviewRef = this.db.doc(`profile_reviews/${reviewId}`);
+    const auditRef = this.db.doc(`audit_logs/${auditId}`);
+
+    return this.db.runTransaction(async (tx) => {
+      // Phase 1: ALL READS BEFORE ANY WRITES
+      const [actorAdminSnap, userSnap, privateSnap, existingReviewSnap] = await Promise.all([
+        tx.get(actorAdminRef),
+        tx.get(userRef),
+        tx.get(privateRef),
+        idemKey ? tx.get(reviewRef) : Promise.resolve(null),
+      ]);
+
+      // Phase 2: AUTHORIZATION & VALIDATION
+      const authz = this.evaluateAdminActorFromSnapshot(
+        params.actor,
+        actorAdminSnap,
+        'profile:review'
+      );
+      if (!authz.ok) return authz;
+
+      if (existingReviewSnap?.exists && existingReviewSnap.data()) {
+        const existingRec = fromFirestoreProfileReviewDoc(
+          existingReviewSnap.id,
+          existingReviewSnap.data()!,
+          nowIso
+        );
+        if (
+          existingRec.profileId !== params.profileId ||
+          existingRec.decisionType !== params.decisionType
+        ) {
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: 'IDEMPOTENCY_KEY_CONFLICT',
+            messageEn: 'Idempotency key was already used for a different review decision.',
+            messageAr: 'مفتاح منع التكرار مستخدم مسبقاً لقرار مراجعة مختلف.',
+          };
+        }
+        return {
+          ok: true,
+          httpStatus: 200,
+          data: {
+            reviewRecord: existingRec,
+            newStatus: existingRec.newStatus,
+            newVersion: existingRec.newVersion,
+            duplicate: true,
+          },
+        };
+      }
+
+      if (!userSnap.exists || !userSnap.data()) {
+        return {
+          ok: false,
+          httpStatus: 404,
+          code: 'PROFILE_NOT_FOUND',
+          messageEn:
+            params.profileType === 'PROVIDER'
+              ? 'Provider profile not found.'
+              : 'Customer profile not found.',
+          messageAr:
+            params.profileType === 'PROVIDER'
+              ? 'ملف مقدم الخدمة غير موجود.'
+              : 'ملف العميل غير موجود.',
+        };
+      }
+
+      const userData = userSnap.data()!;
+      const privateData = privateSnap.exists ? privateSnap.data() ?? {} : {};
+      if (userData.role !== params.profileType) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: 'PROFILE_TYPE_MISMATCH',
+          messageEn: `Target profile role (${String(userData.role)}) does not match requested profileType (${params.profileType}).`,
+          messageAr: 'نوع الملف المرسل لا يطابق نوع الحساب المخزن.',
+        };
+      }
+
+      const currentVersion = Math.max(1, Math.round(Number(userData.reviewVersion ?? 1)));
+      if (
+        typeof params.expectedVersion === 'number' &&
+        params.expectedVersion !== currentVersion
+      ) {
+        return {
+          ok: false,
+          httpStatus: 409,
+          code: 'CONCURRENT_REVIEW_CONFLICT',
+          messageEn: `Concurrent review conflict: expected version ${params.expectedVersion}, found version ${currentVersion}.`,
+          messageAr:
+            'تم تعديل حالة هذا الملف بواسطة مراجع آخر في نفس الوقت. يرجى تحديث الصفحة ومراجعة الحالة الحالية.',
+        };
+      }
+
+      // Blueprint §D.5 document requirement for Provider approval
+      if (params.profileType === 'PROVIDER' && params.decisionType === 'APPROVED') {
+        const front =
+          typeof privateData.nationalIdFrontUrl === 'string'
+            ? privateData.nationalIdFrontUrl.trim()
+            : '';
+        const back =
+          typeof privateData.nationalIdBackUrl === 'string'
+            ? privateData.nationalIdBackUrl.trim()
+            : '';
+        const providerType = String(userData.providerType ?? 'CRAFTSMAN');
+        const requiresStorefront =
+          providerType === 'SHOP_STORE' ||
+          providerType === 'TRADER_MERCHANT' ||
+          providerType === 'HYBRID';
+        const storefront =
+          typeof privateData.storefrontPhotoUrl === 'string'
+            ? privateData.storefrontPhotoUrl.trim()
+            : '';
+
+        if (!front || !back) {
+          return {
+            ok: false,
+            httpStatus: 400,
+            code: 'MISSING_REQUIRED_KYC_DOCUMENTS',
+            messageEn: 'Cannot approve provider profile without National ID front and back.',
+            messageAr: 'لا يمكن اعتماد الملف قبل استيفاء صورتي وجه وظهر البطاقة المصرية.',
+          };
+        }
+        if (requiresStorefront && !storefront) {
+          return {
+            ok: false,
+            httpStatus: 400,
+            code: 'STOREFRONT_PHOTO_REQUIRED',
+            messageEn: 'Storefront photo is required before approving this provider type.',
+            messageAr: 'يتطلب هذا النوع من النشاط صورة واجهة المحل قبل الاعتماد.',
+          };
+        }
+      }
+
+      const statusField = params.profileType === 'PROVIDER' ? 'kycStatus' : 'profileReviewStatus';
+      const previousStatus = parseKycStatus(userData[statusField], 'PENDING_REVIEW');
+      const newStatus: KycStatus =
+        params.decisionType === 'APPROVED'
+          ? 'APPROVED'
+          : params.decisionType === 'REJECTED'
+          ? 'REJECTED'
+          : 'PENDING_REVIEW';
+      const reviewRound = Math.max(1, Math.round(Number(userData.reviewRound ?? 1)));
+      const newVersion = currentVersion + 1;
+
+      const reviewRecord: ProfileReviewRecord = {
+        id: reviewId,
+        profileId: params.profileId,
+        profileOwnerId: params.profileId,
+        profileType: params.profileType,
+        reviewerId: authz.data.actorId,
+        reviewerName: authz.data.actorName,
+        reviewerRole: authz.data.role,
+        previousStatus,
+        newStatus,
+        decisionType: params.decisionType,
+        reason: reason || null,
+        internalNote,
+        reviewRound,
+        previousVersion: currentVersion,
+        newVersion,
+        createdAt: nowIso,
+      };
+
+      // Build sanitized UserProfile update preserving existing schema fields strictly
+      // (NEVER writes internalNote, NEVER alters role or accountStatus)
+      const nextUserDoc: Record<string, unknown> = {
+        ...userData,
+        [statusField]: newStatus,
+        reviewRound,
+        reviewVersion: newVersion,
+        updatedAt: this.toTimestamp(nowIso),
+      };
+      if (params.decisionType === 'REJECTED' || params.decisionType === 'CHANGES_REQUESTED') {
+        nextUserDoc.kycRejectionReason = reason.slice(0, 500);
+      } else {
+        delete nextUserDoc.kycRejectionReason;
+      }
+      if (params.profileType === 'PROVIDER' && newStatus !== 'APPROVED') {
+        nextUserDoc.isAvailable = false;
+      }
+
+      // Phase 3: ATOMIC WRITES
+      tx.set(userRef, nextUserDoc, { merge: false });
+      tx.set(reviewRef, toFirestoreProfileReviewRecordDoc(reviewRecord, this.toTimestamp), {
+        merge: false,
+      });
+      tx.set(
+        auditRef,
+        toFirestoreAuditLogDoc(
+          {
+            id: auditId,
+            actorId: authz.data.actorId,
+            action: `PROFILE_REVIEW_${params.decisionType}`,
+            targetType: params.profileType,
+            targetId: params.profileId,
+            summary: `${params.profileType} profile review (${params.profileId}): ${params.decisionType} (${previousStatus} -> ${newStatus})`,
+            createdAt: nowIso,
+          },
+          this.toTimestamp
+        ),
+        { merge: false }
+      );
+
+      return {
+        ok: true,
+        httpStatus: 200,
+        data: { reviewRecord, newStatus, newVersion, duplicate: false },
+      };
+    });
+  }
+
+  /**
+   * Atomically persists an append-only internal reviewer note + audit log entry.
+   * Never modifies user-readable profile documents.
+   */
+  async addInternalNote(params: {
+    actor: AdminActorIdentity | null | undefined;
+    profileId: string;
+    profileType: ProfileTargetType;
+    note: string;
+    idempotencyKey?: string;
+    nowIso?: string;
+  }): Promise<AdapterResult<{ reviewNote: ProfileReviewNote; duplicate?: boolean }>> {
+    if (!params.actor || !params.actor.uid || !VALID_ID_REGEX.test(params.actor.uid)) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        code: 'UNAUTHENTICATED',
+        messageEn: 'Authentication is required for this administrative action.',
+        messageAr: 'يجب تسجيل الدخول للوصول إلى هذا الإجراء الإداري.',
+      };
+    }
+    if (!VALID_ID_REGEX.test(params.profileId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_INPUT',
+        messageEn: 'Invalid profileId.',
+        messageAr: 'معرف الملف غير صالح.',
+      };
+    }
+
+    const trimmed = params.note.trim();
+    if (trimmed.length < 3 || trimmed.length > 1000) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_NOTE',
+        messageEn: 'Internal review note must be between 3 and 1000 characters.',
+        messageAr: 'يجب أن تكون الملاحظة الداخلية بين 3 و 1000 حرف.',
+      };
+    }
+
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const idemKey = normalizeIdempotencyKey(params.idempotencyKey);
+    const noteId = idemKey
+      ? deterministicId('pnote', `note:${params.profileId}`, idemKey)
+      : generateId('pnote');
+    const auditId = idemKey
+      ? deterministicId('aud', `note:${params.profileId}`, idemKey)
+      : generateId('aud');
+
+    const actorAdminRef = this.db.doc(`admins/${params.actor.uid}`);
+    const userRef = this.db.doc(`users/${params.profileId}`);
+    const noteRef = this.db.doc(`profile_review_notes/${noteId}`);
+    const auditRef = this.db.doc(`audit_logs/${auditId}`);
+
+    return this.db.runTransaction(async (tx) => {
+      // Phase 1: ALL READS FIRST
+      const [actorAdminSnap, userSnap, existingNoteSnap] = await Promise.all([
+        tx.get(actorAdminRef),
+        tx.get(userRef),
+        idemKey ? tx.get(noteRef) : Promise.resolve(null),
+      ]);
+
+      // Phase 2: AUTH & VALIDATION
+      const authz = this.evaluateAdminActorFromSnapshot(params.actor, actorAdminSnap, 'profile:note');
+      if (!authz.ok) return authz;
+
+      if (existingNoteSnap?.exists && existingNoteSnap.data()) {
+        const existingNote = fromFirestoreProfileReviewNoteDoc(
+          existingNoteSnap.id,
+          existingNoteSnap.data()!,
+          nowIso
+        );
+        return {
+          ok: true,
+          httpStatus: 200,
+          data: { reviewNote: existingNote, duplicate: true },
+        };
+      }
+
+      if (!userSnap.exists || !userSnap.data()) {
+        return {
+          ok: false,
+          httpStatus: 404,
+          code: 'PROFILE_NOT_FOUND',
+          messageEn: 'Target profile not found.',
+          messageAr: 'الملف المطلوب غير موجود.',
+        };
+      }
+
+      const reviewNote: ProfileReviewNote = {
+        id: noteId,
+        profileId: params.profileId,
+        profileOwnerId: params.profileId,
+        profileType: params.profileType,
+        reviewerId: authz.data.actorId,
+        reviewerName: authz.data.actorName,
+        reviewerRole: authz.data.role,
+        note: trimmed,
+        createdAt: nowIso,
+      };
+
+      // Phase 3: ATOMIC WRITES
+      tx.set(noteRef, toFirestoreProfileReviewNoteDoc(reviewNote, this.toTimestamp), {
+        merge: false,
+      });
+      tx.set(
+        auditRef,
+        toFirestoreAuditLogDoc(
+          {
+            id: auditId,
+            actorId: authz.data.actorId,
+            action: 'PROFILE_REVIEW_NOTE_ADDED',
+            targetType: params.profileType,
+            targetId: params.profileId,
+            summary: `Added internal review note on ${params.profileType.toLowerCase()} profile ${params.profileId}`,
+            createdAt: nowIso,
+          },
+          this.toTimestamp
+        ),
+        { merge: false }
+      );
+
+      return { ok: true, httpStatus: 201, data: { reviewNote, duplicate: false } };
+    });
+  }
+
+  async searchAssignableAccounts(params: {
+    actor: AdminActorIdentity | null | undefined;
+    query: string;
+  }): Promise<AdapterResult<{ accounts: AssignableAccountSummary[] }>> {
+    const authz = await this.authorize(params.actor, 'roles:read');
+    if (!authz.ok) return authz;
+
+    const q = params.query.trim().toLowerCase();
+    const [providersSnap, customersSnap, adminsSnap] = await Promise.all([
+      this.db.collection('users').where('role', '==', 'PROVIDER').limit(50).get(),
+      this.db.collection('users').where('role', '==', 'CUSTOMER').limit(50).get(),
+      this.db.collection('admins').limit(MAX_QUERY_LIMIT).get(),
+    ]);
+
+    const activeAdminMap = new Map<string, AdminRole>();
+    for (const d of adminsSnap.docs) {
+      const data = d.data();
+      if (data && (data.status === 'ACTIVE' || !('status' in data))) {
+        const role = parseAdminRole(data.adminRole) ?? 'ADMIN';
+        activeAdminMap.set(d.id, role);
+      }
+    }
+
+    const userDocs = [...providersSnap.docs, ...customersSnap.docs].filter((d) => Boolean(d.data()));
+    const privateSnaps = await Promise.all(
+      userDocs.map((d) => this.db.doc(`users/${d.id}/private/info`).get())
+    );
+
+    const accounts: AssignableAccountSummary[] = userDocs.map((d, idx) => {
+      const u = d.data()!;
+      const p = privateSnaps[idx]?.exists ? privateSnaps[idx].data() : undefined;
+      const name = typeof u.displayName === 'string' && u.displayName ? u.displayName : d.id;
+      return {
+        userId: d.id,
+        email: typeof p?.email === 'string' ? p.email : '',
+        emailVerified: u.emailVerified !== false,
+        fullNameAr: name,
+        fullNameEn: name,
+        baseUserRole: u.role === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER',
+        accountStatus: u.accountStatus === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE',
+        currentAdminRole: activeAdminMap.get(d.id) ?? 'NONE',
+      };
+    });
+
+    const filtered = q
+      ? accounts.filter(
+          (a) =>
+            a.userId.toLowerCase().includes(q) ||
+            a.email.toLowerCase().includes(q) ||
+            a.fullNameEn.toLowerCase().includes(q)
+        )
+      : accounts;
+
+    return { ok: true, httpStatus: 200, data: { accounts: filtered } };
+  }
+
+  async listRoleAssignments(actor: AdminActorIdentity | null | undefined): Promise<
+    AdapterResult<{
+      activeAssignments: AdminRoleAssignment[];
+      allAssignments: AdminRoleAssignment[];
+      history: AdminRoleHistoryEntry[];
+    }>
+  > {
+    const authz = await this.authorize(actor, 'roles:read');
+    if (!authz.ok) return authz;
+
+    const nowIso = new Date().toISOString();
+    const [adminsSnap, historySnap] = await Promise.all([
+      this.db.collection('admins').limit(MAX_QUERY_LIMIT).get(),
+      this.db
+        .collection('admin_role_history')
+        .orderBy('createdAt', 'desc')
+        .limit(MAX_QUERY_LIMIT)
+        .get(),
+    ]);
+
+    const adminDocs = adminsSnap.docs.filter((d) => Boolean(d.data()));
+    const userSnaps = await Promise.all(
+      adminDocs.map((d) => this.db.doc(`users/${d.id}`).get())
+    );
+
+    const allAssignments = adminDocs.map((d, idx) =>
+      fromFirestoreAdminRecordDoc(
+        d.id,
+        d.data()!,
+        userSnaps[idx]?.exists ? userSnaps[idx].data() : undefined,
+        nowIso
+      )
+    );
+    const activeAssignments = allAssignments.filter((a) => a.status === 'ACTIVE');
+    const history = historySnap.docs
+      .filter((d) => Boolean(d.data()))
+      .map((d) => fromFirestoreAdminRoleHistoryDoc(d.id, d.data()!, nowIso));
+
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: { activeAssignments, allAssignments, history },
+    };
+  }
+
+  /**
+   * Resolves a target user's UID from either a direct UID or verified email before entering
+   * the atomic role assignment transaction.
+   */
+  private async resolveTargetUid(targetIdentifier: string): Promise<string | null> {
+    const trimmed = targetIdentifier.trim();
+    if (!trimmed) return null;
+
+    if (!trimmed.includes('@') && VALID_ID_REGEX.test(trimmed)) {
+      const directSnap = await this.db.doc(`users/${trimmed}`).get();
+      if (directSnap.exists) return trimmed;
+    }
+
+    const needle = trimmed.toLowerCase();
+    const [providersSnap, customersSnap] = await Promise.all([
+      this.db.collection('users').where('role', '==', 'PROVIDER').limit(50).get(),
+      this.db.collection('users').where('role', '==', 'CUSTOMER').limit(50).get(),
+    ]);
+    const docs = [...providersSnap.docs, ...customersSnap.docs];
+    const privates = await Promise.all(
+      docs.map((d) => this.db.doc(`users/${d.id}/private/info`).get())
+    );
+
+    for (let i = 0; i < docs.length; i += 1) {
+      const uid = docs[i].id;
+      const email =
+        privates[i]?.exists && typeof privates[i].data()?.email === 'string'
+          ? String(privates[i].data()?.email).trim().toLowerCase()
+          : '';
+      if (uid.toLowerCase() === needle || (email && email === needle)) {
+        return uid;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Atomically assigns `PROFILE_REVIEW_ADMIN` in a single Firestore transaction:
+   * - Strictly `SUPER_ADMIN` only (re-verified inside transaction).
+   * - Blocks role escalation (`targetRole !== 'PROFILE_REVIEW_ADMIN'`), self-assignment,
+   *   Founder modification, unverified targets, suspended targets, and duplicate active assignments.
+   * - Atomically writes `/admins/{targetUid}`, append-only `/admin_role_history/{entryId}`,
+   *   and append-only `/audit_logs/{auditId}`.
+   */
+  async assignProfileReviewAdmin(params: {
+    actor: AdminActorIdentity | null | undefined;
+    targetIdentifier: string;
+    targetRole?: AdminRole;
+    reason?: string;
+    idempotencyKey?: string;
+    nowIso?: string;
+  }): Promise<
+    AdapterResult<{
+      assignment: AdminRoleAssignment;
+      historyEntry: AdminRoleHistoryEntry;
+      duplicate?: boolean;
+    }>
+  > {
+    if (!params.actor || !params.actor.uid || !VALID_ID_REGEX.test(params.actor.uid)) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        code: 'UNAUTHENTICATED',
+        messageEn: 'Authentication is required for this administrative action.',
+        messageAr: 'يجب تسجيل الدخول للوصول إلى هذا الإجراء الإداري.',
+      };
+    }
+
+    // Preliminary authz check before querying users collection
+    const preAuthz = await this.authorize(params.actor, 'roles:assign');
+    if (!preAuthz.ok) return preAuthz;
+    if (preAuthz.data.role !== 'SUPER_ADMIN') {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'SUPER_ADMIN_REQUIRED',
+        messageEn: 'Assigning administrative roles is restricted to Super Admin only.',
+        messageAr: 'تعيين الأدوار الإدارية مقصور على المؤسس / المشرف الأعلى فقط.',
+      };
+    }
+
+    const desiredRole: AdminRole = params.targetRole ?? 'PROFILE_REVIEW_ADMIN';
+    if (desiredRole !== 'PROFILE_REVIEW_ADMIN') {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'ROLE_ESCALATION_BLOCKED',
+        messageEn: 'This workflow only permits assigning the restricted PROFILE_REVIEW_ADMIN role.',
+        messageAr: 'هذا المسار مخصص فقط لتعيين دور مشرف مراجعة الملفات (PROFILE_REVIEW_ADMIN).',
+      };
+    }
+
+    const needle = params.targetIdentifier.trim().toLowerCase();
+    if (!needle) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'TARGET_REQUIRED',
+        messageEn: 'Provide a verified email address or user ID.',
+        messageAr: 'يرجى إدخال البريد الإلكتروني الموثق أو معرف الحساب.',
+      };
+    }
+
+    if (
+      needle === this.founderEmail ||
+      needle === params.actor.uid.toLowerCase() ||
+      (params.actor.email && needle === params.actor.email.trim().toLowerCase())
+    ) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'SELF_OR_FOUNDER_ASSIGNMENT_FORBIDDEN',
+        messageEn: 'Cannot self-assign or modify the Founder Super Admin role.',
+        messageAr: 'لا يمكن تعيين أو تعديل صلاحيات حساب المؤسس أو التعيين الذاتي.',
+      };
+    }
+
+    const targetUid = await this.resolveTargetUid(params.targetIdentifier);
+    if (!targetUid) {
+      return {
+        ok: false,
+        httpStatus: 404,
+        code: 'TARGET_ACCOUNT_NOT_FOUND',
+        messageEn: 'No existing account matches that email or user ID.',
+        messageAr: 'لم يتم العثور على حساب مطابق لهذا البريد الإلكتروني أو المعرف.',
+      };
+    }
+
+    if (targetUid === params.actor.uid) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'SELF_OR_FOUNDER_ASSIGNMENT_FORBIDDEN',
+        messageEn: 'Cannot self-assign an administrative role.',
+        messageAr: 'لا يمكن التعيين الذاتي لصلاحية إدارية.',
+      };
+    }
+
+    // Optional Firebase Auth verification hook when configured
+    if (this.lookupTargetAuthUser) {
+      const authStatus = await this.lookupTargetAuthUser(targetUid);
+      if (!authStatus || !authStatus.emailVerified) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: 'TARGET_EMAIL_UNVERIFIED',
+          messageEn: 'Target account must have a verified email address before role assignment.',
+          messageAr: 'يجب أن يكون البريد الإلكتروني للحساب المستهدف موثقاً قبل تعيين الصلاحية.',
+        };
+      }
+      if (authStatus.disabled) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: 'TARGET_ACCOUNT_SUSPENDED',
+          messageEn: 'Cannot assign an administrative role to a disabled account.',
+          messageAr: 'لا يمكن تعيين صلاحية إدارية لحساب معطل.',
+        };
+      }
+    }
+
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const reason = (params.reason ?? '').trim() || 'Assigned dedicated Profile Review Admin permissions';
+    const idemKey = normalizeIdempotencyKey(params.idempotencyKey);
+    const historyId = idemKey
+      ? deterministicId('rolehist', `assign:${targetUid}`, idemKey)
+      : generateId('rolehist');
+    const auditId = idemKey
+      ? deterministicId('aud', `assign:${targetUid}`, idemKey)
+      : generateId('aud');
+
+    const actorAdminRef = this.db.doc(`admins/${params.actor.uid}`);
+    const targetUserRef = this.db.doc(`users/${targetUid}`);
+    const targetPrivateRef = this.db.doc(`users/${targetUid}/private/info`);
+    const targetAdminRef = this.db.doc(`admins/${targetUid}`);
+    const historyRef = this.db.doc(`admin_role_history/${historyId}`);
+    const auditRef = this.db.doc(`audit_logs/${auditId}`);
+
+    return this.db.runTransaction(async (tx) => {
+      // Phase 1: ALL READS BEFORE WRITES
+      const [
+        actorAdminSnap,
+        targetUserSnap,
+        targetPrivateSnap,
+        targetAdminSnap,
+        existingHistorySnap,
+      ] = await Promise.all([
+        tx.get(actorAdminRef),
+        tx.get(targetUserRef),
+        tx.get(targetPrivateRef),
+        tx.get(targetAdminRef),
+        idemKey ? tx.get(historyRef) : Promise.resolve(null),
+      ]);
+
+      // Phase 2: AUTHORIZATION & VALIDATION
+      const authz = this.evaluateAdminActorFromSnapshot(params.actor, actorAdminSnap, 'roles:assign');
+      if (!authz.ok) return authz;
+      if (authz.data.role !== 'SUPER_ADMIN') {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: 'SUPER_ADMIN_REQUIRED',
+          messageEn: 'Assigning administrative roles is restricted to Super Admin only.',
+          messageAr: 'تعيين الأدوار الإدارية مقصور على المؤسس / المشرف الأعلى فقط.',
+        };
+      }
+
+      if (existingHistorySnap?.exists && existingHistorySnap.data() && targetAdminSnap.exists && targetAdminSnap.data()) {
+        return {
+          ok: true,
+          httpStatus: 200,
+          data: {
+            assignment: fromFirestoreAdminRecordDoc(
+              targetAdminSnap.id,
+              targetAdminSnap.data()!,
+              targetUserSnap.data(),
+              nowIso
+            ),
+            historyEntry: fromFirestoreAdminRoleHistoryDoc(
+              existingHistorySnap.id,
+              existingHistorySnap.data()!,
+              nowIso
+            ),
+            duplicate: true,
+          },
+        };
+      }
+
+      if (!targetUserSnap.exists || !targetUserSnap.data()) {
+        return {
+          ok: false,
+          httpStatus: 404,
+          code: 'TARGET_ACCOUNT_NOT_FOUND',
+          messageEn: 'Target account not found.',
+          messageAr: 'لم يتم العثور على الحساب المستهدف.',
+        };
+      }
+
+      const targetUser = targetUserSnap.data()!;
+      const targetPrivate = targetPrivateSnap.exists ? targetPrivateSnap.data() ?? {} : {};
+      const targetEmail = typeof targetPrivate.email === 'string' ? targetPrivate.email.trim() : '';
+
+      if (targetEmail.toLowerCase() === this.founderEmail) {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: 'SELF_OR_FOUNDER_ASSIGNMENT_FORBIDDEN',
+          messageEn: 'Cannot modify the Founder Super Admin role.',
+          messageAr: 'لا يمكن تعديل صلاحيات حساب المؤسس.',
+        };
+      }
+
+      if (targetUser.emailVerified === false || !targetEmail) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: 'TARGET_EMAIL_UNVERIFIED',
+          messageEn: 'Target account must have a verified email address before role assignment.',
+          messageAr: 'يجب أن يكون البريد الإلكتروني للحساب المستهدف موثقاً قبل تعيين الصلاحية.',
+        };
+      }
+
+      if (targetUser.accountStatus !== 'ACTIVE') {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: 'TARGET_ACCOUNT_SUSPENDED',
+          messageEn: 'Cannot assign an administrative role to a suspended account.',
+          messageAr: 'لا يمكن تعيين صلاحية إدارية لحساب موقوف.',
+        };
+      }
+
+      const existingAdmin = targetAdminSnap.exists ? targetAdminSnap.data() : undefined;
+      const existingStatus =
+        existingAdmin && typeof existingAdmin.status === 'string' ? existingAdmin.status : null;
+      const existingRole = existingAdmin ? parseAdminRole(existingAdmin.adminRole) : null;
+
+      if (existingAdmin && (existingStatus === 'ACTIVE' || !existingStatus)) {
+        if (existingRole === 'PROFILE_REVIEW_ADMIN') {
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: 'ROLE_ALREADY_ASSIGNED',
+            messageEn: 'This account already holds the PROFILE_REVIEW_ADMIN role.',
+            messageAr: 'هذا الحساب يملك بالفعل صلاحية مشرف مراجعة الملفات.',
+          };
+        }
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: 'ROLE_ESCALATION_BLOCKED',
+          messageEn: 'Cannot overwrite an existing higher administrative role through this workflow.',
+          messageAr: 'لا يمكن تعديل دور إداري أعلى من خلال هذا المسار.',
+        };
+      }
+
+      const grantedAtIso = existingAdmin?.grantedAt
+        ? toIsoString(existingAdmin.grantedAt, nowIso)
+        : nowIso;
+      const targetName =
+        typeof targetUser.displayName === 'string' && targetUser.displayName.trim()
+          ? targetUser.displayName.trim()
+          : targetEmail;
+
+      const assignment: AdminRoleAssignment = {
+        userId: targetUid,
+        email: targetEmail,
+        fullNameAr: targetName,
+        fullNameEn: targetName,
+        baseUserRole: targetUser.role === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER',
+        adminRole: 'PROFILE_REVIEW_ADMIN',
+        status: 'ACTIVE',
+        assignedById: authz.data.actorId,
+        assignedByName: authz.data.actorName,
+        assignedAt: grantedAtIso,
+        revokedById: null,
+        revokedByName: null,
+        revokedAt: null,
+        revokeReason: null,
+        updatedAt: nowIso,
+      };
+
+      const historyEntry: AdminRoleHistoryEntry = {
+        id: historyId,
+        action: 'ASSIGNED',
+        targetUserId: targetUid,
+        targetEmail,
+        targetName,
+        previousRole: 'NONE',
+        newRole: 'PROFILE_REVIEW_ADMIN',
+        actorId: authz.data.actorId,
+        actorName: authz.data.actorName,
+        actorRole: 'SUPER_ADMIN',
+        reason,
+        createdAt: nowIso,
+      };
+
+      // Phase 3: ATOMIC WRITES
+      tx.set(
+        targetAdminRef,
+        toFirestoreAdminRecordDoc(
+          {
+            uid: targetUid,
+            email: targetEmail,
+            adminRole: 'PROFILE_REVIEW_ADMIN',
+            status: 'ACTIVE',
+            grantedBy: authz.data.actorId,
+            grantedAt: grantedAtIso,
+            updatedAt: nowIso,
+          },
+          this.toTimestamp
+        ),
+        { merge: false }
+      );
+      tx.set(
+        historyRef,
+        toFirestoreAdminRoleHistoryDoc(
+          {
+            id: historyId,
+            action: 'ASSIGNED',
+            targetUserId: targetUid,
+            targetEmail,
+            previousRole: 'NONE',
+            newRole: 'PROFILE_REVIEW_ADMIN',
+            actorId: authz.data.actorId,
+            actorRole: 'SUPER_ADMIN',
+            reason,
+            createdAt: nowIso,
+          },
+          this.toTimestamp
+        ),
+        { merge: false }
+      );
+      tx.set(
+        auditRef,
+        toFirestoreAuditLogDoc(
+          {
+            id: auditId,
+            actorId: authz.data.actorId,
+            action: 'ADMIN_ROLE_ASSIGNED',
+            targetType: 'ADMIN_ROLE',
+            targetId: targetUid,
+            summary: `Assigned PROFILE_REVIEW_ADMIN to ${targetEmail} (${targetUid})`,
+            createdAt: nowIso,
+          },
+          this.toTimestamp
+        ),
+        { merge: false }
+      );
+
+      return {
+        ok: true,
+        httpStatus: 201,
+        data: { assignment, historyEntry, duplicate: false },
+      };
+    });
+  }
+
+  /**
+   * Atomically revokes an active `PROFILE_REVIEW_ADMIN` role with immediate effect:
+   * - Strictly `SUPER_ADMIN` only (re-verified inside transaction).
+   * - Flips `/admins/{targetUserId}.status` to `'REVOKED'`, writes append-only
+   *   `/admin_role_history/{entryId}`, and writes `/audit_logs/{auditId}` atomically.
+   */
+  async revokeProfileReviewAdmin(params: {
+    actor: AdminActorIdentity | null | undefined;
+    targetUserId: string;
+    reason: string;
+    idempotencyKey?: string;
+    nowIso?: string;
+  }): Promise<
+    AdapterResult<{
+      assignment: AdminRoleAssignment;
+      historyEntry: AdminRoleHistoryEntry;
+      duplicate?: boolean;
+    }>
+  > {
+    if (!params.actor || !params.actor.uid || !VALID_ID_REGEX.test(params.actor.uid)) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        code: 'UNAUTHENTICATED',
+        messageEn: 'Authentication is required for this administrative action.',
+        messageAr: 'يجب تسجيل الدخول للوصول إلى هذا الإجراء الإداري.',
+      };
+    }
+    if (!VALID_ID_REGEX.test(params.targetUserId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_INPUT',
+        messageEn: 'Invalid targetUserId.',
+        messageAr: 'معرف الحساب غير صالح.',
+      };
+    }
+
+    const reason = params.reason.trim();
+    if (reason.length < 3) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'REASON_REQUIRED',
+        messageEn: 'A revocation reason (3+ chars) is required.',
+        messageAr: 'يرجى كتابة سبب سحب الصلاحية (3 أحرف على الأقل).',
+      };
+    }
+
+    if (params.targetUserId === params.actor.uid) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'SELF_OR_FOUNDER_ASSIGNMENT_FORBIDDEN',
+        messageEn: 'Cannot self-revoke the Founder Super Admin role.',
+        messageAr: 'لا يمكن سحب صلاحيات المؤسس ذاتياً.',
+      };
+    }
+
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const idemKey = normalizeIdempotencyKey(params.idempotencyKey);
+    const historyId = idemKey
+      ? deterministicId('rolehist', `revoke:${params.targetUserId}`, idemKey)
+      : generateId('rolehist');
+    const auditId = idemKey
+      ? deterministicId('aud', `revoke:${params.targetUserId}`, idemKey)
+      : generateId('aud');
+
+    const actorAdminRef = this.db.doc(`admins/${params.actor.uid}`);
+    const targetAdminRef = this.db.doc(`admins/${params.targetUserId}`);
+    const targetUserRef = this.db.doc(`users/${params.targetUserId}`);
+    const historyRef = this.db.doc(`admin_role_history/${historyId}`);
+    const auditRef = this.db.doc(`audit_logs/${auditId}`);
+
+    return this.db.runTransaction(async (tx) => {
+      // Phase 1: ALL READS FIRST
+      const [actorAdminSnap, targetAdminSnap, targetUserSnap, existingHistorySnap] =
+        await Promise.all([
+          tx.get(actorAdminRef),
+          tx.get(targetAdminRef),
+          tx.get(targetUserRef),
+          idemKey ? tx.get(historyRef) : Promise.resolve(null),
+        ]);
+
+      // Phase 2: AUTH & VALIDATION
+      const authz = this.evaluateAdminActorFromSnapshot(params.actor, actorAdminSnap, 'roles:revoke');
+      if (!authz.ok) return authz;
+      if (authz.data.role !== 'SUPER_ADMIN') {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: 'SUPER_ADMIN_REQUIRED',
+          messageEn: 'Revoking administrative roles is restricted to Super Admin only.',
+          messageAr: 'سحب الأدوار الإدارية مقصور على المؤسس / المشرف الأعلى فقط.',
+        };
+      }
+
+      if (
+        existingHistorySnap?.exists &&
+        existingHistorySnap.data() &&
+        targetAdminSnap.exists &&
+        targetAdminSnap.data()
+      ) {
+        return {
+          ok: true,
+          httpStatus: 200,
+          data: {
+            assignment: fromFirestoreAdminRecordDoc(
+              targetAdminSnap.id,
+              targetAdminSnap.data()!,
+              targetUserSnap.data(),
+              nowIso
+            ),
+            historyEntry: fromFirestoreAdminRoleHistoryDoc(
+              existingHistorySnap.id,
+              existingHistorySnap.data()!,
+              nowIso
+            ),
+            duplicate: true,
+          },
+        };
+      }
+
+      if (!targetAdminSnap.exists || !targetAdminSnap.data()) {
+        return {
+          ok: false,
+          httpStatus: 404,
+          code: 'ROLE_ASSIGNMENT_NOT_FOUND',
+          messageEn: 'No active administrative role assignment found for this account.',
+          messageAr: 'لا يوجد دور نشط لهذا الحساب لسحبه.',
+        };
+      }
+
+      const existing = targetAdminSnap.data()!;
+      const existingRole = parseAdminRole(existing.adminRole) ?? 'ADMIN';
+      const existingStatus = typeof existing.status === 'string' ? existing.status : 'ACTIVE';
+
+      if (existingStatus !== 'ACTIVE') {
+        return {
+          ok: false,
+          httpStatus: 404,
+          code: 'ROLE_ASSIGNMENT_NOT_FOUND',
+          messageEn: 'No active administrative role assignment found for this account.',
+          messageAr: 'لا يوجد دور نشط لهذا الحساب لسحبه.',
+        };
+      }
+
+      if (existingRole !== 'PROFILE_REVIEW_ADMIN') {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: 'ROLE_ESCALATION_BLOCKED',
+          messageEn: 'This workflow only revokes PROFILE_REVIEW_ADMIN assignments.',
+          messageAr: 'هذا المسار مخصص لسحب صلاحية مشرف مراجعة الملفات فقط.',
+        };
+      }
+
+      const email = String(existing.email ?? '');
+      const grantedAtIso = toIsoString(existing.grantedAt, nowIso);
+      const grantedBy =
+        typeof existing.grantedBy === 'string' ? existing.grantedBy : authz.data.actorId;
+      const targetName =
+        typeof targetUserSnap.data()?.displayName === 'string'
+          ? String(targetUserSnap.data()?.displayName)
+          : email;
+
+      const updatedAssignment: AdminRoleAssignment = {
+        userId: params.targetUserId,
+        email,
+        fullNameAr: targetName,
+        fullNameEn: targetName,
+        baseUserRole: targetUserSnap.data()?.role === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER',
+        adminRole: 'PROFILE_REVIEW_ADMIN',
+        status: 'REVOKED',
+        assignedById: grantedBy,
+        assignedByName: grantedBy,
+        assignedAt: grantedAtIso,
+        revokedById: authz.data.actorId,
+        revokedByName: authz.data.actorName,
+        revokedAt: nowIso,
+        revokeReason: reason,
+        updatedAt: nowIso,
+      };
+
+      const historyEntry: AdminRoleHistoryEntry = {
+        id: historyId,
+        action: 'REVOKED',
+        targetUserId: params.targetUserId,
+        targetEmail: email,
+        targetName,
+        previousRole: 'PROFILE_REVIEW_ADMIN',
+        newRole: 'NONE',
+        actorId: authz.data.actorId,
+        actorName: authz.data.actorName,
+        actorRole: 'SUPER_ADMIN',
+        reason,
+        createdAt: nowIso,
+      };
+
+      // Phase 3: ATOMIC WRITES
+      tx.set(
+        targetAdminRef,
+        toFirestoreAdminRecordDoc(
+          {
+            uid: params.targetUserId,
+            email,
+            adminRole: 'PROFILE_REVIEW_ADMIN',
+            status: 'REVOKED',
+            grantedBy,
+            grantedAt: grantedAtIso,
+            revokedBy: authz.data.actorId,
+            revokedAt: nowIso,
+            revokeReason: reason,
+            updatedAt: nowIso,
+          },
+          this.toTimestamp
+        ),
+        { merge: false }
+      );
+      tx.set(
+        historyRef,
+        toFirestoreAdminRoleHistoryDoc(
+          {
+            id: historyId,
+            action: 'REVOKED',
+            targetUserId: params.targetUserId,
+            targetEmail: email,
+            previousRole: 'PROFILE_REVIEW_ADMIN',
+            newRole: 'NONE',
+            actorId: authz.data.actorId,
+            actorRole: 'SUPER_ADMIN',
+            reason,
+            createdAt: nowIso,
+          },
+          this.toTimestamp
+        ),
+        { merge: false }
+      );
+      tx.set(
+        auditRef,
+        toFirestoreAuditLogDoc(
+          {
+            id: auditId,
+            actorId: authz.data.actorId,
+            action: 'ADMIN_ROLE_REVOKED',
+            targetType: 'ADMIN_ROLE',
+            targetId: params.targetUserId,
+            summary: `Revoked PROFILE_REVIEW_ADMIN from ${email} (${params.targetUserId}): ${reason}`,
+            createdAt: nowIso,
+          },
+          this.toTimestamp
+        ),
+        { merge: false }
+      );
+
+      return {
+        ok: true,
+        httpStatus: 200,
+        data: { assignment: updatedAssignment, historyEntry, duplicate: false },
+      };
+    });
+  }
+}
+
+/**
+ * Lazily initializes `FirestoreProfileReviewPersistenceAdapter` via `firebase-admin` + ADC.
+ * Remains inactive (`returns null`) unless `ENABLE_FIRESTORE_PERSISTENCE === 'true'`.
+ */
+export async function createLazyProfileReviewFirestoreAdapterFromEnv(
+  env: Record<string, string | undefined> = process.env
+): Promise<{
+  adapter: FirestoreProfileReviewPersistenceAdapter;
+  target: FirestoreRuntimeTarget;
+} | null> {
+  const enabled = (env.ENABLE_FIRESTORE_PERSISTENCE ?? 'false').trim().toLowerCase() === 'true';
+  if (!enabled) return null;
+
+  const target = resolveFirestoreRuntimeTarget(env);
+  if (!target) {
+    throw new Error(
+      'ENABLE_FIRESTORE_PERSISTENCE=true requires FIRESTORE_PROJECT_ID (or firebase-applet-config.json) with a valid projectId.'
+    );
+  }
+
+  const adminAppModName = 'firebase-admin/app';
+  const adminFsModName = 'firebase-admin/firestore';
+
+  let appMod: {
+    getApps: () => unknown[];
+    getApp: () => unknown;
+    initializeApp: (opts?: Record<string, unknown>) => unknown;
+  };
+  let fsMod: {
+    getFirestore: (app: unknown, databaseId?: string) => unknown;
+    Timestamp: { fromDate: (d: Date) => unknown };
+  };
+
+  try {
+    appMod = (await import(adminAppModName)) as typeof appMod;
+    fsMod = (await import(adminFsModName)) as typeof fsMod;
+  } catch (err) {
+    throw new Error(
+      `ENABLE_FIRESTORE_PERSISTENCE=true requires the "firebase-admin" package: ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+  }
+
+  const app = appMod.getApps().length
+    ? appMod.getApp()
+    : appMod.initializeApp({ projectId: target.projectId });
+
+  const db = (
+    target.firestoreDatabaseId && target.firestoreDatabaseId !== '(default)'
+      ? fsMod.getFirestore(app, target.firestoreDatabaseId)
+      : fsMod.getFirestore(app)
+  ) as ProfileReviewFirestoreClient;
+
+  const adapter = new FirestoreProfileReviewPersistenceAdapter({
+    db,
+    toTimestamp: (iso) => fsMod.Timestamp.fromDate(new Date(iso)),
+    founderSuperAdminEmail: env.FOUNDER_SUPER_ADMIN_EMAIL ?? DEFAULT_FOUNDER_EMAIL,
+  });
+
+  return { adapter, target };
+}

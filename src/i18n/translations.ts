@@ -188,8 +188,36 @@ export function labelCorrectionField(field: CorrectionFieldKey, locale: Locale):
     base_location_address: { ar: 'عنوان المقر / السكن', en: 'Base Location Address' },
     national_id_front_url: { ar: 'صورة وجه البطاقة الشخصية', en: 'National ID Front' },
     national_id_back_url: { ar: 'صورة ظهر البطاقة الشخصية', en: 'National ID Back' },
+    storefront_photo_url: { ar: 'صورة واجهة النشاط / المحل', en: 'Storefront Photo' },
+    profile_photo_url: { ar: 'صورة الملف الشخصي', en: 'Profile Photo' },
+    verification_doc_url: { ar: 'مستند التحقق المرفق', en: 'Verification Document' },
   };
   return map[field][locale];
+}
+
+export function labelAdminRole(
+  role: 'SUPER_ADMIN' | 'ADMIN' | 'PROFILE_REVIEW_ADMIN' | 'NONE',
+  locale: Locale
+): string {
+  const map: Record<'SUPER_ADMIN' | 'ADMIN' | 'PROFILE_REVIEW_ADMIN' | 'NONE', { ar: string; en: string }> = {
+    SUPER_ADMIN: { ar: 'المشرف الأعلى (المؤسس)', en: 'Super Admin (Founder)' },
+    ADMIN: { ar: 'مشرف عمليات', en: 'Operations Admin' },
+    PROFILE_REVIEW_ADMIN: { ar: 'مشرف مراجعة الملفات', en: 'Profile Review Admin' },
+    NONE: { ar: 'بدون صلاحية إدارية', en: 'No Admin Role' },
+  };
+  return map[role][locale];
+}
+
+export function labelProfileReviewDecision(
+  decision: 'APPROVED' | 'REJECTED' | 'CHANGES_REQUESTED',
+  locale: Locale
+): string {
+  const map: Record<'APPROVED' | 'REJECTED' | 'CHANGES_REQUESTED', { ar: string; en: string }> = {
+    APPROVED: { ar: 'اعتماد الملف', en: 'Approved' },
+    REJECTED: { ar: 'رفض الملف', en: 'Rejected' },
+    CHANGES_REQUESTED: { ar: 'طلب تعديلات', en: 'Changes Requested' },
+  };
+  return map[decision][locale];
 }
 
 export function statusColorClass(status: string): string {
@@ -205,6 +233,7 @@ export function statusColorClass(status: string): string {
     case 'DRAFT':
     case 'RELEASED':
     case 'USED':
+    case 'CHANGES_REQUESTED':
       return 'text-[#B45309]';
     case 'SUSPENDED':
     case 'REJECTED':

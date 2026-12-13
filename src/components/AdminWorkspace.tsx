@@ -12,6 +12,7 @@ import type {
   AccountStatus,
   ActivityType,
   AdminKycAction,
+  AdminRole,
   BulkPromoScope,
   CorrectionFieldKey,
   FeeResolverScope,
@@ -21,9 +22,12 @@ import type {
   Locale,
   MarketplaceState,
   PlatformSettings,
+  ProfileReviewDecisionType,
+  ProfileTargetType,
   PromotionTargetRole,
   ProviderType,
 } from '../domain/types';
+import type { AdminActorIdentity } from '../domain/profileReview';
 import {
   formatDateTime,
   formatEgp,
@@ -40,14 +44,40 @@ import {
   statusColorClass,
 } from '../i18n/translations';
 import { ConfirmDialog } from './ConfirmDialog';
+import { ProfileReviewPanel } from './ProfileReviewPanel';
+import { AdminRolesPanel } from './AdminRolesPanel';
 
-export type AdminTab = 'kyc' | 'accounts' | 'fees' | 'ops' | 'audit';
+export type AdminTab = 'profile_review' | 'roles' | 'kyc' | 'accounts' | 'fees' | 'ops' | 'audit';
 
 interface AdminWorkspaceProps {
   state: MarketplaceState;
   activeTab: AdminTab;
   onTabChange: (tab: AdminTab) => void;
+  activeAdminRole: AdminRole;
+  activeAdminActor: AdminActorIdentity;
   locale: Locale;
+  onDecideProfileReview: (payload: {
+    profileId: string;
+    profileType: ProfileTargetType;
+    decisionType: ProfileReviewDecisionType;
+    reason?: string;
+    internalNote?: string;
+    requestedFields?: Partial<Record<CorrectionFieldKey, string>>;
+    expectedVersion: number;
+  }) => void;
+  onAddProfileNote: (payload: {
+    profileId: string;
+    profileType: ProfileTargetType;
+    note: string;
+  }) => void;
+  onAssignProfileReviewAdmin: (payload: {
+    targetIdentifier: string;
+    reason?: string;
+  }) => void;
+  onRevokeProfileReviewAdmin: (payload: {
+    targetUserId: string;
+    reason: string;
+  }) => void;
   onReviewKyc: (payload: {
     providerId: string;
     action: AdminKycAction;
@@ -157,7 +187,13 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   state,
   activeTab,
   onTabChange,
+  activeAdminRole,
+  activeAdminActor,
   locale,
+  onDecideProfileReview,
+  onAddProfileNote,
+  onAssignProfileReviewAdmin,
+  onRevokeProfileReviewAdmin,
   onReviewKyc,
   onSetAccountStatus,
   onUpsertFeeConfig,
@@ -172,6 +208,43 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   onRunMaintenance,
 }) => {
   const isAr = locale === 'ar';
+  const isProfileReviewOnly = activeAdminRole === 'PROFILE_REVIEW_ADMIN';
+  const isSuperAdmin = activeAdminRole === 'SUPER_ADMIN';
+
+  const effectiveTab: AdminTab = isProfileReviewOnly
+    ? 'profile_review'
+    : !isSuperAdmin && activeTab === 'roles'
+    ? 'profile_review'
+    : activeTab;
+
+  const reviewKpis = useMemo(() => {
+    const pendingProviders = state.providers.filter((p) => p.kycStatus === 'PENDING_REVIEW').length;
+    const pendingCustomers = state.customers.filter(
+      (c) => (c.profileReviewStatus ?? 'APPROVED') === 'PENDING_REVIEW'
+    ).length;
+    return {
+      pendingTotal: pendingProviders + pendingCustomers,
+      pendingProviders,
+      pendingCustomers,
+      recordedDecisions: (state.profileReviews ?? []).length,
+    };
+  }, [state.providers, state.customers, state.profileReviews]);
+
+  const visibleTabs = useMemo(() => {
+    if (isProfileReviewOnly) {
+      return [{ id: 'profile_review' as const, ar: 'مراجعة الملفات', en: 'Profile Review' }];
+    }
+    return [
+      { id: 'profile_review' as const, ar: 'مراجعة الملفات', en: 'Profile Review' },
+      ...(isSuperAdmin
+        ? [{ id: 'roles' as const, ar: 'مشرفو المراجعة', en: 'Review Admins' }]
+        : []),
+      { id: 'accounts' as const, ar: 'إدارة الحسابات', en: 'Account Control' },
+      { id: 'fees' as const, ar: 'الفئات والرسوم', en: 'Categories & Fees' },
+      { id: 'ops' as const, ar: 'الأرصدة والاعتمادات', en: 'Credits & Approvals' },
+      { id: 'audit' as const, ar: 'سجل التدقيق', en: 'Audit Log' },
+    ];
+  }, [isProfileReviewOnly, isSuperAdmin]);
 
   // KYC Review state + search/filter
   const [selectedProviderId, setSelectedProviderId] = useState<string>(
@@ -668,45 +741,83 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Real Operational KPI Strip */}
-      <div className="bg-white border border-stone-200 rounded-xl grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x rtl:lg:divide-x-reverse divide-stone-200">
-        <div className="p-4">
-          <p className="text-xs text-stone-500">{isAr ? 'طلبات مفتوحة الآن' : 'Open Requests'}</p>
-          <p className="mt-1 text-2xl font-bold font-mono-num text-[#14171A]">{kpis.openJobs}</p>
+      {/* Role-Scoped Operational KPI Strip */}
+      {isProfileReviewOnly ? (
+        <div
+          data-testid="profile-review-kpi-strip"
+          className="bg-white border border-stone-200 rounded-xl grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x rtl:lg:divide-x-reverse divide-stone-200"
+        >
+          <div className="p-4">
+            <p className="text-xs text-stone-500">
+              {isAr ? 'إجمالي الملفات المعلقة' : 'Pending Profiles'}
+            </p>
+            <p className="mt-1 text-2xl font-bold font-mono-num text-[#B45309]">
+              {reviewKpis.pendingTotal}
+            </p>
+          </div>
+          <div className="p-4">
+            <p className="text-xs text-stone-500">
+              {isAr ? 'ملفات مقدمي الخدمة المعلقة' : 'Pending Providers'}
+            </p>
+            <p className="mt-1 text-2xl font-bold font-mono-num text-[#14171A]">
+              {reviewKpis.pendingProviders}
+            </p>
+          </div>
+          <div className="p-4">
+            <p className="text-xs text-stone-500">
+              {isAr ? 'ملفات العملاء المعلقة' : 'Pending Customers'}
+            </p>
+            <p className="mt-1 text-2xl font-bold font-mono-num text-[#14171A]">
+              {reviewKpis.pendingCustomers}
+            </p>
+          </div>
+          <div className="p-4">
+            <p className="text-xs text-stone-500">
+              {isAr ? 'قرارات المراجعة المسجلة' : 'Recorded Decisions'}
+            </p>
+            <p className="mt-1 text-2xl font-bold font-mono-num text-[#0F766E]">
+              {reviewKpis.recordedDecisions}
+            </p>
+          </div>
         </div>
-        <div className="p-4">
-          <p className="text-xs text-stone-500">{isAr ? 'إجمالي المطابقات' : 'Completed Matches'}</p>
-          <p className="mt-1 text-2xl font-bold font-mono-num text-[#15803D]">{kpis.matchedJobs}</p>
+      ) : (
+        <div className="bg-white border border-stone-200 rounded-xl grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x rtl:lg:divide-x-reverse divide-stone-200">
+          <div className="p-4">
+            <p className="text-xs text-stone-500">{isAr ? 'طلبات مفتوحة الآن' : 'Open Requests'}</p>
+            <p className="mt-1 text-2xl font-bold font-mono-num text-[#14171A]">{kpis.openJobs}</p>
+          </div>
+          <div className="p-4">
+            <p className="text-xs text-stone-500">{isAr ? 'إجمالي المطابقات' : 'Completed Matches'}</p>
+            <p className="mt-1 text-2xl font-bold font-mono-num text-[#15803D]">{kpis.matchedJobs}</p>
+          </div>
+          <div className="p-4">
+            <p className="text-xs text-stone-500">{isAr ? 'ملفات مراجعة معلقة' : 'Pending Profiles'}</p>
+            <p className="mt-1 text-2xl font-bold font-mono-num text-[#B45309]">
+              {reviewKpis.pendingTotal}
+            </p>
+          </div>
+          <div className="p-4">
+            <p className="text-xs text-stone-500">{isAr ? 'حسابات موقوفة' : 'Suspended Accounts'}</p>
+            <p className="mt-1 text-2xl font-bold font-mono-num text-[#B91C1C]">
+              {kpis.suspendedAccounts}
+            </p>
+          </div>
         </div>
-        <div className="p-4">
-          <p className="text-xs text-stone-500">{isAr ? 'ملفات توثيق معلقة' : 'Pending KYC Queue'}</p>
-          <p className="mt-1 text-2xl font-bold font-mono-num text-[#B45309]">{kpis.pendingKyc}</p>
-        </div>
-        <div className="p-4">
-          <p className="text-xs text-stone-500">{isAr ? 'حسابات موقوفة' : 'Suspended Accounts'}</p>
-          <p className="mt-1 text-2xl font-bold font-mono-num text-[#B91C1C]">
-            {kpis.suspendedAccounts}
-          </p>
-        </div>
-      </div>
+      )}
 
-      {/* Admin Sub-Navigation */}
-      <div className="flex items-center gap-1 p-1 bg-stone-200/70 rounded-lg w-fit max-w-full overflow-x-auto">
-        {(
-          [
-            { id: 'kyc', ar: 'مراجعة التوثيق', en: 'KYC Review Queue' },
-            { id: 'accounts', ar: 'إدارة الحسابات', en: 'Account Control' },
-            { id: 'fees', ar: 'الفئات والرسوم', en: 'Categories & Fees' },
-            { id: 'ops', ar: 'الأرصدة والاعتمادات', en: 'Credits & Approvals' },
-            { id: 'audit', ar: 'سجل التدقيق', en: 'Audit Log' },
-          ] as const
-        ).map((tab) => (
+      {/* Admin Sub-Navigation (strictly scoped by activeAdminRole) */}
+      <div
+        data-testid="admin-subnav"
+        className="flex items-center gap-1 p-1 bg-stone-200/70 rounded-lg w-fit max-w-full overflow-x-auto"
+      >
+        {visibleTabs.map((tab) => (
           <button
             key={tab.id}
             type="button"
+            data-testid={`admin-tab-${tab.id}`}
             onClick={() => onTabChange(tab.id)}
             className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
-              activeTab === tab.id
+              effectiveTab === tab.id
                 ? 'bg-white text-[#14171A] shadow-xs'
                 : 'text-stone-600 hover:text-[#14171A]'
             }`}
@@ -716,8 +827,31 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
         ))}
       </div>
 
-      {/* TAB 1: KYC Review Queue */}
-      {activeTab === 'kyc' && (
+      {/* TAB 0: Unified Customer & Provider Profile Review Queue */}
+      {effectiveTab === 'profile_review' && (
+        <ProfileReviewPanel
+          state={state}
+          actor={activeAdminActor}
+          actorRole={activeAdminRole}
+          locale={locale}
+          onDecideProfileReview={onDecideProfileReview}
+          onAddProfileNote={onAddProfileNote}
+        />
+      )}
+
+      {/* TAB: Founder / Super Admin Role Assignment & Revocation */}
+      {effectiveTab === 'roles' && isSuperAdmin && (
+        <AdminRolesPanel
+          state={state}
+          actor={activeAdminActor}
+          locale={locale}
+          onAssignProfileReviewAdmin={onAssignProfileReviewAdmin}
+          onRevokeProfileReviewAdmin={onRevokeProfileReviewAdmin}
+        />
+      )}
+
+      {/* Legacy KYC Tab (Full Admin fallback only) */}
+      {!isProfileReviewOnly && effectiveTab === 'kyc' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Provider Queue List with Search & Filter */}
           <section className="lg:col-span-5 bg-white border border-stone-200 rounded-xl overflow-hidden">
@@ -1032,7 +1166,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
       )}
 
       {/* TAB 2: Account Control Plane */}
-      {activeTab === 'accounts' && (
+      {!isProfileReviewOnly && effectiveTab === 'accounts' && (
         <div className="space-y-4">
           <div className="bg-white border border-stone-200 rounded-xl p-5 space-y-3">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1215,7 +1349,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
       )}
 
       {/* TAB 3: Categories, Match Fees & Platform Settings */}
-      {activeTab === 'fees' && (
+      {!isProfileReviewOnly && effectiveTab === 'fees' && (
         <div className="space-y-6">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             {/* Match Fee Config Form */}
@@ -1574,7 +1708,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
       )}
 
       {/* TAB 4: Platform Credits (Bulk + Single), Approvals, Reviews & Financial Maintenance */}
-      {activeTab === 'ops' && (
+      {!isProfileReviewOnly && effectiveTab === 'ops' && (
         <div className="space-y-6">
           {/* Platform Credit & Bulk Grant Hub (Customers / Providers / Individual) */}
           <section
@@ -2183,7 +2317,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
       )}
 
       {/* TAB 5: Immutable Audit Log */}
-      {activeTab === 'audit' && (
+      {!isProfileReviewOnly && effectiveTab === 'audit' && (
         <section className="bg-white border border-stone-200 rounded-xl overflow-hidden">
           <div className="px-5 py-4 border-b border-stone-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>

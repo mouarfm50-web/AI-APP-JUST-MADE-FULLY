@@ -2,6 +2,17 @@ export type Locale = 'ar' | 'en';
 
 export type UserRole = 'CUSTOMER' | 'PROVIDER' | 'ADMIN';
 
+export type AdminRole = 'SUPER_ADMIN' | 'ADMIN' | 'PROFILE_REVIEW_ADMIN';
+
+export type AdminAssignmentStatus = 'ACTIVE' | 'REVOKED';
+
+export type ProfileTargetType = 'CUSTOMER' | 'PROVIDER';
+
+export type ProfileReviewDecisionType =
+  | 'APPROVED'
+  | 'REJECTED'
+  | 'CHANGES_REQUESTED';
+
 export type AccountStatus = 'ACTIVE' | 'SUSPENDED';
 
 export type KycStatus =
@@ -51,7 +62,10 @@ export type CorrectionFieldKey =
   | 'base_location'
   | 'base_location_address'
   | 'national_id_front_url'
-  | 'national_id_back_url';
+  | 'national_id_back_url'
+  | 'storefront_photo_url'
+  | 'profile_photo_url'
+  | 'verification_doc_url';
 
 export type AdminKycAction =
   | 'APPROVE'
@@ -141,10 +155,17 @@ export interface CustomerProfile {
   fullNameEn: string;
   phone: string;
   email: string;
+  emailVerified?: boolean;
   regionId: string;
   accountStatus: AccountStatus;
   suspensionReasonVisible: string | null;
   suspensionNoteInternal: string | null;
+  profileReviewStatus?: KycStatus;
+  profileReviewReason?: string | null;
+  profileReviewRound?: number;
+  reviewVersion?: number;
+  profilePhotoUrl?: string | null;
+  verificationDocUrl?: string | null;
   createdAt: string;
 }
 
@@ -176,6 +197,7 @@ export interface ProviderProfile {
   fullNameEn: string;
   phone: string;
   email: string;
+  emailVerified?: boolean;
   accountStatus: AccountStatus;
   suspensionReasonVisible: string | null;
   suspensionNoteInternal: string | null;
@@ -183,6 +205,7 @@ export interface ProviderProfile {
   kycRejectionReason: string | null;
   kycDelayReason: string | null;
   reviewRound: number;
+  reviewVersion?: number;
   providerType: ProviderType;
   activityType: ActivityType;
   primaryCategoryId: string;
@@ -206,11 +229,77 @@ export interface ProviderProfile {
 export interface AdminUser {
   id: string;
   role: 'ADMIN';
+  adminRole?: AdminRole;
   fullNameAr: string;
   fullNameEn: string;
   email: string;
   titleAr: string;
   titleEn: string;
+}
+
+export interface AdminRoleAssignment {
+  userId: string;
+  email: string;
+  fullNameAr: string;
+  fullNameEn: string;
+  baseUserRole: 'CUSTOMER' | 'PROVIDER' | 'ADMIN';
+  adminRole: AdminRole;
+  status: AdminAssignmentStatus;
+  assignedById: string;
+  assignedByName: string;
+  assignedAt: string;
+  revokedById: string | null;
+  revokedByName: string | null;
+  revokedAt: string | null;
+  revokeReason: string | null;
+  updatedAt: string;
+}
+
+export interface AdminRoleHistoryEntry {
+  id: string;
+  action: 'ASSIGNED' | 'REVOKED';
+  targetUserId: string;
+  targetEmail: string;
+  targetName: string;
+  previousRole: AdminRole | 'NONE';
+  newRole: AdminRole | 'NONE';
+  actorId: string;
+  actorName: string;
+  actorRole: AdminRole;
+  reason: string;
+  createdAt: string;
+}
+
+export interface ProfileReviewRecord {
+  id: string;
+  profileId: string;
+  profileOwnerId: string;
+  profileType: ProfileTargetType;
+  reviewerId: string;
+  reviewerName: string;
+  reviewerRole: AdminRole;
+  previousStatus: KycStatus;
+  newStatus: KycStatus;
+  decisionType: ProfileReviewDecisionType;
+  reason: string | null;
+  internalNote: string | null;
+  reviewRound: number;
+  previousVersion: number;
+  newVersion: number;
+  requestedFields?: Partial<Record<CorrectionFieldKey, string>>;
+  createdAt: string;
+}
+
+export interface ProfileReviewNote {
+  id: string;
+  profileId: string;
+  profileOwnerId: string;
+  profileType: ProfileTargetType;
+  reviewerId: string;
+  reviewerName: string;
+  reviewerRole: AdminRole;
+  note: string;
+  createdAt: string;
 }
 
 export interface WalletLedgerEntry {
@@ -407,6 +496,10 @@ export interface MarketplaceState {
   reclassificationRequests: ProviderReclassificationRequest[];
   notifications: AppNotification[];
   auditLogs: AuditLogEntry[];
+  adminRoleAssignments?: AdminRoleAssignment[];
+  adminRoleHistory?: AdminRoleHistoryEntry[];
+  profileReviews?: ProfileReviewRecord[];
+  profileReviewNotes?: ProfileReviewNote[];
 }
 
 export interface WalletSummary {

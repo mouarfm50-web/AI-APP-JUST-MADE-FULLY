@@ -647,7 +647,7 @@ test('firestore.indexes.json, firebase-blueprint.json, and firestore.rules stay 
   };
   const rulesText = readFileSync(resolve(root, 'firestore.rules'), 'utf8');
 
-  assert.equal(indexesJson.indexes.length, 24, 'Expected 24 verified composite indexes');
+  assert.equal(indexesJson.indexes.length, 30, 'Expected 30 verified composite indexes');
 
   // Every composite index must end with __name__ whose order matches the preceding sort field (or ASCENDING)
   const uniqueSignatures = new Set<string>();
@@ -676,11 +676,20 @@ test('firestore.indexes.json, firebase-blueprint.json, and firestore.rules stay 
     )
   );
 
-  // Blueprint and rules parity for new scalability & payment entities
+  // Blueprint and rules parity for scalability, payment, and profile review admin entities
   assert.ok('/users/{userId}/counter_shards/{shardId}' in blueprintJson.firestore);
   assert.ok('/payment_transactions/{paymentId}' in blueprintJson.firestore);
+  assert.ok('/admin_role_history/{entryId}' in blueprintJson.firestore);
+  assert.ok('/profile_reviews/{reviewId}' in blueprintJson.firestore);
+  assert.ok('/profile_review_notes/{noteId}' in blueprintJson.firestore);
   assert.ok(rulesText.includes('match /counter_shards/{shardId}'));
   assert.ok(rulesText.includes('match /payment_transactions/{paymentId}'));
+  assert.ok(rulesText.includes('match /admin_role_history/{entryId}'));
+  assert.ok(rulesText.includes('match /profile_reviews/{reviewId}'));
+  assert.ok(rulesText.includes('match /profile_review_notes/{noteId}'));
+  assert.ok(rulesText.includes('function isSuperAdmin()'));
+  assert.ok(rulesText.includes('function isFullAdmin()'));
+  assert.ok(rulesText.includes('function isProfileReviewAdmin()'));
   assert.ok(rulesText.includes("d.geohash5.matches('^[0-9b-hjkmnp-z]{5}$')"));
   assert.ok(rulesText.includes('d.bookBalance == d.reservedBalance + d.availableBalance'));
   assert.ok(!rulesText.includes('allow read, write: if true'));

@@ -1,0 +1,832 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  CheckCircle2,
+  Clock,
+  FileCheck2,
+  FileWarning,
+  Lock,
+  MessageSquarePlus,
+  RotateCcw,
+  Search,
+  UserCheck,
+  XCircle,
+} from 'lucide-react';
+import {
+  getProfileReviewHistory,
+  listProfilesForReview,
+  type AdminActorIdentity,
+  type ReviewableProfileSummary,
+} from '../domain/profileReview';
+import type {
+  AdminRole,
+  CorrectionFieldKey,
+  KycStatus,
+  Locale,
+  MarketplaceState,
+  ProfileReviewDecisionType,
+  ProfileTargetType,
+} from '../domain/types';
+import {
+  formatDateTime,
+  labelActivityType,
+  labelAdminRole,
+  labelCorrectionField,
+  labelKycStatus,
+  labelProfileReviewDecision,
+  labelProviderType,
+  statusColorClass,
+} from '../i18n/translations';
+import { ConfirmDialog } from './ConfirmDialog';
+
+interface ProfileReviewPanelProps {
+  state: MarketplaceState;
+  actor: AdminActorIdentity;
+  actorRole: AdminRole;
+  locale: Locale;
+  onDecideProfileReview: (payload: {
+    profileId: string;
+    profileType: ProfileTargetType;
+    decisionType: ProfileReviewDecisionType;
+    reason?: string;
+    internalNote?: string;
+    requestedFields?: Partial<Record<CorrectionFieldKey, string>>;
+    expectedVersion: number;
+  }) => void;
+  onAddProfileNote: (payload: {
+    profileId: string;
+    profileType: ProfileTargetType;
+    note: string;
+  }) => void;
+}
+
+const PROVIDER_CORRECTION_FIELDS: CorrectionFieldKey[] = [
+  'base_location_address',
+  'national_id_front_url',
+  'national_id_back_url',
+  'storefront_photo_url',
+  'base_location',
+];
+
+const CUSTOMER_CORRECTION_FIELDS: CorrectionFieldKey[] = [
+  'profile_photo_url',
+  'verification_doc_url',
+];
+
+export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
+  state,
+  actor,
+  actorRole,
+  locale,
+  onDecideProfileReview,
+  onAddProfileNote,
+}) => {
+  const isAr = locale === 'ar';
+
+  const [typeFilter, setTypeFilter] = useState<'ALL' | ProfileTargetType>('ALL');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | KycStatus>('ALL');
+  const [search, setSearch] = useState('');
+
+  const profiles = useMemo<ReviewableProfileSummary[]>(() => {
+    const res = listProfilesForReview(state, {
+      actor,
+      profileType: typeFilter,
+      status: statusFilter,
+      search,
+    });
+    return res.ok ? res.data : [];
+  }, [state, actor, typeFilter, statusFilter, search]);
+
+  const [selectedProfileId, setSelectedProfileId] = useState<string>('');
+
+  useEffect(() => {
+    if (profiles.length === 0) {
+      setSelectedProfileId('');
+      return;
+    }
+    if (!profiles.some((p) => p.profileId === selectedProfileId)) {
+      const firstPending = profiles.find((p) => p.verificationStatus === 'PENDING_REVIEW');
+      setSelectedProfileId(firstPending?.profileId ?? profiles[0].profileId);
+    }
+  }, [profiles, selectedProfileId]);
+
+  const selectedProfile = useMemo(
+    () => profiles.find((p) => p.profileId === selectedProfileId) ?? profiles[0] ?? null,
+    [profiles, selectedProfileId]
+  );
+
+  const history = useMemo(() => {
+    if (!selectedProfile) {
+      return { decisions: [], notes: [], tasks: [] };
+    }
+    const res = getProfileReviewHistory(state, {
+      actor,
+      profileId: selectedProfile.profileId,
+    });
+    return res.ok ? res.data : { decisions: [], notes: [], tasks: [] };
+  }, [state, actor, selectedProfile]);
+
+  const [decisionReason, setDecisionReason] = useState('');
+  const [decisionInternalNote, setDecisionInternalNote] = useState('');
+  const [selectedCorrFields, setSelectedCorrFields] = useState<
+    Partial<Record<CorrectionFieldKey, boolean>>
+  >({});
+  const [standaloneNote, setStandaloneNote] = useState('');
+  const [inlineError, setInlineError] = useState<string | null>(null);
+  const [noteError, setNoteError] = useState<string | null>(null);
+  const [confirmRejectOpen, setConfirmRejectOpen] = useState(false);
+
+  // Reset form fields when switching target profile
+  useEffect(() => {
+    setDecisionReason('');
+    setDecisionInternalNote('');
+    setSelectedCorrFields({});
+    setStandaloneNote('');
+    setInlineError(null);
+    setNoteError(null);
+    setConfirmRejectOpen(false);
+  }, [selectedProfile?.profileId]);
+
+  const correctionFieldOptions =
+    selectedProfile?.profileType === 'PROVIDER'
+      ? PROVIDER_CORRECTION_FIELDS
+      : CUSTOMER_CORRECTION_FIELDS;
+
+  const handleApprove = () => {
+    if (!selectedProfile) return;
+    setInlineError(null);
+    onDecideProfileReview({
+      profileId: selectedProfile.profileId,
+      profileType: selectedProfile.profileType,
+      decisionType: 'APPROVED',
+      internalNote: decisionInternalNote.trim() || undefined,
+      expectedVersion: selectedProfile.reviewVersion,
+    });
+    setDecisionReason('');
+    setDecisionInternalNote('');
+  };
+
+  const handleRequestChanges = () => {
+    if (!selectedProfile) return;
+    const trimmed = decisionReason.trim();
+    if (trimmed.length < 3) {
+      setInlineError(
+        isAr
+          ? 'يرجى كتابة شرح واضح للتعديلات المطلوبة (3 أحرف على الأقل).'
+          : 'Please provide a clear explanation of the requested changes (3+ chars).'
+      );
+      return;
+    }
+    setInlineError(null);
+    const requestedFields: Partial<Record<CorrectionFieldKey, string>> = {};
+    for (const key of correctionFieldOptions) {
+      if (selectedCorrFields[key]) {
+        requestedFields[key] = trimmed;
+      }
+    }
+    onDecideProfileReview({
+      profileId: selectedProfile.profileId,
+      profileType: selectedProfile.profileType,
+      decisionType: 'CHANGES_REQUESTED',
+      reason: trimmed,
+      internalNote: decisionInternalNote.trim() || undefined,
+      requestedFields: Object.keys(requestedFields).length > 0 ? requestedFields : undefined,
+      expectedVersion: selectedProfile.reviewVersion,
+    });
+    setDecisionReason('');
+    setDecisionInternalNote('');
+    setSelectedCorrFields({});
+  };
+
+  const handleRejectClick = () => {
+    if (!selectedProfile) return;
+    const trimmed = decisionReason.trim();
+    if (trimmed.length < 3) {
+      setInlineError(
+        isAr
+          ? 'يجب إدخال سبب واضح للرفض قبل تأكيد رفض الملف (3 أحرف على الأقل).'
+          : 'A clear rejection reason (3+ chars) is mandatory before rejecting a profile.'
+      );
+      return;
+    }
+    setInlineError(null);
+    setConfirmRejectOpen(true);
+  };
+
+  const handleConfirmReject = () => {
+    if (!selectedProfile) return;
+    onDecideProfileReview({
+      profileId: selectedProfile.profileId,
+      profileType: selectedProfile.profileType,
+      decisionType: 'REJECTED',
+      reason: decisionReason.trim(),
+      internalNote: decisionInternalNote.trim() || undefined,
+      expectedVersion: selectedProfile.reviewVersion,
+    });
+    setConfirmRejectOpen(false);
+    setDecisionReason('');
+    setDecisionInternalNote('');
+  };
+
+  const handleAddNoteSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedProfile) return;
+    const trimmed = standaloneNote.trim();
+    if (trimmed.length < 3) {
+      setNoteError(
+        isAr
+          ? 'يجب أن تكون الملاحظة الداخلية 3 أحرف على الأقل.'
+          : 'Internal review note must be at least 3 characters.'
+      );
+      return;
+    }
+    setNoteError(null);
+    onAddProfileNote({
+      profileId: selectedProfile.profileId,
+      profileType: selectedProfile.profileType,
+      note: trimmed,
+    });
+    setStandaloneNote('');
+  };
+
+  const pendingTotal = profiles.filter((p) => p.verificationStatus === 'PENDING_REVIEW').length;
+
+  return (
+    <div className="space-y-4" data-testid="profile-review-panel">
+      {/* Scope Notice for Restricted PROFILE_REVIEW_ADMIN */}
+      {actorRole === 'PROFILE_REVIEW_ADMIN' && (
+        <div
+          data-testid="profile-review-scope-banner"
+          className="bg-teal-50/80 border border-teal-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-teal-900"
+        >
+          <div className="flex items-center gap-2">
+            <UserCheck className="w-4 h-4 text-[#0F766E] shrink-0" />
+            <span className="font-semibold">
+              {isAr
+                ? 'صلاحية مراجعة الملفات المخصصة (PROFILE_REVIEW_ADMIN): يمكنك مراجعة ملفات العملاء ومقدمي الخدمة، اعتمادها، رفضها، طلب التعديلات، وإضافة الملاحظات الداخلية فقط.'
+                : 'Dedicated Profile Review Scope (PROFILE_REVIEW_ADMIN): Permitted to inspect, approve, reject, request changes, and add internal notes on Customer & Provider profiles only.'}
+            </span>
+          </div>
+          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-teal-800">
+            <Lock className="w-3.5 h-3.5" />
+            {isAr ? 'العمليات المالية والإعدادات محجوبة' : 'Financial & settings access blocked'}
+          </span>
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Left Queue Panel */}
+        <section className="lg:col-span-5 bg-white border border-stone-200 rounded-xl overflow-hidden">
+          <div className="p-4 border-b border-stone-200 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-bold text-[#14171A]">
+                {isAr ? 'قائمة مراجعة الملفات الشخصية' : 'Profile Review Queue'}
+              </h2>
+              <span className="text-xs font-mono-num text-stone-600">
+                {isAr ? `قيد المراجعة: ${pendingTotal}` : `Pending: ${pendingTotal}`}
+              </span>
+            </div>
+
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-stone-400 absolute start-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                data-testid="profile-review-search"
+                placeholder={
+                  isAr ? 'بحث بالاسم أو البريد أو المعرف...' : 'Search name, email, phone, or ID...'
+                }
+                aria-label={isAr ? 'بحث في الملفات' : 'Search profiles'}
+                className="w-full min-h-[36px] ps-8 pe-3 py-1.5 text-xs border border-stone-300 rounded-lg"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <select
+                aria-label={isAr ? 'نوع الحساب' : 'Profile type filter'}
+                data-testid="profile-review-type-filter"
+                value={typeFilter}
+                onChange={(e) => setTypeFilter(e.target.value as 'ALL' | ProfileTargetType)}
+                className="min-h-[34px] px-2.5 py-1 text-xs bg-white border border-stone-300 rounded-lg"
+              >
+                <option value="ALL">{isAr ? 'العملاء ومقدمو الخدمة' : 'All Profile Types'}</option>
+                <option value="PROVIDER">{isAr ? 'مقدمو الخدمة' : 'Providers'}</option>
+                <option value="CUSTOMER">{isAr ? 'العملاء' : 'Customers'}</option>
+              </select>
+
+              <select
+                aria-label={isAr ? 'حالة المراجعة' : 'Verification status filter'}
+                data-testid="profile-review-status-filter"
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value as 'ALL' | KycStatus)}
+                className="min-h-[34px] px-2.5 py-1 text-xs bg-white border border-stone-300 rounded-lg"
+              >
+                <option value="ALL">{isAr ? 'كل الحالات' : 'All Statuses'}</option>
+                <option value="PENDING_REVIEW">{labelKycStatus('PENDING_REVIEW', locale)}</option>
+                <option value="APPROVED">{labelKycStatus('APPROVED', locale)}</option>
+                <option value="REJECTED">{labelKycStatus('REJECTED', locale)}</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="divide-y divide-stone-100 max-h-[680px] overflow-y-auto">
+            {profiles.length === 0 ? (
+              <div className="p-8 text-center text-xs text-stone-500">
+                {isAr ? 'لا توجد ملفات مطابقة لمرشحات البحث الحالية.' : 'No profiles match the current filters.'}
+              </div>
+            ) : (
+              profiles.map((item) => {
+                const isSelected = selectedProfile?.profileId === item.profileId;
+                return (
+                  <button
+                    key={item.profileId}
+                    type="button"
+                    data-testid={`profile-queue-item-${item.profileId}`}
+                    onClick={() => setSelectedProfileId(item.profileId)}
+                    className={`w-full text-start p-3.5 transition-colors flex flex-col gap-1.5 ${
+                      isSelected
+                        ? 'bg-teal-50/70 border-s-4 border-s-[#0F766E]'
+                        : 'hover:bg-stone-50 border-s-4 border-s-transparent'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-[#14171A] truncate">
+                          {isAr ? item.fullNameAr : item.fullNameEn}
+                        </p>
+                        <p className="text-[11px] text-stone-500 truncate">{item.email}</p>
+                      </div>
+                      <span
+                        className={`px-2 py-0.5 text-[11px] font-semibold rounded border shrink-0 ${statusColorClass(
+                          item.verificationStatus
+                        )}`}
+                      >
+                        {labelKycStatus(item.verificationStatus, locale)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-stone-500">
+                      <span className="font-semibold text-stone-700">
+                        {item.profileType === 'PROVIDER'
+                          ? isAr
+                            ? 'مقدم خدمة'
+                            : 'Provider'
+                          : isAr
+                          ? 'عميل'
+                          : 'Customer'}
+                      </span>
+                      <span className="font-mono-num">
+                        {isAr ? `جولة ${item.reviewRound}` : `Round ${item.reviewRound}`} · v{item.reviewVersion}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </section>
+
+        {/* Right Detail, Decision, Notes & History Panel */}
+        <section className="lg:col-span-7 space-y-5">
+          {!selectedProfile ? (
+            <div className="bg-white border border-stone-200 rounded-xl p-10 text-center text-xs text-stone-500">
+              {isAr ? 'اختر ملفاً من القائمة لعرض تفاصيله ومستنداته.' : 'Select a profile from the queue to inspect details and documents.'}
+            </div>
+          ) : (
+            <>
+              {/* Profile Details & Documents Card */}
+              <div className="bg-white border border-stone-200 rounded-xl p-5 space-y-5">
+                <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-stone-100">
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-base font-bold text-[#14171A]" data-testid="selected-profile-name">
+                        {isAr ? selectedProfile.fullNameAr : selectedProfile.fullNameEn}
+                      </h3>
+                      <span className="px-2 py-0.5 text-[11px] font-semibold bg-stone-100 text-stone-700 rounded border border-stone-200">
+                        {selectedProfile.profileType === 'PROVIDER'
+                          ? isAr
+                            ? 'مقدم خدمة'
+                            : 'Provider'
+                          : isAr
+                          ? 'عميل'
+                          : 'Customer'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-stone-500 font-mono-num">
+                      ID: {selectedProfile.profileId} · {selectedProfile.email} · {selectedProfile.phone}
+                    </p>
+                  </div>
+                  <div className="text-end space-y-1">
+                    <span
+                      data-testid="selected-profile-status"
+                      className={`inline-block px-2.5 py-1 text-xs font-semibold rounded border ${statusColorClass(
+                        selectedProfile.verificationStatus
+                      )}`}
+                    >
+                      {labelKycStatus(selectedProfile.verificationStatus, locale)}
+                    </span>
+                    <p className="text-[11px] text-stone-500 font-mono-num">
+                      {isAr ? `جولة المراجعة: ${selectedProfile.reviewRound}` : `Round ${selectedProfile.reviewRound}`} · v
+                      {selectedProfile.reviewVersion}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Metadata Grid */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div className="p-3 rounded-lg bg-stone-50 border border-stone-100">
+                    <p className="text-[11px] text-stone-500">{isAr ? 'العنوان / المنطقة' : 'Address / Region'}</p>
+                    <p className="mt-0.5 font-semibold text-[#14171A]">
+                      {selectedProfile.address || (isAr ? 'غير محدد' : 'Not provided')}
+                    </p>
+                  </div>
+                  <div className="p-3 rounded-lg bg-stone-50 border border-stone-100">
+                    <p className="text-[11px] text-stone-500">
+                      {selectedProfile.profileType === 'PROVIDER'
+                        ? isAr
+                          ? 'تصنيف النشاط'
+                          : 'Provider Classification'
+                        : isAr
+                        ? 'تاريخ التسجيل'
+                        : 'Registered On'}
+                    </p>
+                    <p className="mt-0.5 font-semibold text-[#14171A]">
+                      {selectedProfile.profileType === 'PROVIDER' &&
+                      selectedProfile.providerType &&
+                      selectedProfile.activityType
+                        ? `${labelProviderType(selectedProfile.providerType as never, locale)} · ${labelActivityType(
+                            selectedProfile.activityType as never,
+                            locale
+                          )}`
+                        : formatDateTime(selectedProfile.createdAt, locale)}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Open Change Request Banner */}
+                {selectedProfile.openTask && (
+                  <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-200 text-xs space-y-1">
+                    <p className="font-bold text-amber-900 flex items-center gap-1.5">
+                      <Clock className="w-3.5 h-3.5" />
+                      {isAr ? 'طلب تعديلات مفتوح حالياً' : 'Open Change Request Task'}
+                    </p>
+                    <p className="text-amber-800">{selectedProfile.openTask.adminNote}</p>
+                    <p className="text-[11px] text-amber-700">
+                      {Object.keys(selectedProfile.openTask.requestedFields)
+                        .map((k) => labelCorrectionField(k as CorrectionFieldKey, locale))
+                        .join(' · ')}
+                    </p>
+                  </div>
+                )}
+
+                {selectedProfile.rejectionReason && (
+                  <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-900">
+                    <span className="font-bold">{isAr ? 'آخر سبب رفض: ' : 'Latest rejection reason: '}</span>
+                    {selectedProfile.rejectionReason}
+                  </div>
+                )}
+
+                {/* Submitted Documents & Photos */}
+                <div className="space-y-2.5">
+                  <h4 className="text-xs font-bold text-[#14171A]">
+                    {isAr ? 'الصور ومستندات التحقق المرفقة' : 'Submitted Photos & Verification Documents'}
+                  </h4>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {selectedProfile.documents.map((docItem) => {
+                      const hasDoc = Boolean(docItem.url && docItem.url.trim().length > 0);
+                      return (
+                        <div
+                          key={docItem.key}
+                          className={`p-3 rounded-lg border text-xs flex items-start gap-2.5 ${
+                            hasDoc
+                              ? 'bg-emerald-50/40 border-emerald-200'
+                              : docItem.required
+                              ? 'bg-red-50/50 border-red-200'
+                              : 'bg-stone-50 border-stone-200'
+                          }`}
+                        >
+                          {hasDoc ? (
+                            <FileCheck2 className="w-4 h-4 text-[#15803D] shrink-0 mt-0.5" />
+                          ) : (
+                            <FileWarning
+                              className={`w-4 h-4 shrink-0 mt-0.5 ${
+                                docItem.required ? 'text-[#B91C1C]' : 'text-stone-400'
+                              }`}
+                            />
+                          )}
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <p className="font-semibold text-[#14171A]">
+                              {isAr ? docItem.labelAr : docItem.labelEn}
+                              {docItem.required && (
+                                <span className="text-[#B91C1C] ms-1">*</span>
+                              )}
+                            </p>
+                            {hasDoc ? (
+                              <p className="text-[11px] font-mono-num text-stone-600 break-all">
+                                {docItem.url}
+                              </p>
+                            ) : (
+                              <p className="text-[11px] text-stone-500">
+                                {docItem.required
+                                  ? isAr
+                                    ? 'مستند إلزامي غير مرفق'
+                                    : 'Required document missing'
+                                  : isAr
+                                  ? 'غير مرفق (اختياري)'
+                                  : 'Not uploaded (optional)'}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Review Decision Form */}
+                <div className="pt-4 border-t border-stone-200 space-y-3.5">
+                  <h4 className="text-xs font-bold text-[#14171A]">
+                    {isAr ? 'اتخاذ قرار المراجعة' : 'Record Profile Review Decision'}
+                  </h4>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="profile-review-reason"
+                      className="block text-[11px] font-semibold text-stone-600"
+                    >
+                      {isAr
+                        ? 'سبب الرفض أو شرح التعديلات المطلوبة (إلزامي عند الرفض أو طلب تعديلات — يظهر للمستخدم)'
+                        : 'Rejection reason or change-request explanation (mandatory for Reject / Request Changes — shown to user)'}
+                    </label>
+                    <textarea
+                      id="profile-review-reason"
+                      data-testid="profile-review-reason-input"
+                      rows={2}
+                      value={decisionReason}
+                      onChange={(e) => {
+                        setDecisionReason(e.target.value);
+                        if (inlineError) setInlineError(null);
+                      }}
+                      placeholder={
+                        isAr
+                          ? 'مثال: صورة ظهر البطاقة غير واضحة، يرجى إعادة الرفع بإضاءة أفضل...'
+                          : 'e.g., National ID back image is blurry; please re-upload clearly...'
+                      }
+                      className="w-full px-3 py-2 text-xs border border-stone-300 rounded-lg"
+                    />
+                  </div>
+
+                  {/* Specific fields for Request Changes */}
+                  <div className="space-y-1.5">
+                    <p className="text-[11px] font-semibold text-stone-500">
+                      {isAr
+                        ? 'تحديد الحقول المطلوب تعديلها (اختياري عند طلب التعديلات)'
+                        : 'Fields needing correction (optional for Request Changes)'}
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      {correctionFieldOptions.map((key) => {
+                        const checked = Boolean(selectedCorrFields[key]);
+                        return (
+                          <label
+                            key={key}
+                            className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-medium cursor-pointer inline-flex items-center gap-1.5 ${
+                              checked
+                                ? 'bg-amber-50 border-amber-300 text-amber-900'
+                                : 'bg-stone-50 border-stone-200 text-stone-600'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) =>
+                                setSelectedCorrFields((prev) => ({
+                                  ...prev,
+                                  [key]: e.target.checked,
+                                }))
+                              }
+                              className="rounded border-stone-300"
+                            />
+                            <span>{labelCorrectionField(key, locale)}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="profile-review-decision-note"
+                      className="block text-[11px] font-semibold text-stone-600"
+                    >
+                      {isAr
+                        ? 'ملاحظة داخلية مرافقة للقرار (اختياري — سرية للمراجعين فقط ولا تظهر للمستخدم)'
+                        : 'Internal note attached to decision (optional — reviewers only, never shown to user)'}
+                    </label>
+                    <input
+                      id="profile-review-decision-note"
+                      type="text"
+                      value={decisionInternalNote}
+                      onChange={(e) => setDecisionInternalNote(e.target.value)}
+                      placeholder={
+                        isAr ? 'ملاحظة توثيق داخلية لفريق المراجعة...' : 'Internal audit context for reviewers...'
+                      }
+                      className="w-full min-h-[36px] px-3 py-1.5 text-xs border border-stone-300 rounded-lg"
+                    />
+                  </div>
+
+                  {inlineError && (
+                    <p
+                      role="alert"
+                      data-testid="profile-review-error"
+                      className="text-xs font-semibold text-[#B91C1C] bg-red-50 border border-red-200 rounded-lg px-3 py-2"
+                    >
+                      {inlineError}
+                    </p>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                    <button
+                      type="button"
+                      data-testid="btn-approve-profile"
+                      onClick={handleApprove}
+                      className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#0D655E] rounded-lg inline-flex items-center gap-1.5"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      <span>{isAr ? 'اعتماد الملف' : 'Approve Profile'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="btn-request-changes-profile"
+                      onClick={handleRequestChanges}
+                      className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#B45309] hover:bg-[#92400E] rounded-lg inline-flex items-center gap-1.5"
+                    >
+                      <RotateCcw className="w-4 h-4" />
+                      <span>{isAr ? 'طلب تعديلات' : 'Request Changes'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="btn-reject-profile"
+                      onClick={handleRejectClick}
+                      className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#B91C1C] hover:bg-[#991B1B] rounded-lg inline-flex items-center gap-1.5"
+                    >
+                      <XCircle className="w-4 h-4" />
+                      <span>{isAr ? 'رفض الملف' : 'Reject Profile'}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Standalone Append-Only Internal Review Notes Card */}
+              <div className="bg-white border border-stone-200 rounded-xl p-5 space-y-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className="text-sm font-bold text-[#14171A] flex items-center gap-1.5">
+                    <MessageSquarePlus className="w-4 h-4 text-[#0F766E]" />
+                    <span>{isAr ? 'ملاحظات المراجعة الداخلية' : 'Internal Review Notes'}</span>
+                  </h4>
+                  <span className="text-[11px] font-semibold text-stone-500 inline-flex items-center gap-1">
+                    <Lock className="w-3 h-3" />
+                    {isAr ? 'للمراجعين فقط' : 'Internal only'}
+                  </span>
+                </div>
+
+                <form onSubmit={handleAddNoteSubmit} className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="text"
+                    value={standaloneNote}
+                    data-testid="internal-note-input"
+                    onChange={(e) => {
+                      setStandaloneNote(e.target.value);
+                      if (noteError) setNoteError(null);
+                    }}
+                    placeholder={
+                      isAr
+                        ? 'أضف ملاحظة داخلية دائمة حول هذا الملف...'
+                        : 'Add an append-only internal note for this profile...'
+                    }
+                    className="flex-1 min-h-[38px] px-3 py-1.5 text-xs border border-stone-300 rounded-lg"
+                  />
+                  <button
+                    type="submit"
+                    data-testid="btn-add-internal-note"
+                    className="min-h-[38px] px-4 py-1.5 text-xs font-semibold text-[#14171A] bg-stone-100 hover:bg-stone-200 border border-stone-300 rounded-lg whitespace-nowrap"
+                  >
+                    {isAr ? 'حفظ الملاحظة' : 'Add Note'}
+                  </button>
+                </form>
+
+                {noteError && (
+                  <p className="text-xs font-semibold text-[#B91C1C]">{noteError}</p>
+                )}
+
+                {history.notes.length > 0 && (
+                  <div className="space-y-2 pt-1" data-testid="internal-notes-list">
+                    {history.notes.map((n) => (
+                      <div
+                        key={n.id}
+                        className="p-3 rounded-lg bg-stone-50 border border-stone-200 text-xs space-y-1"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-500">
+                          <span className="font-semibold text-stone-700">
+                            {n.reviewerName} · {labelAdminRole(n.reviewerRole, locale)}
+                          </span>
+                          <span className="font-mono-num">{formatDateTime(n.createdAt, locale)}</span>
+                        </div>
+                        <p className="text-[#14171A]">{n.note}</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Append-Only Profile Review History Card */}
+              <div className="bg-white border border-stone-200 rounded-xl p-5 space-y-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className="text-sm font-bold text-[#14171A]">
+                    {isAr ? 'سجل قرارات المراجعة (غير قابل للتعديل)' : 'Profile Review History (Append-Only)'}
+                  </h4>
+                  <span className="text-xs font-mono-num text-stone-500">
+                    {history.decisions.length}
+                  </span>
+                </div>
+
+                {history.decisions.length === 0 ? (
+                  <p className="text-xs text-stone-500">
+                    {isAr
+                      ? 'لا توجد قرارات مراجعة مسجلة لهذا الملف حتى الآن.'
+                      : 'No review decisions recorded for this profile yet.'}
+                  </p>
+                ) : (
+                  <div className="space-y-2.5" data-testid="profile-review-history-list">
+                    {history.decisions.map((rec) => (
+                      <div
+                        key={rec.id}
+                        className="p-3.5 rounded-lg border border-stone-200 bg-stone-50/60 text-xs space-y-1.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={`px-2 py-0.5 text-[11px] font-semibold rounded border ${statusColorClass(
+                                rec.decisionType
+                              )}`}
+                            >
+                              {labelProfileReviewDecision(rec.decisionType, locale)}
+                            </span>
+                            <span className="text-[11px] font-mono-num text-stone-600">
+                              {labelKycStatus(rec.previousStatus, locale)} →{' '}
+                              {labelKycStatus(rec.newStatus, locale)} (v{rec.previousVersion} → v
+                              {rec.newVersion})
+                            </span>
+                          </div>
+                          <span className="text-[11px] font-mono-num text-stone-500">
+                            {formatDateTime(rec.createdAt, locale)}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-stone-600">
+                          <span className="font-semibold text-[#14171A]">{rec.reviewerName}</span> (
+                          {labelAdminRole(rec.reviewerRole, locale)})
+                        </p>
+                        {rec.reason && (
+                          <p className="text-[#14171A]">
+                            <span className="font-semibold text-stone-600">
+                              {isAr ? 'السبب: ' : 'Reason: '}
+                            </span>
+                            {rec.reason}
+                          </p>
+                        )}
+                        {rec.internalNote && (
+                          <p className="text-[11px] text-stone-600 bg-white border border-stone-200 rounded px-2.5 py-1.5">
+                            <span className="font-semibold">{isAr ? 'ملاحظة داخلية: ' : 'Internal note: '}</span>
+                            {rec.internalNote}
+                          </p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </section>
+      </div>
+
+      {/* Mandatory Rejection Confirmation Modal */}
+      <ConfirmDialog
+        open={confirmRejectOpen && Boolean(selectedProfile)}
+        locale={locale}
+        tone="danger"
+        title={isAr ? 'تأكيد رفض الملف الشخصي' : 'Confirm Profile Rejection'}
+        description={
+          selectedProfile
+            ? isAr
+              ? `سيتم رفض ملف "${selectedProfile.fullNameAr}" وتسجيل السبب في سجل المراجعة وإشعار صاحب الحساب. السبب: "${decisionReason.trim()}".`
+              : `This will reject "${selectedProfile.fullNameEn}", record the decision in the append-only audit history, and notify the user. Reason: "${decisionReason.trim()}".`
+            : ''
+        }
+        confirmLabel={isAr ? 'تأكيد الرفض' : 'Confirm Reject'}
+        onCancel={() => setConfirmRejectOpen(false)}
+        onConfirm={handleConfirmReject}
+      />
+    </div>
+  );
+};

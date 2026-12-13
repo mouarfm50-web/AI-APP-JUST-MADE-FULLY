@@ -8,7 +8,7 @@ service cloud.firestore {
     }
 
     // -------------------------------------------------------------------------
-    // Hardened Global Helpers
+    // Hardened Global Helpers & Tiered Admin RBAC
     // -------------------------------------------------------------------------
     function isSignedIn() {
       return request.auth != null;
@@ -26,11 +26,54 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
-    function isAdmin() {
+    function hasActiveAdminRecord() {
+      return exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+        (
+          !('status' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data) ||
+          get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.status == 'ACTIVE'
+        );
+    }
+
+    function currentAdminRole() {
+      return get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.adminRole;
+    }
+
+    // Founder / Super Admin: sole role permitted to assign or revoke admin roles
+    function isSuperAdmin() {
       return isVerified() && (
         request.auth.token.email == 'coolmou245@gmail.com' ||
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        (
+          hasActiveAdminRecord() &&
+          'adminRole' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data &&
+          currentAdminRole() == 'SUPER_ADMIN'
+        )
       );
+    }
+
+    // Full Platform Admin (SUPER_ADMIN or ADMIN — strictly EXCLUDES PROFILE_REVIEW_ADMIN)
+    function isFullAdmin() {
+      return isVerified() && (
+        isSuperAdmin() ||
+        (
+          hasActiveAdminRecord() &&
+          (
+            !('adminRole' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data) ||
+            currentAdminRole() in ['SUPER_ADMIN', 'ADMIN']
+          )
+        )
+      );
+    }
+
+    // Dedicated Profile Review Admin: strictly scoped to customer/provider profile reviews
+    function isProfileReviewAdmin() {
+      return isVerified() &&
+        hasActiveAdminRecord() &&
+        'adminRole' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data &&
+        currentAdminRole() == 'PROFILE_REVIEW_ADMIN';
+    }
+
+    function canReviewProfiles() {
+      return isFullAdmin() || isProfileReviewAdmin();
     }
 
     function isActiveAccount() {
@@ -50,22 +93,162 @@ service cloud.firestore {
     // -------------------------------------------------------------------------
     match /admins/{adminId} {
       function isValidAdminRecord(d) {
-        return d.keys().hasAll(['uid', 'email', 'grantedAt']) &&
-          d.keys().hasOnly(['uid', 'email', 'grantedAt']) &&
+        return d.keys().hasAll(['uid', 'email', 'adminRole', 'status', 'grantedAt']) &&
+          d.keys().hasOnly([
+            'uid', 'email', 'adminRole', 'status', 'grantedBy', 'grantedAt',
+            'revokedBy', 'revokedAt', 'revokeReason', 'updatedAt'
+          ]) &&
           isValidId(d.uid) &&
           d.email is string && d.email.size() >= 3 && d.email.size() <= 200 &&
-          d.grantedAt is timestamp;
+          d.adminRole in ['SUPER_ADMIN', 'ADMIN', 'PROFILE_REVIEW_ADMIN'] &&
+          d.status in ['ACTIVE', 'REVOKED'] &&
+          (!('grantedBy' in d) || isValidId(d.grantedBy)) &&
+          d.grantedAt is timestamp &&
+          (!('revokedBy' in d) || isValidId(d.revokedBy)) &&
+          (!('revokedAt' in d) || d.revokedAt is timestamp) &&
+          (!('revokeReason' in d) || (d.revokeReason is string && d.revokeReason.size() >= 3 && d.revokeReason.size() <= 300)) &&
+          (!('updatedAt' in d) || d.updatedAt is timestamp);
       }
 
-      allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
-      allow list: if isAdmin();
-      allow create: if isValidId(adminId) && isAdmin() && isValidAdminRecord(request.resource.data) &&
-        request.resource.data.uid == adminId && request.resource.data.grantedAt == request.time;
-      allow update: if isValidId(adminId) && isAdmin() && isValidAdminRecord(request.resource.data) &&
+      // Only the account owner can check their own role doc; listing & writing is SUPER_ADMIN ONLY
+      allow get: if isValidId(adminId) && (isOwner(adminId) || isSuperAdmin());
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(adminId) && isSuperAdmin() &&
+        adminId != request.auth.uid &&
+        isValidAdminRecord(request.resource.data) &&
+        request.resource.data.uid == adminId &&
+        request.resource.data.adminRole == 'PROFILE_REVIEW_ADMIN' &&
+        request.resource.data.status == 'ACTIVE' &&
+        request.resource.data.grantedAt == request.time &&
+        (!('grantedBy' in request.resource.data) || request.resource.data.grantedBy == request.auth.uid) &&
+        (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt == request.time);
+      allow update: if isValidId(adminId) && isSuperAdmin() &&
+        adminId != request.auth.uid &&
+        isValidAdminRecord(request.resource.data) &&
         request.resource.data.uid == resource.data.uid &&
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['email', 'grantedAt']) &&
-        request.resource.data.grantedAt == request.time;
-      allow delete: if isValidId(adminId) && isAdmin();
+        request.resource.data.email == resource.data.email &&
+        request.resource.data.adminRole == 'PROFILE_REVIEW_ADMIN' &&
+        request.resource.data.grantedAt == resource.data.grantedAt &&
+        (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt == request.time) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status', 'revokedBy', 'revokedAt', 'revokeReason', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /admin_role_history/{entryId} {
+      function isValidAdminRoleHistory(d) {
+        return d.keys().hasAll([
+            'id', 'action', 'targetUserId', 'targetEmail', 'previousRole',
+            'newRole', 'actorId', 'actorRole', 'reason', 'createdAt'
+          ]) &&
+          d.keys().hasOnly([
+            'id', 'action', 'targetUserId', 'targetEmail', 'previousRole',
+            'newRole', 'actorId', 'actorRole', 'reason', 'createdAt'
+          ]) &&
+          isValidId(d.id) &&
+          d.action in ['ASSIGNED', 'REVOKED'] &&
+          isValidId(d.targetUserId) &&
+          d.targetEmail is string && d.targetEmail.size() >= 3 && d.targetEmail.size() <= 200 &&
+          d.previousRole in ['NONE', 'SUPER_ADMIN', 'ADMIN', 'PROFILE_REVIEW_ADMIN'] &&
+          d.newRole in ['NONE', 'SUPER_ADMIN', 'ADMIN', 'PROFILE_REVIEW_ADMIN'] &&
+          isValidId(d.actorId) &&
+          d.actorRole == 'SUPER_ADMIN' &&
+          d.reason is string && d.reason.size() >= 3 && d.reason.size() <= 300 &&
+          d.createdAt is timestamp;
+      }
+
+      allow get: if isValidId(entryId) && isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(entryId) && isSuperAdmin() &&
+        isValidAdminRoleHistory(request.resource.data) &&
+        request.resource.data.id == entryId &&
+        request.resource.data.actorId == request.auth.uid &&
+        request.resource.data.createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /profile_reviews/{reviewId} {
+      function isValidProfileReviewRecord(d) {
+        return d.keys().hasAll([
+            'id', 'profileId', 'profileOwnerId', 'profileType', 'reviewerId',
+            'reviewerRole', 'previousStatus', 'newStatus', 'decisionType',
+            'reviewRound', 'previousVersion', 'newVersion', 'createdAt'
+          ]) &&
+          d.keys().hasOnly([
+            'id', 'profileId', 'profileOwnerId', 'profileType', 'reviewerId',
+            'reviewerRole', 'previousStatus', 'newStatus', 'decisionType',
+            'reason', 'internalNote', 'reviewRound', 'previousVersion',
+            'newVersion', 'createdAt'
+          ]) &&
+          isValidId(d.id) &&
+          isValidId(d.profileId) &&
+          isValidId(d.profileOwnerId) &&
+          d.profileType in ['CUSTOMER', 'PROVIDER'] &&
+          isValidId(d.reviewerId) &&
+          d.reviewerRole in ['SUPER_ADMIN', 'ADMIN', 'PROFILE_REVIEW_ADMIN'] &&
+          d.previousStatus in ['DRAFT', 'PENDING_REVIEW', 'APPROVED', 'REJECTED', 'SUSPENDED'] &&
+          d.newStatus in ['DRAFT', 'PENDING_REVIEW', 'APPROVED', 'REJECTED', 'SUSPENDED'] &&
+          d.decisionType in ['APPROVED', 'REJECTED', 'CHANGES_REQUESTED'] &&
+          (
+            d.decisionType == 'APPROVED' ||
+            ('reason' in d && d.reason is string && d.reason.size() >= 3 && d.reason.size() <= 500)
+          ) &&
+          (!('reason' in d) || (d.reason is string && d.reason.size() <= 500)) &&
+          (!('internalNote' in d) || (d.internalNote is string && d.internalNote.size() <= 1000)) &&
+          d.reviewRound is int && d.reviewRound >= 1 && d.reviewRound <= 1000 &&
+          d.previousVersion is int && d.previousVersion >= 1 &&
+          d.newVersion is int && d.newVersion == d.previousVersion + 1 &&
+          d.createdAt is timestamp;
+      }
+
+      allow get: if isValidId(reviewId) && canReviewProfiles();
+      allow list: if canReviewProfiles();
+      allow create: if isValidId(reviewId) && canReviewProfiles() &&
+        isValidProfileReviewRecord(request.resource.data) &&
+        request.resource.data.id == reviewId &&
+        request.resource.data.reviewerId == request.auth.uid &&
+        request.resource.data.createdAt == request.time &&
+        (
+          (isProfileReviewAdmin() && request.resource.data.reviewerRole == 'PROFILE_REVIEW_ADMIN') ||
+          (isFullAdmin() && request.resource.data.reviewerRole in ['ADMIN', 'SUPER_ADMIN'])
+        );
+      allow update, delete: if false;
+    }
+
+    match /profile_review_notes/{noteId} {
+      function isValidProfileReviewNote(d) {
+        return d.keys().hasAll([
+            'id', 'profileId', 'profileOwnerId', 'profileType',
+            'reviewerId', 'reviewerRole', 'note', 'createdAt'
+          ]) &&
+          d.keys().hasOnly([
+            'id', 'profileId', 'profileOwnerId', 'profileType',
+            'reviewerId', 'reviewerRole', 'note', 'createdAt'
+          ]) &&
+          isValidId(d.id) &&
+          isValidId(d.profileId) &&
+          isValidId(d.profileOwnerId) &&
+          d.profileType in ['CUSTOMER', 'PROVIDER'] &&
+          isValidId(d.reviewerId) &&
+          d.reviewerRole in ['SUPER_ADMIN', 'ADMIN', 'PROFILE_REVIEW_ADMIN'] &&
+          d.note is string && d.note.size() >= 3 && d.note.size() <= 1000 &&
+          d.createdAt is timestamp;
+      }
+
+      // Strictly internal — NEVER readable by regular customers or providers
+      allow get: if isValidId(noteId) && canReviewProfiles();
+      allow list: if canReviewProfiles();
+      allow create: if isValidId(noteId) && canReviewProfiles() &&
+        isValidProfileReviewNote(request.resource.data) &&
+        request.resource.data.id == noteId &&
+        request.resource.data.reviewerId == request.auth.uid &&
+        request.resource.data.createdAt == request.time &&
+        (
+          (isProfileReviewAdmin() && request.resource.data.reviewerRole == 'PROFILE_REVIEW_ADMIN') ||
+          (isFullAdmin() && request.resource.data.reviewerRole in ['ADMIN', 'SUPER_ADMIN'])
+        );
+      allow update, delete: if false;
     }
 
     match /users/{userId} {
@@ -73,6 +256,7 @@ service cloud.firestore {
         return d.keys().hasAll(['uid', 'displayName', 'role', 'accountStatus', 'createdAt', 'updatedAt']) &&
           d.keys().hasOnly([
             'uid', 'displayName', 'role', 'accountStatus', 'kycStatus',
+            'profileReviewStatus', 'kycRejectionReason', 'reviewRound', 'reviewVersion',
             'providerType', 'activityType', 'isAvailable', 'customMatchRadiusMeters',
             'lat', 'lng', 'geohash5', 'geohash6',
             'createdAt', 'updatedAt'
@@ -82,6 +266,10 @@ service cloud.firestore {
           d.role in ['CUSTOMER', 'PROVIDER', 'ADMIN'] &&
           d.accountStatus in ['ACTIVE', 'SUSPENDED'] &&
           (!('kycStatus' in d) || d.kycStatus in ['DRAFT', 'PENDING_REVIEW', 'APPROVED', 'REJECTED', 'SUSPENDED']) &&
+          (!('profileReviewStatus' in d) || d.profileReviewStatus in ['DRAFT', 'PENDING_REVIEW', 'APPROVED', 'REJECTED', 'SUSPENDED']) &&
+          (!('kycRejectionReason' in d) || (d.kycRejectionReason is string && d.kycRejectionReason.size() <= 500)) &&
+          (!('reviewRound' in d) || (d.reviewRound is int && d.reviewRound >= 1 && d.reviewRound <= 1000)) &&
+          (!('reviewVersion' in d) || (d.reviewVersion is int && d.reviewVersion >= 1 && d.reviewVersion <= 1000000)) &&
           (!('providerType' in d) || d.providerType in ['CRAFTSMAN', 'SHOP_STORE', 'TRADER_MERCHANT', 'SERVICE_PROVIDER', 'HYBRID']) &&
           (!('activityType' in d) || d.activityType in ['SERVICES', 'PRODUCTS_AND_GOODS', 'BOTH']) &&
           (!('isAvailable' in d) || d.isAvailable is bool) &&
@@ -94,14 +282,16 @@ service cloud.firestore {
           d.updatedAt is timestamp;
       }
 
-      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
-      allow list: if isAdmin();
+      allow get: if isValidId(userId) && (isOwner(userId) || canReviewProfiles());
+      allow list: if canReviewProfiles();
       allow create: if isValidId(userId) && isVerified() && isOwner(userId) &&
         isValidUserProfile(request.resource.data) &&
         request.resource.data.uid == request.auth.uid &&
         request.resource.data.role in ['CUSTOMER', 'PROVIDER'] &&
         request.resource.data.accountStatus == 'ACTIVE' &&
         (!('kycStatus' in request.resource.data) || request.resource.data.kycStatus in ['DRAFT', 'PENDING_REVIEW']) &&
+        (!('profileReviewStatus' in request.resource.data) || request.resource.data.profileReviewStatus in ['DRAFT', 'PENDING_REVIEW']) &&
+        (!('reviewVersion' in request.resource.data) || request.resource.data.reviewVersion == 1) &&
         (!('isAvailable' in request.resource.data) || request.resource.data.isAvailable == false) &&
         request.resource.data.createdAt == request.time &&
         request.resource.data.updatedAt == request.time;
@@ -109,7 +299,22 @@ service cloud.firestore {
         request.resource.data.uid == resource.data.uid &&
         request.resource.data.createdAt == resource.data.createdAt &&
         request.resource.data.updatedAt == request.time && (
-          isAdmin() ||
+          isFullAdmin() ||
+          (
+            isProfileReviewAdmin() &&
+            request.resource.data.role == resource.data.role &&
+            request.resource.data.accountStatus == resource.data.accountStatus &&
+            (!('kycStatus' in request.resource.data) || request.resource.data.kycStatus in ['PENDING_REVIEW', 'APPROVED', 'REJECTED']) &&
+            (!('profileReviewStatus' in request.resource.data) || request.resource.data.profileReviewStatus in ['PENDING_REVIEW', 'APPROVED', 'REJECTED']) &&
+            'reviewVersion' in request.resource.data &&
+            (
+              (!('reviewVersion' in resource.data) && request.resource.data.reviewVersion == 2) ||
+              ('reviewVersion' in resource.data && request.resource.data.reviewVersion == resource.data.reviewVersion + 1)
+            ) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'kycStatus', 'profileReviewStatus', 'kycRejectionReason', 'reviewRound', 'reviewVersion', 'updatedAt'
+            ])
+          ) ||
           (
             isOwner(userId) &&
             request.resource.data.role == resource.data.role &&
@@ -122,39 +327,50 @@ service cloud.firestore {
         );
       allow delete: if false;
 
-      // Isolated PII Subcollection
+      // Isolated PII Subcollection (read-only for Profile Review Admins; write owner or Full Admin)
       match /private/{docId} {
         function isValidUserPrivateInfo(d) {
           return d.keys().hasAll(['uid', 'updatedAt']) &&
-            d.keys().hasOnly(['uid', 'email', 'phone', 'baseAddress', 'nationalIdFrontUrl', 'nationalIdBackUrl', 'updatedAt']) &&
+            d.keys().hasOnly([
+              'uid', 'email', 'phone', 'baseAddress',
+              'nationalIdFrontUrl', 'nationalIdBackUrl',
+              'storefrontPhotoUrl', 'profilePhotoUrl', 'verificationDocUrl',
+              'updatedAt'
+            ]) &&
             isValidId(d.uid) &&
             (!('email' in d) || (d.email is string && d.email.size() <= 200)) &&
             (!('phone' in d) || (d.phone is string && d.phone.size() <= 32)) &&
             (!('baseAddress' in d) || (d.baseAddress is string && d.baseAddress.size() <= 300)) &&
             (!('nationalIdFrontUrl' in d) || (d.nationalIdFrontUrl is string && d.nationalIdFrontUrl.size() <= 500)) &&
             (!('nationalIdBackUrl' in d) || (d.nationalIdBackUrl is string && d.nationalIdBackUrl.size() <= 500)) &&
+            (!('storefrontPhotoUrl' in d) || (d.storefrontPhotoUrl is string && d.storefrontPhotoUrl.size() <= 500)) &&
+            (!('profilePhotoUrl' in d) || (d.profilePhotoUrl is string && d.profilePhotoUrl.size() <= 500)) &&
+            (!('verificationDocUrl' in d) || (d.verificationDocUrl is string && d.verificationDocUrl.size() <= 500)) &&
             d.updatedAt is timestamp;
         }
 
-        allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+        allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || canReviewProfiles());
         allow list: if false;
         allow create: if isValidId(userId) && isValidId(docId) && isVerified() &&
-          (isOwner(userId) || isAdmin()) &&
+          (isOwner(userId) || isFullAdmin()) &&
           isValidUserPrivateInfo(request.resource.data) &&
           request.resource.data.uid == userId &&
           request.resource.data.updatedAt == request.time;
         allow update: if isValidId(userId) && isValidId(docId) && isVerified() &&
-          (isOwner(userId) || isAdmin()) &&
+          (isOwner(userId) || isFullAdmin()) &&
           isValidUserPrivateInfo(request.resource.data) &&
           request.resource.data.uid == resource.data.uid &&
           request.resource.data.updatedAt == request.time &&
           request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'email', 'phone', 'baseAddress', 'nationalIdFrontUrl', 'nationalIdBackUrl', 'updatedAt'
+            'email', 'phone', 'baseAddress',
+            'nationalIdFrontUrl', 'nationalIdBackUrl',
+            'storefrontPhotoUrl', 'profilePhotoUrl', 'verificationDocUrl',
+            'updatedAt'
           ]);
         allow delete: if false;
       }
 
-      // Distributed Counter Shards (admin/trusted backend writes only)
+      // Distributed Counter Shards (full-admin/trusted backend writes only)
       match /counter_shards/{shardId} {
         function isValidCounterShard(d) {
           return d.keys().hasAll(['shardId', 'completedMatchesCount', 'ratingSum', 'ratingCount', 'updatedAt']) &&
@@ -166,13 +382,13 @@ service cloud.firestore {
             d.updatedAt is timestamp;
         }
 
-        allow get: if isValidId(userId) && isValidId(shardId) && (isOwner(userId) || isAdmin());
-        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
-        allow create: if isValidId(userId) && isValidId(shardId) && isAdmin() &&
+        allow get: if isValidId(userId) && isValidId(shardId) && (isOwner(userId) || isFullAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isFullAdmin());
+        allow create: if isValidId(userId) && isValidId(shardId) && isFullAdmin() &&
           isValidCounterShard(request.resource.data) &&
           request.resource.data.shardId == shardId &&
           request.resource.data.updatedAt == request.time;
-        allow update: if isValidId(userId) && isValidId(shardId) && isAdmin() &&
+        allow update: if isValidId(userId) && isValidId(shardId) && isFullAdmin() &&
           isValidCounterShard(request.resource.data) &&
           request.resource.data.shardId == resource.data.shardId &&
           request.resource.data.updatedAt == request.time &&
@@ -198,10 +414,10 @@ service cloud.firestore {
       }
 
       allow get: if isValidId(categoryId) && isSignedIn();
-      allow list: if isSignedIn() && (resource.data.isActive == true || isAdmin());
-      allow create: if isValidId(categoryId) && isAdmin() && isValidServiceCategory(request.resource.data) &&
+      allow list: if isSignedIn() && (resource.data.isActive == true || isFullAdmin());
+      allow create: if isValidId(categoryId) && isFullAdmin() && isValidServiceCategory(request.resource.data) &&
         request.resource.data.id == categoryId && request.resource.data.updatedAt == request.time;
-      allow update: if isValidId(categoryId) && isAdmin() && isValidServiceCategory(request.resource.data) &&
+      allow update: if isValidId(categoryId) && isFullAdmin() && isValidServiceCategory(request.resource.data) &&
         request.resource.data.id == resource.data.id &&
         request.resource.data.updatedAt == request.time &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
@@ -246,14 +462,14 @@ service cloud.firestore {
       allow get: if isValidId(jobId) && isSignedIn() && (
         resource.data.customerId == request.auth.uid ||
         resource.data.status == 'OPEN' ||
-        isAdmin()
+        isFullAdmin()
       );
       allow list: if isSignedIn() && (
         resource.data.customerId == request.auth.uid ||
         resource.data.status == 'OPEN' ||
-        isAdmin()
+        isFullAdmin()
       );
-      allow create: if isValidId(jobId) && isVerified() && (isActiveAccount() || isAdmin()) &&
+      allow create: if isValidId(jobId) && isVerified() && (isActiveAccount() || isFullAdmin()) &&
         isValidJobRequest(request.resource.data) &&
         request.resource.data.id == jobId &&
         request.resource.data.customerId == request.auth.uid &&
@@ -265,7 +481,7 @@ service cloud.firestore {
         request.resource.data.customerId == resource.data.customerId &&
         request.resource.data.createdAt == resource.data.createdAt &&
         request.resource.data.updatedAt == request.time && (
-          isAdmin() ||
+          isFullAdmin() ||
           (
             isActiveAccount() &&
             resource.data.status == 'DRAFT' &&
@@ -295,7 +511,7 @@ service cloud.firestore {
         );
       allow delete: if isValidId(jobId) && isVerified() && resource.data.status == 'DRAFT' && (
         (resource.data.customerId == request.auth.uid && isActiveAccount()) ||
-        isAdmin()
+        isFullAdmin()
       );
     }
 
@@ -336,12 +552,12 @@ service cloud.firestore {
       allow get: if isValidId(matchId) && isSignedIn() && (
         resource.data.customerId == request.auth.uid ||
         resource.data.providerId == request.auth.uid ||
-        isAdmin()
+        isFullAdmin()
       );
       allow list: if isSignedIn() && (
         resource.data.customerId == request.auth.uid ||
         resource.data.providerId == request.auth.uid ||
-        isAdmin()
+        isFullAdmin()
       );
       allow create: if isValidId(matchId) && isVerified() && isApprovedProvider() &&
         isValidMatchRecord(request.resource.data) &&
@@ -371,10 +587,10 @@ service cloud.firestore {
             d.createdAt is timestamp;
         }
 
-        allow get: if isValidId(matchId) && isValidId(messageId) && isSignedIn() && (isMatchParticipant() || isAdmin());
-        allow list: if isValidId(matchId) && isSignedIn() && (isMatchParticipant() || isAdmin());
+        allow get: if isValidId(matchId) && isValidId(messageId) && isSignedIn() && (isMatchParticipant() || isFullAdmin());
+        allow list: if isValidId(matchId) && isSignedIn() && (isMatchParticipant() || isFullAdmin());
         allow create: if isValidId(matchId) && isValidId(messageId) && isVerified() &&
-          (isActiveAccount() || isAdmin()) &&
+          (isActiveAccount() || isFullAdmin()) &&
           isValidChatMessage(request.resource.data) &&
           request.resource.data.id == messageId &&
           request.resource.data.matchId == matchId &&
@@ -385,7 +601,7 @@ service cloud.firestore {
       }
     }
 
-    // Operational Wallets — strictly admin / trusted backend managed writes
+    // Operational Wallets — strictly full-admin / trusted backend managed writes (DENIED to PROFILE_REVIEW_ADMIN)
     match /wallets/{userId} {
       function isValidWalletAccount(d) {
         return d.keys().hasAll(['ownerId', 'currency', 'bookBalance', 'reservedBalance', 'availableBalance', 'updatedAt']) &&
@@ -399,12 +615,12 @@ service cloud.firestore {
           d.updatedAt is timestamp;
       }
 
-      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
-      allow list: if isAdmin();
-      allow create: if isValidId(userId) && isAdmin() && isValidWalletAccount(request.resource.data) &&
+      allow get: if isValidId(userId) && (isOwner(userId) || isFullAdmin());
+      allow list: if isFullAdmin();
+      allow create: if isValidId(userId) && isFullAdmin() && isValidWalletAccount(request.resource.data) &&
         request.resource.data.ownerId == userId &&
         request.resource.data.updatedAt == request.time;
-      allow update: if isValidId(userId) && isAdmin() && isValidWalletAccount(request.resource.data) &&
+      allow update: if isValidId(userId) && isFullAdmin() && isValidWalletAccount(request.resource.data) &&
         request.resource.data.ownerId == resource.data.ownerId &&
         request.resource.data.currency == resource.data.currency &&
         request.resource.data.updatedAt == request.time &&
@@ -426,9 +642,9 @@ service cloud.firestore {
             d.createdAt is timestamp;
         }
 
-        allow get: if isValidId(userId) && isValidId(entryId) && (isOwner(userId) || isAdmin());
-        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
-        allow create: if isValidId(userId) && isValidId(entryId) && isAdmin() &&
+        allow get: if isValidId(userId) && isValidId(entryId) && (isOwner(userId) || isFullAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isFullAdmin());
+        allow create: if isValidId(userId) && isValidId(entryId) && isFullAdmin() &&
           isValidWalletLedgerEntry(request.resource.data) &&
           request.resource.data.id == entryId &&
           request.resource.data.ownerId == userId &&
@@ -468,18 +684,18 @@ service cloud.firestore {
 
       allow get: if isValidId(promoId) && isSignedIn() && (
         resource.data.targetUserId == request.auth.uid ||
-        isAdmin()
+        isFullAdmin()
       );
       allow list: if isSignedIn() && (
         resource.data.targetUserId == request.auth.uid ||
-        isAdmin()
+        isFullAdmin()
       );
-      allow create: if isValidId(promoId) && isAdmin() && isValidPromotionCredit(request.resource.data) &&
+      allow create: if isValidId(promoId) && isFullAdmin() && isValidPromotionCredit(request.resource.data) &&
         request.resource.data.id == promoId &&
         request.resource.data.status == 'ACTIVE' &&
         request.resource.data.createdAt == request.time &&
         request.resource.data.updatedAt == request.time;
-      allow update: if isValidId(promoId) && isAdmin() && isValidPromotionCredit(request.resource.data) &&
+      allow update: if isValidId(promoId) && isFullAdmin() && isValidPromotionCredit(request.resource.data) &&
         request.resource.data.id == resource.data.id &&
         request.resource.data.targetUserId == resource.data.targetUserId &&
         request.resource.data.createdAt == resource.data.createdAt &&
@@ -511,15 +727,15 @@ service cloud.firestore {
         resource.data.isHidden == false ||
         resource.data.customerId == request.auth.uid ||
         resource.data.providerId == request.auth.uid ||
-        isAdmin()
+        isFullAdmin()
       );
       allow list: if isSignedIn() && (
         resource.data.isHidden == false ||
         resource.data.customerId == request.auth.uid ||
         resource.data.providerId == request.auth.uid ||
-        isAdmin()
+        isFullAdmin()
       );
-      allow create: if isValidId(reviewId) && isVerified() && (isActiveAccount() || isAdmin()) &&
+      allow create: if isValidId(reviewId) && isVerified() && (isActiveAccount() || isFullAdmin()) &&
         isValidMatchReview(request.resource.data) &&
         request.resource.data.id == reviewId &&
         reviewId == request.resource.data.matchId &&
@@ -527,7 +743,7 @@ service cloud.firestore {
         request.resource.data.isHidden == false &&
         request.resource.data.createdAt == request.time &&
         matchesVerifiedCustomer(request.resource.data);
-      allow update: if isValidId(reviewId) && isAdmin() && isValidMatchReview(request.resource.data) &&
+      allow update: if isValidId(reviewId) && isFullAdmin() && isValidMatchReview(request.resource.data) &&
         request.resource.data.id == resource.data.id &&
         request.resource.data.matchId == resource.data.matchId &&
         request.resource.data.customerId == resource.data.customerId &&
@@ -537,6 +753,7 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // Platform commercial settings — strictly FULL ADMIN only (DENIED to PROFILE_REVIEW_ADMIN)
     match /platform_settings/{settingId} {
       function isValidPlatformSettings(d) {
         return d.keys().hasAll([
@@ -558,10 +775,10 @@ service cloud.firestore {
 
       allow get: if isValidId(settingId) && isSignedIn();
       allow list: if false;
-      allow create: if isValidId(settingId) && isAdmin() &&
+      allow create: if isValidId(settingId) && isFullAdmin() &&
         isValidPlatformSettings(request.resource.data) &&
         request.resource.data.updatedAt == request.time;
-      allow update: if isValidId(settingId) && isAdmin() &&
+      allow update: if isValidId(settingId) && isFullAdmin() &&
         isValidPlatformSettings(request.resource.data) &&
         request.resource.data.updatedAt == request.time &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
@@ -584,16 +801,32 @@ service cloud.firestore {
           d.createdAt is timestamp;
       }
 
-      allow get: if isValidId(logId) && isAdmin();
-      allow list: if isAdmin();
-      allow create: if isValidId(logId) && isAdmin() && isValidAuditLog(request.resource.data) &&
+      allow get: if isValidId(logId) && (
+        isFullAdmin() ||
+        (isProfileReviewAdmin() && resource.data.targetType in ['CUSTOMER', 'PROVIDER', 'PROFILE_REVIEW'])
+      );
+      allow list: if isFullAdmin() ||
+        (isProfileReviewAdmin() && resource.data.targetType in ['CUSTOMER', 'PROVIDER', 'PROFILE_REVIEW']);
+      allow create: if isValidId(logId) && isValidAuditLog(request.resource.data) &&
         request.resource.data.id == logId &&
         request.resource.data.actorId == request.auth.uid &&
-        request.resource.data.createdAt == request.time;
+        request.resource.data.createdAt == request.time && (
+          isFullAdmin() ||
+          (
+            isProfileReviewAdmin() &&
+            request.resource.data.action in [
+              'PROFILE_REVIEW_APPROVED',
+              'PROFILE_REVIEW_REJECTED',
+              'PROFILE_REVIEW_CHANGES_REQUESTED',
+              'PROFILE_REVIEW_NOTE_ADDED'
+            ] &&
+            request.resource.data.targetType in ['CUSTOMER', 'PROVIDER', 'PROFILE_REVIEW']
+          )
+        );
       allow update, delete: if false;
     }
 
-    // Paymob Payment Transactions — owner/admin read, strictly admin/trusted backend writes
+    // Paymob Payment Transactions — owner/full-admin read, strictly full-admin/trusted backend writes (DENIED to PROFILE_REVIEW_ADMIN)
     match /payment_transactions/{paymentId} {
       function isValidPaymentTransaction(d) {
         return d.keys().hasAll([
@@ -629,20 +862,20 @@ service cloud.firestore {
 
       allow get: if isValidId(paymentId) && isSignedIn() && (
         resource.data.userId == request.auth.uid ||
-        isAdmin()
+        isFullAdmin()
       );
       allow list: if isSignedIn() && (
         resource.data.userId == request.auth.uid ||
-        isAdmin()
+        isFullAdmin()
       );
-      allow create: if isValidId(paymentId) && isAdmin() &&
+      allow create: if isValidId(paymentId) && isFullAdmin() &&
         isValidPaymentTransaction(request.resource.data) &&
         request.resource.data.id == paymentId &&
         request.resource.data.status == 'PENDING' &&
         request.resource.data.credited == false &&
         request.resource.data.createdAt == request.time &&
         request.resource.data.updatedAt == request.time;
-      allow update: if isValidId(paymentId) && isAdmin() &&
+      allow update: if isValidId(paymentId) && isFullAdmin() &&
         isValidPaymentTransaction(request.resource.data) &&
         request.resource.data.id == resource.data.id &&
         request.resource.data.userId == resource.data.userId &&
@@ -666,4 +899,3 @@ service cloud.firestore {
     }
   }
 }
-

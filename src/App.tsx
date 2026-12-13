@@ -47,11 +47,24 @@ import {
   topUpWallet,
   type EngineResult,
 } from './domain/engine';
-import { createInitialMarketplaceState } from './domain/seed';
-import type { Locale, MarketplaceState, MatchRecord, UserRole } from './domain/types';
 import {
+  addProfileInternalReviewNote,
+  assignProfileReviewAdminRole,
+  decideProfileReview,
+  resolveEffectiveAdminRole,
+  revokeProfileReviewAdminRole,
+  type AdminActorIdentity,
+} from './domain/profileReview';
+import { createInitialMarketplaceState } from './domain/seed';
+import type { AdminRole, Locale, MarketplaceState, MatchRecord, UserRole } from './domain/types';
+import {
+  assignProfileReviewAdminInFirestore,
   checkIsVerifiedAdmin,
   deleteDraftJobFromFirestore,
+  recordProfileReviewDecisionInFirestore,
+  recordProfileReviewNoteInFirestore,
+  resolveVerifiedAdminRole,
+  revokeProfileReviewAdminInFirestore,
   signInWithGoogle,
   signOutUser,
   subscribeToAuth,
@@ -66,7 +79,7 @@ import {
 import { computeWalletSummary } from './domain/eligibility';
 import { backfillGeohashesInState } from './domain/geohash';
 import { marketplaceListenerManager } from './lib/realtimeStore';
-import { labelKycStatus } from './i18n/translations';
+import { labelAdminRole, labelKycStatus } from './i18n/translations';
 import { fetchPaymobPaymentStatus } from './lib/paymobClient';
 import type { CustomerTab } from './components/CustomerWorkspace';
 import type { ProviderTab } from './components/ProviderWorkspace';
@@ -117,10 +130,11 @@ export default function App() {
   const [activeRole, setActiveRole] = useState<UserRole>('CUSTOMER');
   const [activeCustomerId, setActiveCustomerId] = useState<string>('cust_nour');
   const [activeProviderId, setActiveProviderId] = useState<string>('prov_hassan');
+  const [activeAdminActorId, setActiveAdminActorId] = useState<string>('admin_ops');
 
   const [customerTab, setCustomerTab] = useState<CustomerTab>('request');
   const [providerTab, setProviderTab] = useState<ProviderTab>('feed');
-  const [adminTab, setAdminTab] = useState<AdminTab>('kyc');
+  const [adminTab, setAdminTab] = useState<AdminTab>('profile_review');
 
   const [openMatchId, setOpenMatchId] = useState<string | null>(null);
   const [showNotifications, setShowNotifications] = useState(false);
@@ -130,6 +144,7 @@ export default function App() {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [isCloudAdmin, setIsCloudAdmin] = useState<boolean>(false);
+  const [cloudAdminRole, setCloudAdminRole] = useState<AdminRole | null>(null);
 
   const isAr = locale === 'ar';
 
@@ -183,8 +198,10 @@ export default function App() {
       setFirebaseUser(user);
       if (user) {
         void checkIsVerifiedAdmin(user).then(setIsCloudAdmin);
+        void resolveVerifiedAdminRole(user).then(setCloudAdminRole);
       } else {
         setIsCloudAdmin(false);
+        setCloudAdminRole(null);
       }
     });
     return () => {
@@ -288,12 +305,67 @@ export default function App() {
   const activeProvider =
     state.providers.find((p) => p.id === activeProviderId) ?? state.providers[0];
 
+  const activeAdminCandidates = useMemo(() => {
+    const founder = {
+      uid: state.admin.id,
+      email: state.admin.email,
+      fullNameAr: state.admin.fullNameAr,
+      fullNameEn: state.admin.fullNameEn,
+      adminRole: (state.admin.adminRole ?? 'SUPER_ADMIN') as AdminRole,
+    };
+    const assigned = (state.adminRoleAssignments ?? [])
+      .filter((a) => a.status === 'ACTIVE')
+      .map((a) => ({
+        uid: a.userId,
+        email: a.email,
+        fullNameAr: a.fullNameAr,
+        fullNameEn: a.fullNameEn,
+        adminRole: a.adminRole,
+      }));
+    return [founder, ...assigned];
+  }, [state.admin, state.adminRoleAssignments]);
+
+  const activeAdminSelection =
+    activeAdminCandidates.find((c) => c.uid === activeAdminActorId) ?? activeAdminCandidates[0];
+
+  useEffect(() => {
+    if (activeAdminSelection.uid !== activeAdminActorId) {
+      setActiveAdminActorId(activeAdminSelection.uid);
+    }
+  }, [activeAdminSelection.uid, activeAdminActorId]);
+
+  const activeAdminActor: AdminActorIdentity = useMemo(
+    () => ({
+      uid: activeAdminSelection.uid,
+      email: activeAdminSelection.email,
+      displayName: activeAdminSelection.fullNameEn,
+      emailVerified: true,
+    }),
+    [activeAdminSelection]
+  );
+
+  const resolvedAdmin = useMemo(
+    () => resolveEffectiveAdminRole(state, activeAdminActor),
+    [state, activeAdminActor]
+  );
+
+  const activeAdminRole: AdminRole = resolvedAdmin?.role ?? 'SUPER_ADMIN';
+
+  // Immediately lock restricted admin tabs whenever switching to PROFILE_REVIEW_ADMIN
+  useEffect(() => {
+    if (activeAdminRole === 'PROFILE_REVIEW_ADMIN' && adminTab !== 'profile_review') {
+      setAdminTab('profile_review');
+    } else if (activeAdminRole !== 'SUPER_ADMIN' && adminTab === 'roles') {
+      setAdminTab('profile_review');
+    }
+  }, [activeAdminRole, adminTab]);
+
   const activeActorId =
     activeRole === 'CUSTOMER'
       ? activeCustomer.id
       : activeRole === 'PROVIDER'
       ? activeProvider.id
-      : state.admin.id;
+      : activeAdminSelection.uid;
 
   const actorNotifications = useMemo(
     () => state.notifications.filter((n) => n.userId === activeActorId),
@@ -422,6 +494,10 @@ export default function App() {
       ? isAr
         ? 'بوابة مقدم الخدمة'
         : 'Provider Workspace'
+      : activeAdminRole === 'PROFILE_REVIEW_ADMIN'
+      ? isAr
+        ? 'بوابة مراجعة الملفات'
+        : 'Profile Review Console'
       : isAr
       ? 'لوحة عمليات الإدارة'
       : 'Admin Operations Console';
@@ -438,6 +514,8 @@ export default function App() {
       if (providerTab === 'profile') return isAr ? 'النطاق والفئات والخدمات' : 'Radius & Services';
       return isAr ? 'المحفظة التشغيلية' : 'Operational Wallet';
     }
+    if (adminTab === 'profile_review') return isAr ? 'مراجعة الملفات' : 'Profile Review';
+    if (adminTab === 'roles') return isAr ? 'مشرفو المراجعة' : 'Review Admins';
     if (adminTab === 'kyc') return isAr ? 'مراجعة التوثيق' : 'KYC Review Queue';
     if (adminTab === 'accounts') return isAr ? 'إدارة الحسابات' : 'Account Control';
     if (adminTab === 'fees') return isAr ? 'الفئات والرسوم' : 'Categories & Fees';
@@ -454,9 +532,10 @@ export default function App() {
       ? isAr
         ? activeProvider.fullNameAr
         : activeProvider.fullNameEn
-      : isAr
-      ? state.admin.fullNameAr
-      : state.admin.fullNameEn;
+      : `${isAr ? activeAdminSelection.fullNameAr : activeAdminSelection.fullNameEn} · ${labelAdminRole(
+          activeAdminRole,
+          locale
+        )}`;
 
   const BreadcrumbChevron = isAr ? ChevronLeft : ChevronRight;
 
@@ -592,15 +671,35 @@ export default function App() {
         )}
 
         {activeRole === 'ADMIN' && (
-          <div className="pt-4 border-t border-stone-100 px-2 space-y-0.5">
-            <p className="text-[11px] font-semibold text-stone-400">
-              {isAr ? 'هوية المشرف' : 'Admin Identity'}
-            </p>
-            <p className="text-xs font-bold text-[#14171A]">
-              {isAr ? state.admin.fullNameAr : state.admin.fullNameEn}
-            </p>
-            <p className="text-[11px] text-stone-500">
-              {isAr ? state.admin.titleAr : state.admin.titleEn}
+          <div className="pt-4 border-t border-stone-100 space-y-1.5">
+            <label
+              htmlFor="active-admin-select"
+              className="block px-2 text-[11px] font-semibold text-stone-400"
+            >
+              {isAr ? 'هوية ودور المشرف النشط' : 'Active Admin Identity'}
+            </label>
+            <select
+              id="active-admin-select"
+              data-testid="active-admin-select"
+              value={activeAdminSelection.uid}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                setActiveAdminActorId(nextId);
+                const nextCand = activeAdminCandidates.find((c) => c.uid === nextId);
+                if (nextCand?.adminRole === 'PROFILE_REVIEW_ADMIN') {
+                  setAdminTab('profile_review');
+                }
+              }}
+              className="w-full min-h-[38px] px-3 py-2 text-xs font-semibold bg-stone-50 border border-stone-200 rounded-lg text-[#14171A]"
+            >
+              {activeAdminCandidates.map((cand) => (
+                <option key={cand.uid} value={cand.uid}>
+                  {isAr ? cand.fullNameAr : cand.fullNameEn} — {labelAdminRole(cand.adminRole, locale)}
+                </option>
+              ))}
+            </select>
+            <p className="px-2 text-[11px] text-stone-500 truncate">
+              {activeAdminSelection.email}
             </p>
           </div>
         )}
@@ -990,7 +1089,104 @@ export default function App() {
               state={state}
               activeTab={adminTab}
               onTabChange={setAdminTab}
+              activeAdminRole={activeAdminRole}
+              activeAdminActor={activeAdminActor}
               locale={locale}
+              onDecideProfileReview={(payload) => {
+                const res = decideProfileReview(state, {
+                  actor: activeAdminActor,
+                  ...payload,
+                });
+                const data = applyResult(
+                  res,
+                  payload.decisionType === 'APPROVED'
+                    ? 'تم اعتماد الملف الشخصي وتسجيل القرار في سجل المراجعة.'
+                    : payload.decisionType === 'REJECTED'
+                    ? 'تم رفض الملف الشخصي وتسجيل السبب في سجل المراجعة.'
+                    : 'تم إرسال طلب التعديلات للمستخدم وتسجيله في سجل المراجعة.',
+                  payload.decisionType === 'APPROVED'
+                    ? 'Profile approved and recorded in append-only review history.'
+                    : payload.decisionType === 'REJECTED'
+                    ? 'Profile rejected and reason recorded in audit trail.'
+                    : 'Change request sent to profile owner and recorded in review history.'
+                );
+                if (data && cloudAdminRole) {
+                  void recordProfileReviewDecisionInFirestore({
+                    reviewId: data.reviewRecord.id,
+                    profileId: data.reviewRecord.profileId,
+                    profileOwnerId: data.reviewRecord.profileOwnerId,
+                    profileType: data.reviewRecord.profileType,
+                    previousStatus: data.reviewRecord.previousStatus,
+                    newStatus: data.reviewRecord.newStatus,
+                    decisionType: data.reviewRecord.decisionType,
+                    reason: data.reviewRecord.reason,
+                    internalNote: data.reviewRecord.internalNote,
+                    reviewRound: data.reviewRecord.reviewRound,
+                    previousVersion: data.reviewRecord.previousVersion,
+                    newVersion: data.reviewRecord.newVersion,
+                  });
+                }
+              }}
+              onAddProfileNote={(payload) => {
+                const res = addProfileInternalReviewNote(state, {
+                  actor: activeAdminActor,
+                  ...payload,
+                });
+                const data = applyResult(
+                  res,
+                  'تم حفظ الملاحظة الداخلية في سجل المراجعة.',
+                  'Internal review note saved (reviewers only).'
+                );
+                if (data && cloudAdminRole) {
+                  void recordProfileReviewNoteInFirestore({
+                    noteId: data.reviewNote.id,
+                    profileId: data.reviewNote.profileId,
+                    profileOwnerId: data.reviewNote.profileOwnerId,
+                    profileType: data.reviewNote.profileType,
+                    note: data.reviewNote.note,
+                  });
+                }
+              }}
+              onAssignProfileReviewAdmin={(payload) => {
+                const res = assignProfileReviewAdminRole(state, {
+                  actor: activeAdminActor,
+                  targetIdentifier: payload.targetIdentifier,
+                  reason: payload.reason,
+                });
+                const data = applyResult(
+                  res,
+                  'تم تعيين دور مشرف مراجعة الملفات (PROFILE_REVIEW_ADMIN) بنجاح.',
+                  'PROFILE_REVIEW_ADMIN role assigned successfully.'
+                );
+                if (data && cloudAdminRole === 'SUPER_ADMIN') {
+                  void assignProfileReviewAdminInFirestore({
+                    targetUserId: data.assignment.userId,
+                    targetEmail: data.assignment.email,
+                    historyId: data.historyEntry.id,
+                    reason: data.historyEntry.reason,
+                  });
+                }
+              }}
+              onRevokeProfileReviewAdmin={(payload) => {
+                const res = revokeProfileReviewAdminRole(state, {
+                  actor: activeAdminActor,
+                  targetUserId: payload.targetUserId,
+                  reason: payload.reason,
+                });
+                const data = applyResult(
+                  res,
+                  'تم سحب صلاحية مشرف مراجعة الملفات بأثر فوري.',
+                  'PROFILE_REVIEW_ADMIN role revoked with immediate effect.'
+                );
+                if (data && cloudAdminRole === 'SUPER_ADMIN') {
+                  void revokeProfileReviewAdminInFirestore({
+                    targetUserId: data.assignment.userId,
+                    targetEmail: data.assignment.email,
+                    historyId: data.historyEntry.id,
+                    reason: data.historyEntry.reason,
+                  });
+                }
+              }}
               onReviewKyc={(payload) => {
                 const res = adminReviewKyc(state, payload);
                 applyResult(
