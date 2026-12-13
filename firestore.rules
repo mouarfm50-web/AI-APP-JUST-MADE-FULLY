@@ -311,8 +311,9 @@ service cloud.firestore {
               (!('reviewVersion' in resource.data) && request.resource.data.reviewVersion == 2) ||
               ('reviewVersion' in resource.data && request.resource.data.reviewVersion == resource.data.reviewVersion + 1)
             ) &&
+            (!('isAvailable' in request.resource.data) || request.resource.data.isAvailable == false || ('isAvailable' in resource.data && request.resource.data.isAvailable == resource.data.isAvailable)) &&
             request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-              'kycStatus', 'profileReviewStatus', 'kycRejectionReason', 'reviewRound', 'reviewVersion', 'updatedAt'
+              'kycStatus', 'profileReviewStatus', 'kycRejectionReason', 'reviewRound', 'reviewVersion', 'isAvailable', 'updatedAt'
             ])
           ) ||
           (

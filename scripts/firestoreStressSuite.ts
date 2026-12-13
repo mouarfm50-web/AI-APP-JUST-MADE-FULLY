@@ -39,6 +39,8 @@ import type { AdminActorIdentity } from '../src/domain/profileReview.ts';
 import { computeGeoFields, getGeohashCellsForRadius, chunkGeohashCells } from '../src/domain/geohash.ts';
 import { runWithContentionRetry } from '../src/lib/shardedCounters.ts';
 
+import { PaymobPaymentService } from '../src/backend/paymob.ts';
+
 // =============================================================================
 // 1. Index-Enforcing Optimistic-Concurrency Firestore Simulator
 // =============================================================================
@@ -63,14 +65,21 @@ export interface FirestoreIndexesFile {
 export interface TelemetryCounters {
   docReads: number;
   queryDocReads: number;
+  abortedTxReads: number;
+  pointGetRpcs: number;
+  txGetRpcs: number;
   queryCalls: number;
   getAllRpcs: number;
   docWrites: number;
   txAttempts: number;
   txRetries: number;
   txAborts: number;
+  txCommits: number;
+  faultInjections: number;
   indexHits: Map<string, number>;
 }
+
+export type FaultInjectorFn = (op: 'read' | 'write' | 'transaction', pathOrDetail?: string) => Error | null;
 
 interface StoredDocument {
   data: Record<string, unknown>;
@@ -117,7 +126,11 @@ function compareValues(a: unknown, b: unknown): number {
   const nb = normalizeComparable(b);
   if (typeof na === 'number' && typeof nb === 'number') return na - nb;
   if (typeof na === 'boolean' && typeof nb === 'boolean') return Number(na) - Number(nb);
-  return String(na).localeCompare(String(nb));
+  // Firestore orders strings and __name__ document IDs by UTF-8 byte/codepoint order,
+  // NOT locale-sensitive case-folding collation.
+  const sa = String(na);
+  const sb = String(nb);
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
 }
 
 function getCollectionGroupId(collectionPath: string): string {
@@ -151,16 +164,22 @@ export class IndexValidatingFirestoreEngine
   private readonly fieldOverrides: FieldOverrideDefinition[];
   private readonly simulatedIoMs: number;
   private versionCounter = 1;
+  private faultInjector: FaultInjectorFn | null = null;
 
   public readonly counters: TelemetryCounters = {
     docReads: 0,
     queryDocReads: 0,
+    abortedTxReads: 0,
+    pointGetRpcs: 0,
+    txGetRpcs: 0,
     queryCalls: 0,
     getAllRpcs: 0,
     docWrites: 0,
     txAttempts: 0,
     txRetries: 0,
     txAborts: 0,
+    txCommits: 0,
+    faultInjections: 0,
     indexHits: new Map<string, number>(),
   };
 
@@ -173,16 +192,44 @@ export class IndexValidatingFirestoreEngine
     this.simulatedIoMs = Math.max(0, options?.simulatedIoMs ?? 0);
   }
 
+  public setFaultInjector(injector: FaultInjectorFn | null): void {
+    this.faultInjector = injector;
+  }
+
+  private maybeInjectFault(op: 'read' | 'write' | 'transaction', detail?: string): void {
+    if (!this.faultInjector) return;
+    const err = this.faultInjector(op, detail);
+    if (err) {
+      this.counters.faultInjections += 1;
+      throw err;
+    }
+  }
+
   public resetCounters(): void {
     this.counters.docReads = 0;
     this.counters.queryDocReads = 0;
+    this.counters.abortedTxReads = 0;
+    this.counters.pointGetRpcs = 0;
+    this.counters.txGetRpcs = 0;
     this.counters.queryCalls = 0;
     this.counters.getAllRpcs = 0;
     this.counters.docWrites = 0;
     this.counters.txAttempts = 0;
     this.counters.txRetries = 0;
     this.counters.txAborts = 0;
+    this.counters.txCommits = 0;
+    this.counters.faultInjections = 0;
     this.counters.indexHits.clear();
+  }
+
+  public listCollectionEntries(collectionPath: string): Array<{ id: string; data: Record<string, unknown> }> {
+    const out: Array<{ id: string; data: Record<string, unknown> }> = [];
+    for (const [k, v] of this.store.entries()) {
+      if (isDirectChildOfCollection(k, collectionPath)) {
+        out.push({ id: getDocId(k), data: deepClone(v.data) });
+      }
+    }
+    return out;
   }
 
   public seed(docPath: string, data: Record<string, unknown>): void {
@@ -328,6 +375,8 @@ export class IndexValidatingFirestoreEngine
       path: documentPath,
       get: async (): Promise<FirestoreDocSnapshotLike> => {
         await this.maybeYieldIo();
+        this.maybeInjectFault('read', documentPath);
+        this.counters.pointGetRpcs += 1;
         this.counters.docReads += 1;
         const entry = this.store.get(documentPath);
         return {
@@ -338,6 +387,7 @@ export class IndexValidatingFirestoreEngine
       },
       set: async (data: Record<string, unknown>, options?: { merge?: boolean }) => {
         await this.maybeYieldIo();
+        this.maybeInjectFault('write', documentPath);
         this.counters.docWrites += 1;
         const prev = this.store.get(documentPath);
         const nextData =
@@ -349,6 +399,7 @@ export class IndexValidatingFirestoreEngine
 
   public async getAll(...refs: FirestoreDocRefLike[]): Promise<FirestoreDocSnapshotLike[]> {
     await this.maybeYieldIo();
+    this.maybeInjectFault('read', 'getAll');
     this.counters.getAllRpcs += 1;
     this.counters.docReads += refs.length;
     return refs.map((ref) => {
@@ -442,7 +493,7 @@ export class IndexValidatingFirestoreEngine
               return ord.direction === 'DESCENDING' ? -cmp : cmp;
             }
           }
-          return a.id.localeCompare(b.id);
+          return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
         });
 
         // Apply cursor (`startAfter`)
@@ -511,6 +562,9 @@ export class IndexValidatingFirestoreEngine
       const stagedWrites: Array<{ path: string; data: Record<string, unknown>; merge: boolean }> =
         [];
       let hasWritten = false;
+      let attemptReads = 0;
+
+      this.maybeInjectFault('transaction', `attempt:${attempt}`);
 
       const tx: FirestoreTransactionLike = {
         get: async (ref: FirestoreDocRefLike): Promise<FirestoreDocSnapshotLike> => {
@@ -518,7 +572,9 @@ export class IndexValidatingFirestoreEngine
             throw new Error('Firestore transactions require all reads to be executed before writes.');
           }
           await this.maybeYieldIo();
+          this.counters.txGetRpcs += 1;
           this.counters.docReads += 1;
+          attemptReads += 1;
           const entry = this.store.get(ref.path);
           if (!readVersions.has(ref.path)) {
             readVersions.set(ref.path, entry ? entry.version : 0);
@@ -558,6 +614,7 @@ export class IndexValidatingFirestoreEngine
 
       if (conflicted) {
         this.counters.txAborts += 1;
+        this.counters.abortedTxReads += attemptReads;
         if (attempt >= MAX_INTERNAL_ATTEMPTS) {
           const err = new Error('Too much contention on these documents. aborted.') as Error & {
             code?: string;
@@ -571,6 +628,7 @@ export class IndexValidatingFirestoreEngine
       }
 
       // Commit all staged writes atomically
+      this.counters.txCommits += 1;
       for (const w of stagedWrites) {
         const prev = this.store.get(w.path);
         const nextData =
@@ -942,8 +1000,26 @@ export interface ScenarioBenchmarkResult {
   txAttempts: number;
   txRetries: number;
   txAborts: number;
-  reads: { totalDocReads: number; queryCalls: number; getAllRpcs: number; readsPerOp: number };
+  txCommits: number;
+  faultInjections: number;
+  rpcs: {
+    pointGetRpcs: number;
+    txGetRpcs: number;
+    queryCalls: number;
+    getAllRpcs: number;
+    totalRpcs: number;
+  };
+  reads: {
+    totalDocReads: number;
+    abortedTxReads: number;
+    queryCalls: number;
+    getAllRpcs: number;
+    readsPerOp: number;
+  };
   writes: { totalDocWrites: number; writesPerOp: number };
+  modeledFirestoreCostUsdPer1MOps: number;
+  pass: boolean;
+  failureReasons: string[];
   processMetrics: {
     heapUsedDeltaMb: number;
     rssMb: number;
@@ -959,9 +1035,11 @@ export interface StressSuiteReport {
   concurrencyLevels: number[];
   simulatedIoMs: number;
   results: ScenarioBenchmarkResult[];
+  resilienceResults: ScenarioBenchmarkResult[];
   verifiedIndexSignatures: Array<{ signature: string; hitCount: number }>;
   totalUnexpectedErrors: number;
   totalMissingIndexErrors: number;
+  allGatesPassed: boolean;
 }
 
 function percentile(sorted: number[], p: number): number {
@@ -976,10 +1054,13 @@ async function runConcurrentScenario(params: {
   totalOps: number;
   db: IndexValidatingFirestoreEngine;
   timeoutMs?: number;
+  maxP99Ms?: number;
   workerFn: (opIndex: number) => Promise<'OK' | 'EXPECTED_CONFLICT' | 'UNEXPECTED_ERROR'>;
+  verifyAfter?: (summary: { succeeded: number; expectedConflicts: number }) => string[];
 }): Promise<ScenarioBenchmarkResult> {
   const { name, concurrency, totalOps, db, workerFn } = params;
   const timeoutMs = params.timeoutMs ?? 10_000;
+  const maxP99Ms = params.maxP99Ms ?? 2_500;
 
   db.resetCounters();
   const latencies: number[] = [];
@@ -1000,10 +1081,13 @@ async function runConcurrentScenario(params: {
       if (idx >= totalOps) return;
 
       const t0 = performance.now();
+      let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
       try {
         const outcome = await Promise.race([
           workerFn(idx),
-          new Promise<'TIMEOUT'>((resolve) => setTimeout(() => resolve('TIMEOUT'), timeoutMs)),
+          new Promise<'TIMEOUT'>((resolve) => {
+            timeoutHandle = setTimeout(() => resolve('TIMEOUT'), timeoutMs);
+          }),
         ]);
         const dt = performance.now() - t0;
         latencies.push(dt);
@@ -1014,6 +1098,8 @@ async function runConcurrentScenario(params: {
       } catch {
         latencies.push(performance.now() - t0);
         unexpectedErrors += 1;
+      } finally {
+        if (timeoutHandle !== null) clearTimeout(timeoutHandle);
       }
     }
   };
@@ -1026,6 +1112,28 @@ async function runConcurrentScenario(params: {
   const memNow = process.memoryUsage();
   latencies.sort((a, b) => a - b);
 
+  const readsPerOp = Math.round((db.counters.docReads / Math.max(1, totalOps)) * 100) / 100;
+  const writesPerOp = Math.round((db.counters.docWrites / Math.max(1, totalOps)) * 100) / 100;
+  // Published Firestore standard pricing: $0.06 / 100k reads, $0.18 / 100k writes
+  const modeledFirestoreCostUsdPer1MOps =
+    Math.round(((readsPerOp * 1_000_000 * 0.06) / 100_000 + (writesPerOp * 1_000_000 * 0.18) / 100_000) * 100) /
+    100;
+
+  const p99 = percentile(latencies, 99);
+  const failureReasons: string[] = [];
+  if (unexpectedErrors > 0) failureReasons.push(`unexpectedErrors=${unexpectedErrors}`);
+  if (timeouts > 0) failureReasons.push(`timeouts=${timeouts}`);
+  if (p99 > maxP99Ms) failureReasons.push(`p99=${p99}ms > gate ${maxP99Ms}ms`);
+  if (params.verifyAfter) {
+    failureReasons.push(...params.verifyAfter({ succeeded, expectedConflicts }));
+  }
+
+  const totalRpcs =
+    db.counters.pointGetRpcs +
+    db.counters.txGetRpcs +
+    db.counters.queryCalls +
+    db.counters.getAllRpcs;
+
   return {
     scenario: name,
     concurrency,
@@ -1035,7 +1143,7 @@ async function runConcurrentScenario(params: {
     latencyMs: {
       p50: percentile(latencies, 50),
       p95: percentile(latencies, 95),
-      p99: percentile(latencies, 99),
+      p99,
       max: percentile(latencies, 100),
     },
     succeeded,
@@ -1046,16 +1154,29 @@ async function runConcurrentScenario(params: {
     txAttempts: db.counters.txAttempts,
     txRetries: db.counters.txRetries,
     txAborts: db.counters.txAborts,
-    reads: {
-      totalDocReads: db.counters.docReads,
+    txCommits: db.counters.txCommits,
+    faultInjections: db.counters.faultInjections,
+    rpcs: {
+      pointGetRpcs: db.counters.pointGetRpcs,
+      txGetRpcs: db.counters.txGetRpcs,
       queryCalls: db.counters.queryCalls,
       getAllRpcs: db.counters.getAllRpcs,
-      readsPerOp: Math.round((db.counters.docReads / Math.max(1, totalOps)) * 100) / 100,
+      totalRpcs,
+    },
+    reads: {
+      totalDocReads: db.counters.docReads,
+      abortedTxReads: db.counters.abortedTxReads,
+      queryCalls: db.counters.queryCalls,
+      getAllRpcs: db.counters.getAllRpcs,
+      readsPerOp,
     },
     writes: {
       totalDocWrites: db.counters.docWrites,
-      writesPerOp: Math.round((db.counters.docWrites / Math.max(1, totalOps)) * 100) / 100,
+      writesPerOp,
     },
+    modeledFirestoreCostUsdPer1MOps,
+    pass: failureReasons.length === 0,
+    failureReasons,
     processMetrics: {
       heapUsedDeltaMb: Math.round(((memNow.heapUsed - startHeap) / (1024 * 1024)) * 100) / 100,
       rssMb: Math.round((memNow.rss / (1024 * 1024)) * 100) / 100,
@@ -1595,9 +1716,461 @@ export async function runFirestoreStressQualificationSuite(options?: {
     mergeHits();
   }
 
+  // =========================================================================
+  // Expanded Resilience, Burst, Outage, Timeout, Revocation & Soak Scenarios
+  // =========================================================================
+  const resilienceResults: ScenarioBenchmarkResult[] = [];
+  const maxConc = Math.max(...concurrencyLevels, 30);
+  const burstConcurrency = scale === 'full' ? Math.max(200, maxConc * 2) : Math.max(60, maxConc * 2);
+
+  // 9. Burst / traffic spike + hot-document contention (single wallet + single review target)
+  const burstWalletUid = dataset.sampleCustomerIds[1];
+  const burstInitialBook = Number(db.readRaw(`wallets/${burstWalletUid}`)?.bookBalance ?? 150);
+  const burstSharedPayId = 'pay_burst_hot_001';
+  db.seed(`payment_transactions/${burstSharedPayId}`, {
+    id: burstSharedPayId,
+    userId: burstWalletUid,
+    provider: 'PAYMOB',
+    mode: 'SANDBOX',
+    amountEgp: 75,
+    amountCents: 7500,
+    currency: 'EGP',
+    status: 'PENDING',
+    specialReference: burstSharedPayId,
+    idempotencyKey: `paymob_init_${burstSharedPayId}`,
+    credited: false,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+  resilienceResults.push(
+    await runConcurrentScenario({
+      name: '9_burst_spike_hot_document',
+      concurrency: burstConcurrency,
+      totalOps: burstConcurrency,
+      db,
+      workerFn: async (i) => {
+        if (i < Math.min(40, burstConcurrency)) {
+          // 40-way duplicate webhook burst on the SAME payment + SAME hot wallet
+          const settle = await paymobAdapter.settleWebhookTransactionAtomic({
+            paymentId: burstSharedPayId,
+            specialReference: burstSharedPayId,
+            fallbackUserId: burstWalletUid,
+            mode: 'SANDBOX',
+            amountEgp: 75,
+            amountCents: 7500,
+            nextStatus: 'PAID',
+            paymobTransactionId: 'pm_burst_hot_001',
+            idempotencyKey: 'paymob_tx_pm_burst_hot_001',
+            nowIso: new Date().toISOString(),
+          });
+          if (!settle.ok) return 'UNEXPECTED_ERROR';
+          return settle.duplicate ? 'EXPECTED_CONFLICT' : 'OK';
+        }
+        const reviewer = dataset.reviewerActors[i % dataset.reviewerActors.length];
+        const q = await profileAdapter.listProfiles({
+          actor: reviewer,
+          profileType: 'PROVIDER',
+          status: 'PENDING_REVIEW',
+          pageSize: 20,
+        });
+        return q.ok ? 'OK' : 'UNEXPECTED_ERROR';
+      },
+      verifyAfter: () => {
+        const reasons: string[] = [];
+        const finalWallet = db.readRaw(`wallets/${burstWalletUid}`);
+        const expectedBook = burstInitialBook + 75;
+        if (!finalWallet || Number(finalWallet.bookBalance) !== expectedBook) {
+          reasons.push(
+            `Hot-wallet balance mismatch: expected ${expectedBook}, got ${String(finalWallet?.bookBalance)}`
+          );
+        }
+        if (
+          finalWallet &&
+          Math.abs(
+            Number(finalWallet.bookBalance) -
+              (Number(finalWallet.reservedBalance) + Number(finalWallet.availableBalance))
+          ) > 0.001
+        ) {
+          reasons.push('Hot-wallet book !== reserved + available');
+        }
+        return reasons;
+      },
+    })
+  );
+  mergeHits();
+
+  // 10. Temporary DB outage (transient `unavailable` / `deadline-exceeded`) + retry storm recovery
+  const outageOps = scale === 'full' ? 60 : 24;
+  let injectedCounter = 0;
+  db.setFaultInjector((op) => {
+    if (op === 'transaction') {
+      injectedCounter += 1;
+      // Inject transient outage on every 3rd transaction attempt to force backoff & recovery
+      if (injectedCounter % 3 === 1) {
+        const err = new Error('Simulated Firestore temporary unavailable outage') as Error & {
+          code?: string;
+        };
+        err.code = injectedCounter % 6 === 1 ? 'unavailable' : 'deadline-exceeded';
+        return err;
+      }
+    }
+    return null;
+  });
+  try {
+    resilienceResults.push(
+      await runConcurrentScenario({
+        name: '10_transient_db_outage_recovery',
+        concurrency: Math.min(20, maxConc),
+        totalOps: outageOps,
+        db,
+        maxP99Ms: 5_000,
+        workerFn: async (i) => {
+          const pid = `pay_outage_${i}`;
+          const uid = dataset.sampleCustomerIds[i % dataset.customers];
+          const res = await paymobAdapter.settleWebhookTransactionAtomic({
+            paymentId: pid,
+            specialReference: pid,
+            fallbackUserId: uid,
+            mode: 'SANDBOX',
+            amountEgp: 40,
+            amountCents: 4000,
+            nextStatus: 'PAID',
+            paymobTransactionId: `pm_outage_${i}`,
+            idempotencyKey: `paymob_tx_pm_outage_${i}`,
+            nowIso: new Date().toISOString(),
+          });
+          return res.ok ? 'OK' : 'UNEXPECTED_ERROR';
+        },
+        verifyAfter: ({ succeeded }) => {
+          const reasons: string[] = [];
+          if (succeeded !== outageOps) {
+            reasons.push(`Expected ${outageOps} recovered settlements, got ${succeeded}`);
+          }
+          if (db.counters.faultInjections === 0) {
+            reasons.push('Expected transient faults to be injected');
+          }
+          return reasons;
+        },
+      })
+    );
+  } finally {
+    db.setFaultInjector(null);
+  }
+  mergeHits();
+
+  // 11. Slow upstream Paymob dependency timeout isolation
+  const hangingPaymobSvc = new PaymobPaymentService({
+    persistence: paymobAdapter,
+    fetchTimeoutMs: 60,
+    envSource: () => ({
+      PAYMOB_SANDBOX_MODE: 'true',
+      PAYMOB_BASE_URL: 'https://accept.paymob.com',
+      PAYMOB_SECRET_KEY: 'egy_sk_test_stress_timeout',
+      PAYMOB_PUBLIC_KEY: 'egy_pk_test_stress_timeout',
+      PAYMOB_HMAC_SECRET: 'stress_timeout_hmac_secret',
+      PAYMOB_CARD_INTEGRATION_ID: '5900404',
+      PAYMOB_CARD_ENABLED: 'true',
+    }),
+    fetchImpl: (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          const err = new Error('Aborted by fetchTimeoutMs');
+          err.name = 'AbortError';
+          reject(err);
+        });
+      }),
+  });
+  const timeoutOps = scale === 'full' ? 30 : 12;
+  resilienceResults.push(
+    await runConcurrentScenario({
+      name: '11_slow_upstream_dependency_timeout',
+      concurrency: Math.min(15, maxConc),
+      totalOps: timeoutOps,
+      db,
+      workerFn: async (i) => {
+        const res = await hangingPaymobSvc.createTopUpIntention({
+          userId: dataset.sampleCustomerIds[i % dataset.customers],
+          amountEgp: 100,
+        });
+        return !res.ok && res.httpStatus === 504 ? 'OK' : 'UNEXPECTED_ERROR';
+      },
+      verifyAfter: () => {
+        // Ensure zero unpersisted pending transactions leaked into memory or DB
+        const leaked = hangingPaymobSvc.listUserTransactions(dataset.sampleCustomerIds[0]);
+        return leaked.length === 0 ? [] : [`Leaked ${leaked.length} timed-out intentions in memory`];
+      },
+    })
+  );
+  mergeHits();
+
+  // 12. Concurrent role revocation during active profile review burst
+  const revUid = 'uid_midflight_rev_01';
+  const revEmail = 'midflight.rev@synthetic.sanayee.test';
+  const revActor: AdminActorIdentity = {
+    uid: revUid,
+    email: revEmail,
+    emailVerified: true,
+    displayName: 'Midflight Reviewer',
+  };
+  const revTs = new Date();
+  db.seed(`users/${revUid}`, {
+    uid: revUid,
+    displayName: 'Midflight Reviewer',
+    role: 'CUSTOMER',
+    accountStatus: 'ACTIVE',
+    profileReviewStatus: 'APPROVED',
+    reviewRound: 1,
+    reviewVersion: 1,
+    createdAt: revTs,
+    updatedAt: revTs,
+  });
+  db.seed(`users/${revUid}/private/info`, { uid: revUid, email: revEmail, updatedAt: revTs });
+  await profileAdapter.assignProfileReviewAdmin({
+    actor: dataset.founderActor,
+    targetIdentifier: revEmail,
+    reason: 'Mid-flight revocation stress test',
+    idempotencyKey: 'idem_midflight_assign',
+  });
+  const revTargetOps = scale === 'full' ? 40 : 16;
+  for (let t = 0; t < revTargetOps; t += 1) {
+    const tUid = `uid_revflight_target_${t}`;
+    db.seed(`users/${tUid}`, {
+      uid: tUid,
+      displayName: `RevFlight Target ${t}`,
+      role: 'CUSTOMER',
+      accountStatus: 'ACTIVE',
+      profileReviewStatus: 'PENDING_REVIEW',
+      reviewRound: 1,
+      reviewVersion: 1,
+      createdAt: revTs,
+      updatedAt: revTs,
+    });
+  }
+  let postRevokeAllowedCount = 0;
+  let revokedCommitted = false;
+  resilienceResults.push(
+    await runConcurrentScenario({
+      name: '12_concurrent_role_revocation_in_flight',
+      concurrency: Math.min(20, maxConc),
+      totalOps: revTargetOps + 1,
+      db,
+      workerFn: async (i) => {
+        if (i === Math.floor(revTargetOps / 3)) {
+          const rev = await profileAdapter.revokeProfileReviewAdmin({
+            actor: dataset.founderActor,
+            targetUserId: revUid,
+            reason: 'Immediate mid-flight revocation',
+            idempotencyKey: 'idem_midflight_revoke',
+          });
+          if (rev.ok) {
+            revokedCommitted = true;
+            return 'OK';
+          }
+          return 'UNEXPECTED_ERROR';
+        }
+        const targetIdx = i < Math.floor(revTargetOps / 3) ? i : i - 1;
+        const wasRevokedBefore = revokedCommitted;
+        const res = await profileAdapter.submitReviewDecision({
+          actor: revActor,
+          profileId: `uid_revflight_target_${targetIdx}`,
+          profileType: 'CUSTOMER',
+          decisionType: 'APPROVED',
+          expectedVersion: 1,
+          idempotencyKey: `idem_revflight_dec_${targetIdx}`,
+        });
+        if (res.ok) {
+          if (wasRevokedBefore) postRevokeAllowedCount += 1;
+          return 'OK';
+        }
+        if (res.httpStatus === 403 && res.code === 'FORBIDDEN_ADMIN_ACCESS') {
+          return 'EXPECTED_CONFLICT';
+        }
+        return 'UNEXPECTED_ERROR';
+      },
+      verifyAfter: () => {
+        const reasons: string[] = [];
+        if (!revokedCommitted) reasons.push('Revocation failed to commit');
+        if (postRevokeAllowedCount > 0) {
+          reasons.push(`Post-revocation writes succeeded: ${postRevokeAllowedCount}`);
+        }
+        return reasons;
+      },
+    })
+  );
+  mergeHits();
+
+  // 13. Deep pagination & identical-timestamp UTF-8 tie-breaker integrity across 150+ users
+  const pagDb = new IndexValidatingFirestoreEngine({ simulatedIoMs });
+  const pagTsBase = Date.parse('2026-12-01T00:00:00.000Z');
+  pagDb.seed('admins/uid_pag_rev', {
+    uid: 'uid_pag_rev',
+    email: 'pag.rev@synthetic.sanayee.test',
+    adminRole: 'PROFILE_REVIEW_ADMIN',
+    status: 'ACTIVE',
+    grantedAt: new Date(pagTsBase),
+    updatedAt: new Date(pagTsBase),
+  });
+  const totalPagProfiles = scale === 'full' ? 240 : 90;
+  for (let i = 0; i < totalPagProfiles; i += 1) {
+    // Deliberately group 12 records onto identical timestamps with mixed uppercase/lowercase UIDs
+    const clusterTs = new Date(pagTsBase + Math.floor(i / 12) * 60_000);
+    const casePrefix = i % 2 === 0 ? 'UID' : 'uid';
+    const uid = `${casePrefix}_pag_${String(i).padStart(4, '0')}`;
+    const isProv = i % 3 !== 0;
+    pagDb.seed(`users/${uid}`, {
+      uid,
+      displayName: `Pag Profile ${i}`,
+      role: isProv ? 'PROVIDER' : 'CUSTOMER',
+      accountStatus: 'ACTIVE',
+      ...(isProv ? { kycStatus: 'PENDING_REVIEW' } : { profileReviewStatus: 'PENDING_REVIEW' }),
+      reviewRound: 1,
+      reviewVersion: 1,
+      createdAt: clusterTs,
+      updatedAt: clusterTs,
+    });
+    pagDb.seed(`users/${uid}/private/info`, {
+      uid,
+      email: `pag.${i}@synthetic.sanayee.test`,
+      updatedAt: clusterTs,
+    });
+  }
+  const pagAdapter = new FirestoreProfileReviewPersistenceAdapter({ db: pagDb });
+  const pagActor: AdminActorIdentity = {
+    uid: 'uid_pag_rev',
+    email: 'pag.rev@synthetic.sanayee.test',
+    emailVerified: true,
+  };
+  let deepSeenCount = 0;
+  let deepUniqueCount = 0;
+  resilienceResults.push(
+    await runConcurrentScenario({
+      name: '13_deep_pagination_identical_timestamps',
+      concurrency: 1,
+      totalOps: 1,
+      db: pagDb,
+      workerFn: async () => {
+        const seen: string[] = [];
+        let cursor: string | undefined;
+        let pages = 0;
+        while (pages < 50) {
+          pages += 1;
+          const res = await pagAdapter.listProfiles({
+            actor: pagActor,
+            profileType: 'ALL',
+            status: 'PENDING_REVIEW',
+            pageSize: 15,
+            cursor,
+          });
+          if (!res.ok) return 'UNEXPECTED_ERROR';
+          for (const p of res.data.profiles) seen.push(p.profileId);
+          if (!res.data.hasMore || !res.data.nextCursor) break;
+          cursor = res.data.nextCursor;
+        }
+        deepSeenCount = seen.length;
+        deepUniqueCount = new Set(seen).size;
+        return deepSeenCount === totalPagProfiles && deepUniqueCount === totalPagProfiles
+          ? 'OK'
+          : 'UNEXPECTED_ERROR';
+      },
+      verifyAfter: () => {
+        const reasons: string[] = [];
+        if (deepSeenCount !== totalPagProfiles) {
+          reasons.push(`Skipped/extra profiles: expected ${totalPagProfiles}, got ${deepSeenCount}`);
+        }
+        if (deepUniqueCount !== totalPagProfiles) {
+          reasons.push(`Duplicate profiles found: unique=${deepUniqueCount}, seen=${deepSeenCount}`);
+        }
+        return reasons;
+      },
+    })
+  );
+  for (const [k, v] of pagDb.counters.indexHits.entries()) {
+    cumulativeIndexHits.set(k, (cumulativeIndexHits.get(k) ?? 0) + v);
+  }
+
+  // 14. Multi-cycle soak run verifying heap stability + zero wallet accounting invariant drift
+  const soakOps = scale === 'full' ? 600 : 180;
+  resilienceResults.push(
+    await runConcurrentScenario({
+      name: '14_multi_cycle_soak_and_invariants',
+      concurrency: Math.min(40, maxConc),
+      totalOps: soakOps,
+      db,
+      workerFn: async (i) => {
+        const mod = i % 4;
+        if (mod === 0) {
+          const uid = dataset.sampleProviderIds[i % dataset.providers];
+          const s = await paymobAdapter.getWalletSummary(uid);
+          return s ? 'OK' : 'UNEXPECTED_ERROR';
+        }
+        if (mod === 1) {
+          const pid = `pay_soak_${i}`;
+          const uid = dataset.sampleCustomerIds[i % dataset.customers];
+          const w = await paymobAdapter.settleWebhookTransactionAtomic({
+            paymentId: pid,
+            specialReference: pid,
+            fallbackUserId: uid,
+            mode: 'SANDBOX',
+            amountEgp: 25,
+            amountCents: 2500,
+            nextStatus: 'PAID',
+            paymobTransactionId: `pm_soak_${i}`,
+            idempotencyKey: `paymob_tx_pm_soak_${i}`,
+            nowIso: new Date().toISOString(),
+          });
+          return w.ok ? 'OK' : 'UNEXPECTED_ERROR';
+        }
+        if (mod === 2) {
+          const reviewer = dataset.reviewerActors[i % dataset.reviewerActors.length];
+          const l = await profileAdapter.listProfiles({
+            actor: reviewer,
+            profileType: 'CUSTOMER',
+            status: 'PENDING_REVIEW',
+            pageSize: 15,
+          });
+          return l.ok ? 'OK' : 'UNEXPECTED_ERROR';
+        }
+        await db
+          .collection('jobs')
+          .where('status', '==', 'OPEN')
+          .where('regionId', '==', 'cairo_maadi')
+          .orderBy('createdAt', 'desc')
+          .orderBy('__name__', 'desc')
+          .limit(20)
+          .get();
+        return 'OK';
+      },
+      verifyAfter: () => {
+        const reasons: string[] = [];
+        const wallets = db.listCollectionEntries('wallets');
+        for (const w of wallets) {
+          const book = Number(w.data.bookBalance);
+          const reserved = Number(w.data.reservedBalance);
+          const avail = Number(w.data.availableBalance);
+          if (
+            !Number.isFinite(book) ||
+            !Number.isFinite(reserved) ||
+            !Number.isFinite(avail) ||
+            book < 0 ||
+            reserved < 0 ||
+            avail < 0 ||
+            Math.abs(book - (reserved + avail)) > 0.001
+          ) {
+            reasons.push(`Wallet invariant drift on wallets/${w.id}: book=${book}, res=${reserved}, avail=${avail}`);
+            break;
+          }
+        }
+        return reasons;
+      },
+    })
+  );
+  mergeHits();
+
   const verifiedIndexSignatures = Array.from(cumulativeIndexHits.entries())
     .map(([signature, hitCount]) => ({ signature, hitCount }))
     .sort((a, b) => b.hitCount - a.hitCount);
+
+  const allRuns = [...results, ...resilienceResults];
 
   return {
     environment: 'LOCAL_SYNTHETIC_INDEX_VALIDATING_MOCK (NOT CLOUD FIRESTORE)',
@@ -1617,9 +2190,11 @@ export async function runFirestoreStressQualificationSuite(options?: {
     concurrencyLevels,
     simulatedIoMs,
     results,
+    resilienceResults,
     verifiedIndexSignatures,
-    totalUnexpectedErrors: results.reduce((acc, r) => acc + r.unexpectedErrors + r.timeouts, 0),
+    totalUnexpectedErrors: allRuns.reduce((acc, r) => acc + r.unexpectedErrors + r.timeouts, 0),
     totalMissingIndexErrors: 0,
+    allGatesPassed: allRuns.every((r) => r.pass),
   };
 }
 
@@ -1666,51 +2241,66 @@ async function main() {
   console.log(`DATASET     : ${JSON.stringify(report.datasetSummary)}`);
   console.log('========================================================================\n');
 
-  console.log(
-    [
-      'Scenario'.padEnd(42),
-      'Conc'.padStart(5),
-      'Ops'.padStart(5),
-      'Ops/s'.padStart(9),
-      'p50ms'.padStart(7),
-      'p95ms'.padStart(7),
-      'p99ms'.padStart(7),
-      'Conf'.padStart(5),
-      'Err'.padStart(4),
-      'TxRet'.padStart(6),
-      'Rd/Op'.padStart(7),
-      'Wr/Op'.padStart(6),
-    ].join(' | ')
-  );
-  console.log('-'.repeat(134));
-
-  for (const r of report.results) {
+  const printRows = (title: string, rows: ScenarioBenchmarkResult[]) => {
+    console.log(`\n${title}`);
     console.log(
       [
-        r.scenario.padEnd(42),
-        String(r.concurrency).padStart(5),
-        String(r.totalOps).padStart(5),
-        String(r.throughputOpsPerSec).padStart(9),
-        String(r.latencyMs.p50).padStart(7),
-        String(r.latencyMs.p95).padStart(7),
-        String(r.latencyMs.p99).padStart(7),
-        String(r.expectedConflicts).padStart(5),
-        String(r.unexpectedErrors + r.timeouts).padStart(4),
-        String(r.txRetries).padStart(6),
-        String(r.reads.readsPerOp).padStart(7),
-        String(r.writes.writesPerOp).padStart(6),
+        'Scenario'.padEnd(42),
+        'Conc'.padStart(4),
+        'Ops'.padStart(4),
+        'Ops/s'.padStart(8),
+        'p50ms'.padStart(6),
+        'p95ms'.padStart(6),
+        'p99ms'.padStart(6),
+        'Conf'.padStart(4),
+        'Err'.padStart(3),
+        'TxRet'.padStart(5),
+        'RPCs'.padStart(6),
+        'Rd/Op'.padStart(6),
+        'Wr/Op'.padStart(5),
+        '$/1MOps'.padStart(8),
+        'Gate'.padStart(4),
       ].join(' | ')
     );
-  }
+    console.log('-'.repeat(162));
+
+    for (const r of rows) {
+      console.log(
+        [
+          r.scenario.padEnd(42),
+          String(r.concurrency).padStart(4),
+          String(r.totalOps).padStart(4),
+          String(r.throughputOpsPerSec).padStart(8),
+          String(r.latencyMs.p50).padStart(6),
+          String(r.latencyMs.p95).padStart(6),
+          String(r.latencyMs.p99).padStart(6),
+          String(r.expectedConflicts).padStart(4),
+          String(r.unexpectedErrors + r.timeouts).padStart(3),
+          String(r.txRetries).padStart(5),
+          String(r.rpcs.totalRpcs).padStart(6),
+          String(r.reads.readsPerOp).padStart(6),
+          String(r.writes.writesPerOp).padStart(5),
+          `$${r.modeledFirestoreCostUsdPer1MOps.toFixed(2)}`.padStart(8),
+          (r.pass ? 'PASS' : 'FAIL').padStart(4),
+        ].join(' | ')
+      );
+      if (!r.pass) {
+        console.log(`   FAILURE REASONS: ${r.failureReasons.join('; ')}`);
+      }
+    }
+  };
+
+  printRows('CORE CONCURRENCY BENCHMARK (SCENARIOS 1-8):', report.results);
+  printRows('EXPANDED RESILIENCE, BURST, OUTAGE, TIMEOUT, REVOCATION & SOAK (SCENARIOS 9-14):', report.resilienceResults);
 
   console.log('\nExercised & Validated Index Signatures against firestore.indexes.json:');
   for (const entry of report.verifiedIndexSignatures) {
     console.log(`  [${String(entry.hitCount).padStart(5)} hits] ${entry.signature}`);
   }
   console.log(
-    `\nSummary: totalUnexpectedErrors=${report.totalUnexpectedErrors}, verifiedIndexSignatures=${report.verifiedIndexSignatures.length}`
+    `\nSummary: allGatesPassed=${report.allGatesPassed}, totalUnexpectedErrors=${report.totalUnexpectedErrors}, verifiedIndexSignatures=${report.verifiedIndexSignatures.length}`
   );
-  if (report.totalUnexpectedErrors > 0) {
+  if (report.totalUnexpectedErrors > 0 || !report.allGatesPassed) {
     process.exitCode = 1;
   }
 }

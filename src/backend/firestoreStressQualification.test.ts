@@ -150,7 +150,12 @@ test('Full 8-scenario synthetic stress qualification passes with zero unexpected
 
   assert.equal(report.totalUnexpectedErrors, 0);
   assert.equal(report.totalMissingIndexErrors, 0);
+  assert.equal(report.allGatesPassed, true);
   assert.equal(report.results.length, 16); // 8 scenarios x 2 concurrency levels
+  assert.equal(report.resilienceResults.length, 6); // Scenarios 9-14 resilience & soak
+  for (const res of report.resilienceResults) {
+    assert.equal(res.pass, true, `Resilience scenario ${res.scenario} failed: ${res.failureReasons.join('; ')}`);
+  }
 
   // Verify same-account contention stampede produced exactly 1 winner and N-1 expected conflicts
   const sameAcc30 = report.results.find(

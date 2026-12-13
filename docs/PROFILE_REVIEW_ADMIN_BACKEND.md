@@ -68,6 +68,12 @@ Every read and write maps directly to existing entities in `firebase-blueprint.j
    - Seeding `/admins/{founderUid}` with `{ uid, email: "coolmou245@gmail.com", adminRole: "SUPER_ADMIN", status: "ACTIVE", grantedAt }` is recommended once live Firestore rules are deployed, alongside the existing `coolmou245@gmail.com` bootstrap parity.
 4. **Zero Static Service-Account Keys**:
    - Backend uses Application Default Credentials (ADC) exclusively via a dedicated least-privilege Cloud Run service account (`roles/datastore.user`, optionally `roles/firebaseauth.viewer`). No JSON key files are used, committed, or accepted.
-5. **Indexing Audit & Synthetic Stress Suite**:
-   - Full query inventory, 30-index matrix, synthetic stress benchmark results (`npm run stress:firestore`), and modeled cost projections are documented in `docs/FIRESTORE_INDEXING_PERFORMANCE_AND_STRESS_QUALIFICATION.md`.
+5. **Security & Pagination Hardening Updates**:
+   - `firestore.rules` aligns with `FirestoreProfileReviewPersistenceAdapter` by allowing `PROFILE_REVIEW_ADMIN` to set `isAvailable: false` (never `true`) alongside review-scoped fields on `users/{userId}`.
+   - `listProfiles` uses Firestore-exact UTF-8 code-unit tie-breaker ordering (preventing cursor skips on identical timestamps with mixed-case UIDs) and reuses preloaded user snapshots on exact UID search (3 total reads).
+   - When `ADMIN_AUTH_MODE=firebase`, `server.ts` also enables Firebase Bearer authentication and strict owner-or-full-admin access control on `/api/payments/paymob/intention`, `/status/:paymentId`, and `/user/:userId`, backed by Firestore reads across multi-instance deployments.
+   - **Persistence Boundary Note**: While all Profile Review & Admin Role Management routes persist durably to Firestore when `ENABLE_FIRESTORE_PERSISTENCE=true`, the 7 legacy full-admin financial/config routes in `profileReviewAdmin.ts` (`adjustWallet`, `createLedgerEntry`, `updateFeeConfig`, `updatePlatformSettings`, `runMaintenance`, `updateAccountStatus`, `getPaymentConfig`) remain in-memory only and must be backed by Firestore adapters before production enablement.
+6. **Indexing Audit & Synthetic Stress Suite**:
+   - Full query inventory, 5-bucket 30-index matrix, reconciled cost model, and 14-scenario synthetic stress/resilience benchmark results (`npm run stress:firestore`) are documented in `docs/FIRESTORE_INDEXING_PERFORMANCE_AND_STRESS_QUALIFICATION.md`.
+
 

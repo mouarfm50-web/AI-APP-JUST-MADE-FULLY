@@ -1,5 +1,10 @@
 import 'dotenv/config';
-import express, { type Express, type Request, type Response } from 'express';
+import express, {
+  type Express,
+  type NextFunction,
+  type Request,
+  type Response,
+} from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -13,8 +18,93 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 
-export function createPaymobRouter(service: PaymobPaymentService): express.Router {
+export interface PaymobAuthenticatedActor {
+  uid: string;
+  email?: string;
+  emailVerified?: boolean;
+}
+
+export type PaymobActorResolution =
+  | { ok: true; actor: PaymobAuthenticatedActor }
+  | { ok: false; httpStatus: number; code: string; messageEn: string; messageAr: string };
+
+export interface PaymobRouterOptions {
+  requireAuth?: boolean;
+  resolveActor?: (req: Request) => Promise<PaymobActorResolution> | PaymobActorResolution;
+  isFullAdmin?: (actor: PaymobAuthenticatedActor) => Promise<boolean> | boolean;
+}
+
+function asyncRoute(
+  handler: (req: Request, res: Response, next: NextFunction) => Promise<void> | void
+) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    Promise.resolve(handler(req, res, next)).catch(next);
+  };
+}
+
+function sanitizedJsonErrorHandler(
+  err: unknown,
+  _req: Request,
+  res: Response,
+  _next: NextFunction
+): void {
+  if (res.headersSent) return;
+  const errObj = err && typeof err === 'object' ? (err as { code?: unknown; status?: unknown }) : {};
+  const code = typeof errObj.code === 'string' ? errObj.code.toLowerCase() : '';
+  const isTransient =
+    code.includes('unavailable') ||
+    code.includes('deadline-exceeded') ||
+    code.includes('aborted') ||
+    code.includes('resource-exhausted');
+  const status =
+    typeof errObj.status === 'number' && errObj.status >= 400 && errObj.status < 500
+      ? errObj.status
+      : isTransient
+      ? 503
+      : 500;
+  res.status(status).json({
+    ok: false,
+    code: isTransient ? 'SERVICE_UNAVAILABLE' : status === 400 ? 'INVALID_REQUEST' : 'INTERNAL_ERROR',
+    messageEn: isTransient
+      ? 'Payment persistence backend is temporarily unavailable. Please retry.'
+      : status === 400
+      ? 'Malformed request payload.'
+      : 'An internal server error occurred.',
+  });
+}
+
+export function createPaymobRouter(
+  service: PaymobPaymentService,
+  options?: PaymobRouterOptions
+): express.Router {
   const router = express.Router();
+  const requireAuth = Boolean(options?.requireAuth);
+
+  const requireAuthenticatedActor = async (
+    req: Request,
+    res: Response
+  ): Promise<PaymobAuthenticatedActor | null> => {
+    if (!requireAuth) return null;
+    if (!options?.resolveActor) {
+      res.status(503).json({
+        ok: false,
+        code: 'AUTH_NOT_CONFIGURED',
+        messageEn: 'Payment route authentication is not configured.',
+      });
+      return null;
+    }
+    const resolved = await options.resolveActor(req);
+    if (!resolved.ok) {
+      res.status(resolved.httpStatus).json({
+        ok: false,
+        code: resolved.code,
+        messageEn: resolved.messageEn,
+        messageAr: resolved.messageAr,
+      });
+      return null;
+    }
+    return resolved.actor;
+  };
 
   router.use((_req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -29,95 +119,117 @@ export function createPaymobRouter(service: PaymobPaymentService): express.Route
   });
 
   // 2. Create Paymob Intention (server-side only, returns Unified Checkout URL)
-  router.post('/intention', async (req: Request, res: Response) => {
-    const body = (req.body ?? {}) as Record<string, unknown>;
-    const userId = typeof body.userId === 'string' ? body.userId.trim() : '';
-    const amountEgp = Number(body.amountEgp);
-    const billingRaw = (body.billing ?? {}) as Record<string, unknown>;
+  router.post(
+    '/intention',
+    asyncRoute(async (req: Request, res: Response) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      let userId = typeof body.userId === 'string' ? body.userId.trim() : '';
 
-    const billing: PaymobBillingDataInput = {
-      firstName: typeof billingRaw.firstName === 'string' ? billingRaw.firstName : undefined,
-      lastName: typeof billingRaw.lastName === 'string' ? billingRaw.lastName : undefined,
-      email: typeof billingRaw.email === 'string' ? billingRaw.email : undefined,
-      phoneNumber: typeof billingRaw.phoneNumber === 'string' ? billingRaw.phoneNumber : undefined,
-      city: typeof billingRaw.city === 'string' ? billingRaw.city : undefined,
-      street: typeof billingRaw.street === 'string' ? billingRaw.street : undefined,
-      building: typeof billingRaw.building === 'string' ? billingRaw.building : undefined,
-      floor: typeof billingRaw.floor === 'string' ? billingRaw.floor : undefined,
-      apartment: typeof billingRaw.apartment === 'string' ? billingRaw.apartment : undefined,
-      postalCode: typeof billingRaw.postalCode === 'string' ? billingRaw.postalCode : undefined,
-      state: typeof billingRaw.state === 'string' ? billingRaw.state : undefined,
-      country: typeof billingRaw.country === 'string' ? billingRaw.country : undefined,
-    };
+      if (requireAuth) {
+        const actor = await requireAuthenticatedActor(req, res);
+        if (!actor) return;
+        if (userId && userId !== actor.uid) {
+          res.status(403).json({
+            ok: false,
+            code: 'FORBIDDEN_USER_MISMATCH',
+            messageEn: 'Cannot create a payment intention on behalf of another user.',
+            messageAr: 'لا يمكن إنشاء عملية شحن نيابةً عن مستخدم آخر.',
+          });
+          return;
+        }
+        userId = actor.uid;
+      }
 
-    const result = await service.createTopUpIntention({
-      userId,
-      amountEgp,
-      billing,
-      description: typeof body.description === 'string' ? body.description : undefined,
-    });
+      const amountEgp = Number(body.amountEgp);
+      const billingRaw = (body.billing ?? {}) as Record<string, unknown>;
 
-    if (!result.ok) {
-      res.status(result.httpStatus).json({
-        ok: false,
-        code: result.code,
-        messageEn: result.messageEn,
-        messageAr: result.messageAr,
-        ...(result.details ? { details: result.details } : {}),
+      const billing: PaymobBillingDataInput = {
+        firstName: typeof billingRaw.firstName === 'string' ? billingRaw.firstName : undefined,
+        lastName: typeof billingRaw.lastName === 'string' ? billingRaw.lastName : undefined,
+        email: typeof billingRaw.email === 'string' ? billingRaw.email : undefined,
+        phoneNumber: typeof billingRaw.phoneNumber === 'string' ? billingRaw.phoneNumber : undefined,
+        city: typeof billingRaw.city === 'string' ? billingRaw.city : undefined,
+        street: typeof billingRaw.street === 'string' ? billingRaw.street : undefined,
+        building: typeof billingRaw.building === 'string' ? billingRaw.building : undefined,
+        floor: typeof billingRaw.floor === 'string' ? billingRaw.floor : undefined,
+        apartment: typeof billingRaw.apartment === 'string' ? billingRaw.apartment : undefined,
+        postalCode: typeof billingRaw.postalCode === 'string' ? billingRaw.postalCode : undefined,
+        state: typeof billingRaw.state === 'string' ? billingRaw.state : undefined,
+        country: typeof billingRaw.country === 'string' ? billingRaw.country : undefined,
+      };
+
+      const result = await service.createTopUpIntention({
+        userId,
+        amountEgp,
+        billing,
+        description: typeof body.description === 'string' ? body.description : undefined,
       });
-      return;
-    }
 
-    const { transaction, checkoutUrl, sandboxMode } = result.data;
-    res.status(201).json({
-      ok: true,
-      paymentId: transaction.id,
-      specialReference: transaction.specialReference,
-      intentionId: transaction.intentionId ?? null,
-      paymobOrderId: transaction.paymobOrderId ?? null,
-      amountEgp: transaction.amountEgp,
-      amountCents: transaction.amountCents,
-      currency: transaction.currency,
-      status: transaction.status,
-      sandboxMode,
-      checkoutUrl,
-      createdAt: transaction.createdAt,
-    });
-  });
+      if (!result.ok) {
+        res.status(result.httpStatus).json({
+          ok: false,
+          code: result.code,
+          messageEn: result.messageEn,
+          messageAr: result.messageAr,
+          ...(result.details ? { details: result.details } : {}),
+        });
+        return;
+      }
+
+      const { transaction, checkoutUrl, sandboxMode } = result.data;
+      res.status(201).json({
+        ok: true,
+        paymentId: transaction.id,
+        specialReference: transaction.specialReference,
+        intentionId: transaction.intentionId ?? null,
+        paymobOrderId: transaction.paymobOrderId ?? null,
+        amountEgp: transaction.amountEgp,
+        amountCents: transaction.amountCents,
+        currency: transaction.currency,
+        status: transaction.status,
+        sandboxMode,
+        checkoutUrl,
+        createdAt: transaction.createdAt,
+      });
+    })
+  );
 
   // 3. Official Paymob Transaction Processed Callback (Server-to-Server Webhook)
-  router.post('/webhook', async (req: Request, res: Response) => {
-    const queryHmac = typeof req.query.hmac === 'string' ? req.query.hmac : '';
-    const headerHmac =
-      typeof req.headers['x-paymob-hmac'] === 'string' ? req.headers['x-paymob-hmac'] : '';
-    const receivedHmac = (queryHmac || headerHmac).trim();
+  router.post(
+    '/webhook',
+    asyncRoute(async (req: Request, res: Response) => {
+      const queryHmac = typeof req.query.hmac === 'string' ? req.query.hmac : '';
+      const headerHmac =
+        typeof req.headers['x-paymob-hmac'] === 'string' ? req.headers['x-paymob-hmac'] : '';
+      const receivedHmac = (queryHmac || headerHmac).trim();
 
-    const result = await service.handleWebhook({
-      body: req.body,
-      receivedHmac,
-    });
-
-    if (!result.ok) {
-      res.status(result.httpStatus).json({
-        ok: false,
-        code: result.code,
-        messageEn: result.messageEn,
+      const result = await service.handleWebhook({
+        body: req.body,
+        receivedHmac,
       });
-      return;
-    }
 
-    res.status(200).json({
-      ok: true,
-      received: true,
-      paymentId: result.data.paymentId,
-      paymobTransactionId: result.data.paymobTransactionId,
-      status: result.data.status,
-      duplicate: result.data.duplicate,
-      credited: result.data.credited,
-      amountEgp: result.data.amountEgp,
-      ledgerEntryId: result.data.ledgerEntry?.id ?? null,
-    });
-  });
+      if (!result.ok) {
+        res.status(result.httpStatus).json({
+          ok: false,
+          code: result.code,
+          messageEn: result.messageEn,
+        });
+        return;
+      }
+
+      res.status(200).json({
+        ok: true,
+        received: true,
+        paymentId: result.data.paymentId,
+        paymobTransactionId: result.data.paymobTransactionId,
+        status: result.data.status,
+        duplicate: result.data.duplicate,
+        credited: result.data.credited,
+        amountEgp: result.data.amountEgp,
+        ledgerEntryId: result.data.ledgerEntry?.id ?? null,
+      });
+    })
+  );
 
   // 4. Official Paymob Transaction Response Redirect Callback (Browser return URL)
   // SECURITY: Never credits wallets here; redirects cleanly to SPA which verifies server status.
@@ -144,77 +256,118 @@ export function createPaymobRouter(service: PaymobPaymentService): express.Route
     res.redirect(302, `/?${params.toString()}`);
   });
 
-  // 5. Query server-verified payment status & credit receipt
-  router.get('/status/:paymentId', (req: Request, res: Response) => {
-    const paymentId = String(req.params.paymentId ?? '').trim();
-    if (!VALID_ID_REGEX.test(paymentId)) {
-      res.status(400).json({ ok: false, code: 'INVALID_INPUT', messageEn: 'Invalid paymentId.' });
-      return;
-    }
+  // 5. Query server-verified payment status & credit receipt (Firestore-backed + ownership-guarded)
+  router.get(
+    '/status/:paymentId',
+    asyncRoute(async (req: Request, res: Response) => {
+      const actor = requireAuth ? await requireAuthenticatedActor(req, res) : null;
+      if (requireAuth && !actor) return;
 
-    const tx = service.getTransaction(paymentId);
-    if (!tx) {
-      res.status(404).json({ ok: false, code: 'NOT_FOUND', messageEn: 'Payment record not found.' });
-      return;
-    }
+      const paymentId = String(req.params.paymentId ?? '').trim();
+      if (!VALID_ID_REGEX.test(paymentId)) {
+        res.status(400).json({ ok: false, code: 'INVALID_INPUT', messageEn: 'Invalid paymentId.' });
+        return;
+      }
 
-    const credit = service.getCreditByPaymentId(paymentId);
-    res.json({
-      ok: true,
-      transaction: {
+      const tx = await service.getTransactionAsync(paymentId);
+      if (!tx) {
+        res.status(404).json({ ok: false, code: 'NOT_FOUND', messageEn: 'Payment record not found.' });
+        return;
+      }
+
+      if (requireAuth && actor && tx.userId !== actor.uid) {
+        const isAdmin = options?.isFullAdmin ? await options.isFullAdmin(actor) : false;
+        if (!isAdmin) {
+          res.status(403).json({
+            ok: false,
+            code: 'FORBIDDEN_PAYMENT_ACCESS',
+            messageEn: 'You are not authorized to view this payment transaction.',
+            messageAr: 'غير مصرح لك بالاطلاع على هذه المعاملة.',
+          });
+          return;
+        }
+      }
+
+      const credit = service.getCreditByPaymentId(paymentId);
+      res.json({
+        ok: true,
+        transaction: {
+          id: tx.id,
+          userId: tx.userId,
+          provider: tx.provider,
+          mode: tx.mode,
+          amountEgp: tx.amountEgp,
+          amountCents: tx.amountCents,
+          currency: tx.currency,
+          status: tx.status,
+          specialReference: tx.specialReference,
+          intentionId: tx.intentionId ?? null,
+          paymobOrderId: tx.paymobOrderId ?? null,
+          paymobTransactionId: tx.paymobTransactionId ?? null,
+          idempotencyKey: tx.idempotencyKey,
+          ledgerEntryId: tx.ledgerEntryId ?? null,
+          credited: tx.credited,
+          failureReason: tx.failureReason ?? null,
+          sourceType: tx.sourceType ?? null,
+          sourceSubType: tx.sourceSubType ?? null,
+          sourcePanLast4: tx.sourcePanLast4 ?? null,
+          createdAt: tx.createdAt,
+          updatedAt: tx.updatedAt,
+        },
+        credit: credit ?? null,
+      });
+    })
+  );
+
+  // 6. List recent Paymob payment attempts & confirmed server credits for a user (Firestore-backed + ownership-guarded)
+  router.get(
+    '/user/:userId',
+    asyncRoute(async (req: Request, res: Response) => {
+      const actor = requireAuth ? await requireAuthenticatedActor(req, res) : null;
+      if (requireAuth && !actor) return;
+
+      const userId = String(req.params.userId ?? '').trim();
+      if (!VALID_ID_REGEX.test(userId)) {
+        res.status(400).json({ ok: false, code: 'INVALID_INPUT', messageEn: 'Invalid userId.' });
+        return;
+      }
+
+      if (requireAuth && actor && userId !== actor.uid) {
+        const isAdmin = options?.isFullAdmin ? await options.isFullAdmin(actor) : false;
+        if (!isAdmin) {
+          res.status(403).json({
+            ok: false,
+            code: 'FORBIDDEN_PAYMENT_ACCESS',
+            messageEn: 'You are not authorized to list payment transactions for another user.',
+            messageAr: 'غير مصرح لك بالاطلاع على معاملات مستخدم آخر.',
+          });
+          return;
+        }
+      }
+
+      const rawTransactions = await service.listUserTransactionsAsync(userId, 25);
+      const transactions = rawTransactions.map((tx) => ({
         id: tx.id,
         userId: tx.userId,
-        provider: tx.provider,
         mode: tx.mode,
         amountEgp: tx.amountEgp,
-        amountCents: tx.amountCents,
         currency: tx.currency,
         status: tx.status,
-        specialReference: tx.specialReference,
-        intentionId: tx.intentionId ?? null,
-        paymobOrderId: tx.paymobOrderId ?? null,
         paymobTransactionId: tx.paymobTransactionId ?? null,
         idempotencyKey: tx.idempotencyKey,
-        ledgerEntryId: tx.ledgerEntryId ?? null,
         credited: tx.credited,
+        checkoutUrl: tx.status === 'PENDING' ? tx.checkoutUrl ?? null : null,
         failureReason: tx.failureReason ?? null,
-        sourceType: tx.sourceType ?? null,
-        sourceSubType: tx.sourceSubType ?? null,
-        sourcePanLast4: tx.sourcePanLast4 ?? null,
         createdAt: tx.createdAt,
         updatedAt: tx.updatedAt,
-      },
-      credit: credit ?? null,
-    });
-  });
+      }));
 
-  // 6. List recent Paymob payment attempts & confirmed server credits for a user
-  router.get('/user/:userId', (req: Request, res: Response) => {
-    const userId = String(req.params.userId ?? '').trim();
-    if (!VALID_ID_REGEX.test(userId)) {
-      res.status(400).json({ ok: false, code: 'INVALID_INPUT', messageEn: 'Invalid userId.' });
-      return;
-    }
+      const credits = service.listUserCredits(userId);
+      res.json({ ok: true, transactions, credits });
+    })
+  );
 
-    const transactions = service.listUserTransactions(userId, 25).map((tx) => ({
-      id: tx.id,
-      userId: tx.userId,
-      mode: tx.mode,
-      amountEgp: tx.amountEgp,
-      currency: tx.currency,
-      status: tx.status,
-      paymobTransactionId: tx.paymobTransactionId ?? null,
-      idempotencyKey: tx.idempotencyKey,
-      credited: tx.credited,
-      checkoutUrl: tx.status === 'PENDING' ? tx.checkoutUrl ?? null : null,
-      failureReason: tx.failureReason ?? null,
-      createdAt: tx.createdAt,
-      updatedAt: tx.updatedAt,
-    }));
-
-    const credits = service.listUserCredits(userId);
-    res.json({ ok: true, transactions, credits });
-  });
+  router.use(sanitizedJsonErrorHandler);
 
   return router;
 }
@@ -246,50 +399,58 @@ export function createWebhookOnlyApp(
   });
 
   // Expose ONLY Paymob Transaction Processed Webhook (mandatory HMAC-SHA512 inside handleWebhook)
-  app.post('/api/payments/paymob/webhook', async (req: Request, res: Response) => {
-    const queryHmac = typeof req.query.hmac === 'string' ? req.query.hmac : '';
-    const headerHmac =
-      typeof req.headers['x-paymob-hmac'] === 'string' ? req.headers['x-paymob-hmac'] : '';
-    const receivedHmac = (queryHmac || headerHmac).trim();
+  app.post(
+    '/api/payments/paymob/webhook',
+    asyncRoute(async (req: Request, res: Response) => {
+      const queryHmac = typeof req.query.hmac === 'string' ? req.query.hmac : '';
+      const headerHmac =
+        typeof req.headers['x-paymob-hmac'] === 'string' ? req.headers['x-paymob-hmac'] : '';
+      const receivedHmac = (queryHmac || headerHmac).trim();
 
-    const result = await service.handleWebhook({
-      body: req.body,
-      receivedHmac,
-    });
-
-    if (!result.ok) {
-      res.status(result.httpStatus).json({
-        ok: false,
-        code: result.code,
-        messageEn: result.messageEn,
+      const result = await service.handleWebhook({
+        body: req.body,
+        receivedHmac,
       });
-      return;
-    }
 
-    res.status(200).json({
-      ok: true,
-      received: true,
-      paymentId: result.data.paymentId,
-      paymobTransactionId: result.data.paymobTransactionId,
-      status: result.data.status,
-      duplicate: result.data.duplicate,
-      credited: result.data.credited,
-      amountEgp: result.data.amountEgp,
-      ledgerEntryId: result.data.ledgerEntry?.id ?? null,
-    });
-  });
+      if (!result.ok) {
+        res.status(result.httpStatus).json({
+          ok: false,
+          code: result.code,
+          messageEn: result.messageEn,
+        });
+        return;
+      }
+
+      res.status(200).json({
+        ok: true,
+        received: true,
+        paymentId: result.data.paymentId,
+        paymobTransactionId: result.data.paymobTransactionId,
+        status: result.data.status,
+        duplicate: result.data.duplicate,
+        credited: result.data.credited,
+        amountEgp: result.data.amountEgp,
+        ledgerEntryId: result.data.ledgerEntry?.id ?? null,
+      });
+    })
+  );
 
   // Explicitly block every other route (SPA, intention creation, user queries, config)
   app.use((_req: Request, res: Response) => {
     res.status(404).json({ ok: false, code: 'NOT_FOUND' });
   });
 
+  app.use(sanitizedJsonErrorHandler);
+
   return app;
 }
 
 export function createApiApp(
   service: PaymobPaymentService = new PaymobPaymentService(),
-  options?: { adminRouter?: express.Router }
+  options?: {
+    adminRouter?: express.Router;
+    paymobOptions?: PaymobRouterOptions;
+  }
 ): Express {
   const app = express();
   app.set('trust proxy', 1);
@@ -300,10 +461,11 @@ export function createApiApp(
     res.json({ ok: true, service: 'sanayee-marketplace-server' });
   });
 
-  app.use('/api/payments/paymob', createPaymobRouter(service));
+  app.use('/api/payments/paymob', createPaymobRouter(service, options?.paymobOptions));
   if (options?.adminRouter) {
     app.use('/api/admin', options.adminRouter);
   }
+  app.use(sanitizedJsonErrorHandler);
   return app;
 }
 
@@ -418,6 +580,58 @@ async function startServer(): Promise<void> {
   });
   const app = createApiApp(service, {
     adminRouter: createAdminRouter(adminService, { resolveActor }),
+    paymobOptions:
+      adminConfig.authMode === 'firebase'
+        ? {
+            requireAuth: true,
+            resolveActor: async (req) => {
+              try {
+                const actor = await resolveActor(req);
+                if (!actor || !actor.uid) {
+                  return {
+                    ok: false,
+                    httpStatus: 401,
+                    code: 'UNAUTHENTICATED',
+                    messageEn: 'Authentication is required for this payment endpoint.',
+                    messageAr: 'يجب تسجيل الدخول للوصول إلى نقطة الدفع.',
+                  };
+                }
+                return { ok: true, actor };
+              } catch (err) {
+                const authErr = err as {
+                  httpStatus?: number;
+                  code?: string;
+                  messageEn?: string;
+                  messageAr?: string;
+                };
+                return {
+                  ok: false,
+                  httpStatus: typeof authErr.httpStatus === 'number' ? authErr.httpStatus : 401,
+                  code: typeof authErr.code === 'string' ? authErr.code : 'INVALID_ID_TOKEN',
+                  messageEn:
+                    typeof authErr.messageEn === 'string'
+                      ? authErr.messageEn
+                      : 'Invalid or expired Firebase ID token.',
+                  messageAr:
+                    typeof authErr.messageAr === 'string'
+                      ? authErr.messageAr
+                      : 'رمز التحقق من الهوية غير صالح أو منتهي الصلاحية.',
+                };
+              }
+            },
+            isFullAdmin: async (actor) => {
+              const authz = await adminService.authorize(
+                {
+                  uid: actor.uid,
+                  email: actor.email ?? '',
+                  emailVerified: Boolean(actor.emailVerified),
+                },
+                'wallet:manage'
+              );
+              return authz.ok;
+            },
+          }
+        : undefined,
   });
 
   if (process.env.NODE_ENV !== 'production') {

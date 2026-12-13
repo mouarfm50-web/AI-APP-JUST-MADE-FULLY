@@ -842,20 +842,24 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
     // Fast path 1: Exact UID or email search resolves in O(1) reads without scanning queues
     if (searchRaw && !params.cursor) {
       let directUid: string | null = null;
+      let preloadedUserSnap: FirestoreDocSnapshotLike | null = null;
       if (searchRaw.includes('@')) {
         directUid = await this.resolveUidByEmailFastPath(search);
       } else if (VALID_ID_REGEX.test(searchRaw)) {
         const directSnap = await this.db.doc(`users/${searchRaw}`).get();
         if (directSnap.exists && directSnap.data()) {
           directUid = searchRaw;
+          preloadedUserSnap = directSnap;
         }
       }
 
       if (directUid) {
-        const [uSnap, pSnap] = await this.batchGetDocs([
-          this.db.doc(`users/${directUid}`),
-          this.db.doc(`users/${directUid}/private/info`),
-        ]);
+        const [uSnap, pSnap] = preloadedUserSnap
+          ? [preloadedUserSnap, await this.db.doc(`users/${directUid}/private/info`).get()]
+          : await this.batchGetDocs([
+              this.db.doc(`users/${directUid}`),
+              this.db.doc(`users/${directUid}/private/info`),
+            ]);
         if (uSnap?.exists && uSnap.data()) {
           const uData = uSnap.data()!;
           if (uData.role === 'PROVIDER' || uData.role === 'CUSTOMER') {
@@ -929,11 +933,11 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
       }
     }
 
-    // Deterministic global sort (createdAt DESC, __name__ DESC) before slicing page
+    // Deterministic global sort (createdAt DESC, __name__ UTF-8 byte order DESC) before slicing page
     combinedUserDocs.sort((a, b) => {
       const diff = Date.parse(b.createdAtIso) - Date.parse(a.createdAtIso);
       if (diff !== 0) return diff;
-      return b.id.localeCompare(a.id);
+      return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
     });
 
     const hasMore = !search && (anyRoleOverflowed || combinedUserDocs.length > safePageSize);
@@ -969,7 +973,7 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
       if (aPend !== bPend) return aPend - bPend;
       const diff = Date.parse(b.createdAt) - Date.parse(a.createdAt);
       if (diff !== 0) return diff;
-      return b.profileId.localeCompare(a.profileId);
+      return a.profileId < b.profileId ? 1 : a.profileId > b.profileId ? -1 : 0;
     });
 
     const lastPageDoc = pageUserDocs.length > 0 ? pageUserDocs[pageUserDocs.length - 1] : null;

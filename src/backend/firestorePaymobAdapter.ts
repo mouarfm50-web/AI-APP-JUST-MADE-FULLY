@@ -329,18 +329,43 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
     return fromFirestorePaymentTransactionDoc(snap.id, data);
   }
 
-  async saveTransaction(tx: PaymentTransactionRecord): Promise<void> {
-    if (!VALID_ID_REGEX.test(tx.id)) {
-      throw new Error(`Invalid paymentId for Firestore persistence: ${tx.id}`);
+  async saveTransaction(txRecord: PaymentTransactionRecord): Promise<void> {
+    if (!VALID_ID_REGEX.test(txRecord.id)) {
+      throw new Error(`Invalid paymentId for Firestore persistence: ${txRecord.id}`);
     }
-    const ref = this.db.doc(`payment_transactions/${tx.id}`);
-    const payload = toFirestorePaymentTransactionDoc(tx, this.toTimestamp);
-    await ref.set(payload, { merge: false });
+    const ref = this.db.doc(`payment_transactions/${txRecord.id}`);
+    const payload = toFirestorePaymentTransactionDoc(txRecord, this.toTimestamp);
+
+    // Non-clobbering write: if a faster Paymob webhook already settled this transaction
+    // beyond PENDING (or credited it), NEVER overwrite it back to PENDING.
+    await runWithContentionRetry(
+      () =>
+        this.db.runTransaction(async (tx) => {
+          const existingSnap = await tx.get(ref);
+          if (existingSnap.exists && existingSnap.data()) {
+            const existing = fromFirestorePaymentTransactionDoc(
+              existingSnap.id,
+              existingSnap.data()!
+            );
+            if (
+              txRecord.status === 'PENDING' &&
+              (existing.status !== 'PENDING' || existing.credited)
+            ) {
+              return;
+            }
+          }
+          tx.set(ref, payload, { merge: false });
+        }),
+      { maxAttempts: 5, baseDelayMs: 20, maxDelayMs: 400 }
+    );
   }
 
   async saveWalletCredit(credit: ServerWalletCreditEntry): Promise<void> {
     if (!VALID_ID_REGEX.test(credit.userId) || !VALID_ID_REGEX.test(credit.id)) {
       throw new Error('Invalid userId or ledgerEntryId for Firestore wallet credit.');
+    }
+    if (!Number.isFinite(credit.amountEgp) || credit.amountEgp <= 0) {
+      throw new Error('Invalid non-finite or non-positive credit amount.');
     }
 
     const walletRef = this.db.doc(`wallets/${credit.userId}`);
@@ -354,29 +379,39 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
             tx.get(walletRef),
             tx.get(ledgerRef),
           ]);
-      if (ledgerSnap.exists) {
-        return;
-      }
+          if (ledgerSnap.exists) {
+            return;
+          }
 
-      const prevData = walletSnap.exists ? walletSnap.data() ?? {} : {};
-      const prevBook = Number(prevData.bookBalance ?? 0);
-      const prevReserved = Number(prevData.reservedBalance ?? 0);
-      const nextBook = round2(prevBook + credit.amountEgp);
-      const nextReserved = round2(prevReserved);
-      const nextAvailable = round2(nextBook - nextReserved);
+          const prevData = walletSnap.exists ? walletSnap.data() ?? {} : {};
+          const prevBook = Number(prevData.bookBalance ?? 0);
+          const prevReserved = Number(prevData.reservedBalance ?? 0);
+          const nextBook = round2(prevBook + credit.amountEgp);
+          const nextReserved = round2(prevReserved);
+          const nextAvailable = round2(nextBook - nextReserved);
 
-      if (nextBook < 0 || nextReserved < 0 || nextAvailable < 0) {
-        throw new Error('Wallet balance invariant violation prevented during credit.');
-      }
+          if (
+            !Number.isFinite(prevBook) ||
+            !Number.isFinite(prevReserved) ||
+            !Number.isFinite(nextBook) ||
+            !Number.isFinite(nextReserved) ||
+            !Number.isFinite(nextAvailable) ||
+            nextBook < 0 ||
+            nextReserved < 0 ||
+            nextAvailable < 0 ||
+            Math.abs(nextBook - round2(nextReserved + nextAvailable)) > 0.001
+          ) {
+            throw new Error('Wallet balance invariant violation prevented during credit.');
+          }
 
-      tx.set(walletRef, {
-        ownerId: credit.userId,
-        currency: 'EGP',
-        bookBalance: nextBook,
-        reservedBalance: nextReserved,
-        availableBalance: nextAvailable,
-        updatedAt: this.toTimestamp(credit.createdAt),
-      });
+          tx.set(walletRef, {
+            ownerId: credit.userId,
+            currency: 'EGP',
+            bookBalance: nextBook,
+            reservedBalance: nextReserved,
+            availableBalance: nextAvailable,
+            updatedAt: this.toTimestamp(credit.createdAt),
+          });
 
           tx.set(ledgerRef, {
             id: credit.id,
@@ -400,11 +435,15 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
     const snap = await this.db.doc(`wallets/${userId}`).get();
     if (!snap.exists || !snap.data()) return null;
     const data = snap.data()!;
-    const bookBalance = round2(Number(data.bookBalance ?? 0));
-    const reservedBalance = round2(Number(data.reservedBalance ?? 0));
-    const availableBalance = round2(
-      Number(data.availableBalance ?? bookBalance - reservedBalance)
-    );
+    const rawBook = Number(data.bookBalance ?? 0);
+    const rawReserved = Number(data.reservedBalance ?? 0);
+    const rawAvailable = Number(data.availableBalance ?? rawBook - rawReserved);
+    if (!Number.isFinite(rawBook) || !Number.isFinite(rawReserved) || !Number.isFinite(rawAvailable)) {
+      throw new Error(`Corrupted non-finite wallet balances in wallets/${userId}.`);
+    }
+    const bookBalance = round2(rawBook);
+    const reservedBalance = round2(rawReserved);
+    const availableBalance = round2(rawAvailable);
     return {
       ownerId: typeof data.ownerId === 'string' && data.ownerId ? data.ownerId : userId,
       currency: 'EGP',
@@ -645,11 +684,27 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
       };
 
       const prevWalletData = walletSnap.exists ? walletSnap.data() ?? {} : {};
-      const prevBook = round2(Number(prevWalletData.bookBalance ?? 0));
-      const prevReserved = round2(Number(prevWalletData.reservedBalance ?? 0));
-      const prevAvailable = round2(
-        walletSnap.exists ? Number(prevWalletData.availableBalance ?? prevBook - prevReserved) : 0
-      );
+      const prevBookRaw = Number(prevWalletData.bookBalance ?? 0);
+      const prevReservedRaw = Number(prevWalletData.reservedBalance ?? 0);
+      const prevAvailableRaw = walletSnap.exists
+        ? Number(prevWalletData.availableBalance ?? prevBookRaw - prevReservedRaw)
+        : 0;
+      if (
+        !Number.isFinite(prevBookRaw) ||
+        !Number.isFinite(prevReservedRaw) ||
+        !Number.isFinite(prevAvailableRaw)
+      ) {
+        return {
+          ok: false,
+          code: 'INVALID_STATE',
+          httpStatus: 500,
+          messageEn: 'Corrupted non-finite wallet balance detected before settlement.',
+          messageAr: 'تم اكتشاف رصيد محفظة غير صالح قبل تسوية العملية.',
+        };
+      }
+      const prevBook = round2(prevBookRaw);
+      const prevReserved = round2(prevReservedRaw);
+      const prevAvailable = round2(prevAvailableRaw);
 
       // Idempotency guard 1: Already credited & PAID replay -> ZERO writes
       if (
@@ -745,10 +800,15 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
         const nextAvailable = round2(nextBook - nextReserved);
 
         if (
+          !Number.isFinite(baseRecord.amountEgp) ||
+          baseRecord.amountEgp <= 0 ||
+          !Number.isFinite(nextBook) ||
+          !Number.isFinite(nextReserved) ||
+          !Number.isFinite(nextAvailable) ||
           nextBook < 0 ||
           nextReserved < 0 ||
           nextAvailable < 0 ||
-          Math.abs(nextBook - (nextReserved + nextAvailable)) > 0.001
+          Math.abs(nextBook - round2(nextReserved + nextAvailable)) > 0.001
         ) {
           return {
             ok: false,
@@ -804,6 +864,25 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
           reservedBalance: nextReserved,
           availableBalance: nextAvailable,
         };
+      }
+
+      // Post-settlement reversal (PAID -> REFUNDED/VOIDED): preserve wallet solvency invariants
+      // and write an immutable reconciliation audit log entry atomically inside the same tx.
+      if (
+        baseRecord.credited &&
+        (input.nextStatus === 'REFUNDED' || input.nextStatus === 'VOIDED')
+      ) {
+        const reversalAuditId = `aud_payrev_${baseRecord.id.slice(0, 48)}_${input.paymobTransactionId.slice(0, 32)}`;
+        const auditRef = this.db.doc(`audit_logs/${reversalAuditId}`);
+        tx.set(auditRef, {
+          id: reversalAuditId,
+          actorId: 'paymob_webhook_system',
+          action: 'PAYMOB_POST_SETTLEMENT_REVERSAL',
+          targetType: 'PAYMENT_TRANSACTION',
+          targetId: baseRecord.id,
+          summary: `Post-settlement ${input.nextStatus} received for credited payment ${baseRecord.id} (tx #${input.paymobTransactionId}, ${baseRecord.amountEgp} EGP, user ${resolvedUserId}). Manual finance reconciliation required; wallet solvency preserved.`,
+          createdAt: this.toTimestamp(input.nowIso),
+        });
       }
 
       const updatedRecord: PaymentTransactionRecord = {

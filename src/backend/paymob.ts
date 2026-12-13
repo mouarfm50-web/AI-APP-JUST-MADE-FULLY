@@ -129,6 +129,11 @@ export interface PaymobPersistenceAdapter {
   saveTransaction(tx: PaymentTransactionRecord): Promise<void>;
   saveWalletCredit(credit: ServerWalletCreditEntry): Promise<void>;
   loadTransaction?(paymentId: string): Promise<PaymentTransactionRecord | undefined>;
+  listUserPaymentTransactions?(params: {
+    userId: string;
+    pageSize?: number;
+    cursor?: string;
+  }): Promise<{ items: PaymentTransactionRecord[] }>;
   settleWebhookTransactionAtomic?(input: {
     paymentId: string;
     specialReference: string;
@@ -687,14 +692,18 @@ export class PaymobPaymentService {
   private readonly fetchImpl: typeof fetch;
   private readonly envSource: () => Record<string, string | undefined>;
 
+  private readonly fetchTimeoutMs: number;
+
   constructor(options?: {
     persistence?: PaymobPersistenceAdapter;
     fetchImpl?: typeof fetch;
     envSource?: () => Record<string, string | undefined>;
+    fetchTimeoutMs?: number;
   }) {
     this.persistence = options?.persistence;
     this.fetchImpl = options?.fetchImpl ?? fetch;
     this.envSource = options?.envSource ?? (() => process.env);
+    this.fetchTimeoutMs = Math.max(100, options?.fetchTimeoutMs ?? 15_000);
   }
 
   getPublicConfigStatus(): PublicPaymobConfigStatus {
@@ -707,6 +716,23 @@ export class PaymobPaymentService {
 
   getTransaction(paymentId: string): PaymentTransactionRecord | undefined {
     return this.transactionsById.get(paymentId);
+  }
+
+  async getTransactionAsync(paymentId: string): Promise<PaymentTransactionRecord | undefined> {
+    const inMemory = this.transactionsById.get(paymentId);
+    if (inMemory) return inMemory;
+    if (this.persistence?.loadTransaction && VALID_ID_REGEX.test(paymentId)) {
+      const loaded = await this.persistence.loadTransaction(paymentId);
+      if (loaded) {
+        this.transactionsById.set(loaded.id, loaded);
+        this.paymentIdBySpecialRef.set(loaded.specialReference, loaded.id);
+        if (loaded.paymobTransactionId) {
+          this.paymentIdByPaymobTxId.set(loaded.paymobTransactionId, loaded.id);
+        }
+        return loaded;
+      }
+    }
+    return undefined;
   }
 
   getTransactionBySpecialRef(specialReference: string): PaymentTransactionRecord | undefined {
@@ -724,6 +750,21 @@ export class PaymobPaymentService {
     }
     list.sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0));
     return list.slice(0, bounded);
+  }
+
+  async listUserTransactionsAsync(
+    userId: string,
+    limit = 25
+  ): Promise<PaymentTransactionRecord[]> {
+    const bounded = Math.max(1, Math.min(limit, 50));
+    if (this.persistence?.listUserPaymentTransactions && VALID_ID_REGEX.test(userId)) {
+      const page = await this.persistence.listUserPaymentTransactions({
+        userId,
+        pageSize: bounded,
+      });
+      return page.items.slice(0, bounded);
+    }
+    return this.listUserTransactions(userId, bounded);
   }
 
   listUserCredits(userId: string): ServerWalletCreditEntry[] {
@@ -849,6 +890,8 @@ export class PaymobPaymentService {
 
     let response: Response;
     let responseBody: Record<string, unknown> = {};
+    const abortController = new AbortController();
+    const timeoutHandle = setTimeout(() => abortController.abort(), this.fetchTimeoutMs);
     try {
       response = await this.fetchImpl(`${config.baseUrl}/v1/intention/`, {
         method: 'POST',
@@ -858,6 +901,7 @@ export class PaymobPaymentService {
           Accept: 'application/json',
         },
         body: JSON.stringify(payload),
+        signal: abortController.signal,
       });
       const text = await response.text();
       if (text) {
@@ -868,15 +912,24 @@ export class PaymobPaymentService {
         }
       }
     } catch (error) {
+      const timedOut =
+        abortController.signal.aborted ||
+        (error instanceof Error && error.name === 'AbortError');
       return {
         ok: false,
         code: 'PAYMOB_UPSTREAM_ERROR',
-        httpStatus: 502,
-        messageEn: `Failed to reach Paymob Intention API: ${
-          error instanceof Error ? error.message : 'network error'
-        }`,
-        messageAr: 'تعذر الاتصال بخادم Paymob لإنشاء نية الدفع.',
+        httpStatus: timedOut ? 504 : 502,
+        messageEn: timedOut
+          ? `Paymob Intention API request timed out after ${this.fetchTimeoutMs}ms.`
+          : `Failed to reach Paymob Intention API: ${
+              error instanceof Error ? error.message : 'network error'
+            }`,
+        messageAr: timedOut
+          ? 'انتهت مهلة الاتصال بخادم Paymob لإنشاء نية الدفع.'
+          : 'تعذر الاتصال بخادم Paymob لإنشاء نية الدفع.',
       };
+    } finally {
+      clearTimeout(timeoutHandle);
     }
 
     const clientSecret =
@@ -930,12 +983,13 @@ export class PaymobPaymentService {
       updatedAt: nowIso,
     };
 
-    this.transactionsById.set(paymentId, txRecord);
-    this.paymentIdBySpecialRef.set(specialReference, paymentId);
-
+    // Persist durably BEFORE mutating in-memory caches so failed writes never pollute memory.
     if (this.persistence) {
       await this.persistence.saveTransaction(txRecord);
     }
+
+    this.transactionsById.set(paymentId, txRecord);
+    this.paymentIdBySpecialRef.set(specialReference, paymentId);
 
     return {
       ok: true,
@@ -1016,14 +1070,13 @@ export class PaymobPaymentService {
     const incomingIntegration = String(obj.integration_id ?? '').trim();
     if (
       allowedIntegrationSet.size > 0 &&
-      incomingIntegration !== '' &&
-      !allowedIntegrationSet.has(incomingIntegration)
+      (!incomingIntegration || !allowedIntegrationSet.has(incomingIntegration))
     ) {
       return {
         ok: false,
         code: 'INTEGRATION_MISMATCH',
         httpStatus: 400,
-        messageEn: `Webhook integration_id (${incomingIntegration}) is not in active configured Paymob integrations.`,
+        messageEn: `Webhook integration_id (${incomingIntegration || 'MISSING'}) is not in active configured Paymob integrations.`,
         messageAr: 'معرف التكامل في إشعار الدفع لا يطابق قنوات الدفع المفعّلة.',
       };
     }
@@ -1058,8 +1111,17 @@ export class PaymobPaymentService {
         ? this.transactionsById.get(this.paymentIdByPaymobTxId.get(paymobTxId)!)
         : undefined);
 
-    // Stateless multi-instance lookup (e.g. Cloud Run WEBHOOK_ONLY_MODE container)
-    if (!existing && this.persistence?.loadTransaction) {
+    // Stateless multi-instance lookup: skip pre-transaction load when atomic Firestore settlement
+    // is available and we already have a valid paymentId candidate (saves 1 read per cold webhook).
+    const hasAtomicSettlement = Boolean(this.persistence?.settleWebhookTransactionAtomic);
+    const candidatePaymentId =
+      specialRef && VALID_ID_REGEX.test(specialRef)
+        ? specialRef
+        : extraPaymentId && VALID_ID_REGEX.test(extraPaymentId)
+        ? extraPaymentId
+        : '';
+
+    if (!existing && this.persistence?.loadTransaction && !(hasAtomicSettlement && candidatePaymentId)) {
       const lookupIds = [specialRef, extraPaymentId].filter(
         (id): id is string => Boolean(id) && VALID_ID_REGEX.test(id)
       );
@@ -1088,7 +1150,16 @@ export class PaymobPaymentService {
     }
 
     if (!existing) {
-      if (!extraUserId || !VALID_ID_REGEX.test(extraUserId)) {
+      if (!hasAtomicSettlement && (!extraUserId || !VALID_ID_REGEX.test(extraUserId))) {
+        return {
+          ok: false,
+          code: 'MISSING_PAYMENT_REFERENCE',
+          httpStatus: 400,
+          messageEn: 'Cannot resolve payment record or target userId from verified webhook.',
+          messageAr: 'تعذر ربط إشعار الدفع بمعاملة أو حساب مستخدم صالح.',
+        };
+      }
+      if (hasAtomicSettlement && !candidatePaymentId && (!extraUserId || !VALID_ID_REGEX.test(extraUserId))) {
         return {
           ok: false,
           code: 'MISSING_PAYMENT_REFERENCE',
@@ -1098,7 +1169,7 @@ export class PaymobPaymentService {
         };
       }
       const recoveredId =
-        specialRef && VALID_ID_REGEX.test(specialRef) ? specialRef : `pay_tx_${paymobTxId}`;
+        candidatePaymentId || `pay_tx_${paymobTxId}`;
       existing = {
         id: recoveredId,
         userId: extraUserId,

@@ -138,7 +138,6 @@ export interface ContentionRetryResult<T> {
 
 const TRANSIENT_CONTENTION_CODES = new Set([
   'aborted',
-  'failed-precondition',
   'unavailable',
   'deadline-exceeded',
   'resource-exhausted',

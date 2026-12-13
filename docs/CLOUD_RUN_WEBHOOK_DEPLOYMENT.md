@@ -135,4 +135,24 @@ curl -i -X POST "${WEBHOOK_SERVICE_URL}/api/payments/paymob/webhook?hmac=invalid
    - Set **Transaction Processed Callback** to: `<WEBHOOK_SERVICE_URL>/api/payments/paymob/webhook`.
 2. In **AI Studio → Settings → Secrets**:
    - Add `PAYMOB_WEBHOOK_URL=<WEBHOOK_SERVICE_URL>/api/payments/paymob/webhook`.
-   - *(Optional, only if preview SA also has `roles/datastore.user`)*: Add `ENABLE_FIRESTORE_PERSISTENCE=true`.
+   - *(Optional, only if using a dedicated least-privilege service account with `roles/datastore.user` — never grant broad IAM roles to the shared AI Studio sandbox service account)*: Add `ENABLE_FIRESTORE_PERSISTENCE=true`.
+
+---
+
+## Step 8 — Hardening & Container Readiness Notes (2026-12-13)
+
+The following container, runtime, and reliability defects were resolved before staging qualification:
+
+1. **Docker Build Context Fix (`Dockerfile.webhook`)**:
+   - Added `COPY src/lib/shardedCounters.ts ./src/lib/shardedCounters.ts` because `src/backend/firestorePaymobAdapter.ts` imports `runWithContentionRetry` from `../lib/shardedCounters.ts`. Without this line, Cloud Run startup failed immediately with `ERR_MODULE_NOT_FOUND`.
+   - Removed the redundant `npm install --no-save firebase-admin@^13.0.0` layer that previously downgraded `firebase-admin` away from `package-lock.json` (`^13.8.0`).
+2. **Express 4 Async Error Safety & Sanitization (`server.ts`)**:
+   - Both `/api/payments/paymob/webhook` and `/healthz` in `createWebhookOnlyApp` use `asyncRoute` + `sanitizedJsonErrorHandler`.
+   - Transient Firestore failures (`unavailable`, `deadline-exceeded`, `aborted`, `resource-exhausted`) return HTTP `503 SERVICE_UNAVAILABLE` with zero stack-trace leakage, allowing Paymob to retry safely while idempotency prevents duplicate credits.
+3. **Upstream Timeout & Post-Settlement Reversal Audit (`src/backend/paymob.ts`, `src/backend/firestorePaymobAdapter.ts`)**:
+   - Paymob Intention API calls enforce a 15-second `AbortController` timeout (`fetchTimeoutMs`), returning `504 PAYMOB_UPSTREAM_ERROR` rather than hanging Cloud Run workers.
+   - If Paymob delivers a `REFUNDED` or `VOIDED` webhook for an already-credited payment, `settleWebhookTransactionAtomic` preserves `bookBalance === reservedBalance + availableBalance` (no silent un-audited negative debit) and atomically appends an immutable `audit_logs/aud_payrev_*` (`PAYMOB_POST_SETTLEMENT_REVERSAL`) record for financial ops reconciliation.
+   - `saveTransaction` runs inside a contention-retried Firestore transaction and refuses to downgrade an already-`PAID`/credited transaction back to `PENDING`.
+4. **Least-Privilege IAM Discipline**:
+   - Provision a dedicated service account (`paymob-webhook-staging@scenic-slate-d4cnq.iam.gserviceaccount.com`) scoped strictly to `roles/datastore.user` and `roles/secretmanager.secretAccessor` (never grant elevated IAM permissions to the shared AI Studio sandbox service account).
+

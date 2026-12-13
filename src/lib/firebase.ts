@@ -399,6 +399,10 @@ export async function syncWalletLedgerToFirestore(payload: {
   const reserved = round2(payload.reservedBalance);
   const available = round2(payload.availableBalance);
   if (
+    !Number.isFinite(book) ||
+    !Number.isFinite(reserved) ||
+    !Number.isFinite(available) ||
+    !Number.isFinite(payload.amount) ||
     book < 0 ||
     reserved < 0 ||
     available < 0 ||

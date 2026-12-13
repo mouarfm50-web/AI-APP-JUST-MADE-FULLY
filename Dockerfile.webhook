@@ -12,14 +12,14 @@ WORKDIR /app
 # Minimal production dependencies needed for webhook-only Express server + Cloud Run ADC Firestore
 COPY package.json ./
 RUN npm install --omit=dev --no-audit --no-fund \
-  && npm install --no-save --no-audit --no-fund firebase-admin@^13.0.0 \
   && npm cache clean --force
 
-# Copy ONLY backend server, Paymob adapter/service, and Firebase target metadata (never frontend bundle or .env)
+# Copy ONLY backend server, Paymob adapter/service, contention retry helper, and Firebase target metadata (never frontend bundle or .env)
 COPY server.ts ./server.ts
 COPY firebase-applet-config.json ./firebase-applet-config.json
 COPY src/backend/paymob.ts ./src/backend/paymob.ts
 COPY src/backend/firestorePaymobAdapter.ts ./src/backend/firestorePaymobAdapter.ts
+COPY src/lib/shardedCounters.ts ./src/lib/shardedCounters.ts
 
 ENV NODE_ENV=production
 ENV PORT=8080

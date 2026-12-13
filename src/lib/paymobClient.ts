@@ -1,3 +1,5 @@
+import { auth } from './firebase';
+
 /**
  * Client-side Paymob Egypt Sandbox API helper.
  * Talks ONLY to our own Express backend (`/api/payments/paymob/*`).
@@ -54,6 +56,25 @@ export interface PaymobApiError {
   details?: Record<string, unknown>;
 }
 
+async function buildPaymobAuthHeaders(extra?: Record<string, string>): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    ...extra,
+  };
+  try {
+    const user = auth.currentUser;
+    if (user) {
+      const token = await user.getIdToken();
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+    }
+  } catch {
+    // Fall back gracefully in offline/demo Preview sessions
+  }
+  return headers;
+}
+
 export async function fetchPaymobConfigStatus(): Promise<ClientPaymobConfig | null> {
   try {
     const res = await fetch('/api/payments/paymob/config', {
@@ -80,12 +101,10 @@ export async function createPaymobTopUpIntention(params: {
   const lastName = parts.slice(1).join(' ') || 'User';
 
   try {
+    const headers = await buildPaymobAuthHeaders({ 'Content-Type': 'application/json' });
     const res = await fetch('/api/payments/paymob/intention', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
+      headers,
       body: JSON.stringify({
         userId: params.userId,
         amountEgp: params.amountEgp,
@@ -117,9 +136,10 @@ export async function fetchPaymobPaymentStatus(paymentId: string): Promise<{
   error?: string;
 }> {
   try {
+    const headers = await buildPaymobAuthHeaders();
     const res = await fetch(`/api/payments/paymob/status/${encodeURIComponent(paymentId)}`, {
       method: 'GET',
-      headers: { Accept: 'application/json' },
+      headers,
     });
     const data = (await res.json()) as {
       ok: boolean;
@@ -139,9 +159,10 @@ export async function fetchUserPaymobTransactions(
   userId: string
 ): Promise<ClientPaymobTransaction[]> {
   try {
+    const headers = await buildPaymobAuthHeaders();
     const res = await fetch(`/api/payments/paymob/user/${encodeURIComponent(userId)}`, {
       method: 'GET',
-      headers: { Accept: 'application/json' },
+      headers,
     });
     if (!res.ok) return [];
     const data = (await res.json()) as {

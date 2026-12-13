@@ -161,7 +161,7 @@ export function topUpWallet(
         entryType: 'TOP_UP',
         amountEgp: rounded,
         referenceId: nextId('paymob'),
-        idempotencyKey: params.idempotencyKey,
+        idempotencyKey: idemKey,
         noteAr: `شحن محفظة بمبلغ ${rounded} ج.م عبر بوابة الدفع`,
         noteEn: `Wallet top-up of ${rounded} EGP via payment rail`,
         createdAt: nowIso,
