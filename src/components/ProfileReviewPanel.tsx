@@ -6,6 +6,7 @@ import {
   FileWarning,
   Lock,
   MessageSquarePlus,
+  RefreshCw,
   RotateCcw,
   Search,
   UserCheck,
@@ -20,12 +21,19 @@ import {
 import type {
   AdminRole,
   CorrectionFieldKey,
+  KycReviewTask,
   KycStatus,
   Locale,
   MarketplaceState,
   ProfileReviewDecisionType,
+  ProfileReviewNote,
+  ProfileReviewRecord,
   ProfileTargetType,
 } from '../domain/types';
+import {
+  listProfilesForReviewViaServer,
+  getProfileDetailsViaServer,
+} from '../lib/adminClient';
 import {
   formatDateTime,
   labelActivityType,
@@ -44,6 +52,9 @@ interface ProfileReviewPanelProps {
   actor: AdminActorIdentity;
   actorRole: AdminRole;
   locale: Locale;
+  cloudAdminEnabled?: boolean;
+  cloudRefreshNonce?: number;
+  onCloudPendingCountChange?: (pendingCount: number) => void;
   onDecideProfileReview: (payload: {
     profileId: string;
     profileType: ProfileTargetType;
@@ -78,6 +89,9 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
   actor,
   actorRole,
   locale,
+  cloudAdminEnabled = false,
+  cloudRefreshNonce = 0,
+  onCloudPendingCountChange,
   onDecideProfileReview,
   onAddProfileNote,
 }) => {
@@ -87,7 +101,52 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
   const [statusFilter, setStatusFilter] = useState<'ALL' | KycStatus>('ALL');
   const [search, setSearch] = useState('');
 
-  const profiles = useMemo<ReviewableProfileSummary[]>(() => {
+  const [cloudProfiles, setCloudProfiles] = useState<ReviewableProfileSummary[] | null>(null);
+  const [cloudLoading, setCloudLoading] = useState<boolean>(false);
+  const [localRefreshTick, setLocalRefreshTick] = useState<number>(0);
+  const [cloudDetails, setCloudDetails] = useState<{
+    profileId: string;
+    decisions: ProfileReviewRecord[];
+    notes: ProfileReviewNote[];
+    tasks: KycReviewTask[];
+  } | null>(null);
+
+  useEffect(() => {
+    if (!cloudAdminEnabled) {
+      setCloudProfiles(null);
+      return;
+    }
+    let cancelled = false;
+    setCloudLoading(true);
+    void listProfilesForReviewViaServer({
+      type: typeFilter,
+      status: statusFilter,
+      search,
+      pageSize: 50,
+    }).then((res) => {
+      if (cancelled) return;
+      setCloudLoading(false);
+      if (res.ok) {
+        setCloudProfiles(res.profiles);
+        onCloudPendingCountChange?.(res.pendingCount);
+      } else if (res.persistenceUnavailable) {
+        setCloudProfiles(null);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    cloudAdminEnabled,
+    typeFilter,
+    statusFilter,
+    search,
+    cloudRefreshNonce,
+    localRefreshTick,
+    onCloudPendingCountChange,
+  ]);
+
+  const localProfiles = useMemo<ReviewableProfileSummary[]>(() => {
     const res = listProfilesForReview(state, {
       actor,
       profileType: typeFilter,
@@ -96,6 +155,17 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
     });
     return res.ok ? res.data : [];
   }, [state, actor, typeFilter, statusFilter, search]);
+
+  const cloudProfileIds = useMemo(
+    () => new Set((cloudProfiles ?? []).map((p) => p.profileId)),
+    [cloudProfiles]
+  );
+
+  const profiles = useMemo<ReviewableProfileSummary[]>(() => {
+    if (!cloudProfiles) return localProfiles;
+    const remainder = localProfiles.filter((p) => !cloudProfileIds.has(p.profileId));
+    return [...cloudProfiles, ...remainder];
+  }, [cloudProfiles, localProfiles, cloudProfileIds]);
 
   const [selectedProfileId, setSelectedProfileId] = useState<string>('');
 
@@ -115,16 +185,45 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
     [profiles, selectedProfileId]
   );
 
+  useEffect(() => {
+    if (!cloudAdminEnabled || !selectedProfile || !cloudProfileIds.has(selectedProfile.profileId)) {
+      setCloudDetails(null);
+      return;
+    }
+    let cancelled = false;
+    void getProfileDetailsViaServer(selectedProfile.profileId).then((res) => {
+      if (cancelled) return;
+      if (res.ok) {
+        setCloudDetails({
+          profileId: selectedProfile.profileId,
+          decisions: res.decisions,
+          notes: res.notes,
+          tasks: res.tasks,
+        });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [cloudAdminEnabled, selectedProfile?.profileId, cloudProfileIds, cloudRefreshNonce, localRefreshTick]);
+
   const history = useMemo(() => {
     if (!selectedProfile) {
       return { decisions: [], notes: [], tasks: [] };
+    }
+    if (cloudDetails && cloudDetails.profileId === selectedProfile.profileId) {
+      return {
+        decisions: cloudDetails.decisions,
+        notes: cloudDetails.notes,
+        tasks: cloudDetails.tasks,
+      };
     }
     const res = getProfileReviewHistory(state, {
       actor,
       profileId: selectedProfile.profileId,
     });
     return res.ok ? res.data : { decisions: [], notes: [], tasks: [] };
-  }, [state, actor, selectedProfile]);
+  }, [state, actor, selectedProfile, cloudDetails]);
 
   const [decisionReason, setDecisionReason] = useState('');
   const [decisionInternalNote, setDecisionInternalNote] = useState('');
@@ -282,9 +381,22 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
               <h2 className="text-sm font-bold text-[#14171A]">
                 {isAr ? 'قائمة مراجعة الملفات الشخصية' : 'Profile Review Queue'}
               </h2>
-              <span className="text-xs font-mono-num text-stone-600">
-                {isAr ? `قيد المراجعة: ${pendingTotal}` : `Pending: ${pendingTotal}`}
-              </span>
+              <div className="flex items-center gap-2">
+                {cloudAdminEnabled && (
+                  <button
+                    type="button"
+                    data-testid="profile-review-refresh-btn"
+                    onClick={() => setLocalRefreshTick((n) => n + 1)}
+                    aria-label={isAr ? 'تحديث قائمة السحابة' : 'Refresh cloud queue'}
+                    className="p-1 text-stone-500 hover:text-[#0F766E] rounded"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${cloudLoading ? 'animate-spin' : ''}`} />
+                  </button>
+                )}
+                <span className="text-xs font-mono-num text-stone-600">
+                  {isAr ? `قيد المراجعة: ${pendingTotal}` : `Pending: ${pendingTotal}`}
+                </span>
+              </div>
             </div>
 
             <div className="relative">
@@ -366,14 +478,21 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
                       </span>
                     </div>
                     <div className="flex items-center justify-between gap-2 text-[11px] text-stone-500">
-                      <span className="font-semibold text-stone-700">
-                        {item.profileType === 'PROVIDER'
-                          ? isAr
-                            ? 'مقدم خدمة'
-                            : 'Provider'
-                          : isAr
-                          ? 'عميل'
-                          : 'Customer'}
+                      <span className="font-semibold text-stone-700 inline-flex items-center gap-1.5">
+                        <span>
+                          {item.profileType === 'PROVIDER'
+                            ? isAr
+                              ? 'مقدم خدمة'
+                              : 'Provider'
+                            : isAr
+                            ? 'عميل'
+                            : 'Customer'}
+                        </span>
+                        {cloudProfileIds.has(item.profileId) && (
+                          <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-teal-50 text-[#0F766E] border border-teal-200 rounded">
+                            {isAr ? 'سحابي' : 'Cloud'}
+                          </span>
+                        )}
                       </span>
                       <span className="font-mono-num">
                         {isAr ? `جولة ${item.reviewRound}` : `Round ${item.reviewRound}`} · v{item.reviewVersion}

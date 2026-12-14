@@ -80,6 +80,31 @@ interface ProviderWorkspaceProps {
   ) => void;
   onTopUp: (amountEgp: number, idempotencyKey: string) => void;
   onOpenMatch: (match: MatchRecord) => void;
+  signedInUser?: { uid: string; email: string; displayName: string } | null;
+  hasCloudProviderProfile?: boolean;
+  cloudWalletBalance?: {
+    bookBalance: number;
+    reservedBalance: number;
+    availableBalance: number;
+  } | null;
+  onActivateCloudProvider?: (payload: {
+    displayName: string;
+    phone: string;
+    providerType: ProviderType;
+    activityType: ActivityType;
+    primaryCategoryId: string;
+    secondaryCategoryIds: string[];
+    workRegionIds: string[];
+    baseAddress: string;
+    lat: number;
+    lng: number;
+    customMatchRadiusMeters: number;
+    nationalIdFrontUrl: string;
+    nationalIdBackUrl: string;
+    storefrontPhotoUrl?: string;
+  }) => Promise<{ ok: boolean; message?: string }>;
+  onSwitchToSignedInProvider?: () => void;
+  onRefreshCloudState?: () => Promise<void> | void;
 }
 
 export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
@@ -98,9 +123,16 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
   onRespondReclassification,
   onTopUp,
   onOpenMatch,
+  signedInUser,
+  hasCloudProviderProfile = false,
+  cloudWalletBalance,
+  onActivateCloudProvider,
+  onSwitchToSignedInProvider,
+  onRefreshCloudState,
 }) => {
   const isAr = locale === 'ar';
   const nowIso = new Date(nowMs).toISOString();
+  const isViewingSignedInProvider = Boolean(signedInUser && provider.id === signedInUser.uid);
 
   // Guided Correction form state (re-synced when provider changes)
   const [corrAddress, setCorrAddress] = useState(provider.baseLocationAddress);
@@ -125,6 +157,32 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
   const [reclassError, setReclassError] = useState<string | null>(null);
   const [feedPageSize, setFeedPageSize] = useState(24);
   const [matchesPageSize, setMatchesPageSize] = useState(25);
+
+  // Cloud Provider KYC Activation / Onboarding state (for signed-in users without a provider profile yet)
+  const [showOnboardingForm, setShowOnboardingForm] = useState<boolean>(false);
+  const [onbDisplayName, setOnbDisplayName] = useState<string>(signedInUser?.displayName || '');
+  const [onbPhone, setOnbPhone] = useState<string>('');
+  const [onbProviderType, setOnbProviderType] = useState<ProviderType>('CRAFTSMAN');
+  const [onbActivityType, setOnbActivityType] = useState<ActivityType>('SERVICES');
+  const [onbPrimaryCatId, setOnbPrimaryCatId] = useState<string>(
+    state.categories.find((c) => c.isActive)?.id ?? 'cat_plumbing'
+  );
+  const [onbRegionIds, setOnbRegionIds] = useState<string[]>([state.regions[0]?.id ?? 'reg_maadi']);
+  const [onbAddress, setOnbAddress] = useState<string>('');
+  const [onbLat, setOnbLat] = useState<string>(String(state.regions[0]?.center.lat ?? 29.9602));
+  const [onbLng, setOnbLng] = useState<string>(String(state.regions[0]?.center.lng ?? 31.2569));
+  const [onbRadius, setOnbRadius] = useState<number>(3000);
+  const [onbIdFront, setOnbIdFront] = useState<string>('');
+  const [onbIdBack, setOnbIdBack] = useState<string>('');
+  const [onbStorefront, setOnbStorefront] = useState<string>('');
+  const [onbBusy, setOnbBusy] = useState<boolean>(false);
+  const [onbError, setOnbError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (signedInUser?.displayName && !onbDisplayName) {
+      setOnbDisplayName(signedInUser.displayName);
+    }
+  }, [signedInUser?.displayName, onbDisplayName]);
 
   useEffect(() => {
     setCorrAddress(provider.baseLocationAddress);
@@ -348,8 +406,382 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
     setReclassReason('');
   };
 
+  const onbRequiresStorefront =
+    onbProviderType === 'SHOP_STORE' ||
+    onbProviderType === 'TRADER_MERCHANT' ||
+    onbProviderType === 'HYBRID';
+
+  const handleToggleOnbRegion = (regionId: string) => {
+    setOnbRegionIds((prev) => {
+      const next = prev.includes(regionId)
+        ? prev.filter((id) => id !== regionId)
+        : [...prev, regionId];
+      if (next.length === 0) return prev;
+      const firstReg = state.regions.find((r) => r.id === next[0]);
+      if (firstReg && !prev.includes(regionId) && prev.length === 1) {
+        setOnbLat(String(firstReg.center.lat));
+        setOnbLng(String(firstReg.center.lng));
+      }
+      return next;
+    });
+  };
+
+  const handleActivateProviderSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onActivateCloudProvider || !signedInUser) return;
+    setOnbError(null);
+
+    if (onbDisplayName.trim().length < 2) {
+      setOnbError(isAr ? 'أدخل الاسم التجاري أو المهني (حرفين على الأقل).' : 'Enter your display name (2+ chars).');
+      return;
+    }
+    if (!/^(\+?20|0)?1[0125][0-9]{8}$/.test(onbPhone.trim())) {
+      setOnbError(
+        isAr
+          ? 'أدخل رقم هاتف مصري صحيح مكون من 11 رقماً (مثل 01012345678).'
+          : 'Enter a valid Egyptian mobile number (e.g. 01012345678).'
+      );
+      return;
+    }
+    if (onbAddress.trim().length < 4) {
+      setOnbError(isAr ? 'أدخل العنوان التفصيلي للعمل أو السكن.' : 'Enter your base work address (4+ chars).');
+      return;
+    }
+    if (!onbIdFront.trim() || !onbIdBack.trim()) {
+      setOnbError(
+        isAr
+          ? 'يرجى رفع صورتي وجه وظهر البطاقة الشخصية لإتمام التوثيق.'
+          : 'National ID front and back photos are required for KYC verification.'
+      );
+      return;
+    }
+    if (onbIdFront.startsWith('data:image/') || onbIdBack.startsWith('data:image/') || onbStorefront.startsWith('data:image/')) {
+      setOnbError(
+        isAr
+          ? 'تعذر رفع الصور إلى التخزين السحابي؛ تأكد من رفع الصور على Firebase Storage أو إدخال رابط صالح.'
+          : 'Cloud upload is required instead of local preview data URLs. Please retry uploading to Firebase Storage.'
+      );
+      return;
+    }
+    if (onbRequiresStorefront && onbStorefront.trim().length < 3) {
+      setOnbError(
+        isAr
+          ? 'صورة واجهة المحل أو المعرض إلزامية لنوع النشاط المختار.'
+          : 'Storefront photo evidence is required for Shop/Store, Trader, or Hybrid accounts.'
+      );
+      return;
+    }
+
+    const latNum = Number(onbLat);
+    const lngNum = Number(onbLng);
+    if (!Number.isFinite(latNum) || !Number.isFinite(lngNum)) {
+      setOnbError(isAr ? 'إحداثيات الموقع غير صالحة.' : 'Invalid latitude/longitude coordinates.');
+      return;
+    }
+
+    setOnbBusy(true);
+    try {
+      const res = await onActivateCloudProvider({
+        displayName: onbDisplayName.trim(),
+        phone: onbPhone.trim(),
+        providerType: onbProviderType,
+        activityType: onbActivityType,
+        primaryCategoryId: onbPrimaryCatId,
+        secondaryCategoryIds: [],
+        workRegionIds: onbRegionIds,
+        baseAddress: onbAddress.trim(),
+        lat: latNum,
+        lng: lngNum,
+        customMatchRadiusMeters: onbRadius,
+        nationalIdFrontUrl: onbIdFront.trim(),
+        nationalIdBackUrl: onbIdBack.trim(),
+        storefrontPhotoUrl: onbStorefront.trim() || undefined,
+      });
+      if (!res.ok) {
+        setOnbError(res.message || (isAr ? 'تعذر حفظ بيانات مقدم الخدمة.' : 'Could not activate provider profile.'));
+        return;
+      }
+      setShowOnboardingForm(false);
+    } finally {
+      setOnbBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
+      {/* Real Firebase Auth Provider Onboarding / KYC Submission */}
+      {signedInUser && !hasCloudProviderProfile && (
+        <section
+          data-testid="provider-cloud-onboarding"
+          className="bg-white border-2 border-[#0F766E]/30 rounded-xl p-5 space-y-4"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="space-y-1">
+              <h2 className="text-base font-bold text-[#14171A]">
+                {isAr
+                  ? 'تفعيل حسابك الحقيقي كمقدم خدمة (التحقق KYC)'
+                  : 'Activate Your Real Provider Profile (KYC Verification)'}
+              </h2>
+              <p className="text-xs text-stone-600 leading-relaxed max-w-2xl">
+                {isAr
+                  ? `حسابك المسجل (${signedInUser.email}) يعمل حالياً كعميل فقط. سجّل بياناتك ومستندات البطاقة هنا لإرسال طلب التوثيق للإدارة وظهورك في قائمة المراجعة.`
+                  : `Your signed-in account (${signedInUser.email}) is currently Customer-only. Submit your provider profile & KYC documents to enter the Admin Profile Review queue.`}
+              </p>
+            </div>
+            <button
+              type="button"
+              data-testid="toggle-provider-onboarding-btn"
+              onClick={() => setShowOnboardingForm((v) => !v)}
+              className="min-h-[36px] px-3.5 py-1.5 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg whitespace-nowrap"
+            >
+              {showOnboardingForm
+                ? isAr
+                  ? 'إخفاء نموذج التسجيل'
+                  : 'Hide Activation Form'
+                : isAr
+                ? 'تفعيل حساب مقدم الخدمة الآن'
+                : 'Activate Provider Account'}
+            </button>
+          </div>
+
+          {(showOnboardingForm || provider.id !== signedInUser.uid) && (
+            <form onSubmit={(e) => void handleActivateProviderSubmit(e)} className="pt-4 border-t border-stone-200 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                <div>
+                  <label htmlFor="onb-display-name" className="block text-xs font-semibold text-stone-700 mb-1">
+                    {isAr ? 'الاسم التجاري / المهني' : 'Business / Display Name'} *
+                  </label>
+                  <input
+                    id="onb-display-name"
+                    type="text"
+                    required
+                    value={onbDisplayName}
+                    onChange={(e) => setOnbDisplayName(e.target.value)}
+                    placeholder={isAr ? 'ورشة النور للسباكة' : 'El-Nour Plumbing'}
+                    className="w-full min-h-[38px] px-3 py-1.5 text-xs border border-stone-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="onb-phone" className="block text-xs font-semibold text-stone-700 mb-1">
+                    {isAr ? 'رقم الموبايل المصري' : 'Egyptian Mobile Number'} *
+                  </label>
+                  <input
+                    id="onb-phone"
+                    type="tel"
+                    dir="ltr"
+                    required
+                    value={onbPhone}
+                    onChange={(e) => setOnbPhone(e.target.value)}
+                    placeholder="01012345678"
+                    className="w-full min-h-[38px] px-3 py-1.5 text-xs font-mono-num border border-stone-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="onb-primary-cat" className="block text-xs font-semibold text-stone-700 mb-1">
+                    {isAr ? 'التخصص الرئيسي' : 'Primary Category'} *
+                  </label>
+                  <select
+                    id="onb-primary-cat"
+                    value={onbPrimaryCatId}
+                    onChange={(e) => setOnbPrimaryCatId(e.target.value)}
+                    className="w-full min-h-[38px] px-3 py-1.5 text-xs bg-white border border-stone-300 rounded-lg"
+                  >
+                    {state.categories
+                      .filter((c) => c.isActive)
+                      .map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {isAr ? c.nameAr : c.nameEn}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="onb-provider-type" className="block text-xs font-semibold text-stone-700 mb-1">
+                    {isAr ? 'تصنيف مقدم الخدمة' : 'Provider Type'} *
+                  </label>
+                  <select
+                    id="onb-provider-type"
+                    value={onbProviderType}
+                    onChange={(e) => setOnbProviderType(e.target.value as ProviderType)}
+                    className="w-full min-h-[38px] px-3 py-1.5 text-xs bg-white border border-stone-300 rounded-lg"
+                  >
+                    {(['CRAFTSMAN', 'SHOP_STORE', 'TRADER_MERCHANT', 'SERVICE_PROVIDER', 'HYBRID'] as ProviderType[]).map(
+                      (pt) => (
+                        <option key={pt} value={pt}>
+                          {labelProviderType(pt, locale)}
+                        </option>
+                      )
+                    )}
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="onb-activity-type" className="block text-xs font-semibold text-stone-700 mb-1">
+                    {isAr ? 'نوع النشاط' : 'Activity Type'} *
+                  </label>
+                  <select
+                    id="onb-activity-type"
+                    value={onbActivityType}
+                    onChange={(e) => setOnbActivityType(e.target.value as ActivityType)}
+                    className="w-full min-h-[38px] px-3 py-1.5 text-xs bg-white border border-stone-300 rounded-lg"
+                  >
+                    {(['SERVICES', 'PRODUCTS_AND_GOODS', 'BOTH'] as ActivityType[]).map((at) => (
+                      <option key={at} value={at}>
+                        {labelActivityType(at, locale)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="onb-radius" className="block text-xs font-semibold text-stone-700 mb-1">
+                    {isAr ? `نطاق التغطية (${onbRadius} م)` : `Match Radius (${onbRadius} m)`}
+                  </label>
+                  <input
+                    id="onb-radius"
+                    type="range"
+                    min={300}
+                    max={5000}
+                    step={100}
+                    value={onbRadius}
+                    onChange={(e) => setOnbRadius(Number(e.target.value))}
+                    className="w-full mt-2 accent-[#0F766E]"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="sm:col-span-2">
+                  <label htmlFor="onb-address" className="block text-xs font-semibold text-stone-700 mb-1">
+                    {isAr ? 'العنوان الأساسي التفصيلي' : 'Base Street Address'} *
+                  </label>
+                  <input
+                    id="onb-address"
+                    type="text"
+                    required
+                    value={onbAddress}
+                    onChange={(e) => setOnbAddress(e.target.value)}
+                    placeholder={isAr ? 'شارع 9، المعادي، القاهرة' : 'Street 9, Maadi, Cairo'}
+                    className="w-full min-h-[38px] px-3 py-1.5 text-xs border border-stone-300 rounded-lg"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label htmlFor="onb-lat" className="block text-xs font-semibold text-stone-700 mb-1">
+                      Lat
+                    </label>
+                    <input
+                      id="onb-lat"
+                      type="number"
+                      step="0.0001"
+                      value={onbLat}
+                      onChange={(e) => setOnbLat(e.target.value)}
+                      className="w-full min-h-[38px] px-2.5 py-1.5 text-xs font-mono-num border border-stone-300 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="onb-lng" className="block text-xs font-semibold text-stone-700 mb-1">
+                      Lng
+                    </label>
+                    <input
+                      id="onb-lng"
+                      type="number"
+                      step="0.0001"
+                      value={onbLng}
+                      onChange={(e) => setOnbLng(e.target.value)}
+                      className="w-full min-h-[38px] px-2.5 py-1.5 text-xs font-mono-num border border-stone-300 rounded-lg"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <p className="text-xs font-semibold text-stone-700">
+                  {isAr ? 'مناطق العمل المطلوب تغطيتها' : 'Work Regions'} *
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {state.regions.map((reg) => {
+                    const checked = onbRegionIds.includes(reg.id);
+                    return (
+                      <label
+                        key={reg.id}
+                        className={`px-3 py-1.5 rounded-lg border text-xs cursor-pointer inline-flex items-center gap-1.5 ${
+                          checked
+                            ? 'bg-teal-50 border-[#0F766E] text-[#0F766E] font-semibold'
+                            : 'bg-white border-stone-200 text-stone-700'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => handleToggleOnbRegion(reg.id)}
+                          className="accent-[#0F766E]"
+                        />
+                        <span>{isAr ? reg.nameAr : reg.nameEn}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-stone-100">
+                <ImageUploadField
+                  id="onb-id-front"
+                  label={`${isAr ? 'صورة وجه البطاقة الشخصية' : 'National ID Front'} *`}
+                  value={onbIdFront}
+                  onChange={setOnbIdFront}
+                  category="kyc"
+                  docKey="national_id_front"
+                  locale={locale}
+                  placeholder="https://..."
+                />
+                <ImageUploadField
+                  id="onb-id-back"
+                  label={`${isAr ? 'صورة ظهر البطاقة الشخصية' : 'National ID Back'} *`}
+                  value={onbIdBack}
+                  onChange={setOnbIdBack}
+                  category="kyc"
+                  docKey="national_id_back"
+                  locale={locale}
+                  placeholder="https://..."
+                />
+              </div>
+
+              <ImageUploadField
+                id="onb-storefront"
+                label={`${isAr ? 'صورة واجهة المحل / الورشة' : 'Storefront Photo'}${onbRequiresStorefront ? ' *' : isAr ? ' (اختياري)' : ' (Optional)'}`}
+                value={onbStorefront}
+                onChange={setOnbStorefront}
+                category="storefront"
+                docKey="storefront_photo"
+                locale={locale}
+                placeholder="https://..."
+              />
+
+              {onbError && (
+                <p className="text-xs font-semibold text-[#B91C1C]" role="alert">
+                  {onbError}
+                </p>
+              )}
+
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="submit"
+                  data-testid="submit-provider-onboarding"
+                  disabled={onbBusy}
+                  className="min-h-[40px] px-5 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 whitespace-nowrap"
+                >
+                  {onbBusy
+                    ? isAr
+                      ? 'جاري إرسال طلب التوثيق...'
+                      : 'Submitting KYC...'
+                    : isAr
+                    ? 'إرسال طلب التفعيل والمراجعة'
+                    : 'Submit Provider Profile for KYC Review'}
+                </button>
+              </div>
+            </form>
+          )}
+        </section>
+      )}
       {/* Account Suspension Notice */}
       {isSuspended && (
         <div
@@ -580,7 +1012,12 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
             <span>
               {isAr ? 'المتاح' : 'Available'}:{' '}
               <strong className="font-mono-num text-[#14171A]">
-                {formatEgp(wallet.availableBalanceEgp, locale)}
+                {formatEgp(
+                  isViewingSignedInProvider && cloudWalletBalance
+                    ? cloudWalletBalance.availableBalance
+                    : wallet.availableBalanceEgp,
+                  locale
+                )}
               </strong>
             </span>
             {wallet.activePromotionCreditsCount > 0 && (
@@ -617,7 +1054,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
       </div>
 
       {/* Tabs */}
-      <div className="flex items-center gap-1 p-1 bg-stone-200/70 rounded-lg w-fit max-w-full overflow-x-auto">
+      <div className="flex flex-wrap items-center gap-1 p-1 bg-stone-200/70 rounded-lg w-fit max-w-full">
         <button
           type="button"
           onClick={() => onTabChange('feed')}
@@ -1334,6 +1771,11 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
           userFullName={provider.fullNameEn}
           userEmail={provider.email}
           userPhone={provider.phone}
+          signedInUid={signedInUser?.uid}
+          signedInDisplayName={signedInUser?.displayName}
+          cloudWalletBalance={cloudWalletBalance}
+          onSwitchToSignedInCustomer={onSwitchToSignedInProvider}
+          onRefreshCloudState={onRefreshCloudState}
           onTopUp={onTopUp}
         />
       )}

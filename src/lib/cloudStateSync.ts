@@ -1,0 +1,318 @@
+import { computeGeoFields } from '../domain/geohash';
+import type {
+  CustomerProfile,
+  CustomerReservation,
+  JobRequest,
+  JobStatus,
+  MarketplaceState,
+  MatchRecord,
+  PromotionCredit,
+  ProviderProfile,
+  WalletLedgerEntry,
+} from '../domain/types';
+import type {
+  ClientCloudAccountProfile,
+  ClientCloudAccountState,
+} from './accountClient';
+
+export function buildCustomerProfileFromAuth(params: {
+  uid: string;
+  email: string;
+  displayName: string;
+  phone?: string;
+  regionId?: string;
+  accountStatus?: 'ACTIVE' | 'SUSPENDED';
+  suspensionReasonVisible?: string | null;
+  profileReviewStatus?: CustomerProfile['profileReviewStatus'];
+  reviewRound?: number;
+  reviewVersion?: number;
+  createdAt?: string;
+  existing?: CustomerProfile | null;
+}): CustomerProfile {
+  const existing = params.existing ?? null;
+  const cleanName =
+    params.displayName.trim() ||
+    existing?.fullNameEn ||
+    params.email.split('@')[0] ||
+    'حسابي المسجل';
+
+  return {
+    id: params.uid,
+    role: 'CUSTOMER',
+    fullNameAr: existing?.fullNameAr || cleanName,
+    fullNameEn: cleanName,
+    phone: params.phone || existing?.phone || '',
+    email: params.email || existing?.email || '',
+    regionId: params.regionId || existing?.regionId || 'reg_maadi',
+    accountStatus: params.accountStatus ?? existing?.accountStatus ?? 'ACTIVE',
+    suspensionReasonVisible:
+      params.suspensionReasonVisible ?? existing?.suspensionReasonVisible ?? null,
+    suspensionNoteInternal: existing?.suspensionNoteInternal ?? null,
+    profileReviewStatus:
+      params.profileReviewStatus ?? existing?.profileReviewStatus ?? 'APPROVED',
+    profileReviewReason: existing?.profileReviewReason ?? null,
+    profileReviewRound: params.reviewRound ?? existing?.profileReviewRound ?? 1,
+    reviewVersion: params.reviewVersion ?? existing?.reviewVersion ?? 1,
+    createdAt: params.createdAt ?? existing?.createdAt ?? new Date().toISOString(),
+  };
+}
+
+export function buildProviderProfileFromCloud(
+  account: ClientCloudAccountProfile,
+  existing?: ProviderProfile | null
+): ProviderProfile | null {
+  const p = account.providerProfile;
+  if (!p) return null;
+  const coords = { lat: p.lat, lng: p.lng };
+  const geo = computeGeoFields(coords);
+  return {
+    id: account.uid,
+    role: 'PROVIDER',
+    fullNameAr: p.displayName || account.displayName,
+    fullNameEn: p.displayName || account.displayName,
+    phone: p.phone || account.phone || '',
+    email: account.email || existing?.email || '',
+    providerType: p.providerType,
+    activityType: p.activityType,
+    primaryCategoryId: p.primaryCategoryId,
+    secondaryCategoryIds: p.secondaryCategoryIds,
+    workRegionIds: p.workRegionIds.length > 0 ? p.workRegionIds : ['reg_maadi'],
+    baseLocation: coords,
+    geohash5: geo.geohash5,
+    geohash6: geo.geohash6,
+    baseLocationAddress: p.baseAddress,
+    customMatchRadiusMeters: p.customMatchRadiusMeters,
+    isAvailable: p.isAvailable,
+    kycStatus: p.kycStatus,
+    accountStatus: account.accountStatus,
+    suspensionReasonVisible: account.suspensionReasonVisible ?? null,
+    suspensionNoteInternal: existing?.suspensionNoteInternal ?? null,
+    kycRejectionReason: p.kycRejectionReason ?? null,
+    kycDelayReason: existing?.kycDelayReason ?? null,
+    nationalIdFrontUrl: p.nationalIdFrontUrl,
+    nationalIdBackUrl: p.nationalIdBackUrl,
+    storefrontPhotoUrl: p.storefrontPhotoUrl ?? null,
+    reviewRound: p.reviewRound,
+    reviewVersion: p.reviewVersion,
+    ratingAverage: existing?.ratingAverage ?? 0,
+    ratingCount: existing?.ratingCount ?? 0,
+    completedMatchesCount: existing?.completedMatchesCount ?? 0,
+    createdAt: account.createdAt,
+  };
+}
+
+export function upsertSignedInUserInState(
+  prev: MarketplaceState,
+  authInfo: {
+    uid: string;
+    email: string;
+    displayName: string;
+  }
+): MarketplaceState {
+  const existingCust = prev.customers.find((c) => c.id === authInfo.uid) ?? null;
+  const nextCust = buildCustomerProfileFromAuth({
+    uid: authInfo.uid,
+    email: authInfo.email,
+    displayName: authInfo.displayName,
+    existing: existingCust,
+  });
+
+  return {
+    ...prev,
+    customers: [nextCust, ...prev.customers.filter((c) => c.id !== authInfo.uid)],
+  };
+}
+
+export function mergeCloudAccountStateIntoMarketplace(
+  prev: MarketplaceState,
+  cloud: ClientCloudAccountState
+): MarketplaceState {
+  const { account } = cloud;
+  const uid = account.uid;
+  const existingCust = prev.customers.find((c) => c.id === uid) ?? null;
+  const existingProv = prev.providers.find((p) => p.id === uid) ?? null;
+
+  const nextCust = buildCustomerProfileFromAuth({
+    uid,
+    email: account.email,
+    displayName: account.displayName,
+    phone: account.phone,
+    regionId: account.regionId,
+    accountStatus: account.accountStatus,
+    suspensionReasonVisible: account.suspensionReasonVisible,
+    profileReviewStatus: account.profileReviewStatus,
+    reviewRound: account.reviewRound,
+    reviewVersion: account.reviewVersion,
+    createdAt: account.createdAt,
+    existing: existingCust,
+  });
+
+  const nextProv = buildProviderProfileFromCloud(account, existingProv);
+
+  const nextCustomers = [nextCust, ...prev.customers.filter((c) => c.id !== uid)];
+  const nextProviders = nextProv
+    ? [nextProv, ...prev.providers.filter((p) => p.id !== uid)]
+    : prev.providers.filter((p) => p.id !== uid);
+
+  // Merge authoritative ledgers for this uid (replace stale entries for uid cleanly)
+  const serverLedgers: WalletLedgerEntry[] = cloud.ledgers.map((l) => ({
+    id: l.id,
+    userId: uid,
+    entryType: l.entryType,
+    amountEgp: l.amountEgp,
+    referenceId: null,
+    idempotencyKey: l.idempotencyKey ?? null,
+    noteAr: l.noteAr,
+    noteEn: l.noteEn,
+    createdAt: l.createdAt,
+  }));
+  const nextLedgers = [
+    ...serverLedgers,
+    ...prev.ledgers.filter((l) => l.userId !== uid),
+  ];
+
+  // Merge authoritative reservations for this uid
+  const serverReservations: CustomerReservation[] = cloud.reservations.map((r) => ({
+    id: r.id,
+    jobId: typeof r.jobId === 'string' ? r.jobId : r.id,
+    customerId: uid,
+    grossFeeEgp: Number(r.grossFeeEgp ?? 0),
+    promotionCoverageEgp: Number(r.promotionCoverageEgp ?? 0),
+    promotionCreditId:
+      typeof r.promotionCreditId === 'string' ? r.promotionCreditId : null,
+    reservedAmountEgp: Number(r.reservedAmountEgp ?? 0),
+    status:
+      r.status === 'CONSUMED' || r.status === 'RELEASED'
+        ? r.status
+        : 'ACTIVE',
+    createdAt: typeof r.createdAt === 'string' ? r.createdAt : account.createdAt,
+    resolvedAt: typeof r.resolvedAt === 'string' ? r.resolvedAt : null,
+  }));
+  const nextReservations = [
+    ...serverReservations,
+    ...prev.reservations.filter((r) => r.customerId !== uid),
+  ];
+
+  // Merge authoritative jobs for this uid
+  const serverJobs: JobRequest[] = cloud.jobs.map((j) => {
+    const lat = typeof j.lat === 'number' ? j.lat : 29.9602;
+    const lng = typeof j.lng === 'number' ? j.lng : 31.2569;
+    const geo = computeGeoFields({ lat, lng });
+    const status: JobStatus =
+      j.status === 'MATCHED' || j.status === 'EXPIRED' || j.status === 'DRAFT'
+        ? j.status
+        : 'OPEN';
+    const createdAt = typeof j.createdAt === 'string' ? j.createdAt : account.createdAt;
+    const expiresAt = typeof j.expiresAt === 'string' ? j.expiresAt : account.createdAt;
+    return {
+      id: j.id,
+      customerId: typeof j.customerId === 'string' ? j.customerId : uid,
+      craftId: typeof j.craftId === 'string' ? j.craftId : 'cat_plumbing',
+      activityType:
+        j.activityType === 'PRODUCTS_AND_GOODS' ? 'PRODUCTS_AND_GOODS' : 'SERVICES',
+      regionId: typeof j.regionId === 'string' ? j.regionId : 'reg_maadi',
+      location: { lat, lng },
+      geohash5: typeof j.geohash5 === 'string' ? j.geohash5 : geo.geohash5,
+      geohash6: typeof j.geohash6 === 'string' ? j.geohash6 : geo.geohash6,
+      addressDetails: typeof j.addressDetails === 'string' ? j.addressDetails : '',
+      title: typeof j.title === 'string' ? j.title : '',
+      description: typeof j.description === 'string' ? j.description : '',
+      budgetText: typeof j.budgetText === 'string' ? j.budgetText : '',
+      status,
+      expiredReason: typeof j.expiredReason === 'string' ? j.expiredReason : null,
+      eligibleProviderCountAtPublish: Number(j.eligibleProviderCountAtPublish ?? 0),
+      snapshot: {
+        jobId: j.id,
+        currency: 'EGP',
+        customerGrossFeeEgp: Number(j.customerGrossFee ?? 25),
+        providerGrossFeeEgp: Number(j.providerGrossFee ?? 35),
+        customerResolverScope: 'GENERAL_DEFAULT',
+        providerResolverScope: 'GENERAL_DEFAULT',
+        openWindowMinutes: Number(j.openWindowMinutes ?? 30),
+        openWindowSource: 'GLOBAL_DEFAULT',
+        capturedAt: createdAt,
+      },
+      publishedAt: createdAt,
+      expiresAt,
+      createdAt,
+      updatedAt: typeof j.updatedAt === 'string' ? j.updatedAt : createdAt,
+    };
+  });
+  const serverJobIdSet = new Set(serverJobs.map((j) => j.id));
+  const nextJobs = [
+    ...serverJobs,
+    ...prev.jobs.filter((j) => j.customerId !== uid && !serverJobIdSet.has(j.id)),
+  ];
+
+  // Merge authoritative matches involving uid
+  const serverMatches: MatchRecord[] = cloud.matches.map((m) => {
+    const createdAt = typeof m.createdAt === 'string' ? m.createdAt : account.createdAt;
+    const customerFee = Number(m.customerFee ?? 0);
+    const providerFee = Number(m.providerFee ?? 0);
+    return {
+      id: m.id,
+      jobId: typeof m.jobId === 'string' ? m.jobId : m.id,
+      customerId: typeof m.customerId === 'string' ? m.customerId : '',
+      providerId: typeof m.providerId === 'string' ? m.providerId : '',
+      craftId: typeof m.craftId === 'string' ? m.craftId : 'cat_plumbing',
+      activityType:
+        m.activityType === 'PRODUCTS_AND_GOODS' ? 'PRODUCTS_AND_GOODS' : 'SERVICES',
+      customerGrossFeeEgp: Number(m.customerGrossFee ?? customerFee),
+      customerPromotionCoverageEgp: Number(m.customerPromoCoverage ?? 0),
+      customerNetPaidEgp: customerFee,
+      providerGrossFeeEgp: Number(m.providerGrossFee ?? providerFee),
+      providerPromotionCoverageEgp: Number(m.providerPromoCoverage ?? 0),
+      providerNetPaidEgp: providerFee,
+      customerPhoneRevealed:
+        typeof m.customerPhoneRevealed === 'string' ? m.customerPhoneRevealed : '',
+      providerPhoneRevealed:
+        typeof m.providerPhoneRevealed === 'string' ? m.providerPhoneRevealed : '',
+      communicationWindowUntil:
+        typeof m.communicationExpiresAt === 'string'
+          ? m.communicationExpiresAt
+          : createdAt,
+      createdAt,
+    };
+  });
+  const serverMatchIdSet = new Set(serverMatches.map((m) => m.id));
+  const nextMatches = [
+    ...serverMatches,
+    ...prev.matches.filter(
+      (m) =>
+        m.customerId !== uid &&
+        m.providerId !== uid &&
+        !serverMatchIdSet.has(m.id)
+    ),
+  ];
+
+  // Merge active promotions for uid
+  const serverPromos: PromotionCredit[] = cloud.promotions.map((p) => ({
+    id: p.id,
+    userId: uid,
+    code: typeof p.code === 'string' ? p.code : 'PROMO',
+    titleAr: typeof p.titleAr === 'string' ? p.titleAr : 'رصيد منصي',
+    titleEn: typeof p.titleEn === 'string' ? p.titleEn : 'Platform Credit',
+    targetRole: p.targetRole === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER',
+    discountType: p.discountType === 'FREE_MATCH' ? 'FREE_MATCH' : 'FIXED_EGP',
+    valueEgp: Number(p.value ?? p.valueEgp ?? 0),
+    status: p.status === 'USED' || p.status === 'EXPIRED' || p.status === 'REVOKED' ? p.status : 'ACTIVE',
+    expiresAt: typeof p.validTo === 'string' ? p.validTo : account.createdAt,
+    usedAt: typeof p.usedAt === 'string' ? p.usedAt : null,
+    matchId: typeof p.matchId === 'string' ? p.matchId : null,
+  }));
+  const nextPromos = [
+    ...serverPromos,
+    ...prev.promotionCredits.filter((c) => c.userId !== uid),
+  ];
+
+  return {
+    ...prev,
+    customers: nextCustomers,
+    providers: nextProviders,
+    ledgers: nextLedgers,
+    reservations: nextReservations,
+    jobs: nextJobs,
+    matches: nextMatches,
+    promotionCredits: nextPromos,
+  };
+}

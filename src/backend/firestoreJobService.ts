@@ -309,6 +309,7 @@ export class FirestoreJobService {
     const idemDocId = `jpub_${shortSha256(`${customerId}:${idempotencyKey}`, 28)}`;
     const idemRef = this.db.doc(`job_publish_idempotency/${idemDocId}`);
     const userRef = this.db.doc(`users/${customerId}`);
+    const privateRef = this.db.doc(`users/${customerId}/private/info`);
     const walletRef = this.db.doc(`wallets/${customerId}`);
     const categoryRef = this.db.doc(`categories/${craftId}`);
     const settingsRef = this.db.doc('platform_settings/global');
@@ -333,6 +334,7 @@ export class FirestoreJobService {
           const [
             idemSnap,
             userSnap,
+            privateSnap,
             walletSnap,
             categorySnap,
             settingsSnap,
@@ -345,6 +347,7 @@ export class FirestoreJobService {
           ] = await Promise.all([
             tx.get(idemRef),
             tx.get(userRef),
+            tx.get(privateRef),
             tx.get(walletRef),
             tx.get(categoryRef),
             tx.get(settingsRef),
@@ -368,7 +371,11 @@ export class FirestoreJobService {
           }
 
           const userData = userSnap.data()!;
-          if (userData.role !== 'CUSTOMER') {
+          const privateData = privateSnap.exists ? privateSnap.data() ?? {} : {};
+          const canPublishAsCustomer =
+            userData.role === 'CUSTOMER' ||
+            (userData.role === 'PROVIDER' && privateData.customerEnabled === true);
+          if (!canPublishAsCustomer) {
             return {
               ok: false as const,
               httpStatus: 403,

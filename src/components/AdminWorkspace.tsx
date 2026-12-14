@@ -62,6 +62,7 @@ interface AdminWorkspaceProps {
     emailVerified: boolean;
     adminRole: AdminRole | null;
   } | null;
+  cloudProfileRefreshNonce?: number;
   onRefreshCloudRole?: () => Promise<void> | void;
   onNotify?: (kind: 'success' | 'error', text: string) => void;
   onDecideProfileReview: (payload: {
@@ -199,6 +200,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   activeAdminActor,
   locale,
   cloudAccount,
+  cloudProfileRefreshNonce = 0,
   onRefreshCloudRole,
   onNotify,
   onDecideProfileReview,
@@ -221,6 +223,8 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   const isAr = locale === 'ar';
   const isProfileReviewOnly = activeAdminRole === 'PROFILE_REVIEW_ADMIN';
   const isSuperAdmin = activeAdminRole === 'SUPER_ADMIN';
+  const cloudAdminEnabled = Boolean(cloudAccount?.emailVerified && cloudAccount?.adminRole);
+  const [cloudPendingCount, setCloudPendingCount] = useState<number | null>(null);
 
   const effectiveTab: AdminTab = isProfileReviewOnly
     ? 'profile_review'
@@ -234,12 +238,15 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
       (c) => (c.profileReviewStatus ?? 'APPROVED') === 'PENDING_REVIEW'
     ).length;
     return {
-      pendingTotal: pendingProviders + pendingCustomers,
+      pendingTotal:
+        cloudAdminEnabled && cloudPendingCount !== null
+          ? cloudPendingCount
+          : pendingProviders + pendingCustomers,
       pendingProviders,
       pendingCustomers,
       recordedDecisions: (state.profileReviews ?? []).length,
     };
-  }, [state.providers, state.customers, state.profileReviews]);
+  }, [state.providers, state.customers, state.profileReviews, cloudAdminEnabled, cloudPendingCount]);
 
   const visibleTabs = useMemo(() => {
     if (isProfileReviewOnly) {
@@ -819,7 +826,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
       {/* Admin Sub-Navigation (strictly scoped by activeAdminRole) */}
       <div
         data-testid="admin-subnav"
-        className="flex items-center gap-1 p-1 bg-stone-200/70 rounded-lg w-fit max-w-full overflow-x-auto"
+        className="flex flex-wrap items-center gap-1 p-1 bg-stone-200/70 rounded-lg w-fit max-w-full"
       >
         {visibleTabs.map((tab) => (
           <button
@@ -845,6 +852,9 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
           actor={activeAdminActor}
           actorRole={activeAdminRole}
           locale={locale}
+          cloudAdminEnabled={cloudAdminEnabled}
+          cloudRefreshNonce={cloudProfileRefreshNonce}
+          onCloudPendingCountChange={setCloudPendingCount}
           onDecideProfileReview={onDecideProfileReview}
           onAddProfileNote={onAddProfileNote}
         />

@@ -1,0 +1,454 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import type { Express } from 'express';
+import { IndexValidatingFirestoreEngine } from '../../scripts/firestoreStressSuite.ts';
+import { createApiApp } from '../../server.ts';
+import { AdminAuthError } from './firebaseAdminAuth.ts';
+import { createMeRouter, FirestoreAccountService } from './firestoreAccountService.ts';
+import { FirestoreJobService } from './firestoreJobService.ts';
+import { FirestoreProfileReviewPersistenceAdapter } from './firestoreProfileReviewAdapter.ts';
+import { FirestorePaymobPersistenceAdapter } from './firestorePaymobAdapter.ts';
+import { PaymobPaymentService } from './paymob.ts';
+
+async function withServer(
+  app: Express,
+  fn: (baseUrl: string) => Promise<void>
+): Promise<void> {
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  try {
+    await fn(baseUrl);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
+
+test('FirestoreAccountService bootstraps real Firebase user idempotently and resolves authoritative founder role only from ownership record', async () => {
+  const db = new IndexValidatingFirestoreEngine();
+  const nowIso = '2026-12-14T10:00:00.000Z';
+
+  // Seed Founder ownership bound to uid_founder (NOT email bypass)
+  db.seed('platform_ownership/founder', {
+    id: 'founder',
+    ownerUid: 'uid_founder',
+    ownerEmail: 'founder@sanayee.app',
+    status: 'ACTIVE',
+    bootstrapCompleted: true,
+    version: 1,
+  });
+
+  const service = new FirestoreAccountService({ db });
+
+  // 1. Regular signed-in user gets real CUSTOMER profile & 0 EGP wallet
+  const custBoot = await service.bootstrapAccount({
+    actor: {
+      uid: 'uid_ahmed',
+      email: 'ahmed@example.com',
+      displayName: 'Ahmed Ali',
+      emailVerified: true,
+    },
+    nowIso,
+  });
+  assert.equal(custBoot.ok, true);
+  if (!custBoot.ok) return;
+  assert.equal(custBoot.data.uid, 'uid_ahmed');
+  assert.equal(custBoot.data.role, 'CUSTOMER');
+  assert.equal(custBoot.data.customerEnabled, true);
+  assert.equal(custBoot.data.providerEnabled, false);
+  assert.equal(custBoot.data.adminRole, null);
+  assert.equal(custBoot.data.wallet.availableBalance, 0);
+
+  // 2. Spoofing founder email with a different UID NEVER grants adminRole
+  const spoofRes = await service.bootstrapAccount({
+    actor: {
+      uid: 'uid_impostor',
+      email: 'founder@sanayee.app',
+      displayName: 'Impostor',
+      emailVerified: true,
+    },
+    nowIso,
+  });
+  assert.equal(spoofRes.ok, true);
+  if (spoofRes.ok) {
+    assert.equal(spoofRes.data.adminRole, null);
+  }
+
+  // 3. Authoritative founder UID gets BOTH a Customer profile/wallet AND SUPER_ADMIN adminRole
+  const founderBoot = await service.bootstrapAccount({
+    actor: {
+      uid: 'uid_founder',
+      email: 'founder@sanayee.app',
+      displayName: 'Founder Admin',
+      emailVerified: true,
+    },
+    nowIso,
+  });
+  assert.equal(founderBoot.ok, true);
+  if (founderBoot.ok) {
+    assert.equal(founderBoot.data.uid, 'uid_founder');
+    assert.equal(founderBoot.data.role, 'CUSTOMER');
+    assert.equal(founderBoot.data.customerEnabled, true);
+    assert.equal(founderBoot.data.adminRole, 'SUPER_ADMIN');
+  }
+
+  // 4. Re-running bootstrap never overwrites existing provider role or suspension
+  const existingUserSnap = await db.doc('users/uid_ahmed').get();
+  db.seed('users/uid_ahmed', {
+    ...(existingUserSnap.data() ?? {}),
+    role: 'PROVIDER',
+    accountStatus: 'SUSPENDED',
+    kycStatus: 'APPROVED',
+  });
+  const repeatRes = await service.bootstrapAccount({
+    actor: {
+      uid: 'uid_ahmed',
+      email: 'ahmed@example.com',
+      displayName: 'Ahmed Ali',
+      emailVerified: true,
+    },
+    nowIso,
+  });
+  assert.equal(repeatRes.ok, true);
+  if (repeatRes.ok) {
+    assert.equal(repeatRes.data.role, 'PROVIDER');
+    assert.equal(repeatRes.data.accountStatus, 'SUSPENDED');
+    assert.equal(repeatRes.data.kycStatus, 'APPROVED');
+  }
+});
+
+test('Provider activation enters Admin Profile Review queue, enforces approval before going Online, and supports dual-role job publishing with SELF_MATCH_FORBIDDEN', async () => {
+  const db = new IndexValidatingFirestoreEngine();
+  const nowIso = '2026-12-14T11:00:00.000Z';
+
+  db.seed('platform_ownership/founder', {
+    id: 'founder',
+    ownerUid: 'uid_founder',
+    ownerEmail: 'founder@sanayee.app',
+    status: 'ACTIVE',
+    bootstrapCompleted: true,
+    version: 1,
+  });
+  db.seed('platform_settings/global', {
+    jobOpenWindowMinutes: 30,
+    defaultCustomerFeeEgp: 25,
+    defaultProviderFeeEgp: 35,
+  });
+
+  const accountService = new FirestoreAccountService({ db });
+  const adminService = new FirestoreProfileReviewPersistenceAdapter({ db });
+  const jobService = new FirestoreJobService({ db });
+
+  // Bootstrap founder and dual-role user
+  await accountService.bootstrapAccount({
+    actor: { uid: 'uid_founder', email: 'founder@sanayee.app', displayName: 'Founder', emailVerified: true },
+    nowIso,
+  });
+  await accountService.bootstrapAccount({
+    actor: { uid: 'uid_dual', email: 'dual@example.com', displayName: 'Tarek Plumber', emailVerified: true },
+    nowIso,
+  });
+
+  // Reject raw data URI images
+  const badImgRes = await accountService.activateProviderProfile({
+    actor: { uid: 'uid_dual', email: 'dual@example.com', emailVerified: true },
+    displayName: 'Tarek Workshop',
+    phone: '01012345678',
+    providerType: 'CRAFTSMAN',
+    activityType: 'SERVICES',
+    primaryCategoryId: 'cat_plumbing',
+    workRegionIds: ['reg_maadi'],
+    baseAddress: 'Street 9, Maadi',
+    lat: 29.9602,
+    lng: 31.2569,
+    nationalIdFrontUrl: 'data:image/png;base64,AAA',
+    nationalIdBackUrl: 'https://storage.example/back.jpg',
+    nowIso,
+  });
+  assert.equal(badImgRes.ok, false);
+  assert.equal(badImgRes.code, 'MISSING_REQUIRED_KYC_DOCUMENTS');
+
+  // Require storefront for SHOP_STORE
+  const missingStoreRes = await accountService.activateProviderProfile({
+    actor: { uid: 'uid_dual', email: 'dual@example.com', emailVerified: true },
+    displayName: 'Tarek Hardware Shop',
+    phone: '01012345678',
+    providerType: 'SHOP_STORE',
+    activityType: 'BOTH',
+    primaryCategoryId: 'cat_plumbing',
+    workRegionIds: ['reg_maadi'],
+    baseAddress: 'Street 9, Maadi',
+    lat: 29.9602,
+    lng: 31.2569,
+    nationalIdFrontUrl: 'https://storage.example/front.jpg',
+    nationalIdBackUrl: 'https://storage.example/back.jpg',
+    nowIso,
+  });
+  assert.equal(missingStoreRes.ok, false);
+  assert.equal(missingStoreRes.code, 'STOREFRONT_PHOTO_REQUIRED');
+
+  // Valid activation enters PENDING_REVIEW
+  const actRes = await accountService.activateProviderProfile({
+    actor: { uid: 'uid_dual', email: 'dual@example.com', emailVerified: true },
+    displayName: 'Tarek Hardware Shop',
+    phone: '01012345678',
+    providerType: 'SHOP_STORE',
+    activityType: 'BOTH',
+    primaryCategoryId: 'cat_plumbing',
+    workRegionIds: ['reg_maadi'],
+    baseAddress: 'Street 9, Maadi',
+    lat: 29.9602,
+    lng: 31.2569,
+    customMatchRadiusMeters: 3500,
+    nationalIdFrontUrl: 'https://storage.example/front.jpg',
+    nationalIdBackUrl: 'https://storage.example/back.jpg',
+    storefrontPhotoUrl: 'https://storage.example/store.jpg',
+    nowIso,
+  });
+  assert.equal(actRes.ok, true);
+  if (!actRes.ok) return;
+  assert.equal(actRes.data.role, 'PROVIDER');
+  assert.equal(actRes.data.customerEnabled, true);
+  assert.equal(actRes.data.providerEnabled, true);
+  assert.equal(actRes.data.kycStatus, 'PENDING_REVIEW');
+  assert.equal(actRes.data.providerProfile?.isAvailable, false);
+
+  // Cannot go online while still PENDING_REVIEW
+  const onlineBeforeApprove = await accountService.updateProviderOperationalProfile({
+    actor: { uid: 'uid_dual', email: 'dual@example.com', emailVerified: true },
+    isAvailable: true,
+    nowIso,
+  });
+  assert.equal(onlineBeforeApprove.ok, false);
+  assert.equal(onlineBeforeApprove.code, 'KYC_APPROVAL_REQUIRED');
+
+  // Appears in Admin Profile Review queue and can be approved
+  const queueRes = await adminService.listProfiles({
+    actor: { uid: 'uid_founder', email: 'founder@sanayee.app', emailVerified: true },
+    profileType: 'PROVIDER',
+    status: 'PENDING_REVIEW',
+  });
+  assert.equal(queueRes.ok, true);
+  if (queueRes.ok) {
+    assert.ok(queueRes.data.profiles.some((p) => p.profileId === 'uid_dual'));
+  }
+
+  const approveRes = await adminService.submitReviewDecision({
+    actor: { uid: 'uid_founder', email: 'founder@sanayee.app', emailVerified: true },
+    profileId: 'uid_dual',
+    profileType: 'PROVIDER',
+    decisionType: 'APPROVED',
+    expectedVersion: 2,
+    idempotencyKey: 'approve_dual_1',
+    nowIso,
+  });
+  assert.equal(approveRes.ok, true);
+
+  // Now provider CAN go online
+  const onlineAfterApprove = await accountService.updateProviderOperationalProfile({
+    actor: { uid: 'uid_dual', email: 'dual@example.com', emailVerified: true },
+    isAvailable: true,
+    nowIso,
+  });
+  assert.equal(onlineAfterApprove.ok, true);
+  if (onlineAfterApprove.ok) {
+    assert.equal(onlineAfterApprove.data.providerProfile?.isAvailable, true);
+    assert.equal(onlineAfterApprove.data.kycStatus, 'APPROVED');
+  }
+
+  // Dual-role user can still publish a job as Customer when funded
+  db.seed('wallets/uid_dual', {
+    ownerId: 'uid_dual',
+    currency: 'EGP',
+    bookBalance: 100,
+    reservedBalance: 0,
+    availableBalance: 100,
+    updatedAt: nowIso,
+  });
+  const pubRes = await jobService.publishJob({
+    actor: { uid: 'uid_dual', email: 'dual@example.com', emailVerified: true },
+    craftId: 'cat_plumbing',
+    activityType: 'SERVICES',
+    regionId: 'reg_maadi',
+    title: 'Fix bathroom mixer',
+    description: 'Urgent pipe fitting needed',
+    idempotencyKey: 'idem_dual_job_1',
+    nowIso,
+  });
+  assert.equal(pubRes.ok, true);
+  if (!pubRes.ok) return;
+
+  // Same user CANNOT accept their own job
+  const selfAcceptRes = await jobService.acceptJobForMatch({
+    jobId: pubRes.data.job.id,
+    provider: { uid: 'uid_dual', email: 'dual@example.com', emailVerified: true },
+    nowIso,
+  });
+  assert.equal(selfAcceptRes.ok, false);
+  assert.equal(selfAcceptRes.code, 'SELF_MATCH_FORBIDDEN');
+
+  // Pure provider WITHOUT customerEnabled STILL fails ROLE_MISMATCH
+  db.seed('users/uid_pure_prov', {
+    uid: 'uid_pure_prov',
+    role: 'PROVIDER',
+    accountStatus: 'ACTIVE',
+    kycStatus: 'APPROVED',
+  });
+  db.seed('wallets/uid_pure_prov', {
+    ownerId: 'uid_pure_prov',
+    currency: 'EGP',
+    bookBalance: 200,
+    reservedBalance: 0,
+    availableBalance: 200,
+    updatedAt: nowIso,
+  });
+  const pureProvPub = await jobService.publishJob({
+    actor: { uid: 'uid_pure_prov', email: 'pure@example.com', emailVerified: true },
+    craftId: 'cat_plumbing',
+    activityType: 'SERVICES',
+    regionId: 'reg_maadi',
+    title: 'Blocked pure provider publish',
+    description: 'Should be rejected',
+    idempotencyKey: 'idem_pure_prov_1',
+    nowIso,
+  });
+  assert.equal(pureProvPub.ok, false);
+  assert.equal(pureProvPub.code, 'ROLE_MISMATCH');
+});
+
+test('/api/me/* router and Paymob /intention enforce auth uid binding and prevent FORBIDDEN_USER_MISMATCH', async () => {
+  const db = new IndexValidatingFirestoreEngine();
+  const accountService = new FirestoreAccountService({ db });
+  const persistence = new FirestorePaymobPersistenceAdapter({ db });
+  const paymobService = new PaymobPaymentService({
+    persistence,
+    envSource: () => ({
+      PAYMOB_SECRET_KEY: 'egy_sk_test_123',
+      PAYMOB_PUBLIC_KEY: 'egy_pk_test_123',
+      PAYMOB_HMAC_SECRET: 'hmac_test_secret',
+      PAYMOB_INTEGRATION_ID: '5900404',
+      PAYMOB_SANDBOX_MODE: 'true',
+      APP_URL: 'https://staging.sanayee.app',
+    }),
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          id: 'int_test_100',
+          client_secret: 'sec_test_100',
+          intention_order_id: 90100,
+        }),
+        { status: 201, headers: { 'Content-Type': 'application/json' } }
+      ),
+  });
+
+  const resolveActor = (req: { headers: Record<string, unknown> }) => {
+    const uid = req.headers['x-test-uid'];
+    if (uid === 'uid_real_user') {
+      return {
+        uid: 'uid_real_user',
+        email: 'real@sanayee.app',
+        displayName: 'Real User',
+        emailVerified: true,
+      };
+    }
+    throw new AdminAuthError(401, 'UNAUTHENTICATED', 'Authentication required', 'مطلوب تسجيل الدخول');
+  };
+
+  const app = createApiApp(paymobService, {
+    paymobOptions: {
+      requireAuth: true,
+      resolveActor: async (req) => {
+        try {
+          const actor = resolveActor(req);
+          return { ok: true, actor };
+        } catch (err) {
+          if (err instanceof AdminAuthError) {
+            return {
+              ok: false,
+              httpStatus: err.httpStatus,
+              code: err.code,
+              messageEn: err.messageEn,
+              messageAr: err.messageAr,
+            };
+          }
+          return {
+            ok: false,
+            httpStatus: 401,
+            code: 'UNAUTHENTICATED',
+            messageEn: 'Authentication required',
+            messageAr: 'مطلوب تسجيل الدخول',
+          };
+        }
+      },
+    },
+    meRouter: createMeRouter(accountService, {
+      resolveActor: async (req: { headers: Record<string, unknown> }) => resolveActor(req),
+    }),
+  });
+
+  await withServer(app, async (baseUrl) => {
+    // 1. Unauthenticated /api/me/state -> 401
+    const unauth = await fetch(`${baseUrl}/api/me/state`);
+    assert.equal(unauth.status, 401);
+
+    // 2. Authenticated bootstrap + state fetch
+    const stateRes = await fetch(`${baseUrl}/api/me/state`, {
+      headers: { 'x-test-uid': 'uid_real_user' },
+    });
+    assert.equal(stateRes.status, 200);
+    const stateJson = (await stateRes.json()) as {
+      ok: boolean;
+      data: { account: { uid: string; role: string; wallet: { availableBalance: number } } };
+    };
+    assert.equal(stateJson.ok, true);
+    assert.equal(stateJson.data.account.uid, 'uid_real_user');
+    assert.equal(stateJson.data.account.role, 'CUSTOMER');
+    assert.equal(stateJson.data.account.wallet.availableBalance, 0);
+
+    // 3. Paymob intention with demo userId 'cust_nour' -> 403 FORBIDDEN_USER_MISMATCH
+    const mismatchRes = await fetch(`${baseUrl}/api/payments/paymob/intention`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-test-uid': 'uid_real_user',
+      },
+      body: JSON.stringify({
+        userId: 'cust_nour',
+        amountEgp: 100,
+      }),
+    });
+    assert.equal(mismatchRes.status, 403);
+    const mismatchJson = (await mismatchRes.json()) as { code: string };
+    assert.equal(mismatchJson.code, 'FORBIDDEN_USER_MISMATCH');
+
+    // 4. Paymob intention with real signed-in uid -> 201 Created
+    const validRes = await fetch(`${baseUrl}/api/payments/paymob/intention`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-test-uid': 'uid_real_user',
+      },
+      body: JSON.stringify({
+        userId: 'uid_real_user',
+        amountEgp: 100,
+        billing: {
+          firstName: 'Real',
+          lastName: 'User',
+          email: 'real@sanayee.app',
+          phoneNumber: '+201012345678',
+        },
+      }),
+    });
+    assert.equal(validRes.status, 201);
+    const validJson = (await validRes.json()) as {
+      ok: boolean;
+      amountEgp: number;
+      checkoutUrl: string;
+    };
+    assert.equal(validJson.ok, true);
+    assert.equal(validJson.amountEgp, 100);
+    assert.ok(validJson.checkoutUrl.includes('sec_test_100'));
+  });
+});

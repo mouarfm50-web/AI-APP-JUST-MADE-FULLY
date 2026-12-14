@@ -596,6 +596,7 @@ export function createApiApp(
   options?: {
     adminRouter?: express.Router;
     jobsRouter?: express.Router;
+    meRouter?: express.Router;
     paymobOptions?: PaymobRouterOptions;
     requirePersistence?: boolean;
     adminPersistenceMode?: 'firestore' | 'memory' | 'disabled_fail_closed';
@@ -686,6 +687,9 @@ export function createApiApp(
   if (options?.jobsRouter) {
     app.use('/api/jobs', options.jobsRouter);
   }
+  if (options?.meRouter) {
+    app.use('/api/me', options.meRouter);
+  }
   app.use(sanitizedJsonErrorHandler);
   return app;
 }
@@ -769,11 +773,13 @@ async function startServer(): Promise<void> {
     },
     { createLazyProfileReviewFirestoreAdapterFromEnv },
     { createJobsRouter, FirestoreJobService },
+    { createMeRouter, FirestoreAccountService },
   ] = await Promise.all([
     import('./src/backend/profileReviewAdmin.ts'),
     import('./src/backend/firebaseAdminAuth.ts'),
     import('./src/backend/firestoreProfileReviewAdapter.ts'),
     import('./src/backend/firestoreJobService.ts'),
+    import('./src/backend/firestoreAccountService.ts'),
   ]);
 
   const nodeEnv = (process.env.NODE_ENV ?? 'development').trim().toLowerCase();
@@ -814,6 +820,7 @@ async function startServer(): Promise<void> {
     app = createApiApp(service, {
       adminRouter: failClosedRouter,
       jobsRouter: failClosedRouter,
+      meRouter: failClosedRouter,
       requirePersistence: true,
       adminPersistenceMode: 'disabled_fail_closed',
       paymobOptions: {
@@ -875,9 +882,19 @@ async function startServer(): Promise<void> {
           { resolveActor }
         )
       : undefined;
+    const meRouter = profileReviewPersistence
+      ? createMeRouter(
+          new FirestoreAccountService({
+            db: profileReviewPersistence.getDb(),
+            toTimestamp: profileReviewPersistence.getToTimestamp(),
+          }),
+          { resolveActor }
+        )
+      : undefined;
     app = createApiApp(service, {
       adminRouter: createAdminRouter(adminService, { resolveActor }),
       jobsRouter,
+      meRouter,
       requirePersistence: isProduction,
       adminPersistenceMode: adminPersistenceMode as 'firestore' | 'memory',
       paymobOptions:

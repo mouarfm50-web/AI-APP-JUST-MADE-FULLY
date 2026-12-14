@@ -29,6 +29,15 @@ interface WalletPanelProps {
   userFullName?: string;
   userEmail?: string;
   userPhone?: string;
+  signedInUid?: string | null;
+  signedInDisplayName?: string | null;
+  cloudWalletBalance?: {
+    bookBalance: number;
+    reservedBalance: number;
+    availableBalance: number;
+  } | null;
+  onSwitchToSignedInCustomer?: () => void;
+  onRefreshCloudState?: () => Promise<void> | void;
   onTopUp: (amountEgp: number, idempotencyKey: string) => void;
 }
 
@@ -70,9 +79,16 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
   userFullName,
   userEmail,
   userPhone,
+  signedInUid,
+  signedInDisplayName,
+  cloudWalletBalance,
+  onSwitchToSignedInCustomer,
+  onRefreshCloudState,
   onTopUp,
 }) => {
   const isAr = locale === 'ar';
+  const isViewingSignedInCloudWallet = Boolean(signedInUid && userId === signedInUid);
+  const isViewingDemoPersonaWhileSignedIn = Boolean(signedInUid && userId !== signedInUid);
   const [amountInput, setAmountInput] = useState<string>('100');
   const [paymentRail, setPaymentRail] = useState<'PAYMOB_SANDBOX' | 'LOCAL_SIM'>('PAYMOB_SANDBOX');
   const [formError, setFormError] = useState<string | null>(null);
@@ -127,6 +143,19 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
     [userId, state.ledgers, state.reservations, state.promotionCredits, nowIso]
   );
 
+  const displayedAvailableEgp =
+    isViewingSignedInCloudWallet && cloudWalletBalance
+      ? cloudWalletBalance.availableBalance
+      : summary.availableBalanceEgp;
+  const displayedBookEgp =
+    isViewingSignedInCloudWallet && cloudWalletBalance
+      ? cloudWalletBalance.bookBalance
+      : summary.bookBalanceEgp;
+  const displayedReservedEgp =
+    isViewingSignedInCloudWallet && cloudWalletBalance
+      ? cloudWalletBalance.reservedBalance
+      : summary.reservedBalanceEgp;
+
   const userLedgers = useMemo(() => {
     const res = [];
     for (const l of state.ledgers) {
@@ -174,17 +203,26 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
       await refreshPaymobTransactions();
 
       if (tx.status === 'PAID' && tx.credited) {
-        const alreadyCreditedLocally = state.ledgers.some(
-          (l) => l.userId === userId && l.idempotencyKey === tx.idempotencyKey
-        );
-        if (!alreadyCreditedLocally) {
-          onTopUp(tx.amountEgp, tx.idempotencyKey);
-        } else {
+        if (isViewingSignedInCloudWallet && onRefreshCloudState) {
+          await onRefreshCloudState();
           setPaymobNotice(
             isAr
-              ? 'تم تأكيد الدفع وإضافة الرصيد إلى محفظتك مسبقاً.'
-              : 'Payment confirmed and already credited to your wallet.'
+              ? `تم تأكيد الدفع وإضافة ${tx.amountEgp} ج.م إلى محفظتك الحقيقية.`
+              : `Payment confirmed and ${tx.amountEgp} EGP credited to your wallet.`
           );
+        } else {
+          const alreadyCreditedLocally = state.ledgers.some(
+            (l) => l.userId === userId && l.idempotencyKey === tx.idempotencyKey
+          );
+          if (!alreadyCreditedLocally) {
+            onTopUp(tx.amountEgp, tx.idempotencyKey);
+          } else {
+            setPaymobNotice(
+              isAr
+                ? 'تم تأكيد الدفع وإضافة الرصيد إلى محفظتك مسبقاً.'
+                : 'Payment confirmed and already credited to your wallet.'
+            );
+          }
         }
       } else if (tx.status === 'PENDING') {
         setPaymobNotice(
@@ -239,6 +277,15 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
       return;
     }
 
+    if (isViewingDemoPersonaWhileSignedIn) {
+      setFormError(
+        isAr
+          ? 'لا يمكن إنشاء عملية شحن عبر Paymob لحساب تجريبي أثناء تسجيل الدخول. انتقل لحسابك المسجل أولاً.'
+          : 'Paymob top-ups are restricted to your signed-in account. Switch to your signed-in account first.'
+      );
+      return;
+    }
+
     setPaymobBusy(true);
     try {
       const result = await createPaymobTopUpIntention({
@@ -279,7 +326,7 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
             data-testid="wallet-available-balance"
             className="mt-1.5 text-2xl font-bold text-[#14171A] font-mono-num"
           >
-            {formatEgp(summary.availableBalanceEgp, locale)}
+            {formatEgp(displayedAvailableEgp, locale)}
           </p>
           <p className="mt-1 text-xs text-stone-500">
             {isAr
@@ -296,7 +343,7 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
             data-testid="wallet-book-balance"
             className="mt-1.5 text-2xl font-bold text-[#14171A] font-mono-num"
           >
-            {formatEgp(summary.bookBalanceEgp, locale)}
+            {formatEgp(displayedBookEgp, locale)}
           </p>
           <p className="mt-1 text-xs text-stone-500">
             {isAr
@@ -313,7 +360,7 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
             data-testid="wallet-reserved-balance"
             className="mt-1.5 text-2xl font-bold text-[#B45309] font-mono-num"
           >
-            {formatEgp(summary.reservedBalanceEgp, locale)}
+            {formatEgp(displayedReservedEgp, locale)}
           </p>
           <p className="mt-1 text-xs text-stone-500">
             {isAr
@@ -421,6 +468,29 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
               ))}
             </div>
 
+            {paymentRail === 'PAYMOB_SANDBOX' && isViewingDemoPersonaWhileSignedIn && (
+              <div
+                data-testid="wallet-demo-mismatch-warning"
+                className="text-xs text-[#B45309] bg-amber-50/90 border border-amber-200 rounded-lg p-3 space-y-2"
+              >
+                <p className="font-medium leading-relaxed">
+                  {isAr
+                    ? `أنت تعرض حالياً حساباً تجريبياً، بينما جلسة Paymob مربوطة بحسابك المسجل (${signedInDisplayName || signedInUid}).`
+                    : `You are currently viewing a demo persona while Paymob billing is bound to your signed-in account (${signedInDisplayName || signedInUid}).`}
+                </p>
+                {onSwitchToSignedInCustomer && (
+                  <button
+                    type="button"
+                    data-testid="wallet-switch-to-signed-in"
+                    onClick={onSwitchToSignedInCustomer}
+                    className="min-h-[32px] px-3 py-1 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-md"
+                  >
+                    {isAr ? 'الانتقال إلى محفظة حسابي الحقيقي' : 'Switch to My Real Account Wallet'}
+                  </button>
+                )}
+              </div>
+            )}
+
             {paymentRail === 'PAYMOB_SANDBOX' && paymobConfig && !paymobConfig.configured && (
               <p className="text-xs text-[#B45309] bg-amber-50/80 border border-amber-200 rounded-lg px-3 py-2">
                 {isAr
@@ -452,7 +522,11 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
             <button
               type="submit"
               data-testid="wallet-topup-submit"
-              disabled={accountStatus !== 'ACTIVE' || paymobBusy}
+              disabled={
+                accountStatus !== 'ACTIVE' ||
+                paymobBusy ||
+                (paymentRail === 'PAYMOB_SANDBOX' && isViewingDemoPersonaWhileSignedIn)
+              }
               className="w-full min-h-[42px] py-2.5 px-4 text-sm font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
             >
               {paymobBusy

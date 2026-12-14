@@ -55,6 +55,15 @@ interface CustomerWorkspaceProps {
   onPublishDraft: (jobId: string) => void;
   onCancelOpenJob: (jobId: string) => void;
   onDeleteDraftJob: (jobId: string) => void;
+  signedInUid?: string | null;
+  signedInDisplayName?: string | null;
+  cloudWalletBalance?: {
+    bookBalance: number;
+    reservedBalance: number;
+    availableBalance: number;
+  } | null;
+  onSwitchToSignedInCustomer?: () => void;
+  onRefreshCloudState?: () => Promise<void> | void;
   onTopUp: (amountEgp: number, idempotencyKey: string) => void;
   onOpenMatch: (match: MatchRecord) => void;
 }
@@ -70,6 +79,11 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
   onPublishDraft,
   onCancelOpenJob,
   onDeleteDraftJob,
+  signedInUid,
+  signedInDisplayName,
+  cloudWalletBalance,
+  onSwitchToSignedInCustomer,
+  onRefreshCloudState,
   onTopUp,
   onOpenMatch,
 }) => {
@@ -319,7 +333,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
 
       {/* Workspace Section Tabs */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-200 pb-3">
-        <div className="flex items-center gap-1 p-1 bg-stone-200/70 rounded-lg max-w-full overflow-x-auto">
+        <div className="flex flex-wrap items-center gap-1 p-1 bg-stone-200/70 rounded-lg max-w-full">
           <button
             type="button"
             onClick={() => onTabChange('request')}
@@ -938,6 +952,11 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
           userFullName={customer.fullNameEn}
           userEmail={customer.email}
           userPhone={customer.phone}
+          signedInUid={signedInUid}
+          signedInDisplayName={signedInDisplayName}
+          cloudWalletBalance={cloudWalletBalance}
+          onSwitchToSignedInCustomer={onSwitchToSignedInCustomer}
+          onRefreshCloudState={onRefreshCloudState}
           onTopUp={onTopUp}
         />
       )}

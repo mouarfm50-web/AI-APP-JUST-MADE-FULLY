@@ -1,11 +1,16 @@
 import { auth } from './firebase';
-import type { AdminActorIdentity } from '../domain/profileReview';
+import type { AdminActorIdentity, ReviewableProfileSummary } from '../domain/profileReview';
 import type {
   AccountStatus,
   CorrectionFieldKey,
   FeeResolverScope,
   FeeSide,
   JobActivityType,
+  KycReviewTask,
+  KycStatus,
+  ProfileReviewNote,
+  ProfileReviewRecord,
+  ProfileTargetType,
   UserRole,
 } from '../domain/types';
 import { isPersistenceUnavailableResponse, type ServerApiFailure } from './jobsClient';
@@ -135,6 +140,54 @@ export interface ClientFounderTransferRecord {
   cancelledAt: string | null;
   cancelledBy: string | null;
   cancelReason: string | null;
+}
+
+export function listProfilesForReviewViaServer(
+  params?: {
+    type?: 'ALL' | ProfileTargetType;
+    status?: 'ALL' | KycStatus;
+    search?: string;
+    pageSize?: number;
+    cursor?: string;
+  },
+  localDevActor?: AdminActorIdentity
+): Promise<
+  AdminApiResult<{
+    profiles: ReviewableProfileSummary[];
+    pendingCount: number;
+    nextCursor: string | null;
+    hasMore: boolean;
+    pageSize: number;
+  }>
+> {
+  const qs = new URLSearchParams();
+  if (params?.type) qs.set('type', params.type);
+  if (params?.status) qs.set('status', params.status);
+  if (params?.search) qs.set('search', params.search);
+  if (params?.pageSize) qs.set('pageSize', String(params.pageSize));
+  if (params?.cursor) qs.set('cursor', params.cursor);
+  const queryStr = qs.toString();
+  return requestAdminJson(`/profiles${queryStr ? `?${queryStr}` : ''}`, {
+    method: 'GET',
+    localDevActor,
+  });
+}
+
+export function getProfileDetailsViaServer(
+  profileId: string,
+  localDevActor?: AdminActorIdentity
+): Promise<
+  AdminApiResult<{
+    profile: ReviewableProfileSummary;
+    decisions: ProfileReviewRecord[];
+    notes: ProfileReviewNote[];
+    tasks: KycReviewTask[];
+  }>
+> {
+  return requestAdminJson(`/profiles/${encodeURIComponent(profileId)}`, {
+    method: 'GET',
+    localDevActor,
+  });
 }
 
 export function decideProfileReviewViaServer(

@@ -1,0 +1,136 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createInitialMarketplaceState } from '../domain/seed.ts';
+import {
+  mergeCloudAccountStateIntoMarketplace,
+  upsertSignedInUserInState,
+} from './cloudStateSync.ts';
+
+test('upsertSignedInUserInState inserts and updates authenticated customer without duplicating seed personas', () => {
+  const initial = createInitialMarketplaceState();
+  const uid = 'firebase_uid_123';
+
+  const afterSignIn = upsertSignedInUserInState(initial, {
+    uid,
+    email: 'founder@sanayee.app',
+    displayName: 'Mina Founder',
+  });
+
+  assert.equal(afterSignIn.customers[0].id, uid);
+  assert.equal(afterSignIn.customers[0].email, 'founder@sanayee.app');
+  assert.equal(afterSignIn.customers.filter((c) => c.id === uid).length, 1);
+
+  // Demo personas remain intact after real user
+  assert.ok(afterSignIn.customers.some((c) => c.id === 'cust_nour'));
+});
+
+test('mergeCloudAccountStateIntoMarketplace hydrates real wallet ledgers, reservations, jobs, and provider profile cleanly', () => {
+  const initial = createInitialMarketplaceState();
+  const uid = 'firebase_uid_999';
+
+  const merged = mergeCloudAccountStateIntoMarketplace(initial, {
+    account: {
+      uid,
+      email: 'karim@sanayee.app',
+      displayName: 'Karim Electrical',
+      phone: '01099887766',
+      regionId: 'reg_maadi',
+      role: 'PROVIDER',
+      accountStatus: 'ACTIVE',
+      suspensionReasonVisible: null,
+      profileReviewStatus: 'APPROVED',
+      kycStatus: 'PENDING_REVIEW',
+      kycRejectionReason: null,
+      reviewRound: 2,
+      reviewVersion: 3,
+      customerEnabled: true,
+      providerEnabled: true,
+      adminRole: 'SUPER_ADMIN',
+      createdAt: '2026-12-14T10:00:00.000Z',
+      updatedAt: '2026-12-14T10:05:00.000Z',
+      providerProfile: {
+        id: uid,
+        displayName: 'Karim Electrical',
+        phone: '01099887766',
+        providerType: 'CRAFTSMAN',
+        activityType: 'SERVICES',
+        primaryCategoryId: 'cat_electricity',
+        secondaryCategoryIds: [],
+        workRegionIds: ['reg_maadi'],
+        baseAddress: 'Maadi, Cairo',
+        lat: 29.9602,
+        lng: 31.2569,
+        customMatchRadiusMeters: 3000,
+        isAvailable: false,
+        kycStatus: 'PENDING_REVIEW',
+        kycRejectionReason: null,
+        reviewRound: 2,
+        reviewVersion: 3,
+        nationalIdFrontUrl: 'https://storage.example/front.jpg',
+        nationalIdBackUrl: 'https://storage.example/back.jpg',
+        storefrontPhotoUrl: null,
+      },
+      wallet: {
+        bookBalance: 100,
+        reservedBalance: 25,
+        availableBalance: 75,
+      },
+    },
+    ledgers: [
+      {
+        id: 'led_paymob_1',
+        userId: uid,
+        entryType: 'TOP_UP',
+        amountEgp: 100,
+        noteAr: 'شحن Paymob',
+        noteEn: 'Paymob Top-up',
+        idempotencyKey: 'paymob_idem_1',
+        createdAt: '2026-12-14T10:01:00.000Z',
+      },
+    ],
+    reservations: [
+      {
+        id: 'res_cloud_1',
+        jobId: 'job_cloud_1',
+        customerId: uid,
+        grossFeeEgp: 25,
+        promotionCoverageEgp: 0,
+        reservedAmountEgp: 25,
+        status: 'ACTIVE',
+        createdAt: '2026-12-14T10:02:00.000Z',
+        updatedAt: '2026-12-14T10:02:00.000Z',
+      },
+    ],
+    jobs: [
+      {
+        id: 'job_cloud_1',
+        customerId: uid,
+        craftId: 'cat_plumbing',
+        activityType: 'SERVICES',
+        regionId: 'reg_maadi',
+        lat: 29.9602,
+        lng: 31.2569,
+        title: 'Cloud Sink Leak',
+        description: 'Need sink repair',
+        status: 'OPEN',
+        customerGrossFee: 25,
+        providerGrossFee: 35,
+        openWindowMinutes: 30,
+        createdAt: '2026-12-14T10:02:00.000Z',
+        expiresAt: '2026-12-14T10:32:00.000Z',
+        updatedAt: '2026-12-14T10:02:00.000Z',
+      },
+    ],
+    matches: [],
+    promotions: [],
+  });
+
+  assert.equal(merged.customers[0].id, uid);
+  assert.equal(merged.providers[0].id, uid);
+  assert.equal(merged.providers[0].kycStatus, 'PENDING_REVIEW');
+  assert.ok(merged.ledgers.some((l) => l.userId === uid && l.amountEgp === 100));
+  assert.ok(merged.reservations.some((r) => r.customerId === uid && r.reservedAmountEgp === 25));
+  assert.ok(merged.jobs.some((j) => j.id === 'job_cloud_1' && j.customerId === uid));
+  // Unrelated seed data still preserved
+  assert.ok(merged.providers.some((p) => p.id === 'prov_hassan'));
+});
