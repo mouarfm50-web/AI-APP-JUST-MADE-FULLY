@@ -224,3 +224,21 @@ export function updateProviderProfileViaServer(payload: {
     body: payload,
   });
 }
+
+export interface ClientSignedKycDocumentUrl {
+  profileId: string;
+  docKey: string;
+  objectPath: string;
+  signedUrl: string;
+  expiresAt: string;
+  ttlSeconds: number;
+  legacyUrlResolved?: boolean;
+}
+
+export function getMyKycDocumentSignedUrlViaServer(
+  docKey: string
+): Promise<AccountApiResult<ClientSignedKycDocumentUrl>> {
+  return requestMeJson(`/kyc-documents/${encodeURIComponent(docKey)}/signed-url`, {
+    method: 'GET',
+  });
+}

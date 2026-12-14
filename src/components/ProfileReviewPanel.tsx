@@ -33,7 +33,9 @@ import type {
 import {
   listProfilesForReviewViaServer,
   getProfileDetailsViaServer,
+  getProfileDocumentSignedUrlViaServer,
 } from '../lib/adminClient';
+import { isCanonicalKycObjectPath } from '../domain/kycMedia';
 import {
   formatDateTime,
   labelActivityType,
@@ -45,7 +47,6 @@ import {
   statusColorClass,
 } from '../i18n/translations';
 import { ConfirmDialog } from './ConfirmDialog';
-import { isRenderableImageSrc } from '../lib/storageUpload';
 
 interface ProfileReviewPanelProps {
   state: MarketplaceState;
@@ -110,6 +111,18 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
     notes: ProfileReviewNote[];
     tasks: KycReviewTask[];
   } | null>(null);
+  const [signedDocsByKey, setSignedDocsByKey] = useState<
+    Record<
+      string,
+      {
+        status: 'loading' | 'ready' | 'error';
+        signedUrl?: string;
+        expiresAt?: string;
+        errorMessage?: string;
+      }
+    >
+  >({});
+  const [signedDocRefreshNonce, setSignedDocRefreshNonce] = useState(0);
 
   useEffect(() => {
     if (!cloudAdminEnabled) {
@@ -206,6 +219,67 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
       cancelled = true;
     };
   }, [cloudAdminEnabled, selectedProfile?.profileId, cloudProfileIds, cloudRefreshNonce, localRefreshTick]);
+
+  // Fetch short-lived backend Signed URLs for every attached cloud document (P0-02)
+  useEffect(() => {
+    if (!cloudAdminEnabled || !selectedProfile || !cloudProfileIds.has(selectedProfile.profileId)) {
+      return;
+    }
+    const profileId = selectedProfile.profileId;
+    const docsToSign = selectedProfile.documents.filter((d) => {
+      const ref = (d.url ?? '').trim();
+      return ref.length > 0 && !ref.startsWith('data:image/');
+    });
+    if (docsToSign.length === 0) return;
+
+    let cancelled = false;
+    setSignedDocsByKey((prev) => {
+      const next = { ...prev };
+      for (const d of docsToSign) {
+        next[`${profileId}:${d.key}`] = { status: 'loading' };
+      }
+      return next;
+    });
+
+    void Promise.all(
+      docsToSign.map(async (d) => {
+        const res = await getProfileDocumentSignedUrlViaServer(profileId, d.key);
+        return { key: d.key, res };
+      })
+    ).then((results) => {
+      if (cancelled) return;
+      setSignedDocsByKey((prev) => {
+        const next = { ...prev };
+        for (const { key, res } of results) {
+          if (res.ok) {
+            next[`${profileId}:${key}`] = {
+              status: 'ready',
+              signedUrl: res.signedUrl,
+              expiresAt: res.expiresAt,
+            };
+          } else {
+            next[`${profileId}:${key}`] = {
+              status: 'error',
+              errorMessage: isAr ? res.messageAr : res.messageEn,
+            };
+          }
+        }
+        return next;
+      });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    cloudAdminEnabled,
+    selectedProfile,
+    cloudProfileIds,
+    cloudRefreshNonce,
+    localRefreshTick,
+    signedDocRefreshNonce,
+    isAr,
+  ]);
 
   const history = useMemo(() => {
     if (!selectedProfile) {
@@ -607,12 +681,33 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
 
                 {/* Submitted Documents & Photos */}
                 <div className="space-y-2.5">
-                  <h4 className="text-xs font-bold text-[#14171A]">
-                    {isAr ? 'الصور ومستندات التحقق المرفقة' : 'Submitted Photos & Verification Documents'}
-                  </h4>
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-xs font-bold text-[#14171A]">
+                      {isAr ? 'الصور ومستندات التحقق المرفقة' : 'Submitted Photos & Verification Documents'}
+                    </h4>
+                    {cloudAdminEnabled && (
+                      <button
+                        type="button"
+                        onClick={() => setSignedDocRefreshNonce((n) => n + 1)}
+                        className="text-[11px] font-semibold text-[#0F766E] hover:underline inline-flex items-center gap-1"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        <span>{isAr ? 'تحديث الروابط المؤقتة' : 'Refresh Signed Links'}</span>
+                      </button>
+                    )}
+                  </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     {selectedProfile.documents.map((docItem) => {
-                      const hasDoc = Boolean(docItem.url && docItem.url.trim().length > 0);
+                      const rawRef = (docItem.url ?? '').trim();
+                      const hasDoc = rawRef.length > 0;
+                      const isLocalDemoDataUri = rawRef.startsWith('data:image/');
+                      const signedEntry = signedDocsByKey[`${selectedProfile.profileId}:${docItem.key}`];
+                      const renderSrc = isLocalDemoDataUri
+                        ? rawRef
+                        : signedEntry?.status === 'ready'
+                        ? signedEntry.signedUrl ?? null
+                        : null;
+
                       return (
                         <div
                           key={docItem.key}
@@ -633,7 +728,7 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
                               }`}
                             />
                           )}
-                          <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="min-w-0 flex-1 space-y-1">
                             <p className="font-semibold text-[#14171A]">
                               {isAr ? docItem.labelAr : docItem.labelEn}
                               {docItem.required && (
@@ -642,27 +737,59 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
                             </p>
                             {hasDoc ? (
                               <div className="space-y-1.5">
-                                {isRenderableImageSrc(docItem.url) && (
+                                {renderSrc ? (
                                   <a
-                                    href={docItem.url ?? undefined}
+                                    href={renderSrc}
                                     target="_blank"
                                     rel="noopener noreferrer"
                                     className="block"
                                   >
                                     <img
-                                      src={docItem.url ?? ''}
+                                      src={renderSrc}
                                       alt={isAr ? docItem.labelAr : docItem.labelEn}
+                                      referrerPolicy="no-referrer"
                                       className="w-full max-h-28 object-cover rounded border border-emerald-200 bg-white"
                                     />
                                   </a>
-                                )}
+                                ) : signedEntry?.status === 'loading' ? (
+                                  <p className="text-[11px] text-[#0F766E]">
+                                    {isAr
+                                      ? 'جاري إصدار رابط عرض مؤقت وآمن...'
+                                      : 'Generating short-lived signed view link...'}
+                                  </p>
+                                ) : signedEntry?.status === 'error' ? (
+                                  <div className="text-[11px] text-[#B91C1C] space-y-1">
+                                    <p>{signedEntry.errorMessage}</p>
+                                    <button
+                                      type="button"
+                                      onClick={() => setSignedDocRefreshNonce((n) => n + 1)}
+                                      className="font-semibold text-[#0F766E] hover:underline"
+                                    >
+                                      {isAr ? 'إعادة طلب الرابط المؤقت' : 'Retry Signed Link'}
+                                    </button>
+                                  </div>
+                                ) : null}
                                 <p className="text-[11px] font-mono-num text-stone-600 break-all">
-                                  {docItem.url?.startsWith('data:image/')
+                                  {isLocalDemoDataUri
                                     ? isAr
                                       ? 'صورة مرفوعة (معاينة محلية)'
                                       : 'Uploaded image (local preview)'
-                                    : docItem.url}
+                                    : isCanonicalKycObjectPath(rawRef)
+                                    ? rawRef
+                                    : isAr
+                                    ? 'مرجع خاص محمي'
+                                    : 'Protected private reference'}
                                 </p>
+                                {signedEntry?.status === 'ready' && signedEntry.expiresAt && (
+                                  <p className="text-[10px] text-stone-500 flex items-center gap-1">
+                                    <Lock className="w-3 h-3 shrink-0" />
+                                    <span>
+                                      {isAr
+                                        ? `رابط مؤقت ينتهي: ${formatDateTime(signedEntry.expiresAt, locale)}`
+                                        : `Short-lived link expires: ${formatDateTime(signedEntry.expiresAt, locale)}`}
+                                    </span>
+                                  </p>
+                                )}
                               </div>
                             ) : (
                               <p className="text-[11px] text-stone-500">

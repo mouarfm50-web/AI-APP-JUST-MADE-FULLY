@@ -16,6 +16,10 @@
 import crypto from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { computeGeoFields, isValidCoordinate } from '../domain/geohash.ts';
+import {
+  resolveStoredKycDocumentReference,
+  validateSubmittedKycObjectPath,
+} from '../domain/kycMedia.ts';
 import type {
   ActivityType,
   AdminRole,
@@ -38,6 +42,7 @@ import {
   classifyFirestoreError,
   type FirestoreTimestampFactory,
 } from './firestorePaymobAdapter.ts';
+import type { FirestoreKycMediaService } from './kycMediaService.ts';
 import type { ProfileReviewFirestoreClient } from './firestoreProfileReviewAdapter.ts';
 import { extractValidWalletCents, fromPiastresStrict } from './reservationRelease.ts';
 
@@ -249,15 +254,17 @@ function clampStringArray(raw: unknown, maxLen: number): string[] {
   return out;
 }
 
-function sanitizeImageUrl(raw: unknown): string {
-  if (typeof raw !== 'string') return '';
-  const trimmed = raw.trim();
-  if (!trimmed) return '';
-  // Reject huge raw base64 payloads inside Firestore docs (must use Storage URL or short path)
-  if (trimmed.startsWith('data:')) {
-    return '';
-  }
-  return trimmed.slice(0, 1200);
+function normalizeStoredKycFieldForResponse(
+  rawValue: unknown,
+  ownerUid: string,
+  docKey: 'national_id_front_url' | 'national_id_back_url' | 'storefront_photo_url'
+): string {
+  const resolved = resolveStoredKycDocumentReference({
+    rawValue,
+    ownerUid,
+    docKey,
+  });
+  return resolved.ok ? resolved.objectPath : '';
 }
 
 export class FirestoreAccountService {
@@ -366,19 +373,22 @@ export class FirestoreAccountService {
             typeof userData.kycRejectionReason === 'string' ? userData.kycRejectionReason : null,
           reviewRound,
           reviewVersion,
-          nationalIdFrontUrl:
-            typeof privateData.nationalIdFrontUrl === 'string'
-              ? privateData.nationalIdFrontUrl
-              : '',
-          nationalIdBackUrl:
-            typeof privateData.nationalIdBackUrl === 'string'
-              ? privateData.nationalIdBackUrl
-              : '',
+          nationalIdFrontUrl: normalizeStoredKycFieldForResponse(
+            privateData.nationalIdFrontUrl,
+            uid,
+            'national_id_front_url'
+          ),
+          nationalIdBackUrl: normalizeStoredKycFieldForResponse(
+            privateData.nationalIdBackUrl,
+            uid,
+            'national_id_back_url'
+          ),
           storefrontPhotoUrl:
-            typeof privateData.storefrontPhotoUrl === 'string' &&
-            privateData.storefrontPhotoUrl.trim()
-              ? privateData.storefrontPhotoUrl.trim()
-              : null,
+            normalizeStoredKycFieldForResponse(
+              privateData.storefrontPhotoUrl,
+              uid,
+              'storefront_photo_url'
+            ) || null,
         }
       : null;
 
@@ -896,9 +906,10 @@ export class FirestoreAccountService {
     const workRegionIds = clampStringArray(input.workRegionIds, 20);
     const providerType = parseProviderType(input.providerType);
     const activityType = parseActivityType(input.activityType);
-    const frontUrl = sanitizeImageUrl(input.nationalIdFrontUrl);
-    const backUrl = sanitizeImageUrl(input.nationalIdBackUrl);
-    const storefrontUrl = sanitizeImageUrl(input.storefrontPhotoUrl);
+    const rawFront = typeof input.nationalIdFrontUrl === 'string' ? input.nationalIdFrontUrl.trim() : '';
+    const rawBack = typeof input.nationalIdBackUrl === 'string' ? input.nationalIdBackUrl.trim() : '';
+    const rawStorefront =
+      typeof input.storefrontPhotoUrl === 'string' ? input.storefrontPhotoUrl.trim() : '';
     const radiusMeters = Math.max(
       300,
       Math.min(5000, Math.round(Number(input.customMatchRadiusMeters ?? 2500)))
@@ -958,20 +969,51 @@ export class FirestoreAccountService {
         messageAr: 'الإحداثيات الجغرافية غير صالحة.',
       };
     }
-    if (!frontUrl || !backUrl) {
+    if (!rawFront || !rawBack) {
       return {
         ok: false,
         httpStatus: 400,
         code: 'MISSING_REQUIRED_KYC_DOCUMENTS',
-        messageEn: 'National ID front and back photos/URLs are required.',
+        messageEn: 'National ID front and back photos are required.',
         messageAr: 'يجب رفع صورتي وجه وظهر البطاقة الشخصية قبل الإرسال للمراجعة.',
       };
     }
+
+    const frontCheck = validateSubmittedKycObjectPath({
+      rawValue: rawFront,
+      ownerUid: actor.uid,
+      docKey: 'national_id_front_url',
+    });
+    if (!frontCheck.ok) {
+      return {
+        ok: false,
+        httpStatus: frontCheck.code === 'FORBIDDEN_KYC_OBJECT_OWNER' ? 403 : 400,
+        code: frontCheck.code,
+        messageEn: frontCheck.messageEn,
+        messageAr: frontCheck.messageAr,
+      };
+    }
+
+    const backCheck = validateSubmittedKycObjectPath({
+      rawValue: rawBack,
+      ownerUid: actor.uid,
+      docKey: 'national_id_back_url',
+    });
+    if (!backCheck.ok) {
+      return {
+        ok: false,
+        httpStatus: backCheck.code === 'FORBIDDEN_KYC_OBJECT_OWNER' ? 403 : 400,
+        code: backCheck.code,
+        messageEn: backCheck.messageEn,
+        messageAr: backCheck.messageAr,
+      };
+    }
+
     const requiresStorefront =
       providerType === 'SHOP_STORE' ||
       providerType === 'TRADER_MERCHANT' ||
       providerType === 'HYBRID';
-    if (requiresStorefront && !storefrontUrl) {
+    if (requiresStorefront && !rawStorefront) {
       return {
         ok: false,
         httpStatus: 400,
@@ -980,6 +1022,28 @@ export class FirestoreAccountService {
         messageAr: 'صورة واجهة المحل أو المعرض مطلوبة لهذا النوع من مقدمي الخدمة.',
       };
     }
+
+    let storefrontUrl = '';
+    if (rawStorefront) {
+      const storefrontCheck = validateSubmittedKycObjectPath({
+        rawValue: rawStorefront,
+        ownerUid: actor.uid,
+        docKey: 'storefront_photo_url',
+      });
+      if (!storefrontCheck.ok) {
+        return {
+          ok: false,
+          httpStatus: storefrontCheck.code === 'FORBIDDEN_KYC_OBJECT_OWNER' ? 403 : 400,
+          code: storefrontCheck.code,
+          messageEn: storefrontCheck.messageEn,
+          messageAr: storefrontCheck.messageAr,
+        };
+      }
+      storefrontUrl = storefrontCheck.objectPath;
+    }
+
+    const frontUrl = frontCheck.objectPath;
+    const backUrl = backCheck.objectPath;
 
     const geo = computeGeoFields({ lat: input.lat, lng: input.lng });
     const nowIso = input.nowIso ?? new Date().toISOString();
@@ -1249,14 +1313,59 @@ export class FirestoreAccountService {
           privateData.baseAddress = input.baseAddress.trim().slice(0, 240);
         }
 
-        const nextFront = sanitizeImageUrl(input.nationalIdFrontUrl);
-        if (nextFront) privateData.nationalIdFrontUrl = nextFront;
+        if (typeof input.nationalIdFrontUrl === 'string' && input.nationalIdFrontUrl.trim().length > 0) {
+          const check = validateSubmittedKycObjectPath({
+            rawValue: input.nationalIdFrontUrl,
+            ownerUid: actor.uid,
+            docKey: 'national_id_front_url',
+          });
+          if (!check.ok) {
+            return {
+              ok: false,
+              httpStatus: check.code === 'FORBIDDEN_KYC_OBJECT_OWNER' ? 403 : 400,
+              code: check.code,
+              messageEn: check.messageEn,
+              messageAr: check.messageAr,
+            };
+          }
+          privateData.nationalIdFrontUrl = check.objectPath;
+        }
 
-        const nextBack = sanitizeImageUrl(input.nationalIdBackUrl);
-        if (nextBack) privateData.nationalIdBackUrl = nextBack;
+        if (typeof input.nationalIdBackUrl === 'string' && input.nationalIdBackUrl.trim().length > 0) {
+          const check = validateSubmittedKycObjectPath({
+            rawValue: input.nationalIdBackUrl,
+            ownerUid: actor.uid,
+            docKey: 'national_id_back_url',
+          });
+          if (!check.ok) {
+            return {
+              ok: false,
+              httpStatus: check.code === 'FORBIDDEN_KYC_OBJECT_OWNER' ? 403 : 400,
+              code: check.code,
+              messageEn: check.messageEn,
+              messageAr: check.messageAr,
+            };
+          }
+          privateData.nationalIdBackUrl = check.objectPath;
+        }
 
-        const nextStore = sanitizeImageUrl(input.storefrontPhotoUrl);
-        if (nextStore) privateData.storefrontPhotoUrl = nextStore;
+        if (typeof input.storefrontPhotoUrl === 'string' && input.storefrontPhotoUrl.trim().length > 0) {
+          const check = validateSubmittedKycObjectPath({
+            rawValue: input.storefrontPhotoUrl,
+            ownerUid: actor.uid,
+            docKey: 'storefront_photo_url',
+          });
+          if (!check.ok) {
+            return {
+              ok: false,
+              httpStatus: check.code === 'FORBIDDEN_KYC_OBJECT_OWNER' ? 403 : 400,
+              code: check.code,
+              messageEn: check.messageEn,
+              messageAr: check.messageAr,
+            };
+          }
+          privateData.storefrontPhotoUrl = check.objectPath;
+        }
 
         if (input.resubmitForReview) {
           const prevRound = Math.max(1, Math.round(Number(userData.reviewRound ?? 1)));
@@ -1316,7 +1425,10 @@ interface AuthenticatedAccountRequest extends Request {
 
 export function createMeRouter(
   service: FirestoreAccountService,
-  options: { resolveActor: MeActorResolver }
+  options: {
+    resolveActor: MeActorResolver;
+    kycMediaService?: FirestoreKycMediaService;
+  }
 ): express.Router {
   const router = express.Router();
 
@@ -1486,6 +1598,29 @@ export function createMeRouter(
 
   router.patch('/provider/availability', handleProviderAvailabilityUpdate);
   router.post('/provider/availability', handleProviderAvailabilityUpdate);
+
+  router.get(
+    '/kyc-documents/:docKey/signed-url',
+    asyncRoute(async (req, res) => {
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      if (!options.kycMediaService) {
+        res.status(503).json({
+          ok: false,
+          code: 'KYC_MEDIA_SIGNING_UNAVAILABLE',
+          messageEn: 'Private KYC media signing service is not configured on this server.',
+          messageAr: 'خدمة إصدار الروابط المؤقتة لمستندات التوثيق غير مهيأة على هذا الخادم.',
+        });
+        return;
+      }
+      const docKey = String(req.params.docKey ?? '').trim();
+      const result = await options.kycMediaService.issueOwnerSignedUrl({
+        actor: req.resolvedActor,
+        docKey,
+      });
+      sendResult(res, result);
+    })
+  );
 
   router.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     const classified = classifyFirestoreError(err);

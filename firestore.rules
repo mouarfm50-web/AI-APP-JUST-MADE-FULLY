@@ -26,69 +26,50 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function isActiveAccount() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        'accountStatus' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.accountStatus == 'ACTIVE';
+    }
+
     function hasActiveAdminRecord() {
-      return exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
-        (
-          !('status' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data) ||
-          get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.status == 'ACTIVE'
-        );
+      return isVerified() &&
+        isActiveAccount() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+        'status' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data &&
+        get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.status == 'ACTIVE' &&
+        'adminRole' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data;
     }
 
     function currentAdminRole() {
       return get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.adminRole;
     }
 
-    // Founder / Super Admin: sole authority resolved strictly from /platform_ownership/founder + active /admins/{uid}
+    // Founder / Super Admin: sole authority resolved strictly from active /platform_ownership/founder + active /admins/{uid}
     function isAuthoritativeFounder() {
-      return isVerified() &&
+      return hasActiveAdminRecord() &&
+        currentAdminRole() == 'SUPER_ADMIN' &&
         exists(/databases/$(database)/documents/platform_ownership/founder) &&
         get(/databases/$(database)/documents/platform_ownership/founder).data.status == 'ACTIVE' &&
-        get(/databases/$(database)/documents/platform_ownership/founder).data.ownerUid == request.auth.uid &&
-        hasActiveAdminRecord() &&
-        'adminRole' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data &&
-        currentAdminRole() == 'SUPER_ADMIN';
+        get(/databases/$(database)/documents/platform_ownership/founder).data.ownerUid == request.auth.uid;
     }
 
     function isSuperAdmin() {
       return isAuthoritativeFounder();
     }
 
-    // Full Platform Admin (SUPER_ADMIN or ADMIN — strictly EXCLUDES PROFILE_REVIEW_ADMIN)
+    // Full Platform Admin (authoritative SUPER_ADMIN or explicit active ADMIN — strictly rejects missing adminRole, non-founder SUPER_ADMIN, and PROFILE_REVIEW_ADMIN)
     function isFullAdmin() {
-      return isVerified() && (
-        isSuperAdmin() ||
-        (
-          hasActiveAdminRecord() &&
-          (
-            !('adminRole' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data) ||
-            currentAdminRole() in ['SUPER_ADMIN', 'ADMIN']
-          )
-        )
-      );
+      return isSuperAdmin() || (hasActiveAdminRecord() && currentAdminRole() == 'ADMIN');
     }
 
     // Dedicated Profile Review Admin: strictly scoped to customer/provider profile reviews
     function isProfileReviewAdmin() {
-      return isVerified() &&
-        hasActiveAdminRecord() &&
-        'adminRole' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data &&
-        currentAdminRole() == 'PROFILE_REVIEW_ADMIN';
+      return hasActiveAdminRecord() && currentAdminRole() == 'PROFILE_REVIEW_ADMIN';
     }
 
     function canReviewProfiles() {
       return isFullAdmin() || isProfileReviewAdmin();
-    }
-
-    function isActiveAccount() {
-      return exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.accountStatus == 'ACTIVE';
-    }
-
-    function isApprovedProvider() {
-      return exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'PROVIDER' &&
-        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.kycStatus == 'APPROVED' &&
-        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.accountStatus == 'ACTIVE';
     }
 
     // -------------------------------------------------------------------------
@@ -333,6 +314,13 @@ service cloud.firestore {
 
       // Isolated PII Subcollection (read-only for Profile Review Admins; write owner or Full Admin)
       match /private/{docId} {
+        function isValidOwnedMediaPath(val, allowedCategoryRegex) {
+          return val is string &&
+            val.size() >= 12 &&
+            val.size() <= 320 &&
+            val.matches('^users/' + userId + '/' + allowedCategoryRegex + '/[a-zA-Z0-9_\\-]{1,120}\\.(jpg|jpeg|png|webp|JPG|JPEG|PNG|WEBP)$');
+        }
+
         function isValidUserPrivateInfo(d) {
           return d.keys().hasAll(['uid', 'updatedAt']) &&
             d.keys().hasOnly([
@@ -345,23 +333,23 @@ service cloud.firestore {
             (!('email' in d) || (d.email is string && d.email.size() <= 200)) &&
             (!('phone' in d) || (d.phone is string && d.phone.size() <= 32)) &&
             (!('baseAddress' in d) || (d.baseAddress is string && d.baseAddress.size() <= 300)) &&
-            (!('nationalIdFrontUrl' in d) || (d.nationalIdFrontUrl is string && d.nationalIdFrontUrl.size() <= 500)) &&
-            (!('nationalIdBackUrl' in d) || (d.nationalIdBackUrl is string && d.nationalIdBackUrl.size() <= 500)) &&
-            (!('storefrontPhotoUrl' in d) || (d.storefrontPhotoUrl is string && d.storefrontPhotoUrl.size() <= 500)) &&
-            (!('profilePhotoUrl' in d) || (d.profilePhotoUrl is string && d.profilePhotoUrl.size() <= 500)) &&
-            (!('verificationDocUrl' in d) || (d.verificationDocUrl is string && d.verificationDocUrl.size() <= 500)) &&
+            (!('nationalIdFrontUrl' in d) || isValidOwnedMediaPath(d.nationalIdFrontUrl, 'kyc')) &&
+            (!('nationalIdBackUrl' in d) || isValidOwnedMediaPath(d.nationalIdBackUrl, 'kyc')) &&
+            (!('storefrontPhotoUrl' in d) || isValidOwnedMediaPath(d.storefrontPhotoUrl, 'storefront')) &&
+            (!('profilePhotoUrl' in d) || isValidOwnedMediaPath(d.profilePhotoUrl, 'profile')) &&
+            (!('verificationDocUrl' in d) || isValidOwnedMediaPath(d.verificationDocUrl, '(kyc|profile)')) &&
             d.updatedAt is timestamp;
         }
 
         allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || canReviewProfiles());
         allow list: if false;
         allow create: if isValidId(userId) && isValidId(docId) && isVerified() &&
-          (isOwner(userId) || isFullAdmin()) &&
+          ((isOwner(userId) && isActiveAccount()) || isFullAdmin()) &&
           isValidUserPrivateInfo(request.resource.data) &&
           request.resource.data.uid == userId &&
           request.resource.data.updatedAt == request.time;
         allow update: if isValidId(userId) && isValidId(docId) && isVerified() &&
-          (isOwner(userId) || isFullAdmin()) &&
+          ((isOwner(userId) && isActiveAccount()) || isFullAdmin()) &&
           isValidUserPrivateInfo(request.resource.data) &&
           request.resource.data.uid == resource.data.uid &&
           request.resource.data.updatedAt == request.time &&
@@ -374,32 +362,11 @@ service cloud.firestore {
         allow delete: if false;
       }
 
-      // Distributed Counter Shards (full-admin/trusted backend writes only)
+      // Distributed Counter Shards (strictly trusted backend Admin SDK writes only)
       match /counter_shards/{shardId} {
-        function isValidCounterShard(d) {
-          return d.keys().hasAll(['shardId', 'completedMatchesCount', 'ratingSum', 'ratingCount', 'updatedAt']) &&
-            d.keys().hasOnly(['shardId', 'completedMatchesCount', 'ratingSum', 'ratingCount', 'updatedAt']) &&
-            isValidId(d.shardId) &&
-            d.completedMatchesCount is int && d.completedMatchesCount >= 0 && d.completedMatchesCount <= 10000000 &&
-            d.ratingSum is number && d.ratingSum >= 0 && d.ratingSum <= 50000000 &&
-            d.ratingCount is int && d.ratingCount >= 0 && d.ratingCount <= 10000000 &&
-            d.updatedAt is timestamp;
-        }
-
         allow get: if isValidId(userId) && isValidId(shardId) && (isOwner(userId) || isFullAdmin());
         allow list: if isValidId(userId) && (isOwner(userId) || isFullAdmin());
-        allow create: if isValidId(userId) && isValidId(shardId) && isFullAdmin() &&
-          isValidCounterShard(request.resource.data) &&
-          request.resource.data.shardId == shardId &&
-          request.resource.data.updatedAt == request.time;
-        allow update: if isValidId(userId) && isValidId(shardId) && isFullAdmin() &&
-          isValidCounterShard(request.resource.data) &&
-          request.resource.data.shardId == resource.data.shardId &&
-          request.resource.data.updatedAt == request.time &&
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'completedMatchesCount', 'ratingSum', 'ratingCount', 'updatedAt'
-          ]);
-        allow delete: if false;
+        allow create, update, delete: if false;
       }
     }
 
@@ -493,8 +460,8 @@ service cloud.firestore {
           )
         );
       // SECURITY: Clients may ONLY edit content of their own DRAFT jobs.
-      // Clients CANNOT transition DRAFT->OPEN, tamper with fees/openWindowMinutes, or
-      // transition OPEN->EXPIRED without going through trusted backend reservation release.
+      // Clients CANNOT transition DRAFT->OPEN, OPEN->MATCHED, tamper with fees/openWindowMinutes,
+      // or transition OPEN->EXPIRED without going through trusted backend APIs.
       allow update: if isValidId(jobId) && isVerified() && isValidJobRequest(request.resource.data) &&
         request.resource.data.id == resource.data.id &&
         request.resource.data.customerId == resource.data.customerId &&
@@ -513,14 +480,6 @@ service cloud.firestore {
               'title', 'description', 'budgetText',
               'lat', 'lng', 'geohash5', 'geohash6', 'updatedAt'
             ])
-          ) ||
-          (
-            isApprovedProvider() &&
-            resource.data.status == 'OPEN' &&
-            resource.data.customerId != request.auth.uid &&
-            request.resource.data.status == 'MATCHED' &&
-            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt']) &&
-            existsAfter(/databases/$(database)/documents/matches/$(jobId))
           )
         );
       allow delete: if isValidId(jobId) && isVerified() && resource.data.status == 'DRAFT' && (
@@ -530,49 +489,8 @@ service cloud.firestore {
     }
 
     match /matches/{matchId} {
-      function isValidMatchRecord(d) {
-        return d.keys().hasAll([
-            'id', 'jobId', 'customerId', 'providerId', 'customerFee',
-            'providerFee', 'customerCoverage', 'providerCoverage',
-            'communicationWindowHours', 'createdAt'
-          ]) &&
-          d.keys().hasOnly([
-            'id', 'jobId', 'customerId', 'providerId', 'craftId', 'activityType',
-            'customerFee', 'providerFee', 'customerCoverage', 'providerCoverage',
-            'communicationWindowHours', 'communicationExpiresAt',
-            'customerPhoneRevealed', 'providerPhoneRevealed',
-            'customerDisplayName', 'providerDisplayName', 'jobTitle', 'createdAt'
-          ]) &&
-          isValidId(d.id) &&
-          isValidId(d.jobId) &&
-          isValidId(d.customerId) &&
-          isValidId(d.providerId) &&
-          (!('craftId' in d) || isValidId(d.craftId)) &&
-          (!('activityType' in d) || d.activityType in ['SERVICES', 'PRODUCTS_AND_GOODS']) &&
-          d.customerFee is number && d.customerFee >= 0 && d.customerFee <= 10000 &&
-          d.providerFee is number && d.providerFee >= 0 && d.providerFee <= 10000 &&
-          d.customerCoverage is number && d.customerCoverage >= 0 && d.customerCoverage <= d.customerFee &&
-          d.providerCoverage is number && d.providerCoverage >= 0 && d.providerCoverage <= d.providerFee &&
-          d.communicationWindowHours is number && d.communicationWindowHours >= 1 && d.communicationWindowHours <= 720 &&
-          (!('communicationExpiresAt' in d) || (d.communicationExpiresAt is timestamp && d.communicationExpiresAt > d.createdAt)) &&
-          (!('customerPhoneRevealed' in d) || (d.customerPhoneRevealed is string && d.customerPhoneRevealed.size() <= 32)) &&
-          (!('providerPhoneRevealed' in d) || (d.providerPhoneRevealed is string && d.providerPhoneRevealed.size() <= 32)) &&
-          (!('customerDisplayName' in d) || (d.customerDisplayName is string && d.customerDisplayName.size() <= 120)) &&
-          (!('providerDisplayName' in d) || (d.providerDisplayName is string && d.providerDisplayName.size() <= 120)) &&
-          (!('jobTitle' in d) || (d.jobTitle is string && d.jobTitle.size() <= 140)) &&
-          d.createdAt is timestamp;
-      }
-
-      function matchesOpenJobAtomically(d) {
-        let job = get(/databases/$(database)/documents/jobs/$(d.jobId)).data;
-        let nextJob = getAfter(/databases/$(database)/documents/jobs/$(d.jobId)).data;
-        return job.status == 'OPEN' &&
-          job.customerId == d.customerId &&
-          job.customerGrossFee == d.customerFee &&
-          job.providerGrossFee == d.providerFee &&
-          nextJob.status == 'MATCHED';
-      }
-
+      // SECURITY (P0-01): Match creation is strictly server-only via POST /api/jobs/:jobId/accept
+      // so atomic Match Fee deduction, ledger recording, and reservation consumption cannot be bypassed.
       allow get: if isValidId(matchId) && isSignedIn() && (
         resource.data.customerId == request.auth.uid ||
         resource.data.providerId == request.auth.uid ||
@@ -583,14 +501,7 @@ service cloud.firestore {
         resource.data.providerId == request.auth.uid ||
         isFullAdmin()
       );
-      allow create: if isValidId(matchId) && isVerified() && isApprovedProvider() &&
-        isValidMatchRecord(request.resource.data) &&
-        request.resource.data.id == matchId &&
-        matchId == request.resource.data.jobId &&
-        request.resource.data.providerId == request.auth.uid &&
-        request.resource.data.customerId != request.auth.uid &&
-        request.resource.data.createdAt == request.time &&
-        matchesOpenJobAtomically(request.resource.data);
+      allow create: if false;
       allow update: if false;
       allow delete: if false;
 
@@ -636,87 +547,21 @@ service cloud.firestore {
       }
     }
 
-    // Operational Wallets — strictly full-admin / trusted backend managed writes (DENIED to PROFILE_REVIEW_ADMIN)
+    // Operational Wallets — strictly trusted backend Admin SDK writes only (DENIED to all client SDK writes)
     match /wallets/{userId} {
-      function isValidWalletAccount(d) {
-        return d.keys().hasAll(['ownerId', 'currency', 'bookBalance', 'reservedBalance', 'availableBalance', 'updatedAt']) &&
-          d.keys().hasOnly(['ownerId', 'currency', 'bookBalance', 'reservedBalance', 'availableBalance', 'updatedAt']) &&
-          isValidId(d.ownerId) &&
-          d.currency == 'EGP' &&
-          d.bookBalance is number && d.bookBalance >= 0 &&
-          d.reservedBalance is number && d.reservedBalance >= 0 &&
-          d.availableBalance is number && d.availableBalance >= 0 &&
-          d.bookBalance == d.reservedBalance + d.availableBalance &&
-          d.updatedAt is timestamp;
-      }
-
       allow get: if isValidId(userId) && (isOwner(userId) || isFullAdmin());
       allow list: if isFullAdmin();
-      allow create: if isValidId(userId) && isFullAdmin() && isValidWalletAccount(request.resource.data) &&
-        request.resource.data.ownerId == userId &&
-        request.resource.data.updatedAt == request.time;
-      allow update: if isValidId(userId) && isFullAdmin() && isValidWalletAccount(request.resource.data) &&
-        request.resource.data.ownerId == resource.data.ownerId &&
-        request.resource.data.currency == resource.data.currency &&
-        request.resource.data.updatedAt == request.time &&
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'bookBalance', 'reservedBalance', 'availableBalance', 'updatedAt'
-        ]);
-      allow delete: if false;
+      allow create, update, delete: if false;
 
       match /ledgers/{entryId} {
-        function isValidWalletLedgerEntry(d) {
-          return d.keys().hasAll(['id', 'ownerId', 'entryType', 'amount', 'note', 'createdAt']) &&
-            d.keys().hasOnly(['id', 'ownerId', 'entryType', 'amount', 'idempotencyKey', 'note', 'createdAt']) &&
-            isValidId(d.id) &&
-            isValidId(d.ownerId) &&
-            d.entryType in ['TOP_UP', 'MATCH_FEE', 'PROMOTION_COVERAGE', 'TECHNICAL_REFUND', 'ADMIN_ADJUSTMENT'] &&
-            d.amount is number && d.amount >= -100000 && d.amount <= 100000 &&
-            (!('idempotencyKey' in d) || (d.idempotencyKey is string && d.idempotencyKey.size() >= 3 && d.idempotencyKey.size() <= 128)) &&
-            d.note is string && d.note.size() <= 240 &&
-            d.createdAt is timestamp;
-        }
-
         allow get: if isValidId(userId) && isValidId(entryId) && (isOwner(userId) || isFullAdmin());
         allow list: if isValidId(userId) && (isOwner(userId) || isFullAdmin());
-        allow create: if isValidId(userId) && isValidId(entryId) && isFullAdmin() &&
-          isValidWalletLedgerEntry(request.resource.data) &&
-          request.resource.data.id == entryId &&
-          request.resource.data.ownerId == userId &&
-          request.resource.data.createdAt == request.time;
-        allow update, delete: if false;
+        allow create, update, delete: if false;
       }
     }
 
+    // Promotions — owner/full-admin read, strictly trusted backend Admin SDK writes only
     match /promotions/{promoId} {
-      function isValidPromotionCredit(d) {
-        return d.keys().hasAll([
-            'id', 'code', 'targetRole', 'targetUserId', 'discountType',
-            'value', 'titleAr', 'titleEn', 'status', 'validFrom', 'validTo',
-            'createdAt', 'updatedAt'
-          ]) &&
-          d.keys().hasOnly([
-            'id', 'code', 'targetRole', 'targetUserId', 'discountType',
-            'value', 'titleAr', 'titleEn', 'status', 'validFrom', 'validTo',
-            'createdAt', 'updatedAt'
-          ]) &&
-          isValidId(d.id) &&
-          d.code is string && d.code.size() >= 2 && d.code.size() <= 32 && d.code.matches('^[A-Z0-9_\\-]+$') &&
-          d.targetRole in ['CUSTOMER', 'PROVIDER'] &&
-          isValidId(d.targetUserId) &&
-          d.discountType in ['FIXED_EGP', 'FREE_MATCH'] &&
-          d.value is number && d.value >= 0 && d.value <= 10000 &&
-          (d.discountType == 'FREE_MATCH' || d.value > 0) &&
-          d.titleAr is string && d.titleAr.size() >= 1 && d.titleAr.size() <= 140 &&
-          d.titleEn is string && d.titleEn.size() >= 1 && d.titleEn.size() <= 140 &&
-          d.status in ['ACTIVE', 'USED', 'EXPIRED', 'REVOKED'] &&
-          d.validFrom is timestamp &&
-          d.validTo is timestamp &&
-          d.validTo > d.validFrom &&
-          d.createdAt is timestamp &&
-          d.updatedAt is timestamp;
-      }
-
       allow get: if isValidId(promoId) && isSignedIn() && (
         resource.data.targetUserId == request.auth.uid ||
         isFullAdmin()
@@ -725,18 +570,7 @@ service cloud.firestore {
         resource.data.targetUserId == request.auth.uid ||
         isFullAdmin()
       );
-      allow create: if isValidId(promoId) && isFullAdmin() && isValidPromotionCredit(request.resource.data) &&
-        request.resource.data.id == promoId &&
-        request.resource.data.status == 'ACTIVE' &&
-        request.resource.data.createdAt == request.time &&
-        request.resource.data.updatedAt == request.time;
-      allow update: if isValidId(promoId) && isFullAdmin() && isValidPromotionCredit(request.resource.data) &&
-        request.resource.data.id == resource.data.id &&
-        request.resource.data.targetUserId == resource.data.targetUserId &&
-        request.resource.data.createdAt == resource.data.createdAt &&
-        request.resource.data.updatedAt == request.time &&
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'validTo', 'updatedAt']);
-      allow delete: if false;
+      allow create, update, delete: if false;
     }
 
     match /reviews/{reviewId} {
@@ -788,39 +622,11 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Platform commercial settings — strictly FULL ADMIN only (DENIED to PROFILE_REVIEW_ADMIN)
+    // Platform commercial settings — signed-in read, strictly trusted backend Admin SDK writes only
     match /platform_settings/{settingId} {
-      function isValidPlatformSettings(d) {
-        return d.keys().hasAll([
-            'jobOpenWindowMinutes', 'maxOpenWindowMinutes', 'communicationWindowHours',
-            'minTopUpEgp', 'defaultCustomerFeeEgp', 'defaultProviderFeeEgp', 'updatedAt'
-          ]) &&
-          d.keys().hasOnly([
-            'jobOpenWindowMinutes', 'maxOpenWindowMinutes', 'communicationWindowHours',
-            'minTopUpEgp', 'defaultCustomerFeeEgp', 'defaultProviderFeeEgp', 'updatedAt'
-          ]) &&
-          d.jobOpenWindowMinutes is number && d.jobOpenWindowMinutes >= 1 && d.jobOpenWindowMinutes <= 1440 &&
-          d.maxOpenWindowMinutes is number && d.maxOpenWindowMinutes >= 15 && d.maxOpenWindowMinutes <= 1440 &&
-          d.communicationWindowHours is number && d.communicationWindowHours >= 1 && d.communicationWindowHours <= 720 &&
-          d.minTopUpEgp is number && d.minTopUpEgp >= 1 && d.minTopUpEgp <= 100000 &&
-          d.defaultCustomerFeeEgp is number && d.defaultCustomerFeeEgp >= 0 && d.defaultCustomerFeeEgp <= 10000 &&
-          d.defaultProviderFeeEgp is number && d.defaultProviderFeeEgp >= 0 && d.defaultProviderFeeEgp <= 10000 &&
-          d.updatedAt is timestamp;
-      }
-
       allow get: if isValidId(settingId) && isSignedIn();
       allow list: if false;
-      allow create: if isValidId(settingId) && isFullAdmin() &&
-        isValidPlatformSettings(request.resource.data) &&
-        request.resource.data.updatedAt == request.time;
-      allow update: if isValidId(settingId) && isFullAdmin() &&
-        isValidPlatformSettings(request.resource.data) &&
-        request.resource.data.updatedAt == request.time &&
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'jobOpenWindowMinutes', 'maxOpenWindowMinutes', 'communicationWindowHours',
-          'minTopUpEgp', 'defaultCustomerFeeEgp', 'defaultProviderFeeEgp', 'updatedAt'
-        ]);
-      allow delete: if false;
+      allow create, update, delete: if false;
     }
 
     match /audit_logs/{logId} {
@@ -861,40 +667,8 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // Paymob Payment Transactions — owner/full-admin read, strictly full-admin/trusted backend writes (DENIED to PROFILE_REVIEW_ADMIN)
+    // Paymob Payment Transactions — owner/full-admin read, strictly trusted backend Admin SDK writes only
     match /payment_transactions/{paymentId} {
-      function isValidPaymentTransaction(d) {
-        return d.keys().hasAll([
-            'id', 'userId', 'provider', 'mode', 'amountEgp', 'amountCents',
-            'currency', 'status', 'specialReference', 'idempotencyKey',
-            'credited', 'createdAt', 'updatedAt'
-          ]) &&
-          d.keys().hasOnly([
-            'id', 'userId', 'provider', 'mode', 'amountEgp', 'amountCents',
-            'currency', 'status', 'specialReference', 'intentionId',
-            'paymobOrderId', 'paymobTransactionId', 'idempotencyKey',
-            'ledgerEntryId', 'credited', 'failureReason', 'createdAt', 'updatedAt'
-          ]) &&
-          isValidId(d.id) &&
-          isValidId(d.userId) &&
-          d.provider == 'PAYMOB' &&
-          d.mode in ['SANDBOX', 'LIVE'] &&
-          d.amountEgp is number && d.amountEgp >= 1 && d.amountEgp <= 50000 &&
-          d.amountCents is int && d.amountCents >= 100 && d.amountCents <= 5000000 &&
-          d.currency == 'EGP' &&
-          d.status in ['PENDING', 'PAID', 'FAILED', 'CANCELLED', 'EXPIRED', 'VOIDED', 'REFUNDED'] &&
-          isValidId(d.specialReference) &&
-          (!('intentionId' in d) || (d.intentionId is string && d.intentionId.size() <= 128)) &&
-          (!('paymobOrderId' in d) || (d.paymobOrderId is string && d.paymobOrderId.size() <= 128)) &&
-          (!('paymobTransactionId' in d) || (d.paymobTransactionId is string && d.paymobTransactionId.size() <= 128)) &&
-          d.idempotencyKey is string && d.idempotencyKey.size() >= 3 && d.idempotencyKey.size() <= 128 &&
-          (!('ledgerEntryId' in d) || (d.ledgerEntryId is string && d.ledgerEntryId.size() <= 128)) &&
-          d.credited is bool &&
-          (!('failureReason' in d) || (d.failureReason is string && d.failureReason.size() <= 200)) &&
-          d.createdAt is timestamp &&
-          d.updatedAt is timestamp;
-      }
-
       allow get: if isValidId(paymentId) && isSignedIn() && (
         resource.data.userId == request.auth.uid ||
         isFullAdmin()
@@ -903,44 +677,16 @@ service cloud.firestore {
         resource.data.userId == request.auth.uid ||
         isFullAdmin()
       );
-      allow create: if isValidId(paymentId) && isFullAdmin() &&
-        isValidPaymentTransaction(request.resource.data) &&
-        request.resource.data.id == paymentId &&
-        request.resource.data.status == 'PENDING' &&
-        request.resource.data.credited == false &&
-        request.resource.data.createdAt == request.time &&
-        request.resource.data.updatedAt == request.time;
-      allow update: if isValidId(paymentId) && isFullAdmin() &&
-        isValidPaymentTransaction(request.resource.data) &&
-        request.resource.data.id == resource.data.id &&
-        request.resource.data.userId == resource.data.userId &&
-        request.resource.data.provider == resource.data.provider &&
-        request.resource.data.mode == resource.data.mode &&
-        request.resource.data.amountEgp == resource.data.amountEgp &&
-        request.resource.data.amountCents == resource.data.amountCents &&
-        request.resource.data.currency == resource.data.currency &&
-        request.resource.data.specialReference == resource.data.specialReference &&
-        request.resource.data.createdAt == resource.data.createdAt &&
-        request.resource.data.updatedAt == request.time &&
-        (
-          (resource.data.status == 'PENDING' && request.resource.data.status in ['PENDING', 'PAID', 'FAILED', 'CANCELLED', 'EXPIRED', 'VOIDED']) ||
-          (resource.data.status == 'PAID' && request.resource.data.status in ['VOIDED', 'REFUNDED'])
-        ) &&
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'status', 'intentionId', 'paymobOrderId', 'paymobTransactionId',
-          'idempotencyKey', 'ledgerEntryId', 'credited', 'failureReason', 'updatedAt'
-        ]);
-      allow delete: if false;
+      allow create, update, delete: if false;
     }
 
-    // Durable Fee Configurations — signed-in read, strictly full-admin/backend write
+    // Durable Fee Configurations — signed-in read, strictly trusted backend Admin SDK writes only
     match /fee_configs/{feeId} {
       allow get, list: if isSignedIn();
-      allow create, update: if isValidId(feeId) && isFullAdmin();
-      allow delete: if false;
+      allow create, update, delete: if false;
     }
 
-    // Authoritative Job Match Fee Reservations — owner or full-admin read, strictly trusted-backend/full-admin write
+    // Authoritative Job Match Fee Reservations — owner or full-admin read, strictly trusted backend Admin SDK writes only
     match /job_reservations/{reservationId} {
       allow get: if isValidId(reservationId) && isSignedIn() && (
         resource.data.customerId == request.auth.uid ||
@@ -950,20 +696,19 @@ service cloud.firestore {
         resource.data.customerId == request.auth.uid ||
         isFullAdmin()
       );
-      allow create, update: if isValidId(reservationId) && isFullAdmin();
-      allow delete: if false;
+      allow create, update, delete: if false;
     }
 
-    // Trusted backend idempotency records for atomic job publishing
+    // Trusted backend idempotency records for atomic job publishing (server-only writes via Admin SDK)
     match /job_publish_idempotency/{keyId} {
-      allow get, list, create, update: if isFullAdmin();
-      allow delete: if false;
+      allow get, list: if isFullAdmin();
+      allow create, update, delete: if false;
     }
 
-    // Durable maintenance execution audit records
+    // Durable maintenance execution audit records (server-only writes via Admin SDK)
     match /maintenance_runs/{runId} {
-      allow get, list, create, update: if isFullAdmin();
-      allow delete: if false;
+      allow get, list: if isFullAdmin();
+      allow create, update, delete: if false;
     }
 
     // Authoritative Platform Founder Ownership (server-only writes via Admin SDK)

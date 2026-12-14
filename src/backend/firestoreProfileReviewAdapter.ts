@@ -23,6 +23,7 @@
  */
 
 import crypto from 'node:crypto';
+import { resolveStoredKycDocumentReference } from '../domain/kycMedia.ts';
 import {
   hasAdminPermission,
   type AdminActorIdentity,
@@ -606,6 +607,23 @@ function buildReviewableProfileSummary(
   const lng = typeof userData.lng === 'number' ? userData.lng : null;
   const coordinates = lat !== null && lng !== null ? { lat, lng } : null;
 
+  const normalizeReviewDocRef = (
+    rawValue: unknown,
+    docKey:
+      | 'national_id_front_url'
+      | 'national_id_back_url'
+      | 'storefront_photo_url'
+      | 'profile_photo_url'
+      | 'verification_doc_url'
+  ): string | null => {
+    const resolved = resolveStoredKycDocumentReference({
+      rawValue,
+      ownerUid: uid,
+      docKey,
+    });
+    return resolved.ok ? resolved.objectPath : null;
+  };
+
   if (profileType === 'PROVIDER') {
     const providerType =
       typeof userData.providerType === 'string' ? userData.providerType : 'CRAFTSMAN';
@@ -613,8 +631,10 @@ function buildReviewableProfileSummary(
       providerType === 'SHOP_STORE' ||
       providerType === 'TRADER_MERCHANT' ||
       providerType === 'HYBRID';
-    const storefrontUrl =
-      typeof privateData?.storefrontPhotoUrl === 'string' ? privateData.storefrontPhotoUrl : null;
+    const storefrontUrl = normalizeReviewDocRef(
+      privateData?.storefrontPhotoUrl,
+      'storefront_photo_url'
+    );
 
     return {
       profileId: uid,
@@ -636,20 +656,14 @@ function buildReviewableProfileSummary(
           key: 'national_id_front_url',
           labelAr: 'وجه البطاقة المصرية',
           labelEn: 'National ID Front',
-          url:
-            typeof privateData?.nationalIdFrontUrl === 'string'
-              ? privateData.nationalIdFrontUrl
-              : null,
+          url: normalizeReviewDocRef(privateData?.nationalIdFrontUrl, 'national_id_front_url'),
           required: true,
         },
         {
           key: 'national_id_back_url',
           labelAr: 'ظهر البطاقة المصرية',
           labelEn: 'National ID Back',
-          url:
-            typeof privateData?.nationalIdBackUrl === 'string'
-              ? privateData.nationalIdBackUrl
-              : null,
+          url: normalizeReviewDocRef(privateData?.nationalIdBackUrl, 'national_id_back_url'),
           required: true,
         },
         ...(requiresStorefront || storefrontUrl
@@ -693,17 +707,14 @@ function buildReviewableProfileSummary(
         key: 'profile_photo_url',
         labelAr: 'صورة الملف الشخصي',
         labelEn: 'Profile Photo',
-        url: typeof privateData?.profilePhotoUrl === 'string' ? privateData.profilePhotoUrl : null,
+        url: normalizeReviewDocRef(privateData?.profilePhotoUrl, 'profile_photo_url'),
         required: false,
       },
       {
         key: 'verification_doc_url',
         labelAr: 'مستند التحقق المرفق',
         labelEn: 'Verification Document',
-        url:
-          typeof privateData?.verificationDocUrl === 'string'
-            ? privateData.verificationDocUrl
-            : null,
+        url: normalizeReviewDocRef(privateData?.verificationDocUrl, 'verification_doc_url'),
         required: false,
       },
     ],

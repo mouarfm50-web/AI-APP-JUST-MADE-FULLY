@@ -503,8 +503,11 @@ test('P3.17: firestore.rules blocks direct client OPEN job creation and fee/rese
   assert.match(rulesText, /request\.resource\.data\.customerGrossFee == resource\.data\.customerGrossFee/);
   assert.match(rulesText, /request\.resource\.data\.providerGrossFee == resource\.data\.providerGrossFee/);
 
-  // job_reservations & job_publish_idempotency locked against regular client writes
+  // job_reservations & job_publish_idempotency locked strictly to server-only writes (P0-03)
   assert.match(rulesText, /match \/job_reservations\/\{reservationId\}/);
   assert.match(rulesText, /match \/job_publish_idempotency\/\{keyId\}/);
-  assert.match(rulesText, /allow create, update: if isValidId\(reservationId\) && isFullAdmin\(\);/);
+  const resIdx = rulesText.indexOf('match /job_reservations/{reservationId}');
+  const idemIdx = rulesText.indexOf('match /job_publish_idempotency/{keyId}');
+  const resBlock = rulesText.slice(resIdx, idemIdx);
+  assert.match(resBlock, /allow create, update, delete: if false;/);
 });

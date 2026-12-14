@@ -59,6 +59,7 @@ import type {
   FounderTransferRecord,
 } from './firestoreFounderOwnership.ts';
 import { classifyFirestoreError } from './firestorePaymobAdapter.ts';
+import type { FirestoreKycMediaService } from './kycMediaService.ts';
 import { getPublicPaymobConfigStatus } from './paymob.ts';
 
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -86,6 +87,10 @@ export interface AdminRouterOptions {
    * server-side from authoritative state or Firestore `/admins/{uid}`.
    */
   resolveActor?: (req: Request) => Promise<AdminActorIdentity | null> | AdminActorIdentity | null;
+  /**
+   * Short-lived GCS V4 Signed URL service for private KYC/storefront documents (P0-02).
+   */
+  kycMediaService?: FirestoreKycMediaService;
 }
 
 export interface ProfileReviewAdminServiceOptions {
@@ -1197,6 +1202,32 @@ export function createAdminRouter(
           profileId,
         })
       );
+    })
+  );
+
+  router.get(
+    '/profiles/:profileId/documents/:docKey/signed-url',
+    requirePermission('profile:read'),
+    asyncRoute(async (req, res) => {
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      if (!options.kycMediaService) {
+        res.status(503).json({
+          ok: false,
+          code: 'KYC_MEDIA_SIGNING_UNAVAILABLE',
+          messageEn: 'Private KYC media signing service is not configured on this server.',
+          messageAr: 'خدمة إصدار الروابط المؤقتة لمستندات التوثيق غير مهيأة على هذا الخادم.',
+        });
+        return;
+      }
+      const profileId = String(req.params.profileId ?? '').trim();
+      const docKey = String(req.params.docKey ?? '').trim();
+      const result = await options.kycMediaService.issueReviewerSignedUrl({
+        actor: req.resolvedActor,
+        profileId,
+        docKey,
+      });
+      sendResult(res, result);
     })
   );
 

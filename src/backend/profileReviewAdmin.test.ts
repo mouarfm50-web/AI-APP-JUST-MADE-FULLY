@@ -657,12 +657,13 @@ test('14 & 16. Firestore security rules enforce strict isolation & append-only l
   const settingsIdx = rulesText.indexOf('match /platform_settings/{settingId}');
   const auditIdx = rulesText.indexOf('match /audit_logs/{logId}');
   const settingsBlock = rulesText.slice(settingsIdx, auditIdx);
-  assert.ok(settingsBlock.includes('isFullAdmin()'));
+  assert.ok(settingsBlock.includes('allow create, update, delete: if false;'));
   assert.equal(settingsBlock.includes('isProfileReviewAdmin()'), false);
 
   const paymentsIdx = rulesText.indexOf('match /payment_transactions/{paymentId}');
   const paymentsBlock = rulesText.slice(paymentsIdx);
   assert.ok(paymentsBlock.includes('isFullAdmin()'));
+  assert.ok(paymentsBlock.includes('allow create, update, delete: if false;'));
   assert.equal(paymentsBlock.includes('isProfileReviewAdmin()'), false);
 
   // Admins collection & role history strictly locked to isSuperAdmin() with no self-assignment

@@ -5,6 +5,13 @@ service firebase.storage {
       return request.auth != null && request.auth.token.email_verified == true;
     }
 
+    function isValidFileName(fileName) {
+      return fileName is string
+        && fileName.size() >= 5
+        && fileName.size() <= 130
+        && fileName.matches('^[a-zA-Z0-9_\\-]{1,120}\\.(jpg|jpeg|png|webp|JPG|JPEG|PNG|WEBP)$');
+    }
+
     function isValidImageUpload() {
       return request.resource != null
         && request.resource.size > 0
@@ -12,39 +19,37 @@ service firebase.storage {
         && request.resource.contentType.matches('image/(jpeg|png|webp)');
     }
 
-    function isReviewerClaim() {
-      return isAuthenticatedVerified()
-        && (request.auth.token.adminRole == 'SUPER_ADMIN'
-          || request.auth.token.adminRole == 'ADMIN'
-          || request.auth.token.adminRole == 'PROFILE_REVIEW_ADMIN');
-    }
-
     // Provider / customer KYC documents (National ID front/back, verification photos)
+    // SECURITY (P0-02): Direct client reads are disabled (`allow get: if false`) so clients
+    // cannot mint permanent download tokens via getDownloadURL(). All reads must go through
+    // authenticated backend short-lived V4 Signed URLs after live Firestore RBAC verification.
     match /users/{userId}/kyc/{fileName} {
-      allow get: if isAuthenticatedVerified() && (request.auth.uid == userId || isReviewerClaim());
-      allow list: if false;
+      allow get, list: if false;
       allow create, update: if isAuthenticatedVerified()
         && request.auth.uid == userId
+        && isValidFileName(fileName)
         && isValidImageUpload();
       allow delete: if false;
     }
 
-    // Provider storefront evidence for activity reclassification
+    // Provider storefront evidence for onboarding and activity reclassification
+    // SECURITY (P0-02): Direct client reads disabled; served exclusively via short-lived backend Signed URLs.
     match /users/{userId}/storefront/{fileName} {
-      allow get: if isAuthenticatedVerified() && (request.auth.uid == userId || isReviewerClaim());
-      allow list: if false;
+      allow get, list: if false;
       allow create, update: if isAuthenticatedVerified()
         && request.auth.uid == userId
+        && isValidFileName(fileName)
         && isValidImageUpload();
       allow delete: if false;
     }
 
-    // Profile avatar / general user image
+    // Profile avatar / general user image (strictly owner-readable via SDK or backend Signed URL)
     match /users/{userId}/profile/{fileName} {
-      allow get: if isAuthenticatedVerified();
+      allow get: if isAuthenticatedVerified() && request.auth.uid == userId;
       allow list: if false;
       allow create, update: if isAuthenticatedVerified()
         && request.auth.uid == userId
+        && isValidFileName(fileName)
         && isValidImageUpload();
       allow delete: if false;
     }

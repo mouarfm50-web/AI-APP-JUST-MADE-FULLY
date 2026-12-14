@@ -774,12 +774,19 @@ async function startServer(): Promise<void> {
     { createLazyProfileReviewFirestoreAdapterFromEnv },
     { createJobsRouter, FirestoreJobService },
     { createMeRouter, FirestoreAccountService },
+    {
+      createFirebaseAdminStorageSigner,
+      FirestoreKycMediaService,
+      KycMediaSigningError,
+      resolveConfiguredStorageBucket,
+    },
   ] = await Promise.all([
     import('./src/backend/profileReviewAdmin.ts'),
     import('./src/backend/firebaseAdminAuth.ts'),
     import('./src/backend/firestoreProfileReviewAdapter.ts'),
     import('./src/backend/firestoreJobService.ts'),
     import('./src/backend/firestoreAccountService.ts'),
+    import('./src/backend/kycMediaService.ts'),
   ]);
 
   const nodeEnv = (process.env.NODE_ENV ?? 'development').trim().toLowerCase();
@@ -873,6 +880,39 @@ async function startServer(): Promise<void> {
     adminPersistenceMode = adminService.hasPersistentAdapter() ? 'firestore' : 'memory';
     adminAuthModeLabel = adminConfig.authMode;
 
+    let kycMediaService: InstanceType<typeof FirestoreKycMediaService> | undefined;
+    if (profileReviewPersistence && adminConfig.target?.projectId) {
+      const storageBucket = resolveConfiguredStorageBucket(process.env);
+      let signer;
+      try {
+        signer = await createFirebaseAdminStorageSigner({
+          projectId: adminConfig.target.projectId,
+          storageBucket,
+        });
+      } catch (err) {
+        console.warn(
+          `[kyc-media] Firebase Admin Storage signer unavailable: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+        signer = {
+          async signReadUrl() {
+            throw new KycMediaSigningError({
+              httpStatus: 503,
+              code: 'KYC_MEDIA_SIGNING_UNAVAILABLE',
+              messageEn: 'Private KYC media signing is not available in this runtime environment.',
+              messageAr: 'خدمة التوقيع المؤقت لمستندات التوثيق غير متاحة في هذه البيئة.',
+            });
+          },
+        };
+      }
+      kycMediaService = new FirestoreKycMediaService({
+        db: profileReviewPersistence.getDb(),
+        signer,
+        allowedBuckets: storageBucket ? [storageBucket] : undefined,
+      });
+    }
+
     const jobsRouter = profileReviewPersistence
       ? createJobsRouter(
           new FirestoreJobService({
@@ -888,11 +928,11 @@ async function startServer(): Promise<void> {
             db: profileReviewPersistence.getDb(),
             toTimestamp: profileReviewPersistence.getToTimestamp(),
           }),
-          { resolveActor }
+          { resolveActor, kycMediaService }
         )
       : undefined;
     app = createApiApp(service, {
-      adminRouter: createAdminRouter(adminService, { resolveActor }),
+      adminRouter: createAdminRouter(adminService, { resolveActor, kycMediaService }),
       jobsRouter,
       meRouter,
       requirePersistence: isProduction,

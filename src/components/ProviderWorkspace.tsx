@@ -730,9 +730,8 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                   value={onbIdFront}
                   onChange={setOnbIdFront}
                   category="kyc"
-                  docKey="national_id_front"
+                  docKey="national_id_front_url"
                   locale={locale}
-                  placeholder="https://..."
                 />
                 <ImageUploadField
                   id="onb-id-back"
@@ -740,9 +739,8 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                   value={onbIdBack}
                   onChange={setOnbIdBack}
                   category="kyc"
-                  docKey="national_id_back"
+                  docKey="national_id_back_url"
                   locale={locale}
-                  placeholder="https://..."
                 />
               </div>
 
@@ -752,9 +750,8 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                 value={onbStorefront}
                 onChange={setOnbStorefront}
                 category="storefront"
-                docKey="storefront_photo"
+                docKey="storefront_photo_url"
                 locale={locale}
-                placeholder="https://..."
               />
 
               {onbError && (
@@ -848,10 +845,9 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                       value={corrFrontUrl}
                       onChange={setCorrFrontUrl}
                       category="kyc"
-                      docKey="national_id_front"
+                      docKey="national_id_front_url"
                       locale={locale}
                       disabled={isSuspended}
-                      placeholder="kyc/id_front.jpg"
                     />
                   )}
                   {fieldKey === 'national_id_back_url' && (
@@ -861,10 +857,9 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                       value={corrBackUrl}
                       onChange={setCorrBackUrl}
                       category="kyc"
-                      docKey="national_id_back"
+                      docKey="national_id_back_url"
                       locale={locale}
                       disabled={isSuspended}
-                      placeholder="kyc/id_back.jpg"
                     />
                   )}
                   {fieldKey === 'base_location' && (
@@ -1399,10 +1394,9 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                   value={provider.nationalIdFrontUrl}
                   onChange={(nextUrl) => onUpdateProfile({ nationalIdFrontUrl: nextUrl })}
                   category="kyc"
-                  docKey="national_id_front"
+                  docKey="national_id_front_url"
                   locale={locale}
                   disabled={isSuspended}
-                  placeholder="kyc/id_front.jpg"
                 />
                 <ImageUploadField
                   id="provider-profile-id-back"
@@ -1410,10 +1404,9 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                   value={provider.nationalIdBackUrl}
                   onChange={(nextUrl) => onUpdateProfile({ nationalIdBackUrl: nextUrl })}
                   category="kyc"
-                  docKey="national_id_back"
+                  docKey="national_id_back_url"
                   locale={locale}
                   disabled={isSuspended}
-                  placeholder="kyc/id_back.jpg"
                 />
               </div>
             </section>
@@ -1741,10 +1734,9 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                     value={storefrontUrl}
                     onChange={setStorefrontUrl}
                     category="storefront"
-                    docKey="storefront_photo"
+                    docKey="storefront_photo_url"
                     locale={locale}
                     disabled={isSuspended}
-                    placeholder="kyc/storefront_photo.jpg"
                   />
                 </div>
                 <div>

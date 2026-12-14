@@ -255,16 +255,16 @@ export function resolveAuthoritativeAdminRoleFromSnapshots(params: {
     };
   }
 
-  // Suspended user accounts NEVER retain administrative privileges
+  // Suspended or non-ACTIVE user accounts NEVER retain administrative privileges
   if (actorUserSnap?.exists && actorUserSnap.data()) {
     const accountStatus = actorUserSnap.data()!.accountStatus;
-    if (typeof accountStatus === 'string' && accountStatus !== 'ACTIVE') {
+    if (accountStatus !== 'ACTIVE') {
       return {
         ok: false,
         httpStatus: 403,
         code: 'ACCOUNT_SUSPENDED',
-        messageEn: 'Suspended accounts cannot perform administrative operations.',
-        messageAr: 'لا يمكن للحسابات الموقوفة تنفيذ العمليات الإدارية.',
+        messageEn: 'Suspended or inactive accounts cannot perform administrative operations.',
+        messageAr: 'لا يمكن للحسابات الموقوفة أو غير النشطة تنفيذ العمليات الإدارية.',
       };
     }
   }
@@ -285,14 +285,14 @@ export function resolveAuthoritativeAdminRoleFromSnapshots(params: {
   const adminStatus =
     adminData && typeof adminData.status === 'string' ? adminData.status : null;
 
-  // Explicit revocation in /admins/{uid} ALWAYS denies access (no email override!)
-  if (adminData && adminStatus && adminStatus !== 'ACTIVE') {
+  // Fail closed: any existing /admins/{uid} doc MUST explicitly declare status === 'ACTIVE'
+  if (adminData && adminStatus !== 'ACTIVE') {
     return {
       ok: false,
       httpStatus: 403,
       code: 'FORBIDDEN_ADMIN_ACCESS',
-      messageEn: 'Your administrative privileges have been revoked.',
-      messageAr: 'تم سحب صلاحياتك الإدارية ولا يمكنك الوصول.',
+      messageEn: 'Your administrative record is revoked or missing an explicit ACTIVE status.',
+      messageAr: 'سجل الصلاحيات الإدارية ملغى أو غير نشط ولا يمكنك الوصول.',
     };
   }
 
@@ -300,7 +300,17 @@ export function resolveAuthoritativeAdminRoleFromSnapshots(params: {
   let isFounder = false;
 
   if (authoritativeFounderUid && authoritativeFounderUid === actor.uid) {
-    // Sole authoritative Founder verified via /platform_ownership/founder (and not revoked in /admins)
+    // If an /admins/{uid} record exists for the Founder, it MUST explicitly hold SUPER_ADMIN
+    if (adminData && parseAdminRole(adminData.adminRole) !== 'SUPER_ADMIN') {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'FORBIDDEN_ADMIN_ACCESS',
+        messageEn: 'Founder admin record is malformed or does not match SUPER_ADMIN.',
+        messageAr: 'سجل صلاحية المؤسس غير مكتمل أو غير مطابق.',
+      };
+    }
+    // Sole authoritative Founder verified via /platform_ownership/founder (and active /admins record if present)
     resolvedRole = 'SUPER_ADMIN';
     isFounder = true;
   } else if (adminData) {
@@ -318,8 +328,14 @@ export function resolveAuthoritativeAdminRoleFromSnapshots(params: {
     } else if (parsed === 'ADMIN' || parsed === 'PROFILE_REVIEW_ADMIN') {
       resolvedRole = parsed;
     } else {
-      // Legacy active /admins/{uid} record without explicit adminRole defaults to ADMIN
-      resolvedRole = 'ADMIN';
+      // Fail closed (P0-03): NEVER default a missing/unknown adminRole to ADMIN
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'FORBIDDEN_ADMIN_ACCESS',
+        messageEn: 'Administrative record is missing an explicit valid adminRole.',
+        messageAr: 'سجل الإدارة يفتقر إلى دور إداري صريح وصالح.',
+      };
     }
   }
 

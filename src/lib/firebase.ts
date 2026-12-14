@@ -21,7 +21,6 @@ import {
   onSnapshot,
   orderBy,
   query,
-  runTransaction,
   setDoc,
   startAfter,
   updateDoc,
@@ -43,9 +42,9 @@ import {
   getGeohashCellsForRadius,
   isValidCoordinate,
 } from '../domain/geohash';
+import { validateSubmittedKycObjectPath } from '../domain/kycMedia';
 import {
   aggregateProviderCounterShards,
-  runWithContentionRetry,
   type AggregatedProviderCounters,
   type ProviderCounterShard,
 } from './shardedCounters';
@@ -135,10 +134,16 @@ export async function resolveVerifiedAdminRole(
 ): Promise<'SUPER_ADMIN' | 'ADMIN' | 'PROFILE_REVIEW_ADMIN' | null> {
   if (!user || !user.emailVerified) return null;
   try {
-    const snap = await getDoc(doc(db, 'admins', user.uid));
+    const [snap, userSnap] = await Promise.all([
+      getDoc(doc(db, 'admins', user.uid)),
+      getDoc(doc(db, 'users', user.uid)),
+    ]);
     if (!snap.exists()) return null;
+    if (userSnap.exists() && userSnap.data()?.accountStatus !== 'ACTIVE') return null;
+
     const data = snap.data();
-    if (data.status && data.status !== 'ACTIVE') return null;
+    // Fail closed (P0-03): explicit ACTIVE status and explicit valid adminRole are mandatory
+    if (data.status !== 'ACTIVE') return null;
 
     if (data.adminRole === 'SUPER_ADMIN') {
       const founderSnap = await getDoc(doc(db, 'platform_ownership', 'founder'));
@@ -153,8 +158,7 @@ export async function resolveVerifiedAdminRole(
     if (data.adminRole === 'ADMIN' || data.adminRole === 'PROFILE_REVIEW_ADMIN') {
       return data.adminRole;
     }
-    // Legacy admin record without explicit adminRole defaults to ADMIN
-    return 'ADMIN';
+    return null;
   } catch {
     return null;
   }
@@ -1044,84 +1048,8 @@ export function subscribeScopedOpenJobsByGeohash(
   );
 }
 
-/**
- * Atomic First-Valid-Accept Firestore transaction matching `firestore.rules`
- * (`existsAfter(/matches/$(jobId))` & `getAfter(/jobs/$(jobId)).data.status == 'MATCHED'`),
- * hardened with full-jitter exponential backoff retry on transient contention (`aborted`).
- * Note: Wallet debit/settlement remains admin/backend-only per security rules.
- */
-export async function acceptJobAtomicallyInFirestore(params: {
-  jobId: string;
-  customerCoverage?: number;
-  providerCoverage?: number;
-  communicationWindowHours?: number;
-  maxRetries?: number;
-}): Promise<CloudSyncResult & { attempts?: number }> {
-  const user = auth.currentUser;
-  if (!user) return { synced: false, reason: 'UNAUTHENTICATED' };
-  if (!user.emailVerified) return { synced: false, reason: 'UNVERIFIED_EMAIL' };
-
-  const jobRef = doc(db, 'jobs', params.jobId);
-  const matchRef = doc(db, 'matches', params.jobId);
-
-  try {
-    const retryRes = await runWithContentionRetry(
-      async () => {
-        await runTransaction(db, async (tx) => {
-          const [jobSnap, existingMatchSnap] = await Promise.all([
-            tx.get(jobRef),
-            tx.get(matchRef),
-          ]);
-          if (!jobSnap.exists()) {
-            throw new Error('JOB_NOT_FOUND');
-          }
-          if (existingMatchSnap.exists()) {
-            throw new Error('ALREADY_MATCHED');
-          }
-          const job = jobSnap.data();
-          if (job.status !== 'OPEN') {
-            throw new Error('ALREADY_MATCHED');
-          }
-          if (job.customerId === user.uid) {
-            throw new Error('SELF_MATCH_FORBIDDEN');
-          }
-
-          tx.update(jobRef, {
-            status: 'MATCHED',
-            updatedAt: serverTimestamp(),
-          });
-          tx.set(matchRef, {
-            id: params.jobId,
-            jobId: params.jobId,
-            customerId: job.customerId,
-            providerId: user.uid,
-            customerFee: Number(job.customerGrossFee ?? 0),
-            providerFee: Number(job.providerGrossFee ?? 0),
-            customerCoverage: Math.max(0, Number(params.customerCoverage ?? 0)),
-            providerCoverage: Math.max(0, Number(params.providerCoverage ?? 0)),
-            communicationWindowHours: Math.max(
-              1,
-              Math.min(720, Number(params.communicationWindowHours ?? 72))
-            ),
-            createdAt: serverTimestamp(),
-          });
-        });
-      },
-      { maxAttempts: params.maxRetries ?? 5, baseDelayMs: 40, maxDelayMs: 1200 }
-    );
-    return { synced: true, count: 1, attempts: retryRes.attempts };
-  } catch (error) {
-    try {
-      handleFirestoreError(error, OperationType.WRITE, `jobs/${params.jobId}`);
-    } catch (wrapped) {
-      return {
-        synced: false,
-        reason: 'ERROR',
-        errorMessage: wrapped instanceof Error ? wrapped.message : String(error),
-      };
-    }
-  }
-}
+// SECURITY (P0-01): Job acceptance & match creation are strictly server-only via
+// POST /api/jobs/:jobId/accept (see src/lib/jobsClient.ts & src/backend/firestoreJobService.ts).
 
 // =============================================================================
 // Profile Review Administration & Founder Role Management Firestore Helpers
@@ -1324,8 +1252,8 @@ export async function recordProfileReviewNoteInFirestore(payload: {
 }
 
 /**
- * Persists uploaded Firebase Storage image URLs onto the signed-in owner's
- * protected `users/{uid}/private/info` document (matches `firestore.rules`).
+ * Persists uploaded private Firebase Storage `objectPath` values onto the signed-in owner's
+ * protected `users/{uid}/private/info` document (matches `firestore.rules` P0-02 path rules).
  */
 export async function syncOwnerKycDocumentsToFirestore(payload: {
   ownerUid: string;
@@ -1344,14 +1272,39 @@ export async function syncOwnerKycDocumentsToFirestore(payload: {
   const patch: Record<string, unknown> = {
     updatedAt: serverTimestamp(),
   };
+
   if (payload.nationalIdFrontUrl) {
-    patch.nationalIdFrontUrl = payload.nationalIdFrontUrl.slice(0, 1200);
+    const check = validateSubmittedKycObjectPath({
+      rawValue: payload.nationalIdFrontUrl,
+      ownerUid: user.uid,
+      docKey: 'national_id_front_url',
+    });
+    if (!check.ok) {
+      return { synced: false, reason: 'ERROR', errorMessage: check.messageEn };
+    }
+    patch.nationalIdFrontUrl = check.objectPath;
   }
   if (payload.nationalIdBackUrl) {
-    patch.nationalIdBackUrl = payload.nationalIdBackUrl.slice(0, 1200);
+    const check = validateSubmittedKycObjectPath({
+      rawValue: payload.nationalIdBackUrl,
+      ownerUid: user.uid,
+      docKey: 'national_id_back_url',
+    });
+    if (!check.ok) {
+      return { synced: false, reason: 'ERROR', errorMessage: check.messageEn };
+    }
+    patch.nationalIdBackUrl = check.objectPath;
   }
   if (payload.storefrontPhotoUrl) {
-    patch.storefrontPhotoUrl = payload.storefrontPhotoUrl.slice(0, 1200);
+    const check = validateSubmittedKycObjectPath({
+      rawValue: payload.storefrontPhotoUrl,
+      ownerUid: user.uid,
+      docKey: 'storefront_photo_url',
+    });
+    if (!check.ok) {
+      return { synced: false, reason: 'ERROR', errorMessage: check.messageEn };
+    }
+    patch.storefrontPhotoUrl = check.objectPath;
   }
 
   try {

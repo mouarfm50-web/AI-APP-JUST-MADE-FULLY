@@ -701,6 +701,8 @@ test('firestore.indexes.json, firebase-blueprint.json, and firestore.rules stay 
   assert.ok(rulesText.includes('function isFullAdmin()'));
   assert.ok(rulesText.includes('function isProfileReviewAdmin()'));
   assert.ok(rulesText.includes("d.geohash5.matches('^[0-9b-hjkmnp-z]{5}$')"));
-  assert.ok(rulesText.includes('d.bookBalance == d.reservedBalance + d.availableBalance'));
+  const walletsIdx = rulesText.indexOf('match /wallets/{userId}');
+  const promotionsIdx = rulesText.indexOf('match /promotions/{promoId}');
+  assert.ok(rulesText.slice(walletsIdx, promotionsIdx).includes('allow create, update, delete: if false;'));
   assert.ok(!rulesText.includes('allow read, write: if true'));
 });

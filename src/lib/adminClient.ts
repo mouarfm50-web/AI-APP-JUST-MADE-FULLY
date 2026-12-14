@@ -190,6 +190,30 @@ export function getProfileDetailsViaServer(
   });
 }
 
+export interface SignedProfileDocumentUrlResponse {
+  profileId: string;
+  docKey: string;
+  objectPath: string;
+  signedUrl: string;
+  expiresAt: string;
+  ttlSeconds: number;
+  legacyUrlResolved?: boolean;
+}
+
+export function getProfileDocumentSignedUrlViaServer(
+  profileId: string,
+  docKey: string,
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<SignedProfileDocumentUrlResponse>> {
+  return requestAdminJson(
+    `/profiles/${encodeURIComponent(profileId)}/documents/${encodeURIComponent(docKey)}/signed-url`,
+    {
+      method: 'GET',
+      localDevActor,
+    }
+  );
+}
+
 export function decideProfileReviewViaServer(
   payload: {
     profileId: string;

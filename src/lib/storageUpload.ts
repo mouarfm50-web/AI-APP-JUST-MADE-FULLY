@@ -1,4 +1,4 @@
-import { getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
+import { ref, uploadBytesResumable } from 'firebase/storage';
 import { auth, storage } from './firebase';
 
 export type StorageUploadCategory = 'kyc' | 'storefront' | 'profile';
@@ -89,8 +89,17 @@ export type ImageUploadResult =
   | {
       ok: true;
       mode: 'firebase_storage' | 'local_preview';
+      /**
+       * In `firebase_storage` mode this is strictly the canonical private Storage `objectPath`
+       * (NEVER a permanent download token URL).
+       */
       url: string;
       objectPath?: string;
+      /**
+       * Transient browser-local object URL (`blob:...`) used ONLY for immediate in-page preview
+       * after a cloud upload; must NEVER be persisted to Firestore.
+       */
+      localPreviewUrl?: string;
     }
   | {
       ok: false;
@@ -115,9 +124,14 @@ function readFileAsDataUrl(file: File): Promise<string> {
 }
 
 /**
- * Uploads a verification/storefront/profile photo to Firebase Storage when signed in
- * with a verified Google/Firebase account (`storage.rules` enforces MIME, 5 MB limit,
- * and `auth.uid == userId`), or falls back to a local Data URL preview in Demo Mode.
+ * Uploads a verification/storefront/profile photo to private Firebase Storage when signed in
+ * (`storage.rules` enforces MIME, 5 MB limit, valid filename, and `auth.uid == userId`).
+ *
+ * SECURITY (P0-02):
+ * - NEVER calls `getDownloadURL()` and NEVER creates or stores permanent download tokens.
+ * - Returns ONLY the canonical `objectPath` (`users/{uid}/{category}/{file}.{ext}`) to persist.
+ * - Rejects unverified signed-in Firebase accounts instead of silently falling back to `data:`.
+ * - Local `data:` preview fallback is restricted strictly to unauthenticated offline demo mode.
  */
 export async function uploadVerificationImage(params: {
   file: File;
@@ -136,7 +150,7 @@ export async function uploadVerificationImage(params: {
   }
 
   const user = auth.currentUser;
-  if (!user || !user.emailVerified) {
+  if (!user) {
     try {
       const dataUrl = await readFileAsDataUrl(params.file);
       params.onProgress?.(100);
@@ -144,6 +158,7 @@ export async function uploadVerificationImage(params: {
         ok: true,
         mode: 'local_preview',
         url: dataUrl,
+        localPreviewUrl: dataUrl,
       };
     } catch {
       return {
@@ -153,6 +168,15 @@ export async function uploadVerificationImage(params: {
         messageAr: 'تعذر قراءة ملف الصورة للمعاينة المحلية.',
       };
     }
+  }
+
+  if (!user.emailVerified) {
+    return {
+      ok: false,
+      code: 'EMAIL_NOT_VERIFIED',
+      messageEn: 'Please verify your email address before uploading private verification documents.',
+      messageAr: 'يجب توثيق البريد الإلكتروني قبل رفع مستندات التحقق إلى التخزين السحابي.',
+    };
   }
 
   const objectPath = buildStorageObjectPath({
@@ -185,13 +209,18 @@ export async function uploadVerificationImage(params: {
       );
     });
 
-    const downloadUrl = await getDownloadURL(task.snapshot.ref);
+    const localPreviewUrl =
+      typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+        ? URL.createObjectURL(params.file)
+        : undefined;
+
     params.onProgress?.(100);
     return {
       ok: true,
       mode: 'firebase_storage',
-      url: downloadUrl,
+      url: objectPath,
       objectPath,
+      localPreviewUrl,
     };
   } catch (err) {
     const rawCode =

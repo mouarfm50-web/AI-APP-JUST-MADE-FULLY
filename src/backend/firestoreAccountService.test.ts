@@ -153,7 +153,7 @@ test('Provider activation enters Admin Profile Review queue, enforces approval b
     nowIso,
   });
 
-  // Reject raw data URI images
+  // Reject raw data URI and external HTTP(S) URL images (P0-02)
   const badImgRes = await accountService.activateProviderProfile({
     actor: { uid: 'uid_dual', email: 'dual@example.com', emailVerified: true },
     displayName: 'Tarek Workshop',
@@ -166,11 +166,29 @@ test('Provider activation enters Admin Profile Review queue, enforces approval b
     lat: 29.9602,
     lng: 31.2569,
     nationalIdFrontUrl: 'data:image/png;base64,AAA',
-    nationalIdBackUrl: 'https://storage.example/back.jpg',
+    nationalIdBackUrl: 'users/uid_dual/kyc/national_id_back_1.jpg',
     nowIso,
   });
   assert.equal(badImgRes.ok, false);
-  assert.equal(badImgRes.code, 'MISSING_REQUIRED_KYC_DOCUMENTS');
+  assert.equal(badImgRes.code, 'INVALID_KYC_OBJECT_PATH');
+
+  const externalUrlRes = await accountService.activateProviderProfile({
+    actor: { uid: 'uid_dual', email: 'dual@example.com', emailVerified: true },
+    displayName: 'Tarek Workshop',
+    phone: '01012345678',
+    providerType: 'CRAFTSMAN',
+    activityType: 'SERVICES',
+    primaryCategoryId: 'cat_plumbing',
+    workRegionIds: ['reg_maadi'],
+    baseAddress: 'Street 9, Maadi',
+    lat: 29.9602,
+    lng: 31.2569,
+    nationalIdFrontUrl: 'https://storage.example/front.jpg',
+    nationalIdBackUrl: 'https://storage.example/back.jpg',
+    nowIso,
+  });
+  assert.equal(externalUrlRes.ok, false);
+  assert.equal(externalUrlRes.code, 'INVALID_KYC_OBJECT_PATH');
 
   // Require storefront for SHOP_STORE
   const missingStoreRes = await accountService.activateProviderProfile({
@@ -184,14 +202,14 @@ test('Provider activation enters Admin Profile Review queue, enforces approval b
     baseAddress: 'Street 9, Maadi',
     lat: 29.9602,
     lng: 31.2569,
-    nationalIdFrontUrl: 'https://storage.example/front.jpg',
-    nationalIdBackUrl: 'https://storage.example/back.jpg',
+    nationalIdFrontUrl: 'users/uid_dual/kyc/national_id_front_1.jpg',
+    nationalIdBackUrl: 'users/uid_dual/kyc/national_id_back_1.jpg',
     nowIso,
   });
   assert.equal(missingStoreRes.ok, false);
   assert.equal(missingStoreRes.code, 'STOREFRONT_PHOTO_REQUIRED');
 
-  // Valid activation enters PENDING_REVIEW
+  // Valid activation with canonical private Storage objectPaths enters PENDING_REVIEW
   const actRes = await accountService.activateProviderProfile({
     actor: { uid: 'uid_dual', email: 'dual@example.com', emailVerified: true },
     displayName: 'Tarek Hardware Shop',
@@ -204,9 +222,9 @@ test('Provider activation enters Admin Profile Review queue, enforces approval b
     lat: 29.9602,
     lng: 31.2569,
     customMatchRadiusMeters: 3500,
-    nationalIdFrontUrl: 'https://storage.example/front.jpg',
-    nationalIdBackUrl: 'https://storage.example/back.jpg',
-    storefrontPhotoUrl: 'https://storage.example/store.jpg',
+    nationalIdFrontUrl: 'users/uid_dual/kyc/national_id_front_1.jpg',
+    nationalIdBackUrl: 'users/uid_dual/kyc/national_id_back_1.jpg',
+    storefrontPhotoUrl: 'users/uid_dual/storefront/storefront_photo_1.jpg',
     nowIso,
   });
   assert.equal(actRes.ok, true);
