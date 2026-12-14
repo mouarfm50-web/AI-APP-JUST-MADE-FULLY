@@ -1,10 +1,10 @@
-import { selectBestPromotionCredit } from './fees';
+import { selectBestPromotionCredit } from './fees.ts';
 import {
   queryGeoSpatialJobIndex,
   queryGeoSpatialProviderIndex,
   type GeoSpatialJobIndex,
   type GeoSpatialProviderIndex,
-} from './geohash';
+} from './geohash.ts';
 import type {
   ActivityType,
   CustomerReservation,
@@ -15,7 +15,7 @@ import type {
   ProviderProfile,
   WalletLedgerEntry,
   WalletSummary,
-} from './types';
+} from './types.ts';
 
 const EARTH_RADIUS_METERS = 6_371_000;
 const MAX_MATCH_RADIUS_METERS = 5000;

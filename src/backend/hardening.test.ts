@@ -616,7 +616,7 @@ test('8. Identical-timestamp mixed-case UID pagination yields 0 skips/0 duplicat
   assert.equal(seen.length, uids.length, `Expected all ${uids.length} profiles, got ${seen.length}`);
   assert.equal(new Set(seen).size, uids.length, 'Expected zero duplicate profiles across pages');
 
-  // Exact UID search must execute in <= 3 docReads (1 admin auth + 1 user + 1 private; zero double-read)
+  // Exact UID search must execute in <= 5 docReads (ownership + admin + actor user + target user + target private; zero double-read)
   db.resetCounters();
   const exactUidRes = await adapter.listProfiles({
     actor,
@@ -628,8 +628,8 @@ test('8. Identical-timestamp mixed-case UID pagination yields 0 skips/0 duplicat
   assert.equal(exactUidRes.data.profiles[0].profileId, 'uid_B_03');
   assert.equal(
     db.counters.docReads,
-    3,
-    `Expected exactly 3 reads for exact UID lookup (admin + user + private), got ${db.counters.docReads}`
+    5,
+    `Expected exactly 5 reads for exact UID lookup (ownership + admin + actor user + target user + target private), got ${db.counters.docReads}`
   );
   // Ensure crypto import is used cleanly (sanity check on HMAC determinism)
   assert.equal(crypto.createHash('sha256').update('ok').digest('hex').length, 64);

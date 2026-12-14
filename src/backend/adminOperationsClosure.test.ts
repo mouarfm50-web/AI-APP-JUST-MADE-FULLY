@@ -55,6 +55,20 @@ function createSeededAdminDb(): IndexValidatingFirestoreEngine {
   const db = new IndexValidatingFirestoreEngine();
   const ts = new Date('2026-12-13T00:00:00.000Z');
 
+  db.seed('platform_ownership/founder', {
+    id: 'founder',
+    ownerUid: 'admin_founder_1',
+    ownerEmail: FOUNDER_SUPER_ADMIN_EMAIL,
+    status: 'ACTIVE',
+    bootstrapCompleted: true,
+    bootstrappedAt: ts,
+    bootstrappedBy: 'admin_founder_1',
+    version: 1,
+    transferCount: 0,
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
   db.seed('admins/admin_founder_1', {
     uid: 'admin_founder_1',
     adminRole: 'SUPER_ADMIN',

@@ -5,6 +5,7 @@ import express, {
   type Request,
   type Response,
 } from 'express';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -35,6 +36,7 @@ export type PaymobActorResolution =
 
 export interface PaymobRouterOptions {
   requireAuth?: boolean;
+  requirePersistence?: boolean;
   resolveActor?: (req: Request) => Promise<PaymobActorResolution> | PaymobActorResolution;
   isFullAdmin?: (actor: PaymobAuthenticatedActor) => Promise<boolean> | boolean;
 }
@@ -84,6 +86,19 @@ export function createPaymobRouter(
 ): express.Router {
   const router = express.Router();
   const requireAuth = Boolean(options?.requireAuth);
+  const requirePersistence = Boolean(options?.requirePersistence);
+
+  const ensureDurablePersistence = (res: Response): boolean => {
+    if (requirePersistence && !service.hasPersistentAdapter()) {
+      res.status(503).json({
+        ok: false,
+        code: 'PERSISTENCE_REQUIRED',
+        messageEn: 'Durable Firestore persistence is required for payment operations in production.',
+      });
+      return false;
+    }
+    return true;
+  };
 
   const requireAuthenticatedActor = async (
     req: Request,
@@ -127,6 +142,7 @@ export function createPaymobRouter(
   router.post(
     '/intention',
     asyncRoute(async (req: Request, res: Response) => {
+      if (!ensureDurablePersistence(res)) return;
       const body = (req.body ?? {}) as Record<string, unknown>;
       let userId = typeof body.userId === 'string' ? body.userId.trim() : '';
 
@@ -203,6 +219,7 @@ export function createPaymobRouter(
   router.post(
     '/webhook',
     asyncRoute(async (req: Request, res: Response) => {
+      if (!ensureDurablePersistence(res)) return;
       const queryHmac = typeof req.query.hmac === 'string' ? req.query.hmac : '';
       const headerHmac =
         typeof req.headers['x-paymob-hmac'] === 'string' ? req.headers['x-paymob-hmac'] : '';
@@ -265,6 +282,7 @@ export function createPaymobRouter(
   router.get(
     '/status/:paymentId',
     asyncRoute(async (req: Request, res: Response) => {
+      if (!ensureDurablePersistence(res)) return;
       const actor = requireAuth ? await requireAuthenticatedActor(req, res) : null;
       if (requireAuth && !actor) return;
 
@@ -328,6 +346,7 @@ export function createPaymobRouter(
   router.get(
     '/user/:userId',
     asyncRoute(async (req: Request, res: Response) => {
+      if (!ensureDurablePersistence(res)) return;
       const actor = requireAuth ? await requireAuthenticatedActor(req, res) : null;
       if (requireAuth && !actor) return;
 
@@ -686,149 +705,190 @@ async function startServer(): Promise<void> {
     import('./src/backend/firestoreJobService.ts'),
   ]);
 
-  let adminConfig;
+  const nodeEnv = (process.env.NODE_ENV ?? 'development').trim().toLowerCase();
+  const isProduction = nodeEnv === 'production';
+
+  let adminConfig: Awaited<ReturnType<typeof validateAdminRuntimeSecurityConfig>> | null = null;
+  let persistenceBlockedInProd = false;
   try {
     adminConfig = validateAdminRuntimeSecurityConfig(process.env);
   } catch (err) {
-    console.error(
-      `Admin backend security configuration failed: ${err instanceof Error ? err.message : String(err)}`
-    );
-    process.exit(1);
-  }
-
-  let profileReviewPersistence;
-  if (adminConfig.persistenceEnabled) {
-    try {
-      const prBinding = await createLazyProfileReviewFirestoreAdapterFromEnv(process.env);
-      profileReviewPersistence = prBinding?.adapter;
-    } catch (err) {
-      console.error(
-        `Profile Review Firestore adapter initialization failed: ${
-          err instanceof Error ? err.message : String(err)
-        }`
+    const msg = err instanceof Error ? err.message : String(err);
+    if (isProduction && msg.startsWith('INCOMPLETE_PERSISTENCE_CONFIG:')) {
+      persistenceBlockedInProd = true;
+      console.warn(
+        `[fail-closed] ${msg} Serving frontend SPA and /api/health while failing closed (503 PERSISTENCE_REQUIRED) on /api/admin/*, /api/jobs/*, and payment operations.`
       );
+    } else {
+      console.error(`Admin backend security configuration failed: ${msg}`);
       process.exit(1);
     }
   }
 
-  let resolveActor;
-  if (adminConfig.authMode === 'firebase') {
-    try {
-      const verifier = await createFirebaseAdminIdTokenVerifier({
-        projectId: adminConfig.target!.projectId,
+  let app: Express;
+  let adminPersistenceMode = 'memory';
+  let adminAuthModeLabel = 'firebase';
+
+  if (persistenceBlockedInProd || !adminConfig) {
+    const failClosedRouter = express.Router();
+    failClosedRouter.use((_req: Request, res: Response) => {
+      res.status(503).json({
+        ok: false,
+        code: 'PERSISTENCE_REQUIRED',
+        messageEn:
+          'Durable Firestore persistence is required for admin and job backend operations in production.',
       });
-      resolveActor = createFirebaseBearerActorResolver({
-        verifier,
-        checkRevoked: adminConfig.checkRevoked,
-      });
-    } catch (err) {
-      console.error(
-        `Firebase Admin Auth initialization failed: ${
-          err instanceof Error ? err.message : String(err)
-        }`
-      );
-      process.exit(1);
-    }
+    });
+
+    app = createApiApp(service, {
+      adminRouter: failClosedRouter,
+      jobsRouter: failClosedRouter,
+      paymobOptions: {
+        requireAuth: true,
+        requirePersistence: true,
+      },
+    });
+    adminPersistenceMode = 'disabled_fail_closed';
   } else {
-    resolveActor = createLocalDevActorResolver();
-  }
+    let profileReviewPersistence;
+    if (adminConfig.persistenceEnabled) {
+      try {
+        const prBinding = await createLazyProfileReviewFirestoreAdapterFromEnv(process.env);
+        profileReviewPersistence = prBinding?.adapter;
+      } catch (err) {
+        console.error(
+          `Profile Review Firestore adapter initialization failed: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+        process.exit(1);
+      }
+    }
 
-  const adminService = new ProfileReviewAdminService({
-    persistence: profileReviewPersistence,
-  });
-  const jobsRouter = profileReviewPersistence
-    ? createJobsRouter(
-        new FirestoreJobService({
-          db: profileReviewPersistence.getDb(),
-          toTimestamp: profileReviewPersistence.getToTimestamp(),
-        }),
-        { resolveActor }
-      )
-    : undefined;
-  const app = createApiApp(service, {
-    adminRouter: createAdminRouter(adminService, { resolveActor }),
-    jobsRouter,
-    paymobOptions:
-      adminConfig.authMode === 'firebase'
-        ? {
-            requireAuth: true,
-            resolveActor: async (req) => {
-              try {
-                const actor = await resolveActor(req);
-                if (!actor || !actor.uid) {
+    let resolveActor;
+    if (adminConfig.authMode === 'firebase') {
+      try {
+        const verifier = await createFirebaseAdminIdTokenVerifier({
+          projectId: adminConfig.target!.projectId,
+        });
+        resolveActor = createFirebaseBearerActorResolver({
+          verifier,
+          checkRevoked: adminConfig.checkRevoked,
+        });
+      } catch (err) {
+        console.error(
+          `Firebase Admin Auth initialization failed: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+        process.exit(1);
+      }
+    } else {
+      resolveActor = createLocalDevActorResolver();
+    }
+
+    const adminService = new ProfileReviewAdminService({
+      persistence: profileReviewPersistence,
+    });
+    adminPersistenceMode = adminService.hasPersistentAdapter() ? 'firestore' : 'memory';
+    adminAuthModeLabel = adminConfig.authMode;
+
+    const jobsRouter = profileReviewPersistence
+      ? createJobsRouter(
+          new FirestoreJobService({
+            db: profileReviewPersistence.getDb(),
+            toTimestamp: profileReviewPersistence.getToTimestamp(),
+          }),
+          { resolveActor }
+        )
+      : undefined;
+    app = createApiApp(service, {
+      adminRouter: createAdminRouter(adminService, { resolveActor }),
+      jobsRouter,
+      paymobOptions:
+        adminConfig.authMode === 'firebase'
+          ? {
+              requireAuth: true,
+              requirePersistence: isProduction,
+              resolveActor: async (req) => {
+                try {
+                  const actor = await resolveActor(req);
+                  if (!actor || !actor.uid) {
+                    return {
+                      ok: false,
+                      httpStatus: 401,
+                      code: 'UNAUTHENTICATED',
+                      messageEn: 'Authentication is required for this payment endpoint.',
+                      messageAr: 'يجب تسجيل الدخول للوصول إلى نقطة الدفع.',
+                    };
+                  }
+                  return { ok: true, actor };
+                } catch (err) {
+                  const authErr = err as {
+                    httpStatus?: number;
+                    code?: string;
+                    messageEn?: string;
+                    messageAr?: string;
+                  };
                   return {
                     ok: false,
-                    httpStatus: 401,
-                    code: 'UNAUTHENTICATED',
-                    messageEn: 'Authentication is required for this payment endpoint.',
-                    messageAr: 'يجب تسجيل الدخول للوصول إلى نقطة الدفع.',
+                    httpStatus: typeof authErr.httpStatus === 'number' ? authErr.httpStatus : 401,
+                    code: typeof authErr.code === 'string' ? authErr.code : 'INVALID_ID_TOKEN',
+                    messageEn:
+                      typeof authErr.messageEn === 'string'
+                        ? authErr.messageEn
+                        : 'Invalid or expired Firebase ID token.',
+                    messageAr:
+                      typeof authErr.messageAr === 'string'
+                        ? authErr.messageAr
+                        : 'رمز التحقق من الهوية غير صالح أو منتهي الصلاحية.',
                   };
                 }
-                return { ok: true, actor };
-              } catch (err) {
-                const authErr = err as {
-                  httpStatus?: number;
-                  code?: string;
-                  messageEn?: string;
-                  messageAr?: string;
-                };
-                return {
-                  ok: false,
-                  httpStatus: typeof authErr.httpStatus === 'number' ? authErr.httpStatus : 401,
-                  code: typeof authErr.code === 'string' ? authErr.code : 'INVALID_ID_TOKEN',
-                  messageEn:
-                    typeof authErr.messageEn === 'string'
-                      ? authErr.messageEn
-                      : 'Invalid or expired Firebase ID token.',
-                  messageAr:
-                    typeof authErr.messageAr === 'string'
-                      ? authErr.messageAr
-                      : 'رمز التحقق من الهوية غير صالح أو منتهي الصلاحية.',
-                };
-              }
-            },
-            isFullAdmin: async (actor) => {
-              const authz = await adminService.authorize(
-                {
-                  uid: actor.uid,
-                  email: actor.email ?? '',
-                  emailVerified: Boolean(actor.emailVerified),
-                },
-                'wallet:manage'
-              );
-              return authz.ok;
-            },
-          }
-        : undefined,
-  });
-
-  if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
+              },
+              isFullAdmin: async (actor) => {
+                const authz = await adminService.authorize(
+                  {
+                    uid: actor.uid,
+                    email: actor.email ?? '',
+                    emailVerified: Boolean(actor.emailVerified),
+                  },
+                  'wallet:manage'
+                );
+                return authz.ok;
+              },
+            }
+          : undefined,
     });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(__dirname, 'dist');
+  }
+
+  const distDir = path.resolve(__dirname, 'dist');
+  const distIndexPath = path.join(distDir, 'index.html');
+  if (isProduction && fs.existsSync(distIndexPath)) {
     app.use(express.static(distDir, { index: false }));
     app.get('*', (req: Request, res: Response, next) => {
       if (req.path.startsWith('/api/')) {
         res.status(404).json({ ok: false, code: 'NOT_FOUND' });
         return;
       }
-      res.sendFile(path.join(distDir, 'index.html'), (err) => {
+      res.sendFile(distIndexPath, (err) => {
         if (err) next(err);
       });
     });
+  } else {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
   }
 
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(
       `Sanayee server listening on http://0.0.0.0:${PORT} ` +
         `(paymobPersistence=${firestoreBinding ? 'firestore' : 'memory'}, ` +
-        `adminPersistence=${adminService.hasPersistentAdapter() ? 'firestore' : 'memory'}, ` +
-        `adminAuth=${adminConfig.authMode})`
+        `adminPersistence=${adminPersistenceMode}, ` +
+        `adminAuth=${adminAuthModeLabel})`
     );
   });
   attachShutdownHandlers(server);

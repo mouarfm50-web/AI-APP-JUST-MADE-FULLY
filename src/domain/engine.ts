@@ -3,13 +3,13 @@ import {
   computeWalletSummary,
   findEligibleProvidersForJob,
   isActivityCompatible,
-} from './eligibility';
+} from './eligibility.ts';
 import {
   createJobCommercialSnapshot,
   getEarmarkedPromotionCreditIds,
   selectBestPromotionCredit,
-} from './fees';
-import { computeGeoFields } from './geohash';
+} from './fees.ts';
+import { computeGeoFields } from './geohash.ts';
 import type {
   AccountStatus,
   ActivityType,
@@ -30,7 +30,7 @@ import type {
   PromotionCredit,
   PromotionTargetRole,
   ProviderType,
-} from './types';
+} from './types.ts';
 
 export type EngineResult<T = undefined> =
   | { ok: true; state: MarketplaceState; data: T }

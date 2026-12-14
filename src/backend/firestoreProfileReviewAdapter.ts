@@ -59,9 +59,19 @@ import {
   FirestoreAdminOperationsAdapter,
   type FirestoreAdminOperationsBackend,
 } from './firestoreAdminOperationsAdapter.ts';
+import {
+  FOUNDER_OWNERSHIP_DOC_PATH,
+  FirestoreFounderOwnershipService,
+  resolveAuthoritativeAdminRoleFromSnapshots,
+  type FounderBootstrapPolicy,
+} from './firestoreFounderOwnership.ts';
+
+export type ProfileReviewFirestoreClientLike = ProfileReviewFirestoreClient;
+export type ProfileReviewDocRefLike = FirestoreDocRefLike;
+export type ProfileReviewDocSnapshotLike = FirestoreDocSnapshotLike;
+export type ProfileReviewTransactionLike = FirestoreTransactionLike;
 
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
-const DEFAULT_FOUNDER_EMAIL = 'coolmou245@gmail.com';
 const MAX_QUERY_LIMIT = 50;
 const GET_ALL_BATCH_SIZE = 100;
 
@@ -249,6 +259,8 @@ export interface ProfileReviewPersistenceBackend {
   >;
 
   getAdminOperationsAdapter?(): FirestoreAdminOperationsBackend;
+
+  getFounderOwnershipService?(): FirestoreFounderOwnershipService;
 }
 
 function toIsoString(val: unknown, fallbackIso: string): string {
@@ -711,31 +723,38 @@ function buildReviewableProfileSummary(
 export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPersistenceBackend {
   private readonly db: ProfileReviewFirestoreClient;
   private readonly toTimestamp: FirestoreTimestampFactory;
-  private readonly founderEmail: string;
   private readonly lookupTargetAuthUser?: TargetAuthStatusLookup;
   private readonly lookupTargetByEmail?: TargetEmailToUidLookup;
   private readonly adminOpsAdapter: FirestoreAdminOperationsAdapter;
+  private readonly founderOwnershipService: FirestoreFounderOwnershipService;
 
   constructor(options: {
     db: ProfileReviewFirestoreClient;
     toTimestamp?: FirestoreTimestampFactory;
-    founderSuperAdminEmail?: string;
+    bootstrapPolicy?: FounderBootstrapPolicy;
     lookupTargetAuthUser?: TargetAuthStatusLookup;
     lookupTargetByEmail?: TargetEmailToUidLookup;
   }) {
     this.db = options.db;
     this.toTimestamp = options.toTimestamp ?? ((iso) => new Date(iso));
-    this.founderEmail = normalizeEmail(options.founderSuperAdminEmail ?? DEFAULT_FOUNDER_EMAIL);
     this.lookupTargetAuthUser = options.lookupTargetAuthUser;
     this.lookupTargetByEmail = options.lookupTargetByEmail;
     this.adminOpsAdapter = new FirestoreAdminOperationsAdapter({
       db: this.db,
       toTimestamp: this.toTimestamp,
     });
+    this.founderOwnershipService = new FirestoreFounderOwnershipService({
+      db: this.db,
+      bootstrapPolicy: options.bootstrapPolicy,
+    });
   }
 
   getAdminOperationsAdapter(): FirestoreAdminOperationsBackend {
     return this.adminOpsAdapter;
+  }
+
+  getFounderOwnershipService(): FirestoreFounderOwnershipService {
+    return this.founderOwnershipService;
   }
 
   getDb(): ProfileReviewFirestoreClient {
@@ -798,14 +817,16 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
   }
 
   /**
-   * Authoritatively resolves an actor's role from a pre-read `/admins/{uid}` snapshot
-   * (plus Founder bootstrap email parity with `firestore.rules`).
+   * Authoritatively resolves an actor's role from pre-read `/platform_ownership/founder`,
+   * `/admins/{uid}`, and `/users/{uid}` snapshots. Zero email-based bypasses.
    */
   private evaluateAdminActorFromSnapshot(
     actor: AdminActorIdentity | null | undefined,
+    ownershipSnap: FirestoreDocSnapshotLike | null,
     adminSnap: FirestoreDocSnapshotLike | null,
+    actorUserSnap: FirestoreDocSnapshotLike | null,
     permission: AdminPermission
-  ): AdapterResult<ResolvedAdminActor> {
+  ): AdapterResult<ResolvedAdminActor & { isFounder: boolean; founderUid: string | null }> {
     if (!actor || !actor.uid || !VALID_ID_REGEX.test(actor.uid)) {
       return {
         ok: false,
@@ -816,67 +837,33 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
       };
     }
 
-    if (!actor.emailVerified) {
-      return {
-        ok: false,
-        httpStatus: 403,
-        code: 'EMAIL_NOT_VERIFIED',
-        messageEn: 'A verified email address is required for administrative access.',
-        messageAr: 'يتطلب هذا الإجراء بريداً إلكترونياً موثقاً.',
-      };
+    const authz = resolveAuthoritativeAdminRoleFromSnapshots({
+      actor,
+      ownershipSnap,
+      actorAdminSnap: adminSnap,
+      actorUserSnap,
+      requiredPermission: permission,
+    });
+    if (!authz.ok) {
+      return authz;
     }
 
-    const normalizedEmail = (actor.email ?? '').trim().toLowerCase();
-    let resolvedRole: AdminRole | null = null;
-    let resolvedEmail = actor.email?.trim() ?? '';
-
-    if (adminSnap?.exists) {
-      const data = adminSnap.data() ?? {};
-      const status = typeof data.status === 'string' ? data.status : 'ACTIVE';
-      if (status === 'ACTIVE') {
-        resolvedRole = parseAdminRole(data.adminRole) ?? 'ADMIN';
-        if (!resolvedEmail && typeof data.email === 'string') {
-          resolvedEmail = data.email;
-        }
-      } else {
-        // Explicit REVOKED record immediately denies access (unless Founder bootstrap)
-        resolvedRole = null;
-      }
-    }
-
-    // Founder bootstrap parity with `firestore.rules` (`request.auth.token.email == 'coolmou245@gmail.com'`)
-    if (!resolvedRole && normalizedEmail && normalizedEmail === this.founderEmail) {
-      resolvedRole = 'SUPER_ADMIN';
-    }
-
-    if (!resolvedRole) {
-      return {
-        ok: false,
-        httpStatus: 403,
-        code: 'FORBIDDEN_ADMIN_ACCESS',
-        messageEn: 'You do not hold an active administrative role.',
-        messageAr: 'غير مصرح لك بالوصول إلى صلاحيات الإدارة.',
-      };
-    }
-
-    if (!hasAdminPermission(resolvedRole, permission)) {
-      return {
-        ok: false,
-        httpStatus: 403,
-        code: 'INSUFFICIENT_ADMIN_PERMISSION',
-        messageEn: `Role ${resolvedRole} is not permitted to perform ${permission}.`,
-        messageAr: `دورك الحالي (${resolvedRole}) لا يملك صلاحية (${permission}).`,
-      };
-    }
+    const adminEmail =
+      adminSnap?.exists && typeof adminSnap.data()?.email === 'string'
+        ? String(adminSnap.data()?.email)
+        : '';
+    const resolvedEmail = actor.email?.trim() || adminEmail;
 
     return {
       ok: true,
       httpStatus: 200,
       data: {
-        role: resolvedRole,
+        role: authz.data.role,
         actorId: actor.uid,
         actorName: actor.displayName?.trim() || resolvedEmail || actor.uid,
         email: resolvedEmail,
+        isFounder: authz.data.isFounder,
+        founderUid: authz.data.founderUid,
       },
     };
   }
@@ -886,10 +873,20 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
     permission: AdminPermission
   ): Promise<AdapterResult<ResolvedAdminActor>> {
     if (!actor || !actor.uid || !VALID_ID_REGEX.test(actor.uid)) {
-      return this.evaluateAdminActorFromSnapshot(actor, null, permission);
+      return this.evaluateAdminActorFromSnapshot(actor, null, null, null, permission);
     }
-    const adminSnap = await this.db.doc(`admins/${actor.uid}`).get();
-    return this.evaluateAdminActorFromSnapshot(actor, adminSnap, permission);
+    const [ownershipSnap, adminSnap, userSnap] = await Promise.all([
+      this.db.doc(FOUNDER_OWNERSHIP_DOC_PATH).get(),
+      this.db.doc(`admins/${actor.uid}`).get(),
+      this.db.doc(`users/${actor.uid}`).get(),
+    ]);
+    return this.evaluateAdminActorFromSnapshot(
+      actor,
+      ownershipSnap,
+      adminSnap,
+      userSnap,
+      permission
+    );
   }
 
   async listProfiles(params: {
@@ -1261,7 +1258,9 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
       ? deterministicId('aud', `decision:${params.profileId}`, idemKey)
       : generateId('aud');
 
+    const ownershipRef = this.db.doc(FOUNDER_OWNERSHIP_DOC_PATH);
     const actorAdminRef = this.db.doc(`admins/${params.actor.uid}`);
+    const actorUserRef = this.db.doc(`users/${params.actor.uid}`);
     const userRef = this.db.doc(`users/${params.profileId}`);
     const privateRef = this.db.doc(`users/${params.profileId}/private/info`);
     const reviewRef = this.db.doc(`profile_reviews/${reviewId}`);
@@ -1285,17 +1284,22 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
           }>
         >(async (tx) => {
           // Phase 1: ALL READS BEFORE ANY WRITES
-      const [actorAdminSnap, userSnap, privateSnap, existingReviewSnap] = await Promise.all([
-        tx.get(actorAdminRef),
-        tx.get(userRef),
-        tx.get(privateRef),
-        idemKey ? tx.get(reviewRef) : Promise.resolve(null),
-      ]);
+      const [ownershipSnap, actorAdminSnap, actorUserSnap, userSnap, privateSnap, existingReviewSnap] =
+        await Promise.all([
+          tx.get(ownershipRef),
+          tx.get(actorAdminRef),
+          tx.get(actorUserRef),
+          tx.get(userRef),
+          tx.get(privateRef),
+          idemKey ? tx.get(reviewRef) : Promise.resolve(null),
+        ]);
 
       // Phase 2: AUTHORIZATION & VALIDATION
       const authz = this.evaluateAdminActorFromSnapshot(
         params.actor,
+        ownershipSnap,
         actorAdminSnap,
+        actorUserSnap,
         'profile:review'
       );
       if (!authz.ok) return authz;
@@ -1545,7 +1549,9 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
       ? deterministicId('aud', `note:${params.profileId}`, idemKey)
       : generateId('aud');
 
+    const ownershipRef = this.db.doc(FOUNDER_OWNERSHIP_DOC_PATH);
     const actorAdminRef = this.db.doc(`admins/${params.actor.uid}`);
+    const actorUserRef = this.db.doc(`users/${params.actor.uid}`);
     const userRef = this.db.doc(`users/${params.profileId}`);
     const noteRef = this.db.doc(`profile_review_notes/${noteId}`);
     const auditRef = this.db.doc(`audit_logs/${auditId}`);
@@ -1558,14 +1564,23 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
           AdapterResult<{ reviewNote: ProfileReviewNote; duplicate?: boolean }>
         >(async (tx) => {
           // Phase 1: ALL READS FIRST
-      const [actorAdminSnap, userSnap, existingNoteSnap] = await Promise.all([
-        tx.get(actorAdminRef),
-        tx.get(userRef),
-        idemKey ? tx.get(noteRef) : Promise.resolve(null),
-      ]);
+      const [ownershipSnap, actorAdminSnap, actorUserSnap, userSnap, existingNoteSnap] =
+        await Promise.all([
+          tx.get(ownershipRef),
+          tx.get(actorAdminRef),
+          tx.get(actorUserRef),
+          tx.get(userRef),
+          idemKey ? tx.get(noteRef) : Promise.resolve(null),
+        ]);
 
       // Phase 2: AUTH & VALIDATION
-      const authz = this.evaluateAdminActorFromSnapshot(params.actor, actorAdminSnap, 'profile:note');
+      const authz = this.evaluateAdminActorFromSnapshot(
+        params.actor,
+        ownershipSnap,
+        actorAdminSnap,
+        actorUserSnap,
+        'profile:note'
+      );
       if (!authz.ok) return authz;
 
       if (existingNoteSnap?.exists && existingNoteSnap.data()) {
@@ -1985,7 +2000,6 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
     }
 
     if (
-      needle === this.founderEmail ||
       needle === params.actor.uid.toLowerCase() ||
       (params.actor.email && needle === params.actor.email.trim().toLowerCase())
     ) {
@@ -2066,7 +2080,9 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
       ? deterministicId('aud', `assign:${targetUid}`, idemKey)
       : generateId('aud');
 
+    const ownershipRef = this.db.doc(FOUNDER_OWNERSHIP_DOC_PATH);
     const actorAdminRef = this.db.doc(`admins/${params.actor.uid}`);
+    const actorUserRef = this.db.doc(`users/${params.actor.uid}`);
     const targetUserRef = this.db.doc(`users/${targetUid}`);
     const targetPrivateRef = this.db.doc(`users/${targetUid}/private/info`);
     const targetAdminRef = this.db.doc(`admins/${targetUid}`);
@@ -2090,13 +2106,17 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
         >(async (tx) => {
           // Phase 1: ALL READS BEFORE WRITES
       const [
+        ownershipSnap,
         actorAdminSnap,
+        actorUserSnap,
         targetUserSnap,
         targetPrivateSnap,
         targetAdminSnap,
         existingHistorySnap,
       ] = await Promise.all([
+        tx.get(ownershipRef),
         tx.get(actorAdminRef),
+        tx.get(actorUserRef),
         tx.get(targetUserRef),
         tx.get(targetPrivateRef),
         tx.get(targetAdminRef),
@@ -2104,7 +2124,13 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
       ]);
 
       // Phase 2: AUTHORIZATION & VALIDATION
-      const authz = this.evaluateAdminActorFromSnapshot(params.actor, actorAdminSnap, 'roles:assign');
+      const authz = this.evaluateAdminActorFromSnapshot(
+        params.actor,
+        ownershipSnap,
+        actorAdminSnap,
+        actorUserSnap,
+        'roles:assign'
+      );
       if (!authz.ok) return authz;
       if (authz.data.role !== 'SUPER_ADMIN') {
         return {
@@ -2151,7 +2177,7 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
       const targetPrivate = targetPrivateSnap.exists ? targetPrivateSnap.data() ?? {} : {};
       const targetEmail = typeof targetPrivate.email === 'string' ? targetPrivate.email.trim() : '';
 
-      if (targetEmail.toLowerCase() === this.founderEmail) {
+      if (authz.data.founderUid && targetUid === authz.data.founderUid) {
         return {
           ok: false,
           httpStatus: 403,
@@ -2378,7 +2404,9 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
       ? deterministicId('aud', `revoke:${params.targetUserId}`, idemKey)
       : generateId('aud');
 
+    const ownershipRef = this.db.doc(FOUNDER_OWNERSHIP_DOC_PATH);
     const actorAdminRef = this.db.doc(`admins/${params.actor.uid}`);
+    const actorUserRef = this.db.doc(`users/${params.actor.uid}`);
     const targetAdminRef = this.db.doc(`admins/${params.targetUserId}`);
     const targetUserRef = this.db.doc(`users/${params.targetUserId}`);
     const historyRef = this.db.doc(`admin_role_history/${historyId}`);
@@ -2400,16 +2428,30 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
           }>
         >(async (tx) => {
           // Phase 1: ALL READS FIRST
-      const [actorAdminSnap, targetAdminSnap, targetUserSnap, existingHistorySnap] =
-        await Promise.all([
-          tx.get(actorAdminRef),
-          tx.get(targetAdminRef),
-          tx.get(targetUserRef),
-          idemKey ? tx.get(historyRef) : Promise.resolve(null),
-        ]);
+      const [
+        ownershipSnap,
+        actorAdminSnap,
+        actorUserSnap,
+        targetAdminSnap,
+        targetUserSnap,
+        existingHistorySnap,
+      ] = await Promise.all([
+        tx.get(ownershipRef),
+        tx.get(actorAdminRef),
+        tx.get(actorUserRef),
+        tx.get(targetAdminRef),
+        tx.get(targetUserRef),
+        idemKey ? tx.get(historyRef) : Promise.resolve(null),
+      ]);
 
       // Phase 2: AUTH & VALIDATION
-      const authz = this.evaluateAdminActorFromSnapshot(params.actor, actorAdminSnap, 'roles:revoke');
+      const authz = this.evaluateAdminActorFromSnapshot(
+        params.actor,
+        ownershipSnap,
+        actorAdminSnap,
+        actorUserSnap,
+        'roles:revoke'
+      );
       if (!authz.ok) return authz;
       if (authz.data.role !== 'SUPER_ADMIN') {
         return {
@@ -2662,10 +2704,17 @@ export async function createLazyProfileReviewFirestoreAdapterFromEnv(
     lookupTargetByEmail = undefined;
   }
 
+  const bootstrapPolicy: FounderBootstrapPolicy = {
+    enabled: (env.FOUNDER_BOOTSTRAP_ENABLED ?? 'false').trim().toLowerCase() === 'true',
+    secret: env.FOUNDER_BOOTSTRAP_SECRET?.trim() || undefined,
+    allowedUid: env.FOUNDER_BOOTSTRAP_UID?.trim() || undefined,
+    allowedEmail: env.FOUNDER_BOOTSTRAP_EMAIL?.trim().toLowerCase() || undefined,
+  };
+
   const adapter = new FirestoreProfileReviewPersistenceAdapter({
     db,
     toTimestamp: (iso) => fsMod.Timestamp.fromDate(new Date(iso)),
-    founderSuperAdminEmail: env.FOUNDER_SUPER_ADMIN_EMAIL ?? DEFAULT_FOUNDER_EMAIL,
+    bootstrapPolicy,
     lookupTargetByEmail,
   });
 

@@ -31,6 +31,13 @@ import {
   type FirestoreTimestampFactory,
 } from './firestorePaymobAdapter.ts';
 import type { ProfileReviewFirestoreClient } from './firestoreProfileReviewAdapter.ts';
+import {
+  extractValidWalletCents,
+  fromPiastresStrict,
+  releaseJobReservationStrictInTx,
+  toPiastresStrict,
+  type ReservationDiscrepancyCode,
+} from './reservationRelease.ts';
 
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 
@@ -95,7 +102,7 @@ export interface JobReservationRecord {
   id: string;
   jobId: string;
   customerId: string;
-  status: 'ACTIVE' | 'CONSUMED' | 'RELEASED';
+  status: 'ACTIVE' | 'CONSUMED' | 'RELEASED' | 'RECONCILIATION_REQUIRED';
   reservedAmountEgp: number;
   grossFeeEgp: number;
   idempotencyKey: string;
@@ -676,6 +683,9 @@ export class FirestoreJobService {
       status: 'EXPIRED';
       duplicate: boolean;
       releasedAmountEgp: number;
+      reconciliationRequired?: boolean;
+      reconciliationCode?: ReservationDiscrepancyCode;
+      reconciliationId?: string;
       walletSnapshot: {
         bookBalance: number;
         reservedBalance: number;
@@ -709,7 +719,9 @@ export class FirestoreJobService {
     const jobRef = this.db.doc(`jobs/${jobId}`);
     const resvRef = this.db.doc(`job_reservations/${jobId}`);
     const walletRef = this.db.doc(`wallets/${customerId}`);
+    const reconciliationRef = this.db.doc(`reservation_reconciliations/${jobId}`);
     const auditRef = this.db.doc(`audit_logs/aud_jobcan_${jobId}`);
+    const reconciliationAuditRef = this.db.doc(`audit_logs/aud_resvrec_can_${jobId}`);
 
     const retryRes = await runWithContentionRetry(
       () =>
@@ -741,12 +753,12 @@ export class FirestoreJobService {
             };
           }
 
-          const wd = walletSnap.exists ? walletSnap.data() ?? {} : {};
-          const prevBookCents = toCents(Number(wd.bookBalance ?? 0));
-          const prevReservedCents = toCents(Number(wd.reservedBalance ?? 0));
-          const prevAvailableCents = toCents(
-            Number(wd.availableBalance ?? fromCents(prevBookCents - prevReservedCents))
+          const walletCheck = extractValidWalletCents(
+            walletSnap.exists ? walletSnap.data() : undefined
           );
+          const safeWalletSnap = walletCheck.ok
+            ? walletCheck.snapshot
+            : { bookBalance: 0, reservedBalance: 0, availableBalance: 0 };
 
           if (jd.status === 'MATCHED') {
             return {
@@ -760,6 +772,9 @@ export class FirestoreJobService {
 
           // Duplicate cancel / already expired -> idempotent no-op (ZERO double-release)
           if (jd.status === 'EXPIRED') {
+            const resvStatus = resvSnap.exists ? resvSnap.data()?.status : undefined;
+            const recRequired =
+              resvStatus === 'RECONCILIATION_REQUIRED' || Boolean(jd.reservationReconciliationRequired);
             return {
               ok: true as const,
               httpStatus: 200,
@@ -768,63 +783,65 @@ export class FirestoreJobService {
                 status: 'EXPIRED' as const,
                 duplicate: true,
                 releasedAmountEgp: 0,
-                walletSnapshot: {
-                  bookBalance: fromCents(prevBookCents),
-                  reservedBalance: fromCents(prevReservedCents),
-                  availableBalance: fromCents(prevAvailableCents),
-                },
+                ...(recRequired
+                  ? { reconciliationRequired: true, reconciliationId: jobId }
+                  : {}),
+                walletSnapshot: safeWalletSnap,
               },
             };
           }
 
-          let releasedCents = 0;
-          let nextReservedCents = prevReservedCents;
-          let nextAvailableCents = prevAvailableCents;
+          const expectedJobFeeEgp =
+            typeof jd.customerGrossFee === 'number' && Number.isFinite(jd.customerGrossFee)
+              ? jd.customerGrossFee
+              : null;
 
-          if (resvSnap.exists && resvSnap.data()) {
-            const rd = resvSnap.data()!;
-            if (rd.status === 'ACTIVE') {
-              const targetReleaseCents = toCents(Number(rd.reservedAmountEgp ?? 0));
-              releasedCents = Math.min(prevReservedCents, targetReleaseCents);
-              nextReservedCents = prevReservedCents - releasedCents;
-              nextAvailableCents = prevAvailableCents + releasedCents;
+          const nowTs = this.toTimestamp(nowIso);
+          const releaseOutcome = releaseJobReservationStrictInTx({
+            tx,
+            jobId,
+            customerId,
+            expectedJobFeeEgp,
+            resvRef,
+            resvSnap,
+            walletRef,
+            walletSnap,
+            reconciliationRef,
+            auditRef: reconciliationAuditRef,
+            triggerSource: 'CUSTOMER_CANCEL',
+            releaseReason: 'CUSTOMER_CANCELLED',
+            actorId: customerId,
+            nowDate: new Date(nowIso),
+          });
 
-              tx.set(resvRef, {
-                ...rd,
-                status: 'RELEASED',
-                releaseReason: 'CUSTOMER_CANCELLED',
-                releasedAt: this.toTimestamp(nowIso),
-                updatedAt: this.toTimestamp(nowIso),
-              });
-            }
-          }
-
-          if (prevBookCents !== nextReservedCents + nextAvailableCents) {
-            return {
-              ok: false as const,
-              httpStatus: 500,
-              code: 'WALLET_INVARIANT_BROKEN',
-              messageEn: 'Wallet balance invariant check failed during reservation release.',
-              messageAr: 'تعذر التحقق من توازن المحفظة عند فك الحجز.',
-            };
-          }
-
-          if (releasedCents > 0) {
-            tx.set(walletRef, {
-              ...wd,
-              ownerId: customerId,
-              currency: 'EGP',
-              bookBalance: fromCents(prevBookCents),
-              reservedBalance: fromCents(nextReservedCents),
-              availableBalance: fromCents(nextAvailableCents),
-              updatedAt: this.toTimestamp(nowIso),
+          if (releaseOutcome.outcome === 'RECONCILIATION_REQUIRED') {
+            tx.set(jobRef, {
+              ...jd,
+              status: 'EXPIRED',
+              reservationReconciliationRequired: true,
+              updatedAt: nowTs,
             });
+
+            return {
+              ok: true as const,
+              httpStatus: 200,
+              data: {
+                jobId,
+                status: 'EXPIRED' as const,
+                duplicate: false,
+                releasedAmountEgp: 0,
+                reconciliationRequired: true,
+                reconciliationCode: releaseOutcome.code,
+                reconciliationId: releaseOutcome.reconciliationId,
+                walletSnapshot: releaseOutcome.walletSnapshot ?? safeWalletSnap,
+              },
+            };
           }
 
           tx.set(jobRef, {
             ...jd,
             status: 'EXPIRED',
-            updatedAt: this.toTimestamp(nowIso),
+            updatedAt: nowTs,
           });
 
           tx.set(auditRef, {
@@ -833,8 +850,8 @@ export class FirestoreJobService {
             action: 'JOB_CANCELLED_AND_RELEASED',
             targetType: 'JOB',
             targetId: jobId,
-            summary: `Customer ${customerId} cancelled OPEN job ${jobId}; released ${fromCents(releasedCents)} EGP back to availableBalance.`,
-            createdAt: this.toTimestamp(nowIso),
+            summary: `Customer ${customerId} cancelled OPEN job ${jobId}; released ${releaseOutcome.releasedAmountEgp} EGP back to availableBalance.`,
+            createdAt: nowTs,
           });
 
           return {
@@ -844,12 +861,8 @@ export class FirestoreJobService {
               jobId,
               status: 'EXPIRED' as const,
               duplicate: false,
-              releasedAmountEgp: fromCents(releasedCents),
-              walletSnapshot: {
-                bookBalance: fromCents(prevBookCents),
-                reservedBalance: fromCents(nextReservedCents),
-                availableBalance: fromCents(nextAvailableCents),
-              },
+              releasedAmountEgp: releaseOutcome.releasedAmountEgp,
+              walletSnapshot: releaseOutcome.walletSnapshot ?? safeWalletSnap,
             },
           };
         }),
@@ -870,6 +883,9 @@ export class FirestoreJobService {
       jobId: string;
       expired: boolean;
       releasedAmountEgp: number;
+      reconciliationRequired?: boolean;
+      reconciliationCode?: ReservationDiscrepancyCode;
+      reconciliationId?: string;
     }>
   > {
     const nowIso = params.nowIso ?? new Date().toISOString();
@@ -887,6 +903,8 @@ export class FirestoreJobService {
 
     const jobRef = this.db.doc(`jobs/${jobId}`);
     const resvRef = this.db.doc(`job_reservations/${jobId}`);
+    const reconciliationRef = this.db.doc(`reservation_reconciliations/${jobId}`);
+    const reconciliationAuditRef = this.db.doc(`audit_logs/aud_resvrec_exp_${jobId}`);
 
     const retryRes = await runWithContentionRetry(
       () =>
@@ -934,50 +952,64 @@ export class FirestoreJobService {
           const walletRef = this.db.doc(`wallets/${customerId}`);
           const [resvSnap, walletSnap] = await Promise.all([tx.get(resvRef), tx.get(walletRef)]);
 
-          let releasedCents = 0;
-          if (resvSnap.exists && resvSnap.data()?.status === 'ACTIVE') {
-            const rd = resvSnap.data()!;
-            const wd = walletSnap.exists ? walletSnap.data() ?? {} : {};
-            const prevBookCents = toCents(Number(wd.bookBalance ?? 0));
-            const prevReservedCents = toCents(Number(wd.reservedBalance ?? 0));
-            const prevAvailableCents = toCents(
-              Number(wd.availableBalance ?? fromCents(prevBookCents - prevReservedCents))
-            );
-            releasedCents = Math.min(prevReservedCents, toCents(Number(rd.reservedAmountEgp ?? 0)));
-            const nextReservedCents = prevReservedCents - releasedCents;
-            const nextAvailableCents = prevAvailableCents + releasedCents;
+          const expectedJobFeeEgp =
+            typeof jd.customerGrossFee === 'number' && Number.isFinite(jd.customerGrossFee)
+              ? jd.customerGrossFee
+              : null;
 
-            if (releasedCents > 0 && prevBookCents === nextReservedCents + nextAvailableCents) {
-              tx.set(walletRef, {
-                ...wd,
-                ownerId: customerId,
-                currency: 'EGP',
-                bookBalance: fromCents(prevBookCents),
-                reservedBalance: fromCents(nextReservedCents),
-                availableBalance: fromCents(nextAvailableCents),
-                updatedAt: this.toTimestamp(nowIso),
-              });
-            }
+          const nowTs = this.toTimestamp(nowIso);
+          const releaseOutcome = releaseJobReservationStrictInTx({
+            tx,
+            jobId,
+            customerId,
+            expectedJobFeeEgp,
+            resvRef,
+            resvSnap,
+            walletRef,
+            walletSnap,
+            reconciliationRef,
+            auditRef: reconciliationAuditRef,
+            triggerSource: 'JOB_EXPIRE',
+            releaseReason: 'JOB_EXPIRED',
+            actorId: 'job_expiry_system',
+            nowDate: new Date(nowIso),
+          });
 
-            tx.set(resvRef, {
-              ...rd,
-              status: 'RELEASED',
-              releaseReason: 'JOB_EXPIRED',
-              releasedAt: this.toTimestamp(nowIso),
-              updatedAt: this.toTimestamp(nowIso),
+          if (releaseOutcome.outcome === 'RECONCILIATION_REQUIRED') {
+            tx.set(jobRef, {
+              ...jd,
+              status: 'EXPIRED',
+              reservationReconciliationRequired: true,
+              updatedAt: nowTs,
             });
+            return {
+              ok: true as const,
+              httpStatus: 200,
+              data: {
+                jobId,
+                expired: true,
+                releasedAmountEgp: 0,
+                reconciliationRequired: true,
+                reconciliationCode: releaseOutcome.code,
+                reconciliationId: releaseOutcome.reconciliationId,
+              },
+            };
           }
 
           tx.set(jobRef, {
             ...jd,
             status: 'EXPIRED',
-            updatedAt: this.toTimestamp(nowIso),
+            updatedAt: nowTs,
           });
 
           return {
             ok: true as const,
             httpStatus: 200,
-            data: { jobId, expired: true, releasedAmountEgp: fromCents(releasedCents) },
+            data: {
+              jobId,
+              expired: true,
+              releasedAmountEgp: releaseOutcome.releasedAmountEgp,
+            },
           };
         }),
       { maxAttempts: 5, baseDelayMs: 25, maxDelayMs: 600 }
@@ -1113,40 +1145,139 @@ export class FirestoreJobService {
           const customerWalletRef = this.db.doc(`wallets/${customerId}`);
           const customerWalletSnap = await tx.get(customerWalletRef);
 
-          const customerFeeCents = toCents(Number(jd.customerGrossFee ?? 0));
-          const providerFeeCents = toCents(Number(jd.providerGrossFee ?? 0));
+          const customerFeeCents = toPiastresStrict(jd.customerGrossFee ?? 0);
+          const providerFeeCents = toPiastresStrict(jd.providerGrossFee ?? 0);
+          if (
+            customerFeeCents === null ||
+            customerFeeCents < 0 ||
+            providerFeeCents === null ||
+            providerFeeCents < 0
+          ) {
+            return {
+              ok: false as const,
+              httpStatus: 409,
+              code: 'CORRUPT_JOB_FEES',
+              messageEn: 'Job fee configuration is invalid or corrupted.',
+              messageAr: 'بيانات رسوم الطلب غير صالحة.',
+            };
+          }
 
+          let pBookCents = 0;
+          let pResvCents = 0;
+          let pAvailCents = 0;
           const pwd = providerWalletSnap.exists ? providerWalletSnap.data() ?? {} : {};
-          const pBookCents = toCents(Number(pwd.bookBalance ?? 0));
-          const pResvCents = toCents(Number(pwd.reservedBalance ?? 0));
-          const pAvailCents = toCents(
-            Number(pwd.availableBalance ?? fromCents(pBookCents - pResvCents))
-          );
+          if (providerWalletSnap.exists) {
+            const pWalletCheck = extractValidWalletCents(providerWalletSnap.data());
+            if (!pWalletCheck.ok) {
+              return {
+                ok: false as const,
+                httpStatus: 409,
+                code: pWalletCheck.code,
+                messageEn: pWalletCheck.reason,
+                messageAr: 'تعذر التحقق من سلامة محفظة الصنايعي.',
+              };
+            }
+            pBookCents = pWalletCheck.bookCents;
+            pResvCents = pWalletCheck.reservedCents;
+            pAvailCents = pWalletCheck.availableCents;
+          }
 
           if (pAvailCents < providerFeeCents) {
             return {
               ok: false as const,
               httpStatus: 400,
               code: 'PROVIDER_INSUFFICIENT_BALANCE',
-              messageEn: `Provider available balance (${fromCents(pAvailCents)} EGP) is below required Match Fee (${fromCents(providerFeeCents)} EGP).`,
+              messageEn: `Provider available balance (${fromPiastresStrict(pAvailCents)} EGP) is below required Match Fee (${fromPiastresStrict(providerFeeCents)} EGP).`,
               messageAr: 'رصيد الصنايعي المتاح غير كافٍ لسداد رسوم المطابقة.',
             };
           }
 
+          // Strict reservation record verification
+          if (customerFeeCents > 0) {
+            if (!resvSnap.exists || !resvSnap.data()) {
+              return {
+                ok: false as const,
+                httpStatus: 409,
+                code: 'RESERVATION_MISSING',
+                messageEn: `Customer reservation record job_reservations/${jobId} is missing.`,
+                messageAr: 'سجل حجز رسوم المطابقة للعميل مفقود.',
+              };
+            }
+            const rd = resvSnap.data()!;
+            if (rd.status !== 'ACTIVE') {
+              return {
+                ok: false as const,
+                httpStatus: 409,
+                code: 'RESERVATION_INVALID',
+                messageEn: `Reservation job_reservations/${jobId} has status '${String(rd.status)}' (expected 'ACTIVE').`,
+                messageAr: 'حجز رسوم المطابقة لم يعد نشطاً.',
+              };
+            }
+            if (String(rd.customerId ?? '') !== customerId) {
+              return {
+                ok: false as const,
+                httpStatus: 409,
+                code: 'RESERVATION_OWNER_MISMATCH',
+                messageEn: 'Reservation owner does not match the job customer.',
+                messageAr: 'مالك حجز الرسوم لا يطابق صاحب الطلب.',
+              };
+            }
+            const recordedResvCents = toPiastresStrict(rd.reservedAmountEgp);
+            if (recordedResvCents !== customerFeeCents) {
+              return {
+                ok: false as const,
+                httpStatus: 409,
+                code: 'RESERVATION_AMOUNT_MISMATCH',
+                messageEn: 'Reserved amount does not match the authoritative customer Match Fee.',
+                messageAr: 'مبلغ الحجز لا يطابق رسوم العميل المعتمدة.',
+              };
+            }
+          } else if (resvSnap.exists && resvSnap.data()) {
+            const rd = resvSnap.data()!;
+            if (
+              rd.status !== 'ACTIVE' ||
+              String(rd.customerId ?? '') !== customerId ||
+              toPiastresStrict(rd.reservedAmountEgp) !== 0
+            ) {
+              return {
+                ok: false as const,
+                httpStatus: 409,
+                code: 'RESERVATION_INVALID',
+                messageEn: `Zero-fee reservation job_reservations/${jobId} is inconsistent.`,
+                messageAr: 'بيانات حجز الرسوم غير متسقة.',
+              };
+            }
+          }
+
+          let cBookCents = 0;
+          let cResvCents = 0;
+          let cAvailCents = 0;
           const cwd = customerWalletSnap.exists ? customerWalletSnap.data() ?? {} : {};
-          const cBookCents = toCents(Number(cwd.bookBalance ?? 0));
-          const cResvCents = toCents(Number(cwd.reservedBalance ?? 0));
-          const cAvailCents = toCents(
-            Number(cwd.availableBalance ?? fromCents(cBookCents - cResvCents))
-          );
+          if (customerWalletSnap.exists || customerFeeCents > 0) {
+            const cWalletCheck = extractValidWalletCents(
+              customerWalletSnap.exists ? customerWalletSnap.data() : undefined
+            );
+            if (!cWalletCheck.ok) {
+              return {
+                ok: false as const,
+                httpStatus: 409,
+                code: cWalletCheck.code,
+                messageEn: cWalletCheck.reason,
+                messageAr: 'تعذر التحقق من سلامة محفظة العميل.',
+              };
+            }
+            cBookCents = cWalletCheck.bookCents;
+            cResvCents = cWalletCheck.reservedCents;
+            cAvailCents = cWalletCheck.availableCents;
+          }
 
           if (cResvCents < customerFeeCents) {
             return {
               ok: false as const,
               httpStatus: 409,
               code: 'RESERVATION_MISSING',
-              messageEn: 'Customer Match Fee reservation is missing or insufficient.',
-              messageAr: 'حجز رسوم المطابقة للعميل غير مكتمل.',
+              messageEn: 'Customer Match Fee reservation balance is insufficient.',
+              messageAr: 'رصيد حجز رسوم المطابقة للعميل غير مكتمل.',
             };
           }
 
@@ -1155,14 +1286,30 @@ export class FirestoreJobService {
           const nextCResvCents = cResvCents - customerFeeCents;
           const nextPBookCents = pBookCents - providerFeeCents;
           const nextPAvailCents = pAvailCents - providerFeeCents;
+          if (
+            nextCBookCents < 0 ||
+            nextCResvCents < 0 ||
+            nextCBookCents !== nextCResvCents + cAvailCents ||
+            nextPBookCents < 0 ||
+            nextPAvailCents < 0 ||
+            nextPBookCents !== pResvCents + nextPAvailCents
+          ) {
+            return {
+              ok: false as const,
+              httpStatus: 409,
+              code: 'WALLET_INVARIANT_VIOLATION',
+              messageEn: 'Post-match wallet invariant validation failed.',
+              messageAr: 'فشل التحقق من توازن المحافظ عند المطابقة.',
+            };
+          }
 
           tx.set(customerWalletRef, {
             ...cwd,
             ownerId: customerId,
             currency: 'EGP',
-            bookBalance: fromCents(nextCBookCents),
-            reservedBalance: fromCents(nextCResvCents),
-            availableBalance: fromCents(cAvailCents),
+            bookBalance: fromPiastresStrict(nextCBookCents),
+            reservedBalance: fromPiastresStrict(nextCResvCents),
+            availableBalance: fromPiastresStrict(cAvailCents),
             updatedAt: this.toTimestamp(nowIso),
           });
 
@@ -1170,9 +1317,9 @@ export class FirestoreJobService {
             ...pwd,
             ownerId: providerId,
             currency: 'EGP',
-            bookBalance: fromCents(nextPBookCents),
-            reservedBalance: fromCents(pResvCents),
-            availableBalance: fromCents(nextPAvailCents),
+            bookBalance: fromPiastresStrict(nextPBookCents),
+            reservedBalance: fromPiastresStrict(pResvCents),
+            availableBalance: fromPiastresStrict(nextPAvailCents),
             updatedAt: this.toTimestamp(nowIso),
           });
 
@@ -1181,7 +1328,7 @@ export class FirestoreJobService {
               id: `led_match_c_${jobId}`,
               ownerId: customerId,
               entryType: 'MATCH_FEE',
-              amount: -fromCents(customerFeeCents),
+              amount: -fromPiastresStrict(customerFeeCents),
               idempotencyKey: `match_c_${jobId}`,
               note: `Match Fee consumed on First-Valid-Accept for job ${jobId}`,
               createdAt: this.toTimestamp(nowIso),
@@ -1193,7 +1340,7 @@ export class FirestoreJobService {
               id: `led_match_p_${jobId}`,
               ownerId: providerId,
               entryType: 'MATCH_FEE',
-              amount: -fromCents(providerFeeCents),
+              amount: -fromPiastresStrict(providerFeeCents),
               idempotencyKey: `match_p_${jobId}`,
               note: `Provider Match Fee consumed on First-Valid-Accept for job ${jobId}`,
               createdAt: this.toTimestamp(nowIso),
@@ -1285,7 +1432,13 @@ export class FirestoreJobService {
       jobId: String(d.jobId ?? id),
       customerId: String(d.customerId ?? ''),
       status:
-        d.status === 'CONSUMED' ? 'CONSUMED' : d.status === 'RELEASED' ? 'RELEASED' : 'ACTIVE',
+        d.status === 'CONSUMED'
+          ? 'CONSUMED'
+          : d.status === 'RELEASED'
+            ? 'RELEASED'
+            : d.status === 'RECONCILIATION_REQUIRED'
+              ? 'RECONCILIATION_REQUIRED'
+              : 'ACTIVE',
       reservedAmountEgp: Number(d.reservedAmountEgp ?? 0),
       grossFeeEgp: Number(d.grossFeeEgp ?? 0),
       idempotencyKey: String(d.idempotencyKey ?? ''),

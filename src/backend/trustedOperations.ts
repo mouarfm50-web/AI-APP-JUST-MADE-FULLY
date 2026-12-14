@@ -1,5 +1,5 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { computeWalletSummary } from '../domain/eligibility';
+import { computeWalletSummary } from '../domain/eligibility.ts';
 import {
   acceptJobMatch,
   adminGrantBulkPromotionCredit,
@@ -8,7 +8,7 @@ import {
   runFinancialMaintenance,
   topUpWallet,
   type EngineResult,
-} from '../domain/engine';
+} from '../domain/engine.ts';
 import type {
   AccountStatus,
   AdminKycAction,
@@ -16,14 +16,14 @@ import type {
   CorrectionFieldKey,
   MarketplaceState,
   MatchRecord,
-} from '../domain/types';
+} from '../domain/types.ts';
 import {
   applyCounterShardDelta,
   DEFAULT_PROVIDER_SHARD_COUNT,
   pickShardId,
   runWithContentionRetry,
   type ProviderCounterShard,
-} from '../lib/shardedCounters';
+} from '../lib/shardedCounters.ts';
 
 /**
  * Trusted Backend Operation Contracts & Pure Server-Side Executors

@@ -50,7 +50,14 @@ import type {
 import type {
   AdminLedgerEntryType,
   FirestoreAdminOperationsBackend,
+  ReconcileShortfallResult,
+  ShortfallRecoverySource,
 } from './firestoreAdminOperationsAdapter.ts';
+import type {
+  FirestoreFounderOwnershipService,
+  FounderOwnershipRecord,
+  FounderTransferRecord,
+} from './firestoreFounderOwnership.ts';
 import { classifyFirestoreError } from './firestorePaymobAdapter.ts';
 import { getPublicPaymobConfigStatus } from './paymob.ts';
 
@@ -85,6 +92,7 @@ export interface ProfileReviewAdminServiceOptions {
   initialState?: MarketplaceState;
   persistence?: ProfileReviewPersistenceBackend;
   adminOps?: FirestoreAdminOperationsBackend;
+  founderOwnership?: FirestoreFounderOwnershipService;
 }
 
 function mapEngineErrorToHttpStatus(code: string): number {
@@ -131,7 +139,10 @@ function isServiceOptions(
   return Boolean(
     input &&
       typeof input === 'object' &&
-      ('persistence' in input || 'initialState' in input) &&
+      ('persistence' in input ||
+        'adminOps' in input ||
+        'founderOwnership' in input ||
+        'initialState' in input) &&
       !('customers' in input)
   );
 }
@@ -158,6 +169,7 @@ export class ProfileReviewAdminService {
   private state: MarketplaceState;
   private readonly persistence?: ProfileReviewPersistenceBackend;
   private readonly adminOps?: FirestoreAdminOperationsBackend;
+  private readonly founderOwnership?: FirestoreFounderOwnershipService;
   private profileLocks = new Map<string, Promise<unknown>>();
 
   constructor(input?: MarketplaceState | ProfileReviewAdminServiceOptions) {
@@ -168,6 +180,11 @@ export class ProfileReviewAdminService {
         input.adminOps ??
         (typeof input.persistence?.getAdminOperationsAdapter === 'function'
           ? input.persistence.getAdminOperationsAdapter()
+          : undefined);
+      this.founderOwnership =
+        input.founderOwnership ??
+        (typeof input.persistence?.getFounderOwnershipService === 'function'
+          ? input.persistence.getFounderOwnershipService()
           : undefined);
     } else {
       this.state = input ?? createInitialMarketplaceState();
@@ -180,6 +197,10 @@ export class ProfileReviewAdminService {
 
   hasPersistentAdminOperations(): boolean {
     return Boolean(this.adminOps);
+  }
+
+  hasPersistentFounderOwnership(): boolean {
+    return Boolean(this.founderOwnership);
   }
 
   getState(): MarketplaceState {
@@ -819,6 +840,219 @@ export class ProfileReviewAdminService {
     this.state = res.state;
     return { ok: true, httpStatus: 200, data: { status: params.nextStatus } };
   }
+
+  // ===========================================================================
+  // Founder Ownership Lifecycle & Two-Step Transfer
+  // ===========================================================================
+
+  async getFounderOwnershipStatus(params: {
+    actor: AdminActorIdentity | null | undefined;
+    nowIso?: string;
+  }): Promise<
+    AdminServiceResult<{
+      initialized: boolean;
+      ownership: FounderOwnershipRecord | null;
+      pendingTransfer: FounderTransferRecord | null;
+    }>
+  > {
+    if (!params.actor || !params.actor.uid) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        code: 'UNAUTHENTICATED',
+        messageEn: 'Authentication is required.',
+        messageAr: 'يجب تسجيل الدخول.',
+      };
+    }
+    if (!this.founderOwnership) {
+      return {
+        ok: false,
+        httpStatus: 503,
+        code: 'PERSISTENCE_REQUIRED',
+        messageEn: 'Durable Firestore persistence is required for Founder ownership operations.',
+        messageAr: 'يتطلب عرض ملكية المؤسس تفعيل قاعدة بيانات Firestore الدائمة.',
+      };
+    }
+    return this.founderOwnership.getOwnershipStatus({
+      actor: params.actor,
+      nowIso: params.nowIso,
+    });
+  }
+
+  async bootstrapFounder(params: {
+    actor: AdminActorIdentity | null | undefined;
+    bootstrapSecret?: string;
+    nowIso?: string;
+  }): Promise<AdminServiceResult<{ ownership: FounderOwnershipRecord }>> {
+    if (!params.actor || !params.actor.uid) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        code: 'UNAUTHENTICATED',
+        messageEn: 'Authenticated identity is required to bootstrap Founder ownership.',
+        messageAr: 'يجب تسجيل الدخول لتهيئة ملكية المؤسس.',
+      };
+    }
+    if (!this.founderOwnership) {
+      return {
+        ok: false,
+        httpStatus: 503,
+        code: 'PERSISTENCE_REQUIRED',
+        messageEn: 'Durable Firestore persistence is required for Founder bootstrap.',
+        messageAr: 'تتطلب تهيئة المؤسس تفعيل قاعدة بيانات Firestore الدائمة.',
+      };
+    }
+    return this.founderOwnership.bootstrapFounder({
+      actor: params.actor,
+      bootstrapSecret: params.bootstrapSecret,
+      nowIso: params.nowIso,
+    });
+  }
+
+  async initiateFounderTransfer(params: {
+    actor: AdminActorIdentity | null | undefined;
+    targetUid: string;
+    reason?: string;
+    idempotencyKey: string;
+    expiresInHours?: number;
+    nowIso?: string;
+  }): Promise<AdminServiceResult<{ transfer: FounderTransferRecord; duplicate: boolean }>> {
+    if (!params.actor || !params.actor.uid) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        code: 'UNAUTHENTICATED',
+        messageEn: 'Authentication is required.',
+        messageAr: 'يجب تسجيل الدخول.',
+      };
+    }
+    if (!this.founderOwnership) {
+      return {
+        ok: false,
+        httpStatus: 503,
+        code: 'PERSISTENCE_REQUIRED',
+        messageEn: 'Durable Firestore persistence is required for Founder ownership transfers.',
+        messageAr: 'يتطلب نقل ملكية المؤسس تفعيل قاعدة بيانات Firestore الدائمة.',
+      };
+    }
+    return this.founderOwnership.initiateFounderTransfer({
+      actor: params.actor,
+      targetUid: params.targetUid,
+      reason: params.reason,
+      idempotencyKey: params.idempotencyKey,
+      expiresInHours: params.expiresInHours,
+      nowIso: params.nowIso,
+    });
+  }
+
+  async acceptFounderTransfer(params: {
+    actor: AdminActorIdentity | null | undefined;
+    transferId: string;
+    nowIso?: string;
+  }): Promise<
+    AdminServiceResult<{
+      ownership: FounderOwnershipRecord;
+      transfer: FounderTransferRecord;
+    }>
+  > {
+    if (!params.actor || !params.actor.uid) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        code: 'UNAUTHENTICATED',
+        messageEn: 'Authentication is required.',
+        messageAr: 'يجب تسجيل الدخول.',
+      };
+    }
+    if (!this.founderOwnership) {
+      return {
+        ok: false,
+        httpStatus: 503,
+        code: 'PERSISTENCE_REQUIRED',
+        messageEn: 'Durable Firestore persistence is required for Founder ownership transfers.',
+        messageAr: 'يتطلب قبول ملكية المؤسس تفعيل قاعدة بيانات Firestore الدائمة.',
+      };
+    }
+    return this.founderOwnership.acceptFounderTransfer({
+      actor: params.actor,
+      transferId: params.transferId,
+      nowIso: params.nowIso,
+    });
+  }
+
+  async cancelFounderTransfer(params: {
+    actor: AdminActorIdentity | null | undefined;
+    transferId: string;
+    reason?: string;
+    nowIso?: string;
+  }): Promise<AdminServiceResult<{ transfer: FounderTransferRecord }>> {
+    if (!params.actor || !params.actor.uid) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        code: 'UNAUTHENTICATED',
+        messageEn: 'Authentication is required.',
+        messageAr: 'يجب تسجيل الدخول.',
+      };
+    }
+    if (!this.founderOwnership) {
+      return {
+        ok: false,
+        httpStatus: 503,
+        code: 'PERSISTENCE_REQUIRED',
+        messageEn: 'Durable Firestore persistence is required for Founder ownership transfers.',
+        messageAr: 'يتطلب إلغاء نقل ملكية المؤسس تفعيل قاعدة بيانات Firestore الدائمة.',
+      };
+    }
+    return this.founderOwnership.cancelFounderTransfer({
+      actor: params.actor,
+      transferId: params.transferId,
+      reason: params.reason,
+      nowIso: params.nowIso,
+    });
+  }
+
+  async reconcileReversalShortfall(params: {
+    actor: AdminActorIdentity | null | undefined;
+    paymentId: string;
+    recoveryAmountEgp: number;
+    recoverySource: ShortfallRecoverySource;
+    idempotencyKey: string;
+    note?: string;
+    nowIso?: string;
+  }): Promise<AdminServiceResult<ReconcileShortfallResult>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.reconcileReversalShortfall({
+        actor: params.actor,
+        paymentId: params.paymentId,
+        recoveryAmountEgp: params.recoveryAmountEgp,
+        recoverySource: params.recoverySource,
+        idempotencyKey: params.idempotencyKey,
+        note: params.note,
+        nowIso: params.nowIso,
+      });
+    }
+
+    const authz = await this.authorize(params.actor, 'wallet:manage');
+    if (!authz.ok) return authz;
+
+    return {
+      ok: false,
+      httpStatus: 503,
+      code: 'PERSISTENCE_REQUIRED',
+      messageEn: 'Durable Firestore persistence is required for reversal shortfall reconciliation.',
+      messageAr: 'تتطلب تسوية عجز الاسترداد تفعيل قاعدة بيانات Firestore الدائمة.',
+    };
+  }
 }
 
 interface AuthenticatedAdminRequest extends Request {
@@ -1297,6 +1531,122 @@ export function createAdminRouter(
         })
       );
     })
+  );
+
+  // ===========================================================================
+  // 4. Authoritative Founder Ownership & Two-Step Transfer Routes
+  // ===========================================================================
+
+  router.get(
+    '/ownership/founder',
+    asyncRoute(async (req, res) => {
+      sendResult(
+        res,
+        await service.getFounderOwnershipStatus({
+          actor: req.resolvedActor,
+        })
+      );
+    })
+  );
+
+  router.post(
+    '/ownership/founder/bootstrap',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const headerSecret =
+        typeof req.headers['x-founder-bootstrap-secret'] === 'string'
+          ? req.headers['x-founder-bootstrap-secret']
+          : undefined;
+      sendResult(
+        res,
+        await service.bootstrapFounder({
+          actor: req.resolvedActor,
+          bootstrapSecret:
+            typeof body.bootstrapSecret === 'string' ? body.bootstrapSecret : headerSecret,
+        })
+      );
+    })
+  );
+
+  router.post(
+    '/ownership/founder/transfer/initiate',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      sendResult(
+        res,
+        await service.initiateFounderTransfer({
+          actor: req.resolvedActor,
+          targetUid: typeof body.targetUid === 'string' ? body.targetUid : '',
+          reason: typeof body.reason === 'string' ? body.reason : undefined,
+          idempotencyKey: readIdempotencyKey(req, body) ?? '',
+          expiresInHours: typeof body.expiresInHours === 'number' ? body.expiresInHours : undefined,
+        })
+      );
+    })
+  );
+
+  router.post(
+    '/ownership/founder/transfer/accept',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      sendResult(
+        res,
+        await service.acceptFounderTransfer({
+          actor: req.resolvedActor,
+          transferId: typeof body.transferId === 'string' ? body.transferId : '',
+        })
+      );
+    })
+  );
+
+  router.post(
+    '/ownership/founder/transfer/cancel',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      sendResult(
+        res,
+        await service.cancelFounderTransfer({
+          actor: req.resolvedActor,
+          transferId: typeof body.transferId === 'string' ? body.transferId : '',
+          reason: typeof body.reason === 'string' ? body.reason : undefined,
+        })
+      );
+    })
+  );
+
+  // ===========================================================================
+  // 5. Reversal Shortfall Reconciliation Route (Full Admin Only)
+  // ===========================================================================
+
+  const handleShortfallReconcile = asyncRoute(async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawSource =
+      typeof body.recoverySource === 'string'
+        ? (body.recoverySource.trim() as ShortfallRecoverySource)
+        : ('' as ShortfallRecoverySource);
+    sendResult(
+      res,
+      await service.reconcileReversalShortfall({
+        actor: req.resolvedActor,
+        paymentId: String(req.params.paymentId ?? ''),
+        recoveryAmountEgp: Number(body.recoveryAmountEgp),
+        recoverySource: rawSource,
+        idempotencyKey: readIdempotencyKey(req, body) ?? '',
+        note: typeof body.note === 'string' ? body.note : undefined,
+      })
+    );
+  });
+
+  router.post(
+    '/reversals/shortfalls/:paymentId/reconcile',
+    requirePermission('wallet:manage'),
+    handleShortfallReconcile
+  );
+
+  router.post(
+    '/payments/shortfalls/:paymentId/reconcile',
+    requirePermission('wallet:manage'),
+    handleShortfallReconcile
   );
 
   // Sanitized error handler for persistence/runtime failures (never leaks stack traces or secrets)

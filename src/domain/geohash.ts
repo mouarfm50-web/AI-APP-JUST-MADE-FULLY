@@ -1,4 +1,4 @@
-import type { GeoPoint, JobRequest, MarketplaceState, ProviderProfile } from './types';
+import type { GeoPoint, JobRequest, MarketplaceState, ProviderProfile } from './types.ts';
 
 const BASE32_ALPHABET = '0123456789bcdefghjkmnpqrstuvwxyz';
 const BASE32_MAP = new Map<string, number>(

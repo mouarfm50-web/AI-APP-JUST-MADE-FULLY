@@ -237,6 +237,29 @@ class MockProfileReviewFirestore implements ProfileReviewFirestoreClient {
 function seedBaselineFirestore(db: MockProfileReviewFirestore): void {
   const t0 = new Date('2026-12-10T10:00:00.000Z');
 
+  // Seed authoritative Founder Ownership + Founder Admin record
+  db.seed('platform_ownership/founder', {
+    id: 'founder',
+    ownerUid: 'uid_founder',
+    ownerEmail: 'coolmou245@gmail.com',
+    status: 'ACTIVE',
+    bootstrapCompleted: true,
+    bootstrappedAt: t0,
+    bootstrappedBy: 'uid_founder',
+    version: 1,
+    transferCount: 0,
+    createdAt: t0,
+    updatedAt: t0,
+  });
+  db.seed('admins/uid_founder', {
+    uid: 'uid_founder',
+    email: 'coolmou245@gmail.com',
+    adminRole: 'SUPER_ADMIN',
+    status: 'ACTIVE',
+    grantedAt: t0,
+    updatedAt: t0,
+  });
+
   // Seed Full Admin (separate from Founder Super Admin)
   db.seed('admins/uid_full_admin', {
     uid: 'uid_full_admin',

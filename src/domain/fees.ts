@@ -7,7 +7,7 @@ import type {
   PlatformSettings,
   PromotionCredit,
   ServiceCategory,
-} from './types';
+} from './types.ts';
 
 export interface ResolvedFee {
   amountEgp: number;

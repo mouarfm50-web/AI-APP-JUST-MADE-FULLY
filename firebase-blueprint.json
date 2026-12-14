@@ -204,6 +204,8 @@
         "customerGrossFee": { "type": "number" },
         "providerGrossFee": { "type": "number" },
         "openWindowMinutes": { "type": "number" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "reservationReconciliationRequired": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -450,7 +452,7 @@
         "id": { "type": "string", "maxLength": 128 },
         "jobId": { "type": "string", "maxLength": 128 },
         "customerId": { "type": "string", "maxLength": 128 },
-        "status": { "type": "string", "enum": ["ACTIVE", "CONSUMED", "RELEASED"] },
+        "status": { "type": "string", "enum": ["ACTIVE", "CONSUMED", "RELEASED", "RECONCILIATION_REQUIRED"] },
         "reservedAmountEgp": { "type": "number" },
         "grossFeeEgp": { "type": "number" },
         "idempotencyKey": { "type": "string", "maxLength": 128 },
@@ -490,22 +492,118 @@
     },
     "ReversalShortfallRecord": {
       "title": "ReversalShortfallRecord",
-      "description": "Immutable shortfall debt record when a Paymob refund/void exceeds available wallet balance.",
+      "description": "Server-managed shortfall debt record when a Paymob refund/void exceeds available wallet balance.",
       "type": "object",
       "properties": {
         "id": { "type": "string" },
         "paymentId": { "type": "string" },
         "userId": { "type": "string" },
         "reversalType": { "type": "string", "enum": ["REFUNDED", "VOIDED"] },
+        "originalAmountEgp": { "type": "number" },
+        "reversedAmountEgp": { "type": "number" },
         "requestedAmountEgp": { "type": "number" },
         "recoveredAmountEgp": { "type": "number" },
+        "outstandingAmountEgp": { "type": "number" },
         "shortfallAmountEgp": { "type": "number" },
-        "status": { "type": "string", "enum": ["OPEN_SHORTFALL", "SETTLED"] },
+        "status": { "type": "string", "enum": ["OPEN_SHORTFALL", "PARTIALLY_RECOVERED", "RECOVERED"] },
         "paymobTransactionId": { "type": "string" },
+        "recoveryLedgerEntryIds": { "type": "array", "items": { "type": "string" } },
+        "recoveryIds": { "type": "array", "items": { "type": "string" } },
+        "closedAt": { "type": ["string", "null"], "format": "date-time" },
+        "closedBy": { "type": ["string", "null"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "paymentId", "userId", "reversalType", "requestedAmountEgp", "recoveredAmountEgp", "shortfallAmountEgp", "status", "createdAt", "updatedAt"]
+    },
+    "ReversalShortfallRecovery": {
+      "title": "ReversalShortfallRecovery",
+      "description": "Immutable idempotent recovery installment recorded under reversal_shortfalls/{shortfallId}/recoveries/{recoveryId}.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "paymentId": { "type": "string" },
+        "userId": { "type": "string" },
+        "recoveryAmountEgp": { "type": "number" },
+        "recoverySource": { "type": "string", "enum": ["WALLET_DEBIT", "EXTERNAL_SETTLEMENT"] },
+        "idempotencyKey": { "type": "string" },
+        "payloadHash": { "type": "string" },
+        "ledgerEntryId": { "type": ["string", "null"] },
+        "actorId": { "type": "string" },
+        "note": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "paymentId", "userId", "recoveryAmountEgp", "recoverySource", "idempotencyKey", "payloadHash", "actorId", "note", "createdAt"]
+    },
+    "PlatformOwnership": {
+      "title": "PlatformOwnership",
+      "description": "Authoritative singleton platform Founder ownership record (/platform_ownership/founder).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "enum": ["founder"] },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerEmail": { "type": "string", "format": "email", "maxLength": 200 },
+        "status": { "type": "string", "enum": ["ACTIVE"] },
+        "bootstrapCompleted": { "type": "boolean" },
+        "bootstrappedAt": { "type": "string", "format": "date-time" },
+        "bootstrappedBy": { "type": "string" },
+        "version": { "type": "integer" },
+        "transferCount": { "type": "integer" },
+        "pendingTransferId": { "type": ["string", "null"] },
+        "lastTransferredAt": { "type": ["string", "null"], "format": "date-time" },
+        "previousOwnerUid": { "type": ["string", "null"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "ownerEmail", "status", "bootstrapCompleted", "bootstrappedAt", "bootstrappedBy", "version", "transferCount", "updatedAt"]
+    },
+    "FounderTransfer": {
+      "title": "FounderTransfer",
+      "description": "Auditable two-step Founder ownership handover request (/founder_transfers/{transferId}).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "fromUid": { "type": "string" },
+        "fromEmail": { "type": "string", "format": "email" },
+        "toUid": { "type": "string" },
+        "toEmail": { "type": "string", "format": "email" },
+        "status": { "type": "string", "enum": ["PENDING", "COMPLETED", "CANCELLED", "EXPIRED"] },
+        "reason": { "type": "string" },
+        "idempotencyKey": { "type": "string" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "completedAt": { "type": ["string", "null"], "format": "date-time" },
+        "cancelledAt": { "type": ["string", "null"], "format": "date-time" },
+        "cancelledBy": { "type": ["string", "null"] },
+        "cancelReason": { "type": ["string", "null"] }
+      },
+      "required": ["id", "fromUid", "fromEmail", "toUid", "toEmail", "status", "reason", "idempotencyKey", "expiresAt", "createdAt", "updatedAt"]
+    },
+    "ReservationReconciliation": {
+      "title": "ReservationReconciliation",
+      "description": "Discrepancy reconciliation record created whenever strict job reservation release detects missing/mismatched/insolvent state.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "jobId": { "type": "string" },
+        "customerId": { "type": "string" },
+        "triggerSource": { "type": "string", "enum": ["JOB_CANCEL", "JOB_EXPIRE", "MAINTENANCE"] },
+        "code": { "type": "string" },
+        "reason": { "type": "string" },
+        "expectedAmountEgp": { "type": "number" },
+        "reservationRecordedAmountEgp": { "type": ["number", "null"] },
+        "walletExists": { "type": "boolean" },
+        "walletBookBalanceEgp": { "type": ["number", "null"] },
+        "walletReservedBalanceEgp": { "type": ["number", "null"] },
+        "walletAvailableBalanceEgp": { "type": ["number", "null"] },
+        "status": { "type": "string", "enum": ["OPEN", "RESOLVED"] },
+        "actorId": { "type": "string" },
+        "detectedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "resolvedAt": { "type": ["string", "null"], "format": "date-time" },
+        "resolvedBy": { "type": ["string", "null"] }
+      },
+      "required": ["id", "jobId", "customerId", "triggerSource", "code", "reason", "expectedAmountEgp", "walletExists", "status", "actorId", "detectedAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -591,7 +689,23 @@
     },
     "/reversal_shortfalls/{shortfallId}": {
       "schema": { "$ref": "#/entities/ReversalShortfallRecord" },
-      "description": "Immutable shortfall records when a Paymob refund/void exceeds available wallet balance."
+      "description": "Server-managed shortfall records when a Paymob refund/void exceeds available wallet balance."
+    },
+    "/reversal_shortfalls/{shortfallId}/recoveries/{recoveryId}": {
+      "schema": { "$ref": "#/entities/ReversalShortfallRecovery" },
+      "description": "Immutable idempotent shortfall recovery ledger entries under each shortfall."
+    },
+    "/platform_ownership/{docId}": {
+      "schema": { "$ref": "#/entities/PlatformOwnership" },
+      "description": "Authoritative singleton platform Founder ownership document (server-only writes)."
+    },
+    "/founder_transfers/{transferId}": {
+      "schema": { "$ref": "#/entities/FounderTransfer" },
+      "description": "Two-step auditable Founder ownership transfer workflow records (server-only writes)."
+    },
+    "/reservation_reconciliations/{jobId}": {
+      "schema": { "$ref": "#/entities/ReservationReconciliation" },
+      "description": "Discrepancy records created when strict job reservation release fails solvency/integrity checks."
     },
     "/audit_logs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLog" },

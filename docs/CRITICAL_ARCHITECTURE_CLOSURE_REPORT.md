@@ -5,25 +5,25 @@
 **Previous Baseline Commit:** `3ca9678a10f759fda38ab62c10a2af36450e4e09`  
 **Firebase / GCP Project ID:** `scenic-slate-d4cnq`  
 **Named Firestore Database ID:** `ai-studio-remixsanayeecraf-80c59a5b-b59d-4fbd-8780-44e112b992d0`  
-**Bootstrap Founder Super Admin Email:** `coolmou245@gmail.com`  
+**Authoritative Founder Ownership Model:** `/platform_ownership/founder` (one-time locked bootstrap + atomic two-step transfer via `/founder_transfers/{transferId}`; **zero permanent email bypasses**)
 
-> **Honest Verification Scope Notice:** All code, security rules, regression tests (`103/103`), synthetic stress & resilience scenarios (`14/14` across 30 runs), static builds, dependency audits, and isolated Node 22 fail-closed boot checks are **IMPLEMENTED** and **TESTED LOCALLY**. Firebase Local Emulator execution is **BLOCKED BY ENVIRONMENT** (no Java JRE in container), live Cloud Firestore / Cloud Run staging verification is **BLOCKED BY ENVIRONMENT / REQUIRES FOUNDER ACTION** (`7 PERMISSION_DENIED` on shared AI Studio sandbox SA), and GitHub commit/push is **BLOCKED BY ENVIRONMENT / REQUIRES FOUNDER ACTION** (no `.git` directory in workspace). No deployments, billing changes, or rule/index pushes were executed.
+> **Honest Verification Scope Notice:** All code, security rules, regression & qualification tests (`118/118` across 17 test suites), synthetic stress & resilience scenarios (`14/14` across 30 runs), static builds, dependency audits, and isolated Node 22 fail-closed boot checks are **IMPLEMENTED** and **LOCALLY TESTED**. Firebase Local Emulator execution is **BLOCKED BY ENVIRONMENT** (`Error: Could not spawn java -version` — no Java JRE installed in container), live Cloud Firestore / Cloud Run staging verification is **BLOCKED BY ENVIRONMENT / REQUIRES FOUNDER ACTION** (`7 PERMISSION_DENIED` on shared AI Studio sandbox SA), and GitHub commit/push is **BLOCKED BY ENVIRONMENT / REQUIRES FOUNDER ACTION** (no `.git` directory in workspace). No deployments, billing changes, or rule/index pushes were executed.
 
 ---
 
-## 1. Critical Architecture Closure Summary (Priorities 1–5)
+## 1. Critical Architecture Closure Summary (Priorities 1–5 + Architecture Hardening Phases 1–7)
 
-| Priority | Area | Architectural Defect Closed | Key Modules Changed | Verification Status |
+| Priority / Phase | Area | Architectural Defect Closed | Key Modules Changed | Verification Status |
 | :---: | :--- | :--- | :--- | :--- |
-| **1** | **Webhook Durable Persistence** | `WEBHOOK_ONLY_MODE` previously tolerated in-memory fallback if Firestore env flags were misconfigured or unavailable, risking silent loss of Paymob financial callbacks on Cloud Run restarts. | `src/backend/firestorePaymobAdapter.ts`, `src/backend/paymob.ts`, `server.ts`, `Dockerfile.webhook` | `IMPLEMENTED`, `TESTED LOCALLY` (12 tests + real Node 22 fail-closed boot tests) |
-| **2** | **7 Legacy Admin Operations** | Seven full-admin financial, configuration, account-status, and maintenance routes in `profileReviewAdmin.ts` operated only on in-memory `MarketplaceState`. | `src/backend/firestoreAdminOperationsAdapter.ts`, `src/backend/profileReviewAdmin.ts`, `firestore.rules`, `firebase-blueprint.json` | `IMPLEMENTED`, `TESTED LOCALLY` (all 7 ops verified transactionally) |
-| **3** | **Job Publishing & Match Fee Atomicity** | Clients could previously create `OPEN` jobs directly in Firestore without server-side Match Fee reservation, wallet solvency enforcement, or idempotency. | `src/backend/firestoreJobService.ts`, `server.ts`, `firestore.rules`, `firebase-blueprint.json` | `IMPLEMENTED`, `TESTED LOCALLY` (17 tests + `eslint firestore.rules`) |
-| **4** | **Paymob Refund & Financial State Machine** | Post-settlement `REFUNDED`/`VOIDED` callbacks previously wrote an audit log without reversing wallet credit; partial refunds, `CANCELLED`/`EXPIRED` transitions, and order/ownership mismatches lacked deterministic enforcement. | `src/backend/paymob.ts`, `src/backend/firestorePaymobAdapter.ts`, `firebase-blueprint.json`, `firestore.rules` | `IMPLEMENTED`, `TESTED LOCALLY` (18 tests covering full 7-state matrix) |
-| **5A** | **Global `pendingCount` on Paginated Queue** | `listProfiles` returned page-local pending counts rather than the full queue's global pending count. | `src/backend/firestoreProfileReviewAdapter.ts`, `src/backend/profileReviewAdmin.ts` | `IMPLEMENTED`, `TESTED LOCALLY` (preserves 3-read UID & ≤4-read email O(1) paths) |
-| **5B** | **Stress Harness Timeout Fencing** | Timed-out workers could keep mutating shared mock DB state after scenario timeout and contaminate subsequent scenarios. | `scripts/firestoreStressSuite.ts` | `IMPLEMENTED`, `TESTED LOCALLY` (`AsyncLocalStorage` epoch + `AbortSignal` fencing) |
-| **5C** | **Static Exposure of Founder Archive Files** | 47 historical engineering/SQL/blueprint files in `public/assets/aistudio/` were copied verbatim by Vite into `dist/assets/aistudio/`. | Relocated `public/assets/aistudio/*` → `docs/archive/aistudio/*` | `IMPLEMENTED`, `TESTED LOCALLY` (47/47 archived, 0 in `public/` or `dist/`) |
-| **5D** | **Email Normalization & Duplicate-Email Safety** | Mixed-case/whitespace `private.email` values caused lookup misses, and duplicate `private.email` collisions across distinct UIDs were not rejected fail-closed. | `src/lib/firebase.ts`, `src/backend/firestoreProfileReviewAdapter.ts` | `IMPLEMENTED`, `TESTED LOCALLY` (`409 DUPLICATE_EMAIL_CONFLICT`, Auth-to-Firestore fallback) |
-| **5E** | **30-Index Reconciliation Audit** | Prior docs misclassified several indexes in `firestore.indexes.json` relative to the actual index definitions. | `docs/FIRESTORE_INDEXING_PERFORMANCE_AND_STRESS_QUALIFICATION.md` | `IMPLEMENTED`, `TESTED LOCALLY` (all 30 composite + 1 `fieldOverride` audited) |
+| **1** | **Webhook Durable Persistence** | `WEBHOOK_ONLY_MODE` previously tolerated in-memory fallback if Firestore env flags were misconfigured or unavailable, risking silent loss of Paymob financial callbacks on Cloud Run restarts. | `src/backend/firestorePaymobAdapter.ts`, `src/backend/paymob.ts`, `server.ts`, `Dockerfile.webhook` | `IMPLEMENTED`, `LOCALLY TESTED` (12 tests + real Node 22 fail-closed boot tests) |
+| **2** | **7 Legacy Admin Operations** | Seven full-admin financial, configuration, account-status, and maintenance routes in `profileReviewAdmin.ts` operated only on in-memory `MarketplaceState`. | `src/backend/firestoreAdminOperationsAdapter.ts`, `src/backend/profileReviewAdmin.ts`, `firestore.rules`, `firebase-blueprint.json` | `IMPLEMENTED`, `LOCALLY TESTED` (all 7 ops verified transactionally) |
+| **3** | **Job Publishing & Match Fee Atomicity** | Clients could previously create `OPEN` jobs directly in Firestore without server-side Match Fee reservation, wallet solvency enforcement, or idempotency. | `src/backend/firestoreJobService.ts`, `server.ts`, `firestore.rules`, `firebase-blueprint.json` | `IMPLEMENTED`, `LOCALLY TESTED` (17 tests + `eslint firestore.rules`) |
+| **4** | **Paymob Refund & Financial State Machine** | Post-settlement `REFUNDED`/`VOIDED` callbacks previously wrote an audit log without reversing wallet credit; partial refunds, `CANCELLED`/`EXPIRED` transitions, and order/ownership mismatches lacked deterministic enforcement. | `src/backend/paymob.ts`, `src/backend/firestorePaymobAdapter.ts`, `firebase-blueprint.json`, `firestore.rules` | `IMPLEMENTED`, `LOCALLY TESTED` (18 tests covering full 7-state matrix) |
+| **5A–5E** | **Pagination, Harness Fencing, Archive Hygiene, Email & Indexes** | Global `pendingCount` across paginated queues; `AsyncLocalStorage`/`AbortSignal` worker timeout fencing; archived 47 static files from `public/assets/aistudio/` → `docs/archive/aistudio/`; normalized email + `409 DUPLICATE_EMAIL_CONFLICT`; full 30-index reconciliation. | `src/backend/firestoreProfileReviewAdapter.ts`, `scripts/firestoreStressSuite.ts`, `src/lib/firebase.ts`, `docs/archive/aistudio/*` | `IMPLEMENTED`, `LOCALLY TESTED` |
+| **Phase 1** | **Authoritative Founder Ownership & Handover** | Permanent hardcoded Founder email bypass (`coolmou245@gmail.com`) persisted across backend adapters, client role check, `.env.example`, and `firestore.rules`, preventing safe ownership handover and allowing revoked Founder re-entry. | `src/backend/firestoreFounderOwnership.ts`, `src/backend/firestoreProfileReviewAdapter.ts`, `src/backend/firestoreAdminOperationsAdapter.ts`, `src/backend/firebaseAdminAuth.ts`, `src/backend/profileReviewAdmin.ts`, `src/lib/firebase.ts`, `.env.example`, `firestore.rules` | `IMPLEMENTED`, `LOCALLY TESTED` (`founderOwnership.test.ts` + rules parity) |
+| **Phase 2 & 3** | **Strict Match Fee Reservation Release & Accept** | `Math.min()` silent balance truncation in reservation release masked ledger/wallet discrepancies as `RELEASED`; `acceptJobForMatch` lacked strict `job_reservations/{jobId}` integrity checks. | `src/backend/reservationRelease.ts`, `src/backend/firestoreAdminOperationsAdapter.ts`, `src/backend/firestoreJobService.ts`, `firestore.rules`, `firebase-blueprint.json` | `IMPLEMENTED`, `LOCALLY TESTED` (`reservationRelease.test.ts` + `jobPublishingAtomicity.test.ts`) |
+| **Phase 4** | **Reversal Shortfall Lifecycle Reconciliation** | `reversal_shortfalls/{paymentId}` lacked exposed API reconciliation routes and canonical lifecycle tracking (`originalAmountEgp`, `reversedAmountEgp`, `outstandingAmountEgp`, `recoveryLedgerEntryIds`, `recoveryIds`, `closedAt`, `closedBy`). | `src/backend/firestorePaymobAdapter.ts`, `src/backend/firestoreAdminOperationsAdapter.ts`, `src/backend/profileReviewAdmin.ts`, `firestore.rules`, `firebase-blueprint.json` | `IMPLEMENTED`, `LOCALLY TESTED` (`shortfallLifecycle.test.ts` 10 scenarios) |
+| **Phase 6 & 7** | **Cross-System Concurrency & Schema Parity** | Concurrent ownership accept races, simultaneous reservation cancel vs accept races, replay/tampered Paymob HMAC cases, and `firestore.rules` / `firebase-blueprint.json` sync for newly hardened collections. | `src/backend/concurrencyQualification.test.ts`, `firestore.rules`, `firebase-blueprint.json`, `FOUNDER_OWNERSHIP_TRANSFER_AND_APPLICATION_HANDOVER.md` | `IMPLEMENTED`, `LOCALLY TESTED` (`concurrencyQualification.test.ts` + `eslint firestore.rules`) |
 
 ---
 
@@ -101,25 +101,29 @@ All wallet additions, reservations, captures, releases, and refund reversals con
 
 ---
 
-## 5. Regression Test & Verification Evidence Matrix (Priority 6)
+## 5. Regression Test & Verification Evidence Matrix (Priority 6 + Phases 1–7)
 
-### 5.1 Automated Test Suites (`npx tsx --test ...`) — **103 / 103 PASSED, 0 FAILED, 0 SKIPPED** (4.20s)
+### 5.1 Automated Test Suites (`npx tsx --test src/backend/*.test.ts src/domain/*.test.ts`) — **118 / 118 PASSED, 0 FAILED, 0 SKIPPED**
 
 | # | Test Suite File | Scope Covered | Result |
 | :---: | :--- | :--- | :---: |
-| 1 | `src/backend/webhookPersistence.test.ts` | Priority 1: all 12 webhook persistence, strict startup fail-closed, `/healthz` vs `/readyz`, transient `503`, `Dockerfile.webhook` defaults | **PASS** |
-| 2 | `src/backend/adminOperationsClosure.test.ts` | Priority 2: all 7 migrated Firestore admin ops, RBAC, integer piastres, idempotency, `409`, no-op audit suppression, audit logs | **PASS** |
-| 3 | `src/backend/jobPublishingAtomicity.test.ts` | Priority 3: 17 scenarios (`publishJob`, `cancelJob`, `expireJob`, First-Valid-Accept concurrency race, promo discount, `firestore.rules` static assertions) | **PASS** |
-| 4 | `src/backend/paymobStateMachine.test.ts` | Priority 4: 18 scenarios (all 7 states, full refund/void reversal, shortfall recording, reserved-balance protection, `422` partial refund, mismatch guards, stale late `PAID`) | **PASS** |
-| 5 | `src/backend/edgeCasesClosure.test.ts` | Priority 5A–5D: global `pendingCount`, worker timeout fencing (`AsyncLocalStorage` + `AbortSignal`), `public/` clean + 47 archived files, email normalization + `409 DUPLICATE_EMAIL_CONFLICT` | **PASS** |
-| 6 | `src/backend/hardening.test.ts` | Baseline hardening: Paymob Bearer auth & IDOR, `NaN` guard, non-clobbering `saveTransaction`, upstream timeout, Express 4 sanitization | **PASS** |
-| 7 | `src/backend/firestoreProfileReviewAdapter.test.ts` | Profile review adapter, role assignment/revocation, O(1) 3-read UID & ≤4-read email lookups, optimistic concurrency | **PASS** |
-| 8 | `src/backend/firestorePaymobAdapter.test.ts` | Atomic webhook settlement, duplicate idempotency, wallet ledger parity | **PASS** |
-| 9 | `src/backend/paymob.test.ts` | Paymob HMAC-SHA512 verification, Sandbox/Card channel config (`5900404` active / `6104343` inactive) | **PASS** |
-| 10 | `src/backend/profileReviewAdmin.test.ts` | Express `/api/admin/*` router, RBAC enforcement, local/firebase auth separation | **PASS** |
-| 11 | `src/backend/scalability.test.ts` | 30-index synchronization, sharded counters, contention retries, geohash5 | **PASS** |
-| 12 | `src/backend/trustedOperations.test.ts` | Core trusted match & fee domain operations | **PASS** |
-| 13 | `src/domain/engine.test.ts` | Marketplace domain engine, wallet top-up idempotency, state invariants | **PASS** |
+| 1 | `src/backend/founderOwnership.test.ts` | Phase 1: One-time Founder bootstrap lock (`409 FOUNDER_ALREADY_INITIALIZED`), two-step ownership transfer (`initiate`/`accept`/`cancel`), immediate revocation of outgoing Founder (zero email bypass), revoked/suspended denial | **PASS** (4 tests) |
+| 2 | `src/backend/reservationRelease.test.ts` | Phase 2 & 3: Strict `releaseJobReservationStrictInTx` across `runMaintenance`, `cancelJob`, `expireJob`; zero `Math.min()` truncation; `RECONCILIATION_REQUIRED` discrepancy logging; `acceptJobForMatch` reservation checks | **PASS** (5 tests) |
+| 3 | `src/backend/shortfallLifecycle.test.ts` | Phase 4: Initial shortfall creation parity (`firestorePaymobAdapter`), partial/full recovery (`WALLET_DEBIT` without invading `reservedBalance` & `EXTERNAL_SETTLEMENT`), anti-over-recovery, idempotency conflict, RBAC via `/api/admin/reversals/shortfalls/:paymentId/reconcile` | **PASS** (10-scenario E2E suite) |
+| 4 | `src/backend/concurrencyQualification.test.ts` | Phase 5, 6 & 7: Concurrent accept races, cancel-vs-accept mutual exclusion, Paymob HMAC-SHA512 webhook replay/tamper/ordering edges, `firestore.rules` + `firebase-blueprint.json` parity | **PASS** (5 tests) |
+| 5 | `src/backend/webhookPersistence.test.ts` | Priority 1: all 12 webhook persistence, strict startup fail-closed, `/healthz` vs `/readyz`, transient `503`, `Dockerfile.webhook` defaults | **PASS** |
+| 6 | `src/backend/adminOperationsClosure.test.ts` | Priority 2: all 7 migrated Firestore admin ops, RBAC, integer piastres, idempotency, `409`, no-op audit suppression, audit logs | **PASS** |
+| 7 | `src/backend/jobPublishingAtomicity.test.ts` | Priority 3: 17 scenarios (`publishJob`, `cancelJob`, `expireJob`, First-Valid-Accept concurrency race, promo discount, `firestore.rules` static assertions) | **PASS** |
+| 8 | `src/backend/paymobStateMachine.test.ts` | Priority 4: 18 scenarios (all 7 states, full refund/void reversal, shortfall recording, reserved-balance protection, `422` partial refund, mismatch guards, stale late `PAID`) | **PASS** |
+| 9 | `src/backend/edgeCasesClosure.test.ts` | Priority 5A–5D: global `pendingCount`, worker timeout fencing (`AsyncLocalStorage` + `AbortSignal`), `public/` clean + 47 archived files, email normalization + `409 DUPLICATE_EMAIL_CONFLICT` | **PASS** |
+| 10 | `src/backend/hardening.test.ts` | Baseline hardening: Paymob Bearer auth & IDOR, `NaN` guard, non-clobbering `saveTransaction`, upstream timeout, Express 4 sanitization | **PASS** |
+| 11 | `src/backend/firestoreProfileReviewAdapter.test.ts` | Profile review adapter, role assignment/revocation, O(1) 3-read UID & ≤4-read email lookups, optimistic concurrency | **PASS** |
+| 12 | `src/backend/firestorePaymobAdapter.test.ts` | Atomic webhook settlement, duplicate idempotency, wallet ledger parity | **PASS** |
+| 13 | `src/backend/paymob.test.ts` | Paymob HMAC-SHA512 verification, Sandbox/Card channel config (`5900404` active / `6104343` inactive) | **PASS** |
+| 14 | `src/backend/profileReviewAdmin.test.ts` | Express `/api/admin/*` router, RBAC enforcement, local/firebase auth separation | **PASS** |
+| 15 | `src/backend/scalability.test.ts` | 30-index synchronization, sharded counters, contention retries, geohash5 | **PASS** |
+| 16 | `src/backend/trustedOperations.test.ts` | Core trusted match & fee domain operations | **PASS** |
+| 17 | `src/domain/engine.test.ts` | Marketplace domain engine, wallet top-up idempotency, state invariants | **PASS** |
 
 ### 5.2 Stress, Static Analysis, Security, Build & Runtime Checks
 
@@ -158,11 +162,13 @@ firebase emulators:start --only firestore,auth
 # Run rules & integration verification against localhost emulator
 ```
 
-### Step 3 — Deploy Firestore Rules & Composite Indexes to `scenic-slate-d4cnq`
+### Step 3 — Deploy Firestore Rules, Composite Indexes & Run One-Time Founder Bootstrap
 ```bash
 firebase use scenic-slate-d4cnq
 firebase deploy --only firestore:rules,firestore:indexes
 # Confirm all 30 composite indexes + 1 private.email COLLECTION_GROUP fieldOverride reach READY state
+# Then run the one-time Founder bootstrap & immediately disable FOUNDER_BOOTSTRAP_ENABLED
+# (see FOUNDER_OWNERSHIP_TRANSFER_AND_APPLICATION_HANDOVER.md).
 ```
 
 ### Step 4 — Verify Dedicated Least-Privilege Service Account & Secret Manager

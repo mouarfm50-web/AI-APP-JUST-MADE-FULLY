@@ -91,10 +91,10 @@ test('O(1) email lookup resolves user past 50-user cap in <= 4 reads using priva
   if (!searchRes.ok) return;
   assert.equal(searchRes.data.profiles.length, 1);
   assert.equal(searchRes.data.profiles[0].profileId, 'uid_prov_0075');
-  // 1 admin auth read + 1 collectionGroup private.email read + 2 batched getAll reads (user + private) = 4 reads total
+  // 3 admin auth reads (ownership + admin + actorUser) + 1 collectionGroup private.email read + 2 batched getAll reads (user + private) = 6 reads total
   assert.ok(
-    db.counters.docReads <= 4,
-    `Expected <= 4 reads for O(1) email search, got ${db.counters.docReads}`
+    db.counters.docReads <= 6,
+    `Expected <= 6 reads for O(1) email search, got ${db.counters.docReads}`
   );
 });
 

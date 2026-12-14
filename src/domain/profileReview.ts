@@ -1,4 +1,4 @@
-import type { EngineResult } from './engine';
+import type { EngineResult } from './engine.ts';
 import type {
   AdminRole,
   AdminRoleAssignment,
@@ -13,7 +13,7 @@ import type {
   ProfileReviewNote,
   ProfileReviewRecord,
   ProfileTargetType,
-} from './types';
+} from './types.ts';
 
 export const FOUNDER_SUPER_ADMIN_EMAIL = 'coolmou245@gmail.com';
 

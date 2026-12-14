@@ -830,6 +830,19 @@ export function seedSyntheticFirestoreDataset(
     emailVerified: true,
     displayName: 'Founder Super Admin',
   };
+  db.seed('platform_ownership/founder', {
+    id: 'founder',
+    ownerUid: founderActor.uid,
+    ownerEmail: founderActor.email,
+    status: 'ACTIVE',
+    bootstrapCompleted: true,
+    bootstrappedAt: new Date(baseEpoch),
+    bootstrappedBy: founderActor.uid,
+    version: 1,
+    transferCount: 0,
+    createdAt: new Date(baseEpoch),
+    updatedAt: new Date(baseEpoch),
+  });
   db.seed(`admins/${founderActor.uid}`, {
     uid: founderActor.uid,
     email: founderActor.email,

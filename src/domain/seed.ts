@@ -1,9 +1,9 @@
-import { computeGeoFields } from './geohash';
+import { computeGeoFields } from './geohash.ts';
 import type {
   AdminRegion,
   MarketplaceState,
   ServiceCategory,
-} from './types';
+} from './types.ts';
 
 export const BASE_NOW_ISO = '2026-12-11T12:00:00.000Z';
 

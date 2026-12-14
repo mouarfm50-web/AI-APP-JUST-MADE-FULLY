@@ -38,16 +38,19 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.adminRole;
     }
 
-    // Founder / Super Admin: sole role permitted to assign or revoke admin roles
+    // Founder / Super Admin: sole authority resolved strictly from /platform_ownership/founder + active /admins/{uid}
+    function isAuthoritativeFounder() {
+      return isVerified() &&
+        exists(/databases/$(database)/documents/platform_ownership/founder) &&
+        get(/databases/$(database)/documents/platform_ownership/founder).data.status == 'ACTIVE' &&
+        get(/databases/$(database)/documents/platform_ownership/founder).data.ownerUid == request.auth.uid &&
+        hasActiveAdminRecord() &&
+        'adminRole' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data &&
+        currentAdminRole() == 'SUPER_ADMIN';
+    }
+
     function isSuperAdmin() {
-      return isVerified() && (
-        request.auth.token.email == 'coolmou245@gmail.com' ||
-        (
-          hasActiveAdminRecord() &&
-          'adminRole' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data &&
-          currentAdminRole() == 'SUPER_ADMIN'
-        )
-      );
+      return isAuthoritativeFounder();
     }
 
     // Full Platform Admin (SUPER_ADMIN or ADMIN — strictly EXCLUDES PROFILE_REVIEW_ADMIN)
@@ -438,7 +441,8 @@ service cloud.firestore {
             'id', 'customerId', 'craftId', 'activityType', 'regionId',
             'lat', 'lng', 'geohash5', 'geohash6',
             'title', 'description', 'budgetText', 'status', 'customerGrossFee',
-            'providerGrossFee', 'openWindowMinutes', 'expiresAt', 'createdAt', 'updatedAt'
+            'providerGrossFee', 'openWindowMinutes', 'expiresAt',
+            'reservationReconciliationRequired', 'createdAt', 'updatedAt'
           ]) &&
           isValidId(d.id) &&
           isValidId(d.customerId) &&
@@ -457,6 +461,7 @@ service cloud.firestore {
           d.providerGrossFee is number && d.providerGrossFee >= 0 && d.providerGrossFee <= 10000 &&
           d.openWindowMinutes is number && d.openWindowMinutes >= 1 && d.openWindowMinutes <= 1440 &&
           (!('expiresAt' in d) || d.expiresAt is timestamp) &&
+          (!('reservationReconciliationRequired' in d) || d.reservationReconciliationRequired is bool) &&
           d.createdAt is timestamp &&
           d.updatedAt is timestamp;
       }
@@ -940,10 +945,40 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Financial shortfall records created when a post-settlement refund/void exceeds available balance
+    // Authoritative Platform Founder Ownership (server-only writes via Admin SDK)
+    match /platform_ownership/{docId} {
+      allow get: if isValidId(docId) && isVerified() && (
+        (docId == 'founder' && resource.data.status == 'ACTIVE' && resource.data.ownerUid == request.auth.uid) ||
+        isFullAdmin()
+      );
+      allow list, create, update, delete: if false;
+    }
+
+    // Two-step Founder Ownership Transfer workflow records (server-only writes via Admin SDK)
+    match /founder_transfers/{transferId} {
+      allow get: if isValidId(transferId) && isVerified() && (
+        resource.data.fromUid == request.auth.uid ||
+        resource.data.toUid == request.auth.uid ||
+        isFullAdmin()
+      );
+      allow list, create, update, delete: if false;
+    }
+
+    // Strict reservation discrepancy reconciliation records (server-only writes via Admin SDK)
+    match /reservation_reconciliations/{jobId} {
+      allow get, list: if isFullAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // Financial shortfall records & recovery subcollection (server-only writes via Admin SDK)
     match /reversal_shortfalls/{shortfallId} {
-      allow get, list, create, update: if isFullAdmin();
-      allow delete: if false;
+      allow get, list: if isFullAdmin();
+      allow create, update, delete: if false;
+
+      match /recoveries/{recoveryId} {
+        allow get, list: if isValidId(shortfallId) && isValidId(recoveryId) && isFullAdmin();
+        allow create, update, delete: if false;
+      }
     }
   }
 }

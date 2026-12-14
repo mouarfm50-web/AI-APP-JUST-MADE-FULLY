@@ -55,8 +55,6 @@ export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 const googleProvider = new GoogleAuthProvider();
 
-const BOOTSTRAP_ADMIN_EMAIL = 'coolmou245@gmail.com';
-
 export enum OperationType {
   CREATE = 'create',
   UPDATE = 'update',
@@ -134,19 +132,23 @@ export async function resolveVerifiedAdminRole(
   user: User | null
 ): Promise<'SUPER_ADMIN' | 'ADMIN' | 'PROFILE_REVIEW_ADMIN' | null> {
   if (!user || !user.emailVerified) return null;
-  if (user.email?.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) {
-    return 'SUPER_ADMIN';
-  }
   try {
     const snap = await getDoc(doc(db, 'admins', user.uid));
     if (!snap.exists()) return null;
     const data = snap.data();
     if (data.status && data.status !== 'ACTIVE') return null;
-    if (
-      data.adminRole === 'SUPER_ADMIN' ||
-      data.adminRole === 'ADMIN' ||
-      data.adminRole === 'PROFILE_REVIEW_ADMIN'
-    ) {
+
+    if (data.adminRole === 'SUPER_ADMIN') {
+      const founderSnap = await getDoc(doc(db, 'platform_ownership', 'founder'));
+      if (!founderSnap.exists()) return null;
+      const founderData = founderSnap.data();
+      if (founderData.status !== 'ACTIVE' || founderData.ownerUid !== user.uid) {
+        return null;
+      }
+      return 'SUPER_ADMIN';
+    }
+
+    if (data.adminRole === 'ADMIN' || data.adminRole === 'PROFILE_REVIEW_ADMIN') {
       return data.adminRole;
     }
     // Legacy admin record without explicit adminRole defaults to ADMIN

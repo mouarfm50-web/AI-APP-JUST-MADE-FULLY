@@ -59,7 +59,6 @@ export interface AdminRuntimeSecurityConfig {
   authMode: AdminAuthMode;
   persistenceEnabled: boolean;
   checkRevoked: boolean;
-  founderSuperAdminEmail: string;
   target: FirestoreRuntimeTarget | null;
 }
 
@@ -118,11 +117,6 @@ export function validateAdminRuntimeSecurityConfig(
     (env.ENABLE_FIRESTORE_PERSISTENCE ?? 'false').trim().toLowerCase() === 'true';
   const checkRevoked =
     (env.FIREBASE_AUTH_CHECK_REVOKED ?? 'false').trim().toLowerCase() === 'true';
-  const founderSuperAdminEmail = (
-    env.FOUNDER_SUPER_ADMIN_EMAIL ?? 'coolmou245@gmail.com'
-  )
-    .trim()
-    .toLowerCase();
 
   const target = resolveFirestoreRuntimeTarget(env, configPath);
 
@@ -152,7 +146,6 @@ export function validateAdminRuntimeSecurityConfig(
     authMode,
     persistenceEnabled,
     checkRevoked,
-    founderSuperAdminEmail,
     target,
   };
 }
