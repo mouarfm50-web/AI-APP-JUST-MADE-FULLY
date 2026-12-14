@@ -1296,6 +1296,26 @@ export default function App() {
               activeAdminRole={activeAdminRole}
               activeAdminActor={activeAdminActor}
               locale={locale}
+              cloudAccount={
+                firebaseUser
+                  ? {
+                      uid: firebaseUser.uid,
+                      email: firebaseUser.email ?? '',
+                      emailVerified: Boolean(firebaseUser.emailVerified),
+                      adminRole: cloudAdminRole,
+                    }
+                  : null
+              }
+              onRefreshCloudRole={async () => {
+                if (!firebaseUser) return;
+                const [isAdm, role] = await Promise.all([
+                  checkIsVerifiedAdmin(firebaseUser),
+                  resolveVerifiedAdminRole(firebaseUser),
+                ]);
+                setIsCloudAdmin(isAdm);
+                setCloudAdminRole(role);
+              }}
+              onNotify={(kind, text) => setToast({ kind, text })}
               onDecideProfileReview={(payload) => {
                 const runLocalAndDirectSync = () => {
                   const res = decideProfileReview(state, {
@@ -1340,6 +1360,7 @@ export default function App() {
 
                 void decideProfileReviewViaServer({
                   profileId: payload.profileId,
+                  profileType: payload.profileType,
                   decisionType: payload.decisionType,
                   reason: payload.reason,
                   internalNote: payload.internalNote,
@@ -1399,6 +1420,7 @@ export default function App() {
 
                 void addProfileNoteViaServer({
                   profileId: payload.profileId,
+                  profileType: payload.profileType,
                   note: payload.note,
                 }).then((srv) => {
                   if (srv.ok) {

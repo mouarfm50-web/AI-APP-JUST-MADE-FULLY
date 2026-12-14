@@ -597,6 +597,8 @@ export function createApiApp(
     adminRouter?: express.Router;
     jobsRouter?: express.Router;
     paymobOptions?: PaymobRouterOptions;
+    requirePersistence?: boolean;
+    adminPersistenceMode?: 'firestore' | 'memory' | 'disabled_fail_closed';
   }
 ): Express {
   const app = express();
@@ -607,6 +609,75 @@ export function createApiApp(
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true, service: 'sanayee-marketplace-server' });
   });
+
+  app.get('/healthz', (_req: Request, res: Response) => {
+    const cfg = service.getPublicConfigStatus();
+    const durable = service.hasPersistentAdapter();
+    res.status(200).json({
+      ok: true,
+      service: 'sanayee-marketplace-server',
+      paymobMode: cfg.mode,
+      paymobConfigured: cfg.configured,
+      persistence: durable ? 'firestore' : 'memory',
+      adminPersistence: options?.adminPersistenceMode ?? (durable ? 'firestore' : 'memory'),
+      durable,
+    });
+  });
+
+  app.get(
+    '/readyz',
+    asyncRoute(async (_req: Request, res: Response) => {
+      const cfg = service.getPublicConfigStatus();
+      const durable = service.hasPersistentAdapter();
+      const requirePersistence = Boolean(options?.requirePersistence);
+      const adminPersistence =
+        options?.adminPersistenceMode ?? (durable ? 'firestore' : 'memory');
+
+      if ((requirePersistence && !durable) || adminPersistence === 'disabled_fail_closed') {
+        res.status(503).json({
+          ok: false,
+          ready: false,
+          code: 'PERSISTENCE_REQUIRED',
+          service: 'sanayee-marketplace-server',
+          paymobMode: cfg.mode,
+          paymobConfigured: cfg.configured,
+          persistence: durable ? 'firestore' : 'memory',
+          adminPersistence,
+          durable,
+          reason: 'Durable Firestore persistence is required in production.',
+        });
+        return;
+      }
+
+      const probe = await service.checkPersistenceReadiness();
+      if (!probe.ok) {
+        res.status(503).json({
+          ok: false,
+          ready: false,
+          code: probe.code ?? 'FIRESTORE_UNAVAILABLE',
+          service: 'sanayee-marketplace-server',
+          paymobMode: cfg.mode,
+          paymobConfigured: cfg.configured,
+          persistence: durable ? 'firestore' : 'memory',
+          adminPersistence,
+          durable,
+          reason: probe.messageEn ?? 'Firestore readiness check failed.',
+        });
+        return;
+      }
+
+      res.status(200).json({
+        ok: true,
+        ready: true,
+        service: 'sanayee-marketplace-server',
+        paymobMode: cfg.mode,
+        paymobConfigured: cfg.configured,
+        persistence: durable ? 'firestore' : 'memory',
+        adminPersistence,
+        durable,
+      });
+    })
+  );
 
   app.use('/api/payments/paymob', createPaymobRouter(service, options?.paymobOptions));
   if (options?.adminRouter) {
@@ -743,6 +814,8 @@ async function startServer(): Promise<void> {
     app = createApiApp(service, {
       adminRouter: failClosedRouter,
       jobsRouter: failClosedRouter,
+      requirePersistence: true,
+      adminPersistenceMode: 'disabled_fail_closed',
       paymobOptions: {
         requireAuth: true,
         requirePersistence: true,
@@ -805,6 +878,8 @@ async function startServer(): Promise<void> {
     app = createApiApp(service, {
       adminRouter: createAdminRouter(adminService, { resolveActor }),
       jobsRouter,
+      requirePersistence: isProduction,
+      adminPersistenceMode: adminPersistenceMode as 'firestore' | 'memory',
       paymobOptions:
         adminConfig.authMode === 'firebase'
           ? {

@@ -56,6 +56,14 @@ interface AdminWorkspaceProps {
   activeAdminRole: AdminRole;
   activeAdminActor: AdminActorIdentity;
   locale: Locale;
+  cloudAccount?: {
+    uid: string;
+    email: string;
+    emailVerified: boolean;
+    adminRole: AdminRole | null;
+  } | null;
+  onRefreshCloudRole?: () => Promise<void> | void;
+  onNotify?: (kind: 'success' | 'error', text: string) => void;
   onDecideProfileReview: (payload: {
     profileId: string;
     profileType: ProfileTargetType;
@@ -190,6 +198,9 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   activeAdminRole,
   activeAdminActor,
   locale,
+  cloudAccount,
+  onRefreshCloudRole,
+  onNotify,
   onDecideProfileReview,
   onAddProfileNote,
   onAssignProfileReviewAdmin,
@@ -839,12 +850,33 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
         />
       )}
 
+      {/* Quick prompt when Google user is signed in on cloud but Founder role is not initialized yet */}
+      {cloudAccount?.emailVerified && !cloudAccount.adminRole && effectiveTab !== 'roles' && isSuperAdmin && (
+        <div className="bg-teal-50/70 border border-teal-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <p className="text-xs text-[#14171A] font-medium">
+            {isAr
+              ? `حساب Google المسجل (${cloudAccount.email}) غير مربوط كمشرف على الخادم بعد. يمكنك تهيئة حساب المؤسس (Super Admin) من تبويب «مشرفو المراجعة».`
+              : `Signed-in Google account (${cloudAccount.email}) is not initialized on the server yet. Open Review Admins to run one-time Founder bootstrap.`}
+          </p>
+          <button
+            type="button"
+            onClick={() => onTabChange('roles')}
+            className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg whitespace-nowrap"
+          >
+            {isAr ? 'فتح تهيئة المؤسس' : 'Open Founder Setup'}
+          </button>
+        </div>
+      )}
+
       {/* TAB: Founder / Super Admin Role Assignment & Revocation */}
       {effectiveTab === 'roles' && isSuperAdmin && (
         <AdminRolesPanel
           state={state}
           actor={activeAdminActor}
           locale={locale}
+          cloudAccount={cloudAccount}
+          onRefreshCloudRole={onRefreshCloudRole}
+          onNotify={onNotify}
           onAssignProfileReviewAdmin={onAssignProfileReviewAdmin}
           onRevokeProfileReviewAdmin={onRevokeProfileReviewAdmin}
         />

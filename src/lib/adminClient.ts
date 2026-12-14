@@ -103,9 +103,44 @@ async function requestAdminJson<T>(
   }
 }
 
+export interface ClientFounderOwnershipRecord {
+  id: 'founder';
+  ownerUid: string;
+  ownerEmail: string;
+  status: 'ACTIVE';
+  bootstrapCompleted: true;
+  bootstrappedAt: string;
+  bootstrappedBy: string;
+  version: number;
+  transferCount: number;
+  pendingTransferId: string | null;
+  lastTransferredAt: string | null;
+  previousOwnerUid: string | null;
+  updatedAt: string;
+}
+
+export interface ClientFounderTransferRecord {
+  id: string;
+  fromUid: string;
+  fromEmail: string;
+  toUid: string;
+  toEmail: string;
+  status: 'PENDING' | 'COMPLETED' | 'CANCELLED' | 'EXPIRED';
+  reason: string;
+  idempotencyKey: string;
+  expiresAt: string;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+  cancelledAt: string | null;
+  cancelledBy: string | null;
+  cancelReason: string | null;
+}
+
 export function decideProfileReviewViaServer(
   payload: {
     profileId: string;
+    profileType: 'CUSTOMER' | 'PROVIDER';
     decisionType: 'APPROVED' | 'REJECTED' | 'CHANGES_REQUESTED';
     reason?: string;
     internalNote?: string;
@@ -119,6 +154,7 @@ export function decideProfileReviewViaServer(
     method: 'POST',
     localDevActor,
     body: {
+      profileType: payload.profileType,
       decisionType: payload.decisionType,
       reason: payload.reason,
       internalNote: payload.internalNote,
@@ -132,6 +168,7 @@ export function decideProfileReviewViaServer(
 export function addProfileNoteViaServer(
   payload: {
     profileId: string;
+    profileType: 'CUSTOMER' | 'PROVIDER';
     note: string;
     idempotencyKey?: string;
   },
@@ -141,6 +178,7 @@ export function addProfileNoteViaServer(
     method: 'POST',
     localDevActor,
     body: {
+      profileType: payload.profileType,
       note: payload.note,
       idempotencyKey: payload.idempotencyKey,
     },
@@ -150,12 +188,12 @@ export function addProfileNoteViaServer(
 export function assignProfileReviewAdminViaServer(
   payload: {
     targetIdentifier: string;
-    reason: string;
+    reason?: string;
     idempotencyKey?: string;
   },
   localDevActor?: AdminActorIdentity
 ): Promise<AdminApiResult<{ assignment?: Record<string, unknown> }>> {
-  return requestAdminJson('/roles/profile-review-admins', {
+  return requestAdminJson('/roles/assign', {
     method: 'POST',
     localDevActor,
     body: payload,
@@ -170,17 +208,15 @@ export function revokeProfileReviewAdminViaServer(
   },
   localDevActor?: AdminActorIdentity
 ): Promise<AdminApiResult<{ assignment?: Record<string, unknown> }>> {
-  return requestAdminJson(
-    `/roles/profile-review-admins/${encodeURIComponent(payload.targetUserId)}`,
-    {
-      method: 'DELETE',
-      localDevActor,
-      body: {
-        reason: payload.reason,
-        idempotencyKey: payload.idempotencyKey,
-      },
-    }
-  );
+  return requestAdminJson('/roles/revoke', {
+    method: 'POST',
+    localDevActor,
+    body: {
+      targetUserId: payload.targetUserId,
+      reason: payload.reason,
+      idempotencyKey: payload.idempotencyKey,
+    },
+  });
 }
 
 export function updateAccountStatusViaServer(
@@ -269,9 +305,68 @@ export function runMaintenanceViaServer(
 
 export function fetchFounderOwnershipFromServer(
   localDevActor?: AdminActorIdentity
-): Promise<AdminApiResult<{ initialized: boolean; ownership: Record<string, unknown> | null }>> {
+): Promise<
+  AdminApiResult<{
+    initialized: boolean;
+    ownership: ClientFounderOwnershipRecord | null;
+    pendingTransfer: ClientFounderTransferRecord | null;
+  }>
+> {
   return requestAdminJson('/ownership/founder', {
     method: 'GET',
     localDevActor,
+  });
+}
+
+export function bootstrapFounderViaServer(
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ ownership: ClientFounderOwnershipRecord }>> {
+  return requestAdminJson('/ownership/founder/bootstrap', {
+    method: 'POST',
+    localDevActor,
+    body: {},
+  });
+}
+
+export function initiateFounderTransferViaServer(
+  payload: {
+    targetUid: string;
+    reason?: string;
+    idempotencyKey: string;
+    expiresInHours?: number;
+  },
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ transfer: ClientFounderTransferRecord; duplicate: boolean }>> {
+  return requestAdminJson('/ownership/founder/transfer/initiate', {
+    method: 'POST',
+    localDevActor,
+    body: payload,
+  });
+}
+
+export function acceptFounderTransferViaServer(
+  payload: { transferId: string },
+  localDevActor?: AdminActorIdentity
+): Promise<
+  AdminApiResult<{
+    ownership: ClientFounderOwnershipRecord;
+    transfer: ClientFounderTransferRecord;
+  }>
+> {
+  return requestAdminJson('/ownership/founder/transfer/accept', {
+    method: 'POST',
+    localDevActor,
+    body: payload,
+  });
+}
+
+export function cancelFounderTransferViaServer(
+  payload: { transferId: string; reason?: string },
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ transfer: ClientFounderTransferRecord }>> {
+  return requestAdminJson('/ownership/founder/transfer/cancel', {
+    method: 'POST',
+    localDevActor,
+    body: payload,
   });
 }

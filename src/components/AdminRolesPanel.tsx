@@ -1,10 +1,18 @@
-import React, { useMemo, useState } from 'react';
-import { History, Search, ShieldAlert, ShieldCheck, UserMinus, UserPlus } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Crown, History, KeyRound, RefreshCw, Search, ShieldAlert, ShieldCheck, UserMinus, UserPlus } from 'lucide-react';
 import {
   searchAssignableAccounts,
   type AdminActorIdentity,
 } from '../domain/profileReview';
-import type { AdminRoleAssignment, Locale, MarketplaceState } from '../domain/types';
+import type { AdminRole, AdminRoleAssignment, Locale, MarketplaceState } from '../domain/types';
+import {
+  bootstrapFounderViaServer,
+  cancelFounderTransferViaServer,
+  fetchFounderOwnershipFromServer,
+  initiateFounderTransferViaServer,
+  type ClientFounderOwnershipRecord,
+  type ClientFounderTransferRecord,
+} from '../lib/adminClient';
 import {
   formatDateTime,
   labelAccountStatus,
@@ -14,10 +22,20 @@ import {
 } from '../i18n/translations';
 import { ConfirmDialog } from './ConfirmDialog';
 
+interface CloudAccountInfo {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  adminRole: AdminRole | null;
+}
+
 interface AdminRolesPanelProps {
   state: MarketplaceState;
   actor: AdminActorIdentity;
   locale: Locale;
+  cloudAccount?: CloudAccountInfo | null;
+  onRefreshCloudRole?: () => Promise<void> | void;
+  onNotify?: (kind: 'success' | 'error', text: string) => void;
   onAssignProfileReviewAdmin: (payload: {
     targetIdentifier: string;
     reason?: string;
@@ -32,6 +50,9 @@ export const AdminRolesPanel: React.FC<AdminRolesPanelProps> = ({
   state,
   actor,
   locale,
+  cloudAccount,
+  onRefreshCloudRole,
+  onNotify,
   onAssignProfileReviewAdmin,
   onRevokeProfileReviewAdmin,
 }) => {
@@ -45,6 +66,126 @@ export const AdminRolesPanel: React.FC<AdminRolesPanelProps> = ({
     assignment: AdminRoleAssignment;
     reason: string;
   } | null>(null);
+
+  const [founderBusy, setFounderBusy] = useState(false);
+  const [founderInitialized, setFounderInitialized] = useState<boolean | null>(null);
+  const [founderRecord, setFounderRecord] = useState<ClientFounderOwnershipRecord | null>(null);
+  const [pendingTransfer, setPendingTransfer] = useState<ClientFounderTransferRecord | null>(null);
+  const [founderNotice, setFounderNotice] = useState<string | null>(null);
+  const [founderError, setFounderError] = useState<string | null>(null);
+  const [transferTargetUid, setTransferTargetUid] = useState('');
+  const [transferReason, setTransferReason] = useState('');
+
+  const refreshFounderOwnership = useCallback(async () => {
+    setFounderError(null);
+    setFounderBusy(true);
+    try {
+      const res = await fetchFounderOwnershipFromServer();
+      if (res.ok) {
+        setFounderInitialized(res.initialized);
+        setFounderRecord(res.ownership);
+        setPendingTransfer(res.pendingTransfer);
+        return;
+      }
+      if (res.persistenceUnavailable) {
+        setFounderInitialized(null);
+        return;
+      }
+      setFounderError(isAr ? res.messageAr : res.messageEn);
+    } finally {
+      setFounderBusy(false);
+    }
+  }, [isAr]);
+
+  useEffect(() => {
+    if (cloudAccount?.emailVerified && cloudAccount.adminRole) {
+      void refreshFounderOwnership();
+    }
+  }, [cloudAccount?.emailVerified, cloudAccount?.adminRole, refreshFounderOwnership]);
+
+  const handleBootstrapFounder = async () => {
+    setFounderError(null);
+    setFounderNotice(null);
+    setFounderBusy(true);
+    try {
+      const res = await bootstrapFounderViaServer();
+      if (!res.ok) {
+        const msg = isAr ? res.messageAr : res.messageEn;
+        setFounderError(msg);
+        onNotify?.('error', msg);
+        return;
+      }
+      setFounderInitialized(true);
+      setFounderRecord(res.ownership);
+      const okMsg = isAr
+        ? 'تمت تهيئة حساب المؤسس (Super Admin) وإغلاق التهيئة الأولية نهائياً.'
+        : 'Founder (SUPER_ADMIN) ownership initialized and bootstrap permanently locked.';
+      setFounderNotice(okMsg);
+      onNotify?.('success', okMsg);
+      await onRefreshCloudRole?.();
+    } finally {
+      setFounderBusy(false);
+    }
+  };
+
+  const handleInitiateTransfer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const targetUid = transferTargetUid.trim();
+    if (!targetUid) {
+      setFounderError(isAr ? 'أدخل معرف الحساب المرشح (UID).' : 'Enter the nominee Firebase UID.');
+      return;
+    }
+    setFounderError(null);
+    setFounderNotice(null);
+    setFounderBusy(true);
+    try {
+      const res = await initiateFounderTransferViaServer({
+        targetUid,
+        reason: transferReason.trim() || undefined,
+        idempotencyKey: `ui_fx_${Date.now()}`,
+      });
+      if (!res.ok) {
+        const msg = isAr ? res.messageAr : res.messageEn;
+        setFounderError(msg);
+        onNotify?.('error', msg);
+        return;
+      }
+      setPendingTransfer(res.transfer);
+      setTransferTargetUid('');
+      setTransferReason('');
+      const okMsg = isAr
+        ? 'تم إنشاء طلب نقل ملكية المؤسس بانتظار قبول المرشح.'
+        : 'Founder ownership transfer initiated and awaiting nominee acceptance.';
+      setFounderNotice(okMsg);
+      onNotify?.('success', okMsg);
+    } finally {
+      setFounderBusy(false);
+    }
+  };
+
+  const handleCancelTransfer = async (transferId: string) => {
+    setFounderError(null);
+    setFounderNotice(null);
+    setFounderBusy(true);
+    try {
+      const res = await cancelFounderTransferViaServer({
+        transferId,
+        reason: 'Cancelled from Founder ownership console',
+      });
+      if (!res.ok) {
+        const msg = isAr ? res.messageAr : res.messageEn;
+        setFounderError(msg);
+        onNotify?.('error', msg);
+        return;
+      }
+      setPendingTransfer(null);
+      const okMsg = isAr ? 'تم إلغاء طلب نقل الملكية.' : 'Pending ownership transfer cancelled.';
+      setFounderNotice(okMsg);
+      onNotify?.('success', okMsg);
+    } finally {
+      setFounderBusy(false);
+    }
+  };
 
   const searchResults = useMemo(() => {
     const res = searchAssignableAccounts(state, { actor, query: searchQuery });
@@ -87,6 +228,192 @@ export const AdminRolesPanel: React.FC<AdminRolesPanelProps> = ({
 
   return (
     <div className="space-y-6" data-testid="admin-roles-panel">
+      {/* Authoritative Founder Ownership & One-Time Bootstrap */}
+      <section
+        className="bg-white border border-stone-200 rounded-xl p-5 space-y-4"
+        data-testid="founder-ownership-section"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1 max-w-3xl">
+            <h2 className="text-sm font-bold text-[#14171A] flex items-center gap-2">
+              <Crown className="w-4 h-4 text-[#0F766E]" />
+              <span>
+                {isAr
+                  ? 'ملكية المؤسس والصلاحيات العليا (SUPER_ADMIN)'
+                  : 'Authoritative Founder Ownership (SUPER_ADMIN)'}
+              </span>
+            </h2>
+            <p className="text-xs text-stone-600 leading-relaxed">
+              {isAr
+                ? 'تُحسم صلاحية المؤسس من سجل الخادم المحمي (/platform_ownership/founder) وليس بالبريد الإلكتروني فقط. بعد التهيئة الأولى تُغلق عملية التهيئة نهائياً ولا يمكن تغيير المؤسس إلا بنقل رسمي بخطوتين.'
+                : 'Founder authority is resolved exclusively from the server-controlled /platform_ownership/founder record. One-time bootstrap locks permanently once initialized, and changes only via two-step handover.'}
+            </p>
+          </div>
+
+          {cloudAccount?.emailVerified && (
+            <button
+              type="button"
+              disabled={founderBusy}
+              onClick={() => void refreshFounderOwnership()}
+              className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-stone-700 bg-stone-50 hover:bg-stone-100 border border-stone-200 rounded-lg inline-flex items-center gap-1.5"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${founderBusy ? 'animate-spin' : ''}`} />
+              <span>{isAr ? 'تحديث الحالة' : 'Refresh'}</span>
+            </button>
+          )}
+        </div>
+
+        {!cloudAccount ? (
+          <p className="text-xs text-stone-600 bg-stone-50 border border-stone-200 rounded-lg px-3.5 py-2.5">
+            {isAr
+              ? 'سجّل الدخول بحساب Google من القائمة الجانبية للتحقق من حساب المؤسس أو تنفيذ التهيئة الأولى على الخادم.'
+              : 'Sign in with Google from the sidebar to check server Founder ownership or execute one-time bootstrap.'}
+          </p>
+        ) : (
+          <div className="space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs bg-stone-50 border border-stone-200 rounded-lg p-3.5">
+              <div>
+                <p className="text-stone-500">{isAr ? 'الحساب المسجّل' : 'Signed-In Account'}</p>
+                <p className="font-semibold text-[#14171A] mt-0.5 break-all">{cloudAccount.email}</p>
+              </div>
+              <div>
+                <p className="text-stone-500">{isAr ? 'معرّف Firebase (UID)' : 'Firebase UID'}</p>
+                <p className="font-mono-num text-[#14171A] mt-0.5 break-all">{cloudAccount.uid}</p>
+              </div>
+              <div>
+                <p className="text-stone-500">{isAr ? 'الصلاحية السحابية' : 'Cloud Role'}</p>
+                <p className="font-semibold text-[#0F766E] mt-0.5">
+                  {cloudAccount.adminRole
+                    ? labelAdminRole(cloudAccount.adminRole, locale)
+                    : isAr
+                    ? 'غير مفعّل كمشرف بعد'
+                    : 'Not initialized yet'}
+                </p>
+              </div>
+            </div>
+
+            {cloudAccount.emailVerified && !cloudAccount.adminRole && (
+              <div className="flex flex-wrap items-center justify-between gap-3 bg-teal-50/70 border border-teal-200 rounded-lg p-3.5">
+                <div className="space-y-0.5 max-w-xl">
+                  <p className="text-xs font-bold text-[#14171A] flex items-center gap-1.5">
+                    <KeyRound className="w-3.5 h-3.5 text-[#0F766E]" />
+                    <span>
+                      {isAr
+                        ? 'التهيئة الأولية لحساب المؤسس (مرة واحدة فقط)'
+                        : 'One-Time Founder Ownership Bootstrap'}
+                    </span>
+                  </p>
+                  <p className="text-[11px] text-stone-600">
+                    {isAr
+                      ? 'بعد تفعيل متغيرات التهيئة على خادم Cloud Run، اضغط الزر لربط هذا الحساب كالمؤسس الوحيد للمنصة.'
+                      : 'Once Cloud Run bootstrap policy is enabled for this UID/email, click to initialize this account as the sole SUPER_ADMIN Founder.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="btn-bootstrap-founder"
+                  disabled={founderBusy}
+                  onClick={() => void handleBootstrapFounder()}
+                  className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-50 whitespace-nowrap"
+                >
+                  {founderBusy
+                    ? isAr
+                      ? 'جاري التهيئة...'
+                      : 'Bootstrapping...'
+                    : isAr
+                    ? 'تهيئة حساب المؤسس الآن'
+                    : 'Bootstrap Founder Account'}
+                </button>
+              </div>
+            )}
+
+            {founderInitialized && founderRecord && (
+              <div className="space-y-3 border-t border-stone-100 pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-[#15803D]">
+                    {isAr
+                      ? `المؤسس المعتمد: ${founderRecord.ownerEmail} (${founderRecord.ownerUid})`
+                      : `Active Founder: ${founderRecord.ownerEmail} (${founderRecord.ownerUid})`}
+                  </span>
+                  <span className="font-mono-num text-stone-500">
+                    v{founderRecord.version} · {isAr ? 'مرات النقل:' : 'Transfers:'}{' '}
+                    {founderRecord.transferCount}
+                  </span>
+                </div>
+
+                {pendingTransfer ? (
+                  <div className="bg-amber-50/70 border border-amber-200 rounded-lg p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div className="space-y-0.5">
+                      <p className="font-bold text-[#14171A]">
+                        {isAr ? 'طلب نقل ملكية قيد الانتظار' : 'Pending Founder Transfer'}
+                      </p>
+                      <p className="font-mono-num text-stone-600">
+                        {pendingTransfer.toEmail} ({pendingTransfer.toUid}) ·{' '}
+                        {formatDateTime(pendingTransfer.expiresAt, locale)}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={founderBusy}
+                      onClick={() => void handleCancelTransfer(pendingTransfer.id)}
+                      className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-[#B91C1C] bg-white border border-red-200 hover:bg-red-50 rounded-lg"
+                    >
+                      {isAr ? 'إلغاء طلب النقل' : 'Cancel Transfer'}
+                    </button>
+                  </div>
+                ) : (
+                  cloudAccount.adminRole === 'SUPER_ADMIN' && (
+                    <form
+                      onSubmit={(e) => void handleInitiateTransfer(e)}
+                      className="grid grid-cols-1 md:grid-cols-12 gap-2.5 pt-1"
+                    >
+                      <input
+                        type="text"
+                        value={transferTargetUid}
+                        onChange={(e) => setTransferTargetUid(e.target.value)}
+                        placeholder={
+                          isAr
+                            ? 'معرّف المرشح لنقل الملكية (Firebase UID)...'
+                            : 'Nominee Firebase UID for ownership transfer...'
+                        }
+                        aria-label={isAr ? 'معرّف المرشح' : 'Nominee Firebase UID'}
+                        className="md:col-span-5 min-h-[36px] px-3 py-1.5 text-xs border border-stone-300 rounded-lg"
+                      />
+                      <input
+                        type="text"
+                        value={transferReason}
+                        onChange={(e) => setTransferReason(e.target.value)}
+                        placeholder={isAr ? 'سبب النقل (اختياري)...' : 'Transfer reason (optional)...'}
+                        aria-label={isAr ? 'سبب النقل' : 'Transfer reason'}
+                        className="md:col-span-4 min-h-[36px] px-3 py-1.5 text-xs border border-stone-300 rounded-lg"
+                      />
+                      <button
+                        type="submit"
+                        disabled={founderBusy}
+                        className="md:col-span-3 min-h-[36px] px-3 py-1.5 text-xs font-semibold text-stone-700 bg-stone-100 hover:bg-stone-200 border border-stone-300 rounded-lg whitespace-nowrap"
+                      >
+                        {isAr ? 'بدء نقل الملكية' : 'Initiate Transfer'}
+                      </button>
+                    </form>
+                  )
+                )}
+              </div>
+            )}
+
+            {founderNotice && (
+              <p role="status" className="text-xs font-semibold text-[#15803D] bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
+                {founderNotice}
+              </p>
+            )}
+            {founderError && (
+              <p role="alert" className="text-xs font-semibold text-[#B91C1C] bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                {founderError}
+              </p>
+            )}
+          </div>
+        )}
+      </section>
+
       {/* Super Admin Governance Notice */}
       <div className="bg-white border border-stone-200 rounded-xl p-5 flex flex-wrap items-start justify-between gap-4">
         <div className="space-y-1 max-w-3xl">

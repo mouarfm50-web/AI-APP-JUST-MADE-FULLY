@@ -9,11 +9,4 @@ dist
 *.test.ts
 docs
 deploy
-public
-src/components
-src/context
-src/domain
-src/lib
-src/services
-index.html
-vite.config.ts
+scripts

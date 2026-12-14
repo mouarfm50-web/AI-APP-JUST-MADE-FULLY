@@ -1,0 +1,11 @@
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - --tag
+      - europe-west2-docker.pkg.dev/scenic-slate-d4cnq/sanayee-webhook/paymob-webhook:staging-1
+      - --file
+      - Dockerfile.webhook
+      - .
+images:
+  - europe-west2-docker.pkg.dev/scenic-slate-d4cnq/sanayee-webhook/paymob-webhook:staging-1

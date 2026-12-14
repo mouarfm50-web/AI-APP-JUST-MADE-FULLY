@@ -1,0 +1,97 @@
+# Declarative Cloud Run Service Manifest — Full Sanayee Marketplace Server
+# DO NOT commit real secret values here. All secrets are referenced via Google Secret Manager.
+# Replace <IMAGE_URI> and <PUBLIC_APP_URL> before applying.
+#
+# Recommended staging values for this repository:
+#   PROJECT_ID: scenic-slate-d4cnq
+#   REGION:     europe-west2
+#   SA_EMAIL:   sanayee-app-backend@scenic-slate-d4cnq.iam.gserviceaccount.com
+
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: sanayee-app-staging
+  labels:
+    app: sanayee-marketplace
+    component: full-server
+    environment: staging-sandbox
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "5"
+        run.googleapis.com/execution-environment: gen2
+    spec:
+      serviceAccountName: sanayee-app-backend@scenic-slate-d4cnq.iam.gserviceaccount.com
+      containerConcurrency: 40
+      timeoutSeconds: 30
+      containers:
+        - image: europe-west2-docker.pkg.dev/scenic-slate-d4cnq/sanayee-app/server:staging-1
+          ports:
+            - containerPort: 8080
+          resources:
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          env:
+            - name: NODE_ENV
+              value: "production"
+            - name: WEBHOOK_ONLY_MODE
+              value: "false"
+            - name: ADMIN_AUTH_MODE
+              value: "firebase"
+            - name: ENABLE_FIRESTORE_PERSISTENCE
+              value: "true"
+            - name: FIREBASE_AUTH_CHECK_REVOKED
+              value: "true"
+            - name: FIRESTORE_PROJECT_ID
+              value: "scenic-slate-d4cnq"
+            - name: FIRESTORE_DATABASE_ID
+              value: "ai-studio-remixsanayeecraf-80c59a5b-b59d-4fbd-8780-44e112b992d0"
+            - name: PAYMOB_SANDBOX_MODE
+              value: "true"
+            - name: PAYMOB_BASE_URL
+              value: "https://accept.paymob.com"
+            - name: PAYMOB_CARD_INTEGRATION_ID
+              value: "5900404"
+            - name: PAYMOB_CARD_ENABLED
+              value: "true"
+            - name: PAYMOB_WALLET_INTEGRATION_ID
+              value: "6104343"
+            - name: PAYMOB_WALLET_ENABLED
+              value: "false"
+            - name: APP_URL
+              value: "<PUBLIC_APP_URL>"
+            - name: PAYMOB_WEBHOOK_URL
+              value: "<WEBHOOK_SERVICE_URL>/api/payments/paymob/webhook"
+            - name: FOUNDER_BOOTSTRAP_ENABLED
+              value: "false"
+            - name: PAYMOB_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: paymob-sandbox-secret-key
+                  key: latest
+            - name: PAYMOB_PUBLIC_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: paymob-sandbox-public-key
+                  key: latest
+            - name: PAYMOB_HMAC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: paymob-sandbox-hmac-secret
+                  key: latest
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 30
+            timeoutSeconds: 5
