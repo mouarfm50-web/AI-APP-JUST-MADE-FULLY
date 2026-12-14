@@ -1242,12 +1242,18 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                     className="bg-white border border-stone-200 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
                   >
                     <div className="space-y-1">
-                      <h3 className="text-base font-bold text-[#14171A]">{job?.title}</h3>
+                      <h3 className="text-base font-bold text-[#14171A]">
+                        {job?.title ?? match.jobTitle ?? (isAr ? 'مطابقة نشطة' : 'Active Match')}
+                      </h3>
                       <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500">
-                        <span>{isAr ? customer?.fullNameAr : customer?.fullNameEn}</span>
+                        <span>
+                          {(isAr ? customer?.fullNameAr : customer?.fullNameEn) ||
+                            match.customerDisplayName ||
+                            (isAr ? 'العميل' : 'Customer')}
+                        </span>
                         <span aria-hidden="true">·</span>
                         <span dir="ltr" className="font-mono-num text-[#0F766E] font-semibold">
-                          {match.customerPhoneRevealed}
+                          {match.customerPhoneRevealed || (isAr ? 'غير متوفر' : 'Unavailable')}
                         </span>
                         <span aria-hidden="true">·</span>
                         <span className="font-mono-num">

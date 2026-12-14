@@ -110,6 +110,15 @@ export interface JobReservationRecord {
   updatedAt: string;
 }
 
+export interface MatchChatMessageRecord {
+  id: string;
+  matchId: string;
+  senderId: string;
+  senderRole: 'CUSTOMER' | 'PROVIDER';
+  body: string;
+  createdAt: string;
+}
+
 function toCents(egp: number): number {
   return Math.round(egp * 100);
 }
@@ -1042,6 +1051,10 @@ export class FirestoreJobService {
       providerId: string;
       customerFee: number;
       providerFee: number;
+      communicationWindowHours: number;
+      communicationExpiresAt: string;
+      customerPhoneRevealed: string;
+      providerPhoneRevealed: string;
     }>
   > {
     const nowIso = params.nowIso ?? new Date().toISOString();
@@ -1072,17 +1085,29 @@ export class FirestoreJobService {
     const resvRef = this.db.doc(`job_reservations/${jobId}`);
     const matchRef = this.db.doc(`matches/${jobId}`);
     const providerRef = this.db.doc(`users/${providerId}`);
+    const providerPrivateRef = this.db.doc(`users/${providerId}/private/info`);
     const providerWalletRef = this.db.doc(`wallets/${providerId}`);
+    const settingsRef = this.db.doc('platform_settings/global');
 
     const retryRes = await runWithContentionRetry(
       () =>
         this.db.runTransaction(async (tx) => {
-          const [jobSnap, resvSnap, matchSnap, providerSnap, providerWalletSnap] = await Promise.all([
+          const [
+            jobSnap,
+            resvSnap,
+            matchSnap,
+            providerSnap,
+            providerPrivateSnap,
+            providerWalletSnap,
+            settingsSnap,
+          ] = await Promise.all([
             tx.get(jobRef),
             tx.get(resvRef),
             tx.get(matchRef),
             tx.get(providerRef),
+            tx.get(providerPrivateRef),
             tx.get(providerWalletRef),
+            tx.get(settingsRef),
           ]);
 
           if (!jobSnap.exists || !jobSnap.data()) {
@@ -1149,8 +1174,44 @@ export class FirestoreJobService {
             };
           }
 
+          const craftId = clampString(jd.craftId, 128) || 'cat_plumbing';
+          const customerRef = this.db.doc(`users/${customerId}`);
+          const customerPrivateRef = this.db.doc(`users/${customerId}/private/info`);
           const customerWalletRef = this.db.doc(`wallets/${customerId}`);
-          const customerWalletSnap = await tx.get(customerWalletRef);
+          const categoryRef = this.db.doc(`categories/${craftId}`);
+
+          const [customerSnap, customerPrivateSnap, customerWalletSnap, categorySnap] =
+            await Promise.all([
+              tx.get(customerRef),
+              tx.get(customerPrivateRef),
+              tx.get(customerWalletRef),
+              tx.get(categoryRef),
+            ]);
+
+          const settingsData = settingsSnap.exists ? settingsSnap.data() ?? {} : {};
+          const categoryData = categorySnap.exists ? categorySnap.data() ?? {} : {};
+          const catCommRaw = Number(categoryData.communicationWindowHours);
+          const globalCommRaw = Number(settingsData.communicationWindowHours);
+          let communicationWindowHours = DEFAULT_COMM_WINDOW_HOURS;
+          if (Number.isFinite(catCommRaw) && catCommRaw >= 1 && catCommRaw <= 720) {
+            communicationWindowHours = Math.round(catCommRaw);
+          } else if (Number.isFinite(globalCommRaw) && globalCommRaw >= 1 && globalCommRaw <= 720) {
+            communicationWindowHours = Math.round(globalCommRaw);
+          }
+          const communicationExpiresAtIso = new Date(
+            nowMs + communicationWindowHours * 3_600_000
+          ).toISOString();
+
+          const cd = customerSnap.exists ? customerSnap.data() ?? {} : {};
+          const cPriv = customerPrivateSnap.exists ? customerPrivateSnap.data() ?? {} : {};
+          const pPriv = providerPrivateSnap.exists ? providerPrivateSnap.data() ?? {} : {};
+          const customerPhoneRevealed = clampString(cPriv.phone ?? cd.phone, 32);
+          const providerPhoneRevealed = clampString(pPriv.phone ?? pd.phone, 32);
+          const customerDisplayName = clampString(cd.displayName, 120);
+          const providerDisplayName = clampString(pd.displayName, 120);
+          const jobTitle = clampString(jd.title, 140);
+          const activityType =
+            jd.activityType === 'PRODUCTS_AND_GOODS' ? 'PRODUCTS_AND_GOODS' : 'SERVICES';
 
           const customerFeeCents = toPiastresStrict(jd.customerGrossFee ?? 0);
           const providerFeeCents = toPiastresStrict(jd.providerGrossFee ?? 0);
@@ -1374,11 +1435,19 @@ export class FirestoreJobService {
             jobId,
             customerId,
             providerId,
+            craftId,
+            activityType,
             customerFee: fromCents(customerFeeCents),
             providerFee: fromCents(providerFeeCents),
             customerCoverage: 0,
             providerCoverage: 0,
-            communicationWindowHours: DEFAULT_COMM_WINDOW_HOURS,
+            communicationWindowHours,
+            communicationExpiresAt: this.toTimestamp(communicationExpiresAtIso),
+            ...(customerPhoneRevealed ? { customerPhoneRevealed } : {}),
+            ...(providerPhoneRevealed ? { providerPhoneRevealed } : {}),
+            ...(customerDisplayName ? { customerDisplayName } : {}),
+            ...(providerDisplayName ? { providerDisplayName } : {}),
+            ...(jobTitle ? { jobTitle } : {}),
             createdAt: this.toTimestamp(nowIso),
           });
 
@@ -1392,10 +1461,308 @@ export class FirestoreJobService {
               providerId,
               customerFee: fromCents(customerFeeCents),
               providerFee: fromCents(providerFeeCents),
+              communicationWindowHours,
+              communicationExpiresAt: communicationExpiresAtIso,
+              customerPhoneRevealed,
+              providerPhoneRevealed,
             },
           };
         }),
       { maxAttempts: 5, baseDelayMs: 25, maxDelayMs: 600 }
+    );
+
+    return retryRes.value;
+  }
+
+  /**
+   * Resolves effective communication window expiration for a match document,
+   * supporting explicit `communicationExpiresAt` or deriving from `createdAt + communicationWindowHours`
+   * (minimum 24h fallback when unset).
+   */
+  private resolveMatchExpiresAtIso(
+    matchData: Record<string, unknown>,
+    fallbackNowIso: string
+  ): { communicationWindowHours: number; communicationExpiresAtIso: string; createdAtIso: string } {
+    const createdAtIso = toIsoString(matchData.createdAt, fallbackNowIso);
+    const hoursRaw = Number(matchData.communicationWindowHours);
+    const communicationWindowHours =
+      Number.isFinite(hoursRaw) && hoursRaw >= 1 && hoursRaw <= 720
+        ? Math.round(hoursRaw)
+        : DEFAULT_COMM_WINDOW_HOURS;
+
+    const explicitExpires = matchData.communicationExpiresAt
+      ? toIsoString(matchData.communicationExpiresAt, '')
+      : '';
+    const createdMs = Date.parse(createdAtIso);
+    const explicitMs = explicitExpires ? Date.parse(explicitExpires) : NaN;
+
+    if (
+      explicitExpires &&
+      Number.isFinite(explicitMs) &&
+      (!Number.isFinite(createdMs) || explicitMs > createdMs)
+    ) {
+      return {
+        communicationWindowHours,
+        communicationExpiresAtIso: explicitExpires,
+        createdAtIso,
+      };
+    }
+
+    const baseMs = Number.isFinite(createdMs) ? createdMs : Date.parse(fallbackNowIso);
+    return {
+      communicationWindowHours,
+      communicationExpiresAtIso: new Date(
+        baseMs + communicationWindowHours * 3_600_000
+      ).toISOString(),
+      createdAtIso,
+    };
+  }
+
+  /**
+   * Lists messages for a match (`matches/{matchId}/messages`), enforcing participant-only access.
+   */
+  async listMatchMessages(params: {
+    actor: JobActorIdentity | null | undefined;
+    matchId: string;
+    limit?: number;
+  }): Promise<JobServiceResult<{ messages: MatchChatMessageRecord[]; communicationExpiresAt: string }>> {
+    if (!params.actor || !params.actor.uid || !VALID_ID_REGEX.test(params.actor.uid)) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        code: 'UNAUTHENTICATED',
+        messageEn: 'Authentication is required to view match messages.',
+        messageAr: 'يجب تسجيل الدخول لعرض رسائل المحادثة.',
+      };
+    }
+
+    const matchId = clampString(params.matchId, 128);
+    if (!matchId || !VALID_ID_REGEX.test(matchId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_MATCH_ID',
+        messageEn: 'Invalid matchId.',
+        messageAr: 'معرف المطابقة غير صالح.',
+      };
+    }
+
+    const matchSnap = await this.db.doc(`matches/${matchId}`).get();
+    if (!matchSnap.exists || !matchSnap.data()) {
+      return {
+        ok: false,
+        httpStatus: 404,
+        code: 'MATCH_NOT_FOUND',
+        messageEn: `Match "${matchId}" was not found.`,
+        messageAr: 'المطابقة غير موجودة.',
+      };
+    }
+
+    const md = matchSnap.data()!;
+    const customerId = String(md.customerId ?? '');
+    const providerId = String(md.providerId ?? '');
+    if (params.actor.uid !== customerId && params.actor.uid !== providerId) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'CHAT_NOT_PARTICIPANT',
+        messageEn: 'You are not a participant in this match chat.',
+        messageAr: 'غير مصرح لك بعرض رسائل هذه المطابقة.',
+      };
+    }
+
+    const fallbackIso = new Date().toISOString();
+    const { communicationExpiresAtIso } = this.resolveMatchExpiresAtIso(md, fallbackIso);
+    const safeLimit = Math.min(50, Math.max(1, Math.floor(Number(params.limit ?? 50) || 50)));
+
+    const msgSnap = await this.db
+      .collection(`matches/${matchId}/messages`)
+      .orderBy('createdAt', 'asc')
+      .orderBy('__name__', 'asc')
+      .limit(safeLimit)
+      .get();
+
+    const messages: MatchChatMessageRecord[] = msgSnap.docs
+      .filter((d) => Boolean(d.data()))
+      .map((d) => {
+        const data = d.data()!;
+        const senderId = String(data.senderId ?? '');
+        const senderRole: 'CUSTOMER' | 'PROVIDER' =
+          data.senderRole === 'PROVIDER' || senderId === providerId ? 'PROVIDER' : 'CUSTOMER';
+        return {
+          id: typeof data.id === 'string' && data.id ? data.id : d.id,
+          matchId,
+          senderId,
+          senderRole,
+          body: String(data.body ?? ''),
+          createdAt: toIsoString(data.createdAt, fallbackIso),
+        };
+      });
+
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: {
+        messages,
+        communicationExpiresAt: communicationExpiresAtIso,
+      },
+    };
+  }
+
+  /**
+   * Sends a persisted chat message inside `matches/{matchId}/messages/{msgId}`,
+   * enforcing participant membership, ACTIVE account status, message length (1..1000),
+   * and open communication window (`nowMs <= communicationExpiresAt`).
+   */
+  async sendMatchMessage(params: {
+    actor: JobActorIdentity | null | undefined;
+    matchId: string;
+    body: string;
+    nowIso?: string;
+  }): Promise<JobServiceResult<{ message: MatchChatMessageRecord; communicationExpiresAt: string }>> {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const nowMs = Date.parse(nowIso);
+
+    if (!params.actor || !params.actor.uid || !VALID_ID_REGEX.test(params.actor.uid)) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        code: 'UNAUTHENTICATED',
+        messageEn: 'Authentication is required to send chat messages.',
+        messageAr: 'يجب تسجيل الدخول لإرسال رسائل المحادثة.',
+      };
+    }
+
+    if (!params.actor.emailVerified) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'EMAIL_NOT_VERIFIED',
+        messageEn: 'Verified email is required to send chat messages.',
+        messageAr: 'يتطلب إرسال الرسائل توثيق البريد الإلكتروني.',
+      };
+    }
+
+    const matchId = clampString(params.matchId, 128);
+    if (!matchId || !VALID_ID_REGEX.test(matchId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_MATCH_ID',
+        messageEn: 'Invalid matchId.',
+        messageAr: 'معرف المطابقة غير صالح.',
+      };
+    }
+
+    const cleanBody = clampString(params.body, 1000);
+    if (!cleanBody || cleanBody.length < 1) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'EMPTY_MESSAGE',
+        messageEn: 'Message body must be between 1 and 1000 characters.',
+        messageAr: 'يجب أن تحتوي الرسالة على نص بين 1 و 1000 حرف.',
+      };
+    }
+
+    const senderId = params.actor.uid;
+    const matchRef = this.db.doc(`matches/${matchId}`);
+    const senderRef = this.db.doc(`users/${senderId}`);
+    const msgId = generateId('msg');
+    const msgRef = this.db.doc(`matches/${matchId}/messages/${msgId}`);
+
+    const retryRes = await runWithContentionRetry(
+      () =>
+        this.db.runTransaction(async (tx) => {
+          const [matchSnap, senderSnap] = await Promise.all([
+            tx.get(matchRef),
+            tx.get(senderRef),
+          ]);
+
+          if (!matchSnap.exists || !matchSnap.data()) {
+            return {
+              ok: false as const,
+              httpStatus: 404,
+              code: 'MATCH_NOT_FOUND',
+              messageEn: `Match "${matchId}" was not found.`,
+              messageAr: 'المطابقة غير موجودة.',
+            };
+          }
+
+          const md = matchSnap.data()!;
+          const customerId = String(md.customerId ?? '');
+          const providerId = String(md.providerId ?? '');
+          if (senderId !== customerId && senderId !== providerId) {
+            return {
+              ok: false as const,
+              httpStatus: 403,
+              code: 'CHAT_NOT_PARTICIPANT',
+              messageEn: 'You are not a participant in this match chat.',
+              messageAr: 'غير مصرح لك بإرسال رسائل في هذه المحادثة.',
+            };
+          }
+
+          if (!senderSnap.exists || !senderSnap.data()) {
+            return {
+              ok: false as const,
+              httpStatus: 404,
+              code: 'USER_NOT_FOUND',
+              messageEn: 'Sender account profile not found.',
+              messageAr: 'حساب المرسل غير موجود.',
+            };
+          }
+
+          const senderData = senderSnap.data()!;
+          if (senderData.accountStatus !== 'ACTIVE') {
+            return {
+              ok: false as const,
+              httpStatus: 403,
+              code: 'ACCOUNT_SUSPENDED',
+              messageEn: 'Your account is suspended; chat is currently read-only.',
+              messageAr: 'حسابك معلق حالياً؛ المحادثة متاحة للقراءة فقط.',
+            };
+          }
+
+          const { communicationExpiresAtIso } = this.resolveMatchExpiresAtIso(md, nowIso);
+          if (nowMs > Date.parse(communicationExpiresAtIso)) {
+            return {
+              ok: false as const,
+              httpStatus: 403,
+              code: 'COMM_WINDOW_CLOSED',
+              messageEn: 'The communication window for this match has closed (read-only).',
+              messageAr: 'انتهت نافذة التواصل الخاصة بهذه المطابقة (للقراءة فقط).',
+            };
+          }
+
+          const senderRole: 'CUSTOMER' | 'PROVIDER' =
+            senderId === providerId ? 'PROVIDER' : 'CUSTOMER';
+
+          tx.set(msgRef, {
+            id: msgId,
+            matchId,
+            senderId,
+            senderRole,
+            body: cleanBody,
+            createdAt: this.toTimestamp(nowIso),
+          });
+
+          return {
+            ok: true as const,
+            httpStatus: 201,
+            data: {
+              message: {
+                id: msgId,
+                matchId,
+                senderId,
+                senderRole,
+                body: cleanBody,
+                createdAt: nowIso,
+              },
+              communicationExpiresAt: communicationExpiresAtIso,
+            },
+          };
+        }),
+      { maxAttempts: 4, baseDelayMs: 20, maxDelayMs: 400 }
     );
 
     return retryRes.value;
@@ -1658,6 +2025,44 @@ export function createJobsRouter(
       const result = await service.acceptJobForMatch({
         provider: actor,
         jobId: String(req.params.jobId ?? ''),
+      });
+
+      if (!result.ok) {
+        res.status(result.httpStatus).json(result);
+        return;
+      }
+      res.status(result.httpStatus).json({ ok: true, ...result.data });
+    })
+  );
+
+  router.get(
+    '/matches/:matchId/messages',
+    asyncRoute(async (req, res) => {
+      const actor = await options.resolveActor(req);
+      const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      const result = await service.listMatchMessages({
+        actor,
+        matchId: String(req.params.matchId ?? ''),
+        limit: limitRaw,
+      });
+
+      if (!result.ok) {
+        res.status(result.httpStatus).json(result);
+        return;
+      }
+      res.status(result.httpStatus).json({ ok: true, ...result.data });
+    })
+  );
+
+  router.post(
+    '/matches/:matchId/messages',
+    asyncRoute(async (req, res) => {
+      const actor = await options.resolveActor(req);
+      const bodyObj = (req.body ?? {}) as Record<string, unknown>;
+      const result = await service.sendMatchMessage({
+        actor,
+        matchId: String(req.params.matchId ?? ''),
+        body: typeof bodyObj.body === 'string' ? bodyObj.body : '',
       });
 
       if (!result.ok) {

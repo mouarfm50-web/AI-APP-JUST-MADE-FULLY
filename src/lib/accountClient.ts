@@ -77,6 +77,7 @@ export interface ClientCloudAccountState {
   reservations: Array<Record<string, unknown> & { id: string }>;
   jobs: Array<Record<string, unknown> & { id: string }>;
   matches: Array<Record<string, unknown> & { id: string }>;
+  chatMessages?: Array<Record<string, unknown> & { id: string }>;
   promotions: Array<Record<string, unknown> & { id: string }>;
 }
 

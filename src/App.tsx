@@ -75,6 +75,7 @@ import {
   revokeProfileReviewAdminInFirestore,
   signInWithGoogle,
   signOutUser,
+  subscribeScopedMatchMessages,
   subscribeToAuth,
   syncAuditLogToFirestore,
   syncJobStatusToFirestore,
@@ -93,8 +94,10 @@ import { fetchPaymobPaymentStatus } from './lib/paymobClient';
 import {
   acceptJobViaServer,
   cancelJobViaServer,
+  fetchMatchMessagesFromServer,
   fetchOpenJobsFromServer,
   publishJobViaServer,
+  sendMatchMessageViaServer,
 } from './lib/jobsClient';
 import {
   activateProviderViaServer,
@@ -548,6 +551,118 @@ export default function App() {
     () => (openMatchId ? state.matches.find((m) => m.id === openMatchId) ?? null : null),
     [openMatchId, state.matches]
   );
+
+  // Scoped real-time Firestore chat listener + initial server hydration while MatchChatModal is open
+  useEffect(() => {
+    if (!openMatchId || !firebaseUser) return;
+    let active = true;
+
+    const toIsoSafe = (val: unknown, fallback: string): string => {
+      if (typeof val === 'string' && val.trim()) return val;
+      if (val instanceof Date) return val.toISOString();
+      if (
+        typeof val === 'object' &&
+        val !== null &&
+        'toDate' in val &&
+        typeof (val as { toDate: unknown }).toDate === 'function'
+      ) {
+        try {
+          return (val as { toDate: () => Date }).toDate().toISOString();
+        } catch {
+          return fallback;
+        }
+      }
+      return fallback;
+    };
+
+    const mergeLiveMessages = (
+      matchId: string,
+      incoming: Array<{
+        id: string;
+        matchId: string;
+        senderId: string;
+        senderRole: 'CUSTOMER' | 'PROVIDER';
+        body: string;
+        createdAt: string;
+      }>,
+      updatedExpiresAt?: string
+    ) => {
+      if (!active) return;
+      setState((prev) => {
+        const matchObj = prev.matches.find((m) => m.id === matchId);
+        const existingMap = new Map(
+          prev.chatMessages.filter((m) => m.matchId === matchId).map((m) => [m.id, m])
+        );
+        for (const msg of incoming) {
+          existingMap.set(msg.id, {
+            id: msg.id,
+            matchId,
+            senderId: msg.senderId,
+            senderRole:
+              msg.senderRole === 'PROVIDER' || (matchObj && msg.senderId === matchObj.providerId)
+                ? 'PROVIDER'
+                : 'CUSTOMER',
+            body: msg.body,
+            createdAt: msg.createdAt,
+          });
+        }
+        const mergedForMatch = Array.from(existingMap.values()).sort((a, b) =>
+          a.createdAt.localeCompare(b.createdAt)
+        );
+        const others = prev.chatMessages.filter((m) => m.matchId !== matchId);
+        const nextMatches =
+          updatedExpiresAt && matchObj
+            ? prev.matches.map((m) =>
+                m.id === matchId
+                  ? { ...m, communicationWindowUntil: updatedExpiresAt }
+                  : m
+              )
+            : prev.matches;
+        return {
+          ...prev,
+          matches: nextMatches,
+          chatMessages: [...others, ...mergedForMatch],
+        };
+      });
+    };
+
+    void fetchMatchMessagesFromServer(openMatchId, 50).then((res) => {
+      if (active && res.ok) {
+        mergeLiveMessages(openMatchId, res.messages, res.communicationExpiresAt);
+      }
+    });
+
+    const unsubMessages = subscribeScopedMatchMessages(
+      openMatchId,
+      (docs) => {
+        if (!active || docs.length === 0) return;
+        const nowIso = new Date().toISOString();
+        const matchObj = state.matches.find((m) => m.id === openMatchId);
+        const mapped = docs.map((d) => {
+          const senderId = String(d.senderId ?? '');
+          const senderRole: 'CUSTOMER' | 'PROVIDER' =
+            d.senderRole === 'PROVIDER' || (matchObj && senderId === matchObj.providerId)
+              ? 'PROVIDER'
+              : 'CUSTOMER';
+          return {
+            id: d.id,
+            matchId: openMatchId,
+            senderId,
+            senderRole,
+            body: String(d.body ?? ''),
+            createdAt: toIsoSafe(d.createdAt, nowIso),
+          };
+        });
+        mergeLiveMessages(openMatchId, mapped);
+      },
+      50
+    );
+
+    return () => {
+      active = false;
+      unsubMessages();
+    };
+  }, [openMatchId, firebaseUser]);
 
   function applyResult<T>(
     result: EngineResult<T>,
@@ -2236,12 +2351,59 @@ export default function App() {
             nowMs={nowMs}
             onClose={() => setOpenMatchId(null)}
             onSendMessage={(matchId, body) => {
-              const res = sendMatchChatMessage(state, {
-                matchId,
-                senderId: activeRole === 'CUSTOMER' ? activeCustomer.id : activeProvider.id,
-                body,
+              const runLocalSend = () => {
+                const res = sendMatchChatMessage(state, {
+                  matchId,
+                  senderId: activeRole === 'CUSTOMER' ? activeCustomer.id : activeProvider.id,
+                  body,
+                });
+                applyResult(res, 'تم إرسال الرسالة.', 'Message sent.');
+              };
+
+              const currentViewerId =
+                activeRole === 'CUSTOMER' ? activeCustomer.id : activeProvider.id;
+              if (!firebaseUser?.emailVerified || currentViewerId !== firebaseUser.uid) {
+                runLocalSend();
+                return;
+              }
+
+              void sendMatchMessageViaServer(matchId, body).then((srv) => {
+                if (srv.ok) {
+                  setState((prev) => {
+                    const exists = prev.chatMessages.some((m) => m.id === srv.message.id);
+                    const nextMessages = exists
+                      ? prev.chatMessages
+                      : [...prev.chatMessages, srv.message].sort((a, b) =>
+                          a.createdAt.localeCompare(b.createdAt)
+                        );
+                    const nextMatches = srv.communicationExpiresAt
+                      ? prev.matches.map((m) =>
+                          m.id === matchId
+                            ? { ...m, communicationWindowUntil: srv.communicationExpiresAt! }
+                            : m
+                        )
+                      : prev.matches;
+                    return {
+                      ...prev,
+                      matches: nextMatches,
+                      chatMessages: nextMessages,
+                    };
+                  });
+                  setToast({
+                    kind: 'success',
+                    text: isAr ? 'تم إرسال الرسالة.' : 'Message sent.',
+                  });
+                  return;
+                }
+                if (srv.persistenceUnavailable) {
+                  runLocalSend();
+                  return;
+                }
+                setToast({
+                  kind: 'error',
+                  text: isAr ? srv.messageAr : srv.messageEn,
+                });
               });
-              applyResult(res, 'تم إرسال الرسالة.', 'Message sent.');
             }}
             onSubmitReview={
               activeRole === 'CUSTOMER'

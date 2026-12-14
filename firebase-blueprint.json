@@ -234,11 +234,19 @@
         "jobId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "customerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "providerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "craftId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "activityType": { "type": "string", "enum": ["SERVICES", "PRODUCTS_AND_GOODS"] },
         "customerFee": { "type": "number" },
         "providerFee": { "type": "number" },
         "customerCoverage": { "type": "number" },
         "providerCoverage": { "type": "number" },
         "communicationWindowHours": { "type": "number" },
+        "communicationExpiresAt": { "type": "string", "format": "date-time" },
+        "customerPhoneRevealed": { "type": "string", "maxLength": 32 },
+        "providerPhoneRevealed": { "type": "string", "maxLength": 32 },
+        "customerDisplayName": { "type": "string", "maxLength": 120 },
+        "providerDisplayName": { "type": "string", "maxLength": 120 },
+        "jobTitle": { "type": "string", "maxLength": 140 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": [
@@ -262,6 +270,7 @@
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "matchId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "senderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderRole": { "type": "string", "enum": ["CUSTOMER", "PROVIDER"] },
         "body": { "type": "string", "minLength": 1, "maxLength": 1000 },
         "createdAt": { "type": "string", "format": "date-time" }
       },

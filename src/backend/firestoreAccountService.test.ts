@@ -9,6 +9,8 @@ import { FirestoreJobService } from './firestoreJobService.ts';
 import { FirestoreProfileReviewPersistenceAdapter } from './firestoreProfileReviewAdapter.ts';
 import { FirestorePaymobPersistenceAdapter } from './firestorePaymobAdapter.ts';
 import { PaymobPaymentService } from './paymob.ts';
+import { createInitialMarketplaceState } from '../domain/seed.ts';
+import { mergeCloudAccountStateIntoMarketplace } from '../lib/cloudStateSync.ts';
 
 async function withServer(
   app: Express,
@@ -451,4 +453,98 @@ test('/api/me/* router and Paymob /intention enforce auth uid binding and preven
     assert.equal(validJson.amountEgp, 100);
     assert.ok(validJson.checkoutUrl.includes('sec_test_100'));
   });
+});
+
+test('getAccountState and mergeCloudAccountStateIntoMarketplace backfill missing communicationExpiresAt (24h+) and hydrate matched job and chat messages', async () => {
+  const db = new IndexValidatingFirestoreEngine();
+  const createdIso = '2026-12-14T08:00:00.000Z';
+  const accountService = new FirestoreAccountService({ db });
+
+  db.seed('users/uid_cust_chat', {
+    uid: 'uid_cust_chat',
+    email: 'custchat@sanayee.app',
+    displayName: 'Salma Customer',
+    phone: '+201011111111',
+    role: 'CUSTOMER',
+    accountStatus: 'ACTIVE',
+    profileReviewStatus: 'APPROVED',
+    createdAt: createdIso,
+    updatedAt: createdIso,
+  });
+  db.seed('users/uid_prov_chat', {
+    uid: 'uid_prov_chat',
+    email: 'provchat@sanayee.app',
+    displayName: 'Karim Electrician',
+    phone: '+201022222222',
+    role: 'PROVIDER',
+    kycStatus: 'APPROVED',
+    accountStatus: 'ACTIVE',
+    createdAt: createdIso,
+    updatedAt: createdIso,
+  });
+  db.seed('jobs/job_legacy_1', {
+    id: 'job_legacy_1',
+    customerId: 'uid_cust_chat',
+    craftId: 'cat_electrical',
+    activityType: 'SERVICES',
+    regionId: 'reg_maadi',
+    title: 'Fix distribution breaker',
+    description: 'Main breaker trips frequently',
+    status: 'MATCHED',
+    customerGrossFee: 25,
+    providerGrossFee: 35,
+    openWindowMinutes: 30,
+    expiresAt: '2026-12-14T08:30:00.000Z',
+    createdAt: createdIso,
+    updatedAt: createdIso,
+  });
+  // Legacy match document WITHOUT explicit communicationExpiresAt
+  db.seed('matches/job_legacy_1', {
+    id: 'job_legacy_1',
+    jobId: 'job_legacy_1',
+    customerId: 'uid_cust_chat',
+    providerId: 'uid_prov_chat',
+    customerFee: 25,
+    providerFee: 35,
+    customerCoverage: 0,
+    providerCoverage: 0,
+    communicationWindowHours: 24,
+    createdAt: new Date(createdIso),
+  });
+  db.seed('matches/job_legacy_1/messages/msg_1', {
+    id: 'msg_1',
+    matchId: 'job_legacy_1',
+    senderId: 'uid_cust_chat',
+    senderRole: 'CUSTOMER',
+    body: 'ممكن توصل الساعة 3؟',
+    createdAt: new Date('2026-12-14T08:05:00.000Z'),
+  });
+
+  const stateRes = await accountService.getAccountState({
+    actor: {
+      uid: 'uid_prov_chat',
+      email: 'provchat@sanayee.app',
+      displayName: 'Karim Electrician',
+      emailVerified: true,
+    },
+    nowIso: '2026-12-14T09:00:00.000Z',
+  });
+  assert.equal(stateRes.ok, true);
+  if (!stateRes.ok) return;
+
+  assert.equal(stateRes.data.matches.length, 1);
+  // Derived expiry must be createdIso + 24h = 2026-12-15T08:00:00.000Z (NEVER 0h)
+  assert.equal(stateRes.data.matches[0].communicationExpiresAt, '2026-12-15T08:00:00.000Z');
+  assert.equal(stateRes.data.matches[0].jobTitle, 'Fix distribution breaker');
+  assert.equal(stateRes.data.matches[0].customerDisplayName, 'Salma Customer');
+  assert.equal(stateRes.data.matches[0].customerPhoneRevealed, '+201011111111');
+  assert.equal(stateRes.data.jobs.some((j) => j.id === 'job_legacy_1'), true);
+  assert.equal(stateRes.data.chatMessages.length, 1);
+  assert.equal(stateRes.data.chatMessages[0].body, 'ممكن توصل الساعة 3؟');
+
+  const merged = mergeCloudAccountStateIntoMarketplace(createInitialMarketplaceState(), stateRes.data);
+  const mergedMatch = merged.matches.find((m) => m.id === 'job_legacy_1');
+  assert.ok(mergedMatch);
+  assert.equal(mergedMatch.communicationWindowUntil, '2026-12-15T08:00:00.000Z');
+  assert.equal(merged.chatMessages.some((m) => m.id === 'msg_1'), true);
 });

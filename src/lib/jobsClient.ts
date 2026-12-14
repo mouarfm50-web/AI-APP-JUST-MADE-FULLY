@@ -181,6 +181,10 @@ export async function acceptJobViaServer(jobId: string): Promise<
     providerId: string;
     customerFee: number;
     providerFee: number;
+    communicationWindowHours?: number;
+    communicationExpiresAt?: string;
+    customerPhoneRevealed?: string;
+    providerPhoneRevealed?: string;
   }>
 > {
   try {
@@ -197,6 +201,77 @@ export async function acceptJobViaServer(jobId: string): Promise<
       code: 'NETWORK_ERROR',
       messageEn: 'Unable to reach job matching endpoint.',
       messageAr: 'تعذر الاتصال بخدمة قبول الطلب.',
+      persistenceUnavailable: true,
+    };
+  }
+}
+
+export async function fetchMatchMessagesFromServer(
+  matchId: string,
+  limit = 50
+): Promise<
+  ServerJobResult<{
+    messages: Array<{
+      id: string;
+      matchId: string;
+      senderId: string;
+      senderRole: 'CUSTOMER' | 'PROVIDER';
+      body: string;
+      createdAt: string;
+    }>;
+    communicationExpiresAt?: string;
+  }>
+> {
+  try {
+    const headers = await getBearerHeaders();
+    const res = await fetch(
+      `/api/jobs/matches/${encodeURIComponent(matchId)}/messages?limit=${encodeURIComponent(String(limit))}`,
+      { headers }
+    );
+    return await parseJsonApiResponse(res);
+  } catch {
+    return {
+      ok: false,
+      httpStatus: 0,
+      code: 'NETWORK_ERROR',
+      messageEn: 'Unable to reach match chat server.',
+      messageAr: 'تعذر الاتصال بخدمة رسائل المحادثة.',
+      persistenceUnavailable: true,
+    };
+  }
+}
+
+export async function sendMatchMessageViaServer(
+  matchId: string,
+  body: string
+): Promise<
+  ServerJobResult<{
+    message: {
+      id: string;
+      matchId: string;
+      senderId: string;
+      senderRole: 'CUSTOMER' | 'PROVIDER';
+      body: string;
+      createdAt: string;
+    };
+    communicationExpiresAt?: string;
+  }>
+> {
+  try {
+    const headers = await getBearerHeaders();
+    const res = await fetch(`/api/jobs/matches/${encodeURIComponent(matchId)}/messages`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ body }),
+    });
+    return await parseJsonApiResponse(res);
+  } catch {
+    return {
+      ok: false,
+      httpStatus: 0,
+      code: 'NETWORK_ERROR',
+      messageEn: 'Unable to send chat message to server.',
+      messageAr: 'تعذر إرسال الرسالة إلى الخادم.',
       persistenceUnavailable: true,
     };
   }

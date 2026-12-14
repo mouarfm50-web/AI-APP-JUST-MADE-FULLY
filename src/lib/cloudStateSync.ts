@@ -5,6 +5,7 @@ import type {
   JobRequest,
   JobStatus,
   MarketplaceState,
+  MatchChatMessage,
   MatchRecord,
   PromotionCredit,
   ProviderProfile,
@@ -249,6 +250,22 @@ export function mergeCloudAccountStateIntoMarketplace(
     const createdAt = typeof m.createdAt === 'string' ? m.createdAt : account.createdAt;
     const customerFee = Number(m.customerFee ?? 0);
     const providerFee = Number(m.providerFee ?? 0);
+    const hoursRaw = Number(m.communicationWindowHours);
+    const commHours =
+      Number.isFinite(hoursRaw) && hoursRaw >= 1 && hoursRaw <= 720 ? Math.round(hoursRaw) : 24;
+    const explicitExpires =
+      typeof m.communicationExpiresAt === 'string' ? m.communicationExpiresAt : '';
+    const createdMs = Date.parse(createdAt);
+    const explicitMs = explicitExpires ? Date.parse(explicitExpires) : NaN;
+    const communicationWindowUntil =
+      explicitExpires &&
+      Number.isFinite(explicitMs) &&
+      (!Number.isFinite(createdMs) || explicitMs > createdMs)
+        ? explicitExpires
+        : new Date(
+            (Number.isFinite(createdMs) ? createdMs : Date.now()) + commHours * 3_600_000
+          ).toISOString();
+
     return {
       id: m.id,
       jobId: typeof m.jobId === 'string' ? m.jobId : m.id,
@@ -267,10 +284,12 @@ export function mergeCloudAccountStateIntoMarketplace(
         typeof m.customerPhoneRevealed === 'string' ? m.customerPhoneRevealed : '',
       providerPhoneRevealed:
         typeof m.providerPhoneRevealed === 'string' ? m.providerPhoneRevealed : '',
-      communicationWindowUntil:
-        typeof m.communicationExpiresAt === 'string'
-          ? m.communicationExpiresAt
-          : createdAt,
+      customerDisplayName:
+        typeof m.customerDisplayName === 'string' ? m.customerDisplayName : undefined,
+      providerDisplayName:
+        typeof m.providerDisplayName === 'string' ? m.providerDisplayName : undefined,
+      jobTitle: typeof m.jobTitle === 'string' ? m.jobTitle : undefined,
+      communicationWindowUntil,
       createdAt,
     };
   });
@@ -284,6 +303,25 @@ export function mergeCloudAccountStateIntoMarketplace(
         !serverMatchIdSet.has(m.id)
     ),
   ];
+
+  // Merge hydrated chat messages for cloud matches without dropping unrelated local demo messages
+  const cloudMessages: MatchChatMessage[] = (cloud.chatMessages ?? []).map((msg) => ({
+    id: msg.id,
+    matchId: typeof msg.matchId === 'string' ? msg.matchId : '',
+    senderId: typeof msg.senderId === 'string' ? msg.senderId : '',
+    senderRole: msg.senderRole === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER',
+    body: typeof msg.body === 'string' ? msg.body : '',
+    createdAt: typeof msg.createdAt === 'string' ? msg.createdAt : account.createdAt,
+  }));
+  const cloudMsgById = new Map<string, MatchChatMessage>(cloudMessages.map((m) => [m.id, m]));
+  for (const localMsg of prev.chatMessages) {
+    if (!cloudMsgById.has(localMsg.id)) {
+      cloudMsgById.set(localMsg.id, localMsg);
+    }
+  }
+  const nextChatMessages = Array.from(cloudMsgById.values()).sort((a, b) =>
+    a.createdAt.localeCompare(b.createdAt)
+  );
 
   // Merge active promotions for uid
   const serverPromos: PromotionCredit[] = cloud.promotions.map((p) => ({
@@ -313,6 +351,7 @@ export function mergeCloudAccountStateIntoMarketplace(
     reservations: nextReservations,
     jobs: nextJobs,
     matches: nextMatches,
+    chatMessages: nextChatMessages,
     promotionCredits: nextPromos,
   };
 }

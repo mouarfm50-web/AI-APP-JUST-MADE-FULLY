@@ -127,6 +127,7 @@ export interface CloudAccountStateSnapshot {
   reservations: Array<Record<string, unknown> & { id: string }>;
   jobs: Array<Record<string, unknown> & { id: string }>;
   matches: Array<Record<string, unknown> & { id: string }>;
+  chatMessages: Array<Record<string, unknown> & { id: string }>;
   promotions: Array<Record<string, unknown> & { id: string }>;
 }
 
@@ -647,31 +648,197 @@ export class FirestoreAccountService {
         };
       });
 
-    const jobs = jobsSnap.docs
-      .filter((d) => Boolean(d.data()))
-      .map((d) => {
-        const data = d.data()!;
-        return {
-          ...data,
-          id: d.id,
-          expiresAt: toIsoString(data.expiresAt, nowIso),
-          createdAt: toIsoString(data.createdAt, nowIso),
-          updatedAt: toIsoString(data.updatedAt, nowIso),
-        };
+    const jobsById = new Map<string, Record<string, unknown> & { id: string }>();
+    for (const d of jobsSnap.docs) {
+      const data = d.data();
+      if (!data) continue;
+      jobsById.set(d.id, {
+        ...data,
+        id: d.id,
+        expiresAt: toIsoString(data.expiresAt, nowIso),
+        createdAt: toIsoString(data.createdAt, nowIso),
+        updatedAt: toIsoString(data.updatedAt, nowIso),
       });
+    }
 
     const matchMap = new Map<string, Record<string, unknown> & { id: string }>();
     for (const snap of [customerMatchesSnap, providerMatchesSnap]) {
       for (const d of snap.docs) {
         const data = d.data();
         if (!data) continue;
+        const createdAtIso = toIsoString(data.createdAt, nowIso);
+        const hoursRaw = Number(data.communicationWindowHours);
+        const commHours =
+          Number.isFinite(hoursRaw) && hoursRaw >= 1 && hoursRaw <= 720
+            ? Math.round(hoursRaw)
+            : 24;
+        const explicitExpires = data.communicationExpiresAt
+          ? toIsoString(data.communicationExpiresAt, '')
+          : '';
+        const createdMs = Date.parse(createdAtIso);
+        const explicitMs = explicitExpires ? Date.parse(explicitExpires) : NaN;
+        const communicationExpiresAt =
+          explicitExpires &&
+          Number.isFinite(explicitMs) &&
+          (!Number.isFinite(createdMs) || explicitMs > createdMs)
+            ? explicitExpires
+            : new Date(
+                (Number.isFinite(createdMs) ? createdMs : Date.parse(nowIso)) +
+                  commHours * 3_600_000
+              ).toISOString();
+
         matchMap.set(d.id, {
           ...data,
           id: d.id,
-          createdAt: toIsoString(data.createdAt, nowIso),
-          communicationExpiresAt: data.communicationExpiresAt
-            ? toIsoString(data.communicationExpiresAt, nowIso)
+          createdAt: createdAtIso,
+          communicationWindowHours: commHours,
+          communicationExpiresAt,
+        });
+      }
+    }
+
+    // Hydrate matched jobs (for provider-side views) & recent match chat messages (bounded)
+    const matchEntries = Array.from(matchMap.values()).sort((a, b) =>
+      String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? ''))
+    );
+    const missingJobIds = Array.from(
+      new Set(
+        matchEntries
+          .map((m) => (typeof m.jobId === 'string' && m.jobId ? m.jobId : m.id))
+          .filter((jid) => jid && !jobsById.has(jid))
+      )
+    ).slice(0, 15);
+
+    const recentMatchIdsForChat = matchEntries.slice(0, 10).map((m) => m.id);
+    const missingCounterpartIds = Array.from(
+      new Set(
+        matchEntries
+          .slice(0, 10)
+          .flatMap((m) => {
+            const needCust =
+              !m.customerDisplayName || !m.customerPhoneRevealed ? [String(m.customerId ?? '')] : [];
+            const needProv =
+              !m.providerDisplayName || !m.providerPhoneRevealed ? [String(m.providerId ?? '')] : [];
+            return [...needCust, ...needProv];
+          })
+          .filter((id) => Boolean(id) && id !== uid)
+      )
+    ).slice(0, 15);
+
+    const [extraJobSnaps, matchMessageSnaps, counterpartUserSnaps, counterpartPrivSnaps] =
+      await Promise.all([
+        Promise.all(missingJobIds.map((jid) => this.db.doc(`jobs/${jid}`).get())),
+        Promise.all(
+          recentMatchIdsForChat.map((mid) =>
+            this.db
+              .collection(`matches/${mid}/messages`)
+              .orderBy('createdAt', 'asc')
+              .orderBy('__name__', 'asc')
+              .limit(50)
+              .get()
+          )
+        ),
+        Promise.all(missingCounterpartIds.map((cid) => this.db.doc(`users/${cid}`).get())),
+        Promise.all(missingCounterpartIds.map((cid) => this.db.doc(`users/${cid}/private/info`).get())),
+      ]);
+
+    for (const jSnap of extraJobSnaps) {
+      if (!jSnap.exists || !jSnap.data()) continue;
+      const data = jSnap.data()!;
+      jobsById.set(jSnap.id, {
+        ...data,
+        id: jSnap.id,
+        expiresAt: toIsoString(data.expiresAt, nowIso),
+        createdAt: toIsoString(data.createdAt, nowIso),
+        updatedAt: toIsoString(data.updatedAt, nowIso),
+      });
+    }
+
+    const counterpartMeta = new Map<string, { displayName?: string; phone?: string }>();
+    missingCounterpartIds.forEach((cid, idx) => {
+      const uData = counterpartUserSnaps[idx]?.exists ? counterpartUserSnaps[idx].data() ?? {} : {};
+      const pData = counterpartPrivSnaps[idx]?.exists ? counterpartPrivSnaps[idx].data() ?? {} : {};
+      counterpartMeta.set(cid, {
+        displayName:
+          typeof uData.displayName === 'string' && uData.displayName.trim()
+            ? uData.displayName.trim()
             : undefined,
+        phone:
+          typeof pData.phone === 'string' && pData.phone.trim()
+            ? pData.phone.trim()
+            : typeof uData.phone === 'string' && uData.phone.trim()
+              ? uData.phone.trim()
+              : undefined,
+      });
+    });
+
+    const enrichedMatches = matchEntries.map((m) => {
+      const jid = typeof m.jobId === 'string' && m.jobId ? m.jobId : m.id;
+      const jobDoc = jobsById.get(jid);
+      const custId = String(m.customerId ?? '');
+      const provId = String(m.providerId ?? '');
+      const custMeta = counterpartMeta.get(custId);
+      const provMeta = counterpartMeta.get(provId);
+      return {
+        ...m,
+        craftId: typeof m.craftId === 'string' && m.craftId ? m.craftId : jobDoc?.craftId,
+        activityType:
+          typeof m.activityType === 'string' && m.activityType
+            ? m.activityType
+            : jobDoc?.activityType,
+        jobTitle:
+          typeof m.jobTitle === 'string' && m.jobTitle
+            ? m.jobTitle
+            : typeof jobDoc?.title === 'string'
+              ? jobDoc.title
+              : undefined,
+        customerDisplayName:
+          typeof m.customerDisplayName === 'string' && m.customerDisplayName
+            ? m.customerDisplayName
+            : custId === uid
+              ? bootRes.data.displayName
+              : custMeta?.displayName,
+        providerDisplayName:
+          typeof m.providerDisplayName === 'string' && m.providerDisplayName
+            ? m.providerDisplayName
+            : provId === uid
+              ? bootRes.data.providerProfile?.displayName || bootRes.data.displayName
+              : provMeta?.displayName,
+        customerPhoneRevealed:
+          typeof m.customerPhoneRevealed === 'string' && m.customerPhoneRevealed
+            ? m.customerPhoneRevealed
+            : custId === uid
+              ? bootRes.data.phone
+              : custMeta?.phone ?? '',
+        providerPhoneRevealed:
+          typeof m.providerPhoneRevealed === 'string' && m.providerPhoneRevealed
+            ? m.providerPhoneRevealed
+            : provId === uid
+              ? bootRes.data.providerProfile?.phone || bootRes.data.phone
+              : provMeta?.phone ?? '',
+      };
+    });
+
+    const chatMessages: Array<Record<string, unknown> & { id: string }> = [];
+    for (let i = 0; i < recentMatchIdsForChat.length; i += 1) {
+      const mid = recentMatchIdsForChat[i];
+      const matchObj = matchMap.get(mid);
+      const provId = String(matchObj?.providerId ?? '');
+      const snap = matchMessageSnaps[i];
+      if (!snap) continue;
+      for (const d of snap.docs) {
+        const data = d.data();
+        if (!data) continue;
+        const senderId = String(data.senderId ?? '');
+        chatMessages.push({
+          ...data,
+          id: typeof data.id === 'string' && data.id ? data.id : d.id,
+          matchId: mid,
+          senderId,
+          senderRole:
+            data.senderRole === 'PROVIDER' || senderId === provId ? 'PROVIDER' : 'CUSTOMER',
+          body: String(data.body ?? ''),
+          createdAt: toIsoString(data.createdAt, nowIso),
         });
       }
     }
@@ -696,8 +863,9 @@ export class FirestoreAccountService {
         account: bootRes.data,
         ledgers,
         reservations,
-        jobs,
-        matches: Array.from(matchMap.values()),
+        jobs: Array.from(jobsById.values()),
+        matches: enrichedMatches,
+        chatMessages,
         promotions,
       },
     };

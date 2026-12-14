@@ -537,19 +537,29 @@ service cloud.firestore {
             'communicationWindowHours', 'createdAt'
           ]) &&
           d.keys().hasOnly([
-            'id', 'jobId', 'customerId', 'providerId', 'customerFee',
-            'providerFee', 'customerCoverage', 'providerCoverage',
-            'communicationWindowHours', 'createdAt'
+            'id', 'jobId', 'customerId', 'providerId', 'craftId', 'activityType',
+            'customerFee', 'providerFee', 'customerCoverage', 'providerCoverage',
+            'communicationWindowHours', 'communicationExpiresAt',
+            'customerPhoneRevealed', 'providerPhoneRevealed',
+            'customerDisplayName', 'providerDisplayName', 'jobTitle', 'createdAt'
           ]) &&
           isValidId(d.id) &&
           isValidId(d.jobId) &&
           isValidId(d.customerId) &&
           isValidId(d.providerId) &&
+          (!('craftId' in d) || isValidId(d.craftId)) &&
+          (!('activityType' in d) || d.activityType in ['SERVICES', 'PRODUCTS_AND_GOODS']) &&
           d.customerFee is number && d.customerFee >= 0 && d.customerFee <= 10000 &&
           d.providerFee is number && d.providerFee >= 0 && d.providerFee <= 10000 &&
           d.customerCoverage is number && d.customerCoverage >= 0 && d.customerCoverage <= d.customerFee &&
           d.providerCoverage is number && d.providerCoverage >= 0 && d.providerCoverage <= d.providerFee &&
           d.communicationWindowHours is number && d.communicationWindowHours >= 1 && d.communicationWindowHours <= 720 &&
+          (!('communicationExpiresAt' in d) || (d.communicationExpiresAt is timestamp && d.communicationExpiresAt > d.createdAt)) &&
+          (!('customerPhoneRevealed' in d) || (d.customerPhoneRevealed is string && d.customerPhoneRevealed.size() <= 32)) &&
+          (!('providerPhoneRevealed' in d) || (d.providerPhoneRevealed is string && d.providerPhoneRevealed.size() <= 32)) &&
+          (!('customerDisplayName' in d) || (d.customerDisplayName is string && d.customerDisplayName.size() <= 120)) &&
+          (!('providerDisplayName' in d) || (d.providerDisplayName is string && d.providerDisplayName.size() <= 120)) &&
+          (!('jobTitle' in d) || (d.jobTitle is string && d.jobTitle.size() <= 140)) &&
           d.createdAt is timestamp;
       }
 
@@ -591,12 +601,22 @@ service cloud.firestore {
           return m.customerId == request.auth.uid || m.providerId == request.auth.uid;
         }
 
+        function isCommunicationWindowOpen() {
+          let m = get(/databases/$(database)/documents/matches/$(matchId)).data;
+          return ('communicationExpiresAt' in m && m.communicationExpiresAt is timestamp)
+            ? request.time <= m.communicationExpiresAt
+            : (m.communicationWindowHours is int
+                ? request.time <= m.createdAt + duration.value(m.communicationWindowHours, 'h')
+                : request.time <= m.createdAt + duration.value(24, 'h'));
+        }
+
         function isValidChatMessage(d) {
           return d.keys().hasAll(['id', 'matchId', 'senderId', 'body', 'createdAt']) &&
-            d.keys().hasOnly(['id', 'matchId', 'senderId', 'body', 'createdAt']) &&
+            d.keys().hasOnly(['id', 'matchId', 'senderId', 'senderRole', 'body', 'createdAt']) &&
             isValidId(d.id) &&
             isValidId(d.matchId) &&
             isValidId(d.senderId) &&
+            (!('senderRole' in d) || d.senderRole in ['CUSTOMER', 'PROVIDER']) &&
             d.body is string && d.body.size() >= 1 && d.body.size() <= 1000 &&
             d.createdAt is timestamp;
         }
@@ -610,7 +630,8 @@ service cloud.firestore {
           request.resource.data.matchId == matchId &&
           request.resource.data.senderId == request.auth.uid &&
           request.resource.data.createdAt == request.time &&
-          isMatchParticipant();
+          isMatchParticipant() &&
+          isCommunicationWindowOpen();
         allow update, delete: if false;
       }
     }

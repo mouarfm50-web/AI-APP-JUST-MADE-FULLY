@@ -392,6 +392,9 @@ export interface MatchRecord {
   providerNetPaidEgp: number;
   customerPhoneRevealed: string;
   providerPhoneRevealed: string;
+  customerDisplayName?: string;
+  providerDisplayName?: string;
+  jobTitle?: string;
   communicationWindowUntil: string;
   createdAt: string;
 }

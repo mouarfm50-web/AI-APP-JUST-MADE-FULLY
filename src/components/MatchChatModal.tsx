@@ -52,20 +52,25 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
   const provider = state.providers.find((p) => p.id === match.providerId);
   const messages = state.chatMessages.filter((m) => m.matchId === match.id);
   const existingReview = state.reviews.find((r) => r.matchId === match.id);
-  const windowOpen = Date.parse(match.communicationWindowUntil) > nowMs;
+  const expiresMs = Date.parse(match.communicationWindowUntil);
+  const windowOpen = Number.isFinite(expiresMs) && expiresMs > nowMs;
   const canSend = viewerAccountStatus === 'ACTIVE' && windowOpen;
 
   const counterpartName =
-    viewerRole === 'CUSTOMER'
+    (viewerRole === 'CUSTOMER'
+      ? (isAr ? provider?.fullNameAr : provider?.fullNameEn) || match.providerDisplayName
+      : (isAr ? customer?.fullNameAr : customer?.fullNameEn) || match.customerDisplayName) ||
+    (viewerRole === 'CUSTOMER'
       ? isAr
-        ? provider?.fullNameAr
-        : provider?.fullNameEn
+        ? 'مقدم الخدمة'
+        : 'Provider'
       : isAr
-      ? customer?.fullNameAr
-      : customer?.fullNameEn;
+        ? 'العميل'
+        : 'Customer');
 
   const counterpartPhone =
-    viewerRole === 'CUSTOMER' ? match.providerPhoneRevealed : match.customerPhoneRevealed;
+    (viewerRole === 'CUSTOMER' ? match.providerPhoneRevealed : match.customerPhoneRevealed) ||
+    (isAr ? 'غير متوفر' : 'Unavailable');
 
   const handleSend = (e: React.FormEvent) => {
     e.preventDefault();
@@ -107,7 +112,7 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
               {isAr ? 'مطابقة' : 'Match'} #{match.id.split('_').pop()?.toUpperCase() ?? match.id.slice(-4).toUpperCase()} · {formatDateTime(match.createdAt, locale)}
             </p>
             <h2 className="text-base font-bold text-[#14171A] truncate mt-0.5">
-              {job?.title ?? (isAr ? 'مطابقة نشطة' : 'Active Match')}
+              {job?.title ?? match.jobTitle ?? (isAr ? 'مطابقة نشطة' : 'Active Match')}
             </h2>
           </div>
           <button
