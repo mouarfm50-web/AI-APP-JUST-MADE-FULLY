@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createInitialMarketplaceState } from '../domain/seed.ts';
 import {
+  applyCloudAccountProfileIntoMarketplace,
   mergeCloudAccountStateIntoMarketplace,
   upsertSignedInUserInState,
 } from './cloudStateSync.ts';
@@ -134,3 +135,72 @@ test('mergeCloudAccountStateIntoMarketplace hydrates real wallet ledgers, reserv
   // Unrelated seed data still preserved
   assert.ok(merged.providers.some((p) => p.id === 'prov_hassan'));
 });
+
+test('applyCloudAccountProfileIntoMarketplace immediately updates provider isAvailable while preserving existing workspace state', () => {
+  const initial = createInitialMarketplaceState();
+  const uid = 'firebase_uid_avail_1';
+
+  const baseProfile = {
+    uid,
+    email: 'pro@sanayee.app',
+    displayName: 'Youssef AC Tech',
+    phone: '01055443322',
+    regionId: 'reg_maadi',
+    role: 'PROVIDER' as const,
+    accountStatus: 'ACTIVE' as const,
+    suspensionReasonVisible: null,
+    profileReviewStatus: 'APPROVED' as const,
+    kycStatus: 'APPROVED' as const,
+    kycRejectionReason: null,
+    reviewRound: 1,
+    reviewVersion: 2,
+    customerEnabled: true,
+    providerEnabled: true,
+    adminRole: null,
+    createdAt: '2026-12-14T10:00:00.000Z',
+    updatedAt: '2026-12-14T10:10:00.000Z',
+    providerProfile: {
+      id: uid,
+      displayName: 'Youssef AC Tech',
+      phone: '01055443322',
+      providerType: 'CRAFTSMAN' as const,
+      activityType: 'SERVICES' as const,
+      primaryCategoryId: 'cat_ac',
+      secondaryCategoryIds: [],
+      workRegionIds: ['reg_maadi'],
+      baseAddress: 'Maadi, Cairo',
+      lat: 29.9602,
+      lng: 31.2569,
+      customMatchRadiusMeters: 3000,
+      isAvailable: true,
+      availabilityStatus: 'ONLINE' as const,
+      kycStatus: 'APPROVED' as const,
+      kycRejectionReason: null,
+      reviewRound: 1,
+      reviewVersion: 2,
+      nationalIdFrontUrl: 'https://storage.example/front.jpg',
+      nationalIdBackUrl: 'https://storage.example/back.jpg',
+      storefrontPhotoUrl: null,
+    },
+    wallet: {
+      bookBalance: 250,
+      reservedBalance: 0,
+      availableBalance: 250,
+    },
+  };
+
+  const onlineState = applyCloudAccountProfileIntoMarketplace(initial, baseProfile);
+  assert.equal(onlineState.providers.find((p) => p.id === uid)?.isAvailable, true);
+  assert.equal(onlineState.jobs.length, initial.jobs.length);
+
+  const offlineState = applyCloudAccountProfileIntoMarketplace(onlineState, {
+    ...baseProfile,
+    providerProfile: {
+      ...baseProfile.providerProfile,
+      isAvailable: false,
+      availabilityStatus: 'OFFLINE',
+    },
+  });
+  assert.equal(offlineState.providers.find((p) => p.id === uid)?.isAvailable, false);
+});
+

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   Bell,
@@ -103,10 +103,12 @@ import {
   activateProviderViaServer,
   bootstrapMeViaServer,
   fetchMeStateFromServer,
+  updateProviderAvailabilityViaServer,
   updateProviderProfileViaServer,
   type ClientCloudAccountProfile,
 } from './lib/accountClient';
 import {
+  applyCloudAccountProfileIntoMarketplace,
   mergeCloudAccountStateIntoMarketplace,
   upsertSignedInUserInState,
 } from './lib/cloudStateSync';
@@ -186,6 +188,7 @@ export default function App() {
   const [cloudAdminRole, setCloudAdminRole] = useState<AdminRole | null>(null);
   const [cloudAccount, setCloudAccount] = useState<ClientCloudAccountProfile | null>(null);
   const [cloudProfileRefreshNonce, setCloudProfileRefreshNonce] = useState<number>(0);
+  const cloudSyncSeqRef = useRef<number>(0);
 
   const isAr = locale === 'ar';
 
@@ -230,9 +233,10 @@ export default function App() {
 
   const syncCloudAccountFromServer = useCallback(async (user: User | null) => {
     if (!user) return;
+    const seq = ++cloudSyncSeqRef.current;
     await bootstrapMeViaServer(user.displayName ?? undefined);
     const meRes = await fetchMeStateFromServer();
-    if (!meRes.ok) return;
+    if (!meRes.ok || seq !== cloudSyncSeqRef.current) return;
 
     const acc = meRes.data.account;
     setCloudAccount(acc);
@@ -244,10 +248,13 @@ export default function App() {
     let openServerJobs: Array<Record<string, unknown> & { id: string }> = [];
     if (acc.providerProfile?.kycStatus === 'APPROVED') {
       const openRes = await fetchOpenJobsFromServer({ limit: 50 });
+      if (seq !== cloudSyncSeqRef.current) return;
       if (openRes.ok && Array.isArray(openRes.jobs)) {
         openServerJobs = openRes.jobs;
       }
     }
+
+    if (seq !== cloudSyncSeqRef.current) return;
 
     setState((prev) => {
       let next = mergeCloudAccountStateIntoMarketplace(prev, meRes.data);
@@ -1537,19 +1544,57 @@ export default function App() {
                   });
                 });
               }}
-              onUpdateProfile={(payload) => {
-                const runLocalUpdate = () => {
+              onUpdateProfile={async (payload) => {
+                const payloadKeys = Object.keys(payload).filter(
+                  (k) => payload[k as keyof typeof payload] !== undefined
+                );
+                const isAvailabilityToggle =
+                  typeof payload.isAvailable === 'boolean' &&
+                  payloadKeys.length === 1 &&
+                  payloadKeys[0] === 'isAvailable';
+
+                const getSuccessToastText = (nextAvailable?: boolean) => {
+                  if (isAvailabilityToggle) {
+                    const online =
+                      typeof nextAvailable === 'boolean'
+                        ? nextAvailable
+                        : Boolean(payload.isAvailable);
+                    return online
+                      ? isAr
+                        ? 'تم حفظ حالتك بنجاح: متاح لاستقبال الطلبات.'
+                        : 'Saved: You are now available for jobs.'
+                      : isAr
+                      ? 'تم حفظ حالتك بنجاح: غير متاح حالياً.'
+                      : 'Saved: You are now offline.';
+                  }
+                  return isAr
+                    ? 'تم حفظ إعدادات التشغيل والمستندات بنجاح.'
+                    : 'Operational settings and documents saved.';
+                };
+
+                const runLocalUpdate = (): boolean => {
                   const res = providerUpdateOperationalProfile(state, {
                     providerId: activeProvider.id,
                     ...payload,
                   });
-                  const ok = applyResult(
-                    res,
-                    'تم تحديث إعدادات التشغيل والمستندات بنجاح.',
-                    'Operational settings and documents updated.'
-                  );
+                  if (!res.ok) {
+                    setToast({
+                      kind: 'error',
+                      text: isAr ? res.messageAr : res.messageEn,
+                    });
+                    return false;
+                  }
+                  setState(res.state);
+                  try {
+                    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(res.state));
+                  } catch {
+                    // Ignore storage quota errors cleanly
+                  }
+                  setToast({
+                    kind: 'success',
+                    text: getSuccessToastText(payload.isAvailable),
+                  });
                   if (
-                    ok !== null &&
                     firebaseUser?.emailVerified &&
                     (payload.nationalIdFrontUrl ||
                       payload.nationalIdBackUrl ||
@@ -1562,33 +1607,53 @@ export default function App() {
                       storefrontPhotoUrl: payload.storefrontPhotoUrl,
                     });
                   }
+                  return true;
                 };
 
-                if (firebaseUser && activeProvider.id === firebaseUser.uid && cloudAccount?.providerProfile) {
-                  void updateProviderProfileViaServer(payload).then((srv) => {
-                    if (srv.ok) {
-                      void syncCloudAccountFromServer(firebaseUser);
-                      setToast({
-                        kind: 'success',
-                        text: isAr
-                          ? 'تم تحديث بيانات مقدم الخدمة على الخادم بنجاح.'
-                          : 'Provider profile updated on the server.',
-                      });
-                      return;
-                    }
-                    if (srv.persistenceUnavailable) {
-                      runLocalUpdate();
-                      return;
-                    }
-                    setToast({
-                      kind: 'error',
-                      text: isAr ? srv.messageAr : srv.messageEn,
+                if (firebaseUser && activeProvider.id === firebaseUser.uid) {
+                  // Invalidate any earlier in-flight /api/me/state hydration before persisting
+                  cloudSyncSeqRef.current += 1;
+                  const srv = isAvailabilityToggle
+                    ? await updateProviderAvailabilityViaServer(Boolean(payload.isAvailable))
+                    : await updateProviderProfileViaServer(payload);
+
+                  if (srv.ok) {
+                    cloudSyncSeqRef.current += 1;
+                    setCloudAccount(srv.data);
+                    setState((prev) => {
+                      const next = applyCloudAccountProfileIntoMarketplace(prev, srv.data);
+                      try {
+                        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+                      } catch {
+                        // Ignore storage quota errors cleanly
+                      }
+                      return next;
                     });
+                    setToast({
+                      kind: 'success',
+                      text: getSuccessToastText(srv.data.providerProfile?.isAvailable),
+                    });
+                    if (
+                      srv.data.providerProfile?.isAvailable &&
+                      srv.data.providerProfile.kycStatus === 'APPROVED'
+                    ) {
+                      void syncCloudAccountFromServer(firebaseUser);
+                    }
+                    return true;
+                  }
+
+                  if (srv.persistenceUnavailable && !cloudAccount) {
+                    return runLocalUpdate();
+                  }
+
+                  setToast({
+                    kind: 'error',
+                    text: isAr ? srv.messageAr : srv.messageEn,
                   });
-                  return;
+                  return false;
                 }
 
-                runLocalUpdate();
+                return runLocalUpdate();
               }}
               onHandleCorrection={(mode, updates) => {
                 const runLocalCorrection = () => {

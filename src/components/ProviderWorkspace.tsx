@@ -45,7 +45,7 @@ interface ProviderWorkspaceProps {
     nationalIdFrontUrl?: string;
     nationalIdBackUrl?: string;
     storefrontPhotoUrl?: string;
-  }) => void;
+  }) => Promise<boolean | void> | void;
   onHandleCorrection: (
     mode: 'SAVE' | 'RESUBMIT',
     updates: {
@@ -177,6 +177,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
   const [onbStorefront, setOnbStorefront] = useState<string>('');
   const [onbBusy, setOnbBusy] = useState<boolean>(false);
   const [onbError, setOnbError] = useState<string | null>(null);
+  const [isUpdatingAvailability, setIsUpdatingAvailability] = useState<boolean>(false);
 
   useEffect(() => {
     if (signedInUser?.displayName && !onbDisplayName) {
@@ -1034,15 +1035,29 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
           <button
             type="button"
             data-testid="provider-availability-toggle"
-            disabled={isSuspended || provider.kycStatus !== 'APPROVED'}
-            onClick={() => onUpdateProfile({ isAvailable: !provider.isAvailable })}
-            className={`min-h-[38px] px-4 py-2 text-xs font-semibold rounded-lg border whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed ${
+            aria-pressed={provider.isAvailable}
+            aria-busy={isUpdatingAvailability}
+            disabled={isSuspended || provider.kycStatus !== 'APPROVED' || isUpdatingAvailability}
+            onClick={async () => {
+              if (isUpdatingAvailability) return;
+              setIsUpdatingAvailability(true);
+              try {
+                await onUpdateProfile({ isAvailable: !provider.isAvailable });
+              } finally {
+                setIsUpdatingAvailability(false);
+              }
+            }}
+            className={`min-h-[38px] px-4 py-2 text-xs font-semibold rounded-lg border whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed transition-colors ${
               provider.isAvailable
                 ? 'bg-[#0F766E] text-white border-[#0F766E] hover:bg-[#115E59]'
                 : 'bg-white text-stone-700 border-stone-300 hover:bg-stone-50'
             }`}
           >
-            {provider.isAvailable
+            {isUpdatingAvailability
+              ? isAr
+                ? 'جاري حفظ الحالة...'
+                : 'Saving status...'
+              : provider.isAvailable
               ? isAr
                 ? 'متاح لاستقبال الطلبات'
                 : 'Available for Jobs'

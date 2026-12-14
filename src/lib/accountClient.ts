@@ -24,6 +24,7 @@ export interface ClientCloudProviderProfile {
   lng: number;
   customMatchRadiusMeters: number;
   isAvailable: boolean;
+  availabilityStatus?: 'ONLINE' | 'OFFLINE';
   kycStatus: KycStatus;
   kycRejectionReason: string | null;
   reviewRound: number;
@@ -101,7 +102,7 @@ async function getBearerHeaders(): Promise<Record<string, string>> {
 
 async function requestMeJson<T>(
   path: string,
-  options: { method?: 'GET' | 'POST'; body?: unknown } = {}
+  options: { method?: 'GET' | 'POST' | 'PATCH'; body?: unknown } = {}
 ): Promise<AccountApiResult<T>> {
   try {
     const headers = await getBearerHeaders();
@@ -155,9 +156,9 @@ async function requestMeJson<T>(
       ok: false,
       httpStatus: 0,
       code: 'NETWORK_ERROR',
-      messageEn: 'Unable to reach account service.',
-      messageAr: 'تعذر الاتصال بخدمة الحسابات.',
-      persistenceUnavailable: true,
+      messageEn: 'Unable to reach account service. Please check your connection and try again.',
+      messageAr: 'تعذر الاتصال بالخادم لحفظ التغييرات. يرجى التحقق من الاتصال والمحاولة مرة أخرى.',
+      persistenceUnavailable: false,
     };
   }
 }
@@ -194,6 +195,15 @@ export function activateProviderViaServer(payload: {
   return requestMeJson('/provider/activate', {
     method: 'POST',
     body: payload,
+  });
+}
+
+export function updateProviderAvailabilityViaServer(
+  isAvailable: boolean
+): Promise<AccountApiResult<ClientCloudAccountProfile>> {
+  return requestMeJson('/provider/availability', {
+    method: 'PATCH',
+    body: { isAvailable },
   });
 }
 

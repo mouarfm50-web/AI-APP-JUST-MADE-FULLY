@@ -124,6 +124,43 @@ export function upsertSignedInUserInState(
   };
 }
 
+export function applyCloudAccountProfileIntoMarketplace(
+  prev: MarketplaceState,
+  account: ClientCloudAccountProfile
+): MarketplaceState {
+  const uid = account.uid;
+  const existingCust = prev.customers.find((c) => c.id === uid) ?? null;
+  const existingProv = prev.providers.find((p) => p.id === uid) ?? null;
+
+  const nextCust = buildCustomerProfileFromAuth({
+    uid,
+    email: account.email,
+    displayName: account.displayName,
+    phone: account.phone,
+    regionId: account.regionId,
+    accountStatus: account.accountStatus,
+    suspensionReasonVisible: account.suspensionReasonVisible,
+    profileReviewStatus: account.profileReviewStatus,
+    reviewRound: account.reviewRound,
+    reviewVersion: account.reviewVersion,
+    createdAt: account.createdAt,
+    existing: existingCust,
+  });
+
+  const nextProv = buildProviderProfileFromCloud(account, existingProv);
+
+  const nextCustomers = [nextCust, ...prev.customers.filter((c) => c.id !== uid)];
+  const nextProviders = nextProv
+    ? [nextProv, ...prev.providers.filter((p) => p.id !== uid)]
+    : prev.providers.filter((p) => p.id !== uid);
+
+  return {
+    ...prev,
+    customers: nextCustomers,
+    providers: nextProviders,
+  };
+}
+
 export function mergeCloudAccountStateIntoMarketplace(
   prev: MarketplaceState,
   cloud: ClientCloudAccountState

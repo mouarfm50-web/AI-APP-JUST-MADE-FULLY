@@ -74,6 +74,7 @@ export interface CloudProviderProfileSnapshot {
   lng: number;
   customMatchRadiusMeters: number;
   isAvailable: boolean;
+  availabilityStatus: 'ONLINE' | 'OFFLINE';
   kycStatus: KycStatus;
   kycRejectionReason: string | null;
   reviewRound: number;
@@ -359,6 +360,7 @@ export class FirestoreAccountService {
             Math.min(5000, Number(userData.customMatchRadiusMeters ?? 2500))
           ),
           isAvailable: Boolean(userData.isAvailable),
+          availabilityStatus: Boolean(userData.isAvailable) ? 'ONLINE' : 'OFFLINE',
           kycStatus,
           kycRejectionReason:
             typeof userData.kycRejectionReason === 'string' ? userData.kycRejectionReason : null,
@@ -1155,7 +1157,18 @@ export class FirestoreAccountService {
           tx.get(founderRef),
         ]);
 
-        if (!userSnap.exists || !userSnap.data() || userSnap.data()!.role !== 'PROVIDER') {
+        const existingUserData =
+          userSnap.exists && userSnap.data() ? { ...userSnap.data()! } : null;
+        const privateData: Record<string, unknown> =
+          privateSnap.exists && privateSnap.data()
+            ? { ...privateSnap.data()! }
+            : { uid: actor.uid };
+
+        const isProviderAccount = Boolean(
+          existingUserData &&
+            (existingUserData.role === 'PROVIDER' || privateData.providerEnabled === true)
+        );
+        if (!existingUserData || !isProviderAccount) {
           return {
             ok: false,
             httpStatus: 404,
@@ -1165,11 +1178,11 @@ export class FirestoreAccountService {
           };
         }
 
-        const userData = { ...userSnap.data()! };
-        const privateData: Record<string, unknown> =
-          privateSnap.exists && privateSnap.data()
-            ? { ...privateSnap.data()! }
-            : { uid: actor.uid };
+        const userData: Record<string, unknown> = {
+          ...existingUserData,
+          role: 'PROVIDER',
+        };
+        privateData.providerEnabled = true;
 
         if (userData.accountStatus !== 'ACTIVE') {
           return {
@@ -1424,34 +1437,55 @@ export function createMeRouter(
     })
   );
 
-  router.post(
-    '/provider/profile',
-    asyncRoute(async (req, res) => {
-      const body = (req.body ?? {}) as Record<string, unknown>;
-      const result = await service.updateProviderOperationalProfile({
-        actor: req.resolvedActor,
-        isAvailable: typeof body.isAvailable === 'boolean' ? body.isAvailable : undefined,
-        customMatchRadiusMeters:
-          body.customMatchRadiusMeters !== undefined
-            ? Number(body.customMatchRadiusMeters)
-            : undefined,
-        workRegionIds: Array.isArray(body.workRegionIds)
-          ? (body.workRegionIds as string[])
+  const handleProviderProfileUpdate = asyncRoute(async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const result = await service.updateProviderOperationalProfile({
+      actor: req.resolvedActor,
+      isAvailable: typeof body.isAvailable === 'boolean' ? body.isAvailable : undefined,
+      customMatchRadiusMeters:
+        body.customMatchRadiusMeters !== undefined
+          ? Number(body.customMatchRadiusMeters)
           : undefined,
-        baseAddress: typeof body.baseAddress === 'string' ? body.baseAddress : undefined,
-        lat: body.lat !== undefined ? Number(body.lat) : undefined,
-        lng: body.lng !== undefined ? Number(body.lng) : undefined,
-        nationalIdFrontUrl:
-          typeof body.nationalIdFrontUrl === 'string' ? body.nationalIdFrontUrl : undefined,
-        nationalIdBackUrl:
-          typeof body.nationalIdBackUrl === 'string' ? body.nationalIdBackUrl : undefined,
-        storefrontPhotoUrl:
-          typeof body.storefrontPhotoUrl === 'string' ? body.storefrontPhotoUrl : undefined,
-        resubmitForReview: body.resubmitForReview === true,
+      workRegionIds: Array.isArray(body.workRegionIds)
+        ? (body.workRegionIds as string[])
+        : undefined,
+      baseAddress: typeof body.baseAddress === 'string' ? body.baseAddress : undefined,
+      lat: body.lat !== undefined ? Number(body.lat) : undefined,
+      lng: body.lng !== undefined ? Number(body.lng) : undefined,
+      nationalIdFrontUrl:
+        typeof body.nationalIdFrontUrl === 'string' ? body.nationalIdFrontUrl : undefined,
+      nationalIdBackUrl:
+        typeof body.nationalIdBackUrl === 'string' ? body.nationalIdBackUrl : undefined,
+      storefrontPhotoUrl:
+        typeof body.storefrontPhotoUrl === 'string' ? body.storefrontPhotoUrl : undefined,
+      resubmitForReview: body.resubmitForReview === true,
+    });
+    sendResult(res, result);
+  });
+
+  router.post('/provider/profile', handleProviderProfileUpdate);
+  router.patch('/provider/profile', handleProviderProfileUpdate);
+
+  const handleProviderAvailabilityUpdate = asyncRoute(async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    if (typeof body.isAvailable !== 'boolean') {
+      res.status(400).json({
+        ok: false,
+        code: 'INVALID_AVAILABILITY',
+        messageEn: 'isAvailable must be a boolean.',
+        messageAr: 'قيمة حالة التوفر غير صالحة.',
       });
-      sendResult(res, result);
-    })
-  );
+      return;
+    }
+    const result = await service.updateProviderOperationalProfile({
+      actor: req.resolvedActor,
+      isAvailable: body.isAvailable,
+    });
+    sendResult(res, result);
+  });
+
+  router.patch('/provider/availability', handleProviderAvailabilityUpdate);
+  router.post('/provider/availability', handleProviderAvailabilityUpdate);
 
   router.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     const classified = classifyFirestoreError(err);

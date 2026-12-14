@@ -548,3 +548,229 @@ test('getAccountState and mergeCloudAccountStateIntoMarketplace backfill missing
   assert.equal(mergedMatch.communicationWindowUntil, '2026-12-15T08:00:00.000Z');
   assert.equal(merged.chatMessages.some((m) => m.id === 'msg_1'), true);
 });
+
+test('PATCH /api/me/provider/availability persists isAvailable in Firestore across refresh/re-login and enforces KYC/suspension/validation', async () => {
+  const db = new IndexValidatingFirestoreEngine();
+  const nowIso = '2026-12-14T12:00:00.000Z';
+
+  db.seed('platform_ownership/founder', {
+    id: 'founder',
+    ownerUid: 'uid_founder',
+    ownerEmail: 'founder@sanayee.app',
+    status: 'ACTIVE',
+    bootstrapCompleted: true,
+    version: 1,
+  });
+
+  // 1. Approved provider starting offline
+  db.seed('users/uid_prov_avail', {
+    uid: 'uid_prov_avail',
+    displayName: 'Hassan Plumbing',
+    role: 'PROVIDER',
+    accountStatus: 'ACTIVE',
+    profileReviewStatus: 'APPROVED',
+    kycStatus: 'APPROVED',
+    isAvailable: false,
+    providerType: 'CRAFTSMAN',
+    activityType: 'SERVICES',
+    customMatchRadiusMeters: 3000,
+    lat: 29.9602,
+    lng: 31.2569,
+    reviewRound: 1,
+    reviewVersion: 2,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+  db.seed('users/uid_prov_avail/private/info', {
+    uid: 'uid_prov_avail',
+    email: 'hassan@sanayee.app',
+    phone: '+201012345678',
+    primaryCategoryId: 'cat_plumbing',
+    workRegionIds: ['reg_maadi'],
+    baseAddress: 'Maadi, Cairo',
+    customerEnabled: true,
+    providerEnabled: true,
+    updatedAt: nowIso,
+  });
+
+  // 2. Dual-role provider whose users/{uid}.role remained CUSTOMER while private.providerEnabled === true
+  db.seed('users/uid_dual_avail', {
+    uid: 'uid_dual_avail',
+    displayName: 'Dual Role Pro',
+    role: 'CUSTOMER',
+    accountStatus: 'ACTIVE',
+    profileReviewStatus: 'APPROVED',
+    kycStatus: 'APPROVED',
+    isAvailable: false,
+    providerType: 'CRAFTSMAN',
+    activityType: 'SERVICES',
+    customMatchRadiusMeters: 2500,
+    lat: 29.9602,
+    lng: 31.2569,
+    reviewRound: 1,
+    reviewVersion: 2,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+  db.seed('users/uid_dual_avail/private/info', {
+    uid: 'uid_dual_avail',
+    email: 'dualpro@sanayee.app',
+    phone: '+201022223333',
+    primaryCategoryId: 'cat_electrical',
+    workRegionIds: ['reg_maadi'],
+    baseAddress: 'Maadi, Cairo',
+    customerEnabled: true,
+    providerEnabled: true,
+    updatedAt: nowIso,
+  });
+
+  // 3. Pending KYC provider
+  db.seed('users/uid_prov_pending', {
+    uid: 'uid_prov_pending',
+    displayName: 'Pending Pro',
+    role: 'PROVIDER',
+    accountStatus: 'ACTIVE',
+    kycStatus: 'PENDING_REVIEW',
+    isAvailable: false,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+
+  // 4. Suspended provider
+  db.seed('users/uid_prov_suspended', {
+    uid: 'uid_prov_suspended',
+    displayName: 'Suspended Pro',
+    role: 'PROVIDER',
+    accountStatus: 'SUSPENDED',
+    kycStatus: 'APPROVED',
+    isAvailable: false,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  });
+
+  const accountService = new FirestoreAccountService({ db });
+  const paymobService = new PaymobPaymentService();
+  const actors: Record<string, { uid: string; email: string; displayName: string; emailVerified: boolean }> = {
+    uid_prov_avail: { uid: 'uid_prov_avail', email: 'hassan@sanayee.app', displayName: 'Hassan Plumbing', emailVerified: true },
+    uid_dual_avail: { uid: 'uid_dual_avail', email: 'dualpro@sanayee.app', displayName: 'Dual Role Pro', emailVerified: true },
+    uid_prov_pending: { uid: 'uid_prov_pending', email: 'pending@sanayee.app', displayName: 'Pending Pro', emailVerified: true },
+    uid_prov_suspended: { uid: 'uid_prov_suspended', email: 'suspended@sanayee.app', displayName: 'Suspended Pro', emailVerified: true },
+  };
+
+  const app = createApiApp(paymobService, {
+    meRouter: createMeRouter(accountService, {
+      resolveActor: async (req: { headers: Record<string, unknown> }) => {
+        const uid = String(req.headers['x-test-uid'] ?? '');
+        const found = actors[uid];
+        if (!found) {
+          throw new AdminAuthError(401, 'UNAUTHENTICATED', 'Authentication required', 'مطلوب تسجيل الدخول');
+        }
+        return found;
+      },
+    }),
+  });
+
+  await withServer(app, async (baseUrl) => {
+    // Unauthenticated call -> 401
+    const unauthRes = await fetch(`${baseUrl}/api/me/provider/availability`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ isAvailable: true }),
+    });
+    assert.equal(unauthRes.status, 401);
+
+    // Invalid payload -> 400
+    const badRes = await fetch(`${baseUrl}/api/me/provider/availability`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'x-test-uid': 'uid_prov_avail' },
+      body: JSON.stringify({ isAvailable: 'yes' }),
+    });
+    assert.equal(badRes.status, 400);
+    const badJson = (await badRes.json()) as { code: string };
+    assert.equal(badJson.code, 'INVALID_AVAILABILITY');
+
+    // Pending KYC provider cannot go online -> 403
+    const pendingRes = await fetch(`${baseUrl}/api/me/provider/availability`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'x-test-uid': 'uid_prov_pending' },
+      body: JSON.stringify({ isAvailable: true }),
+    });
+    assert.equal(pendingRes.status, 403);
+    assert.equal(((await pendingRes.json()) as { code: string }).code, 'KYC_APPROVAL_REQUIRED');
+
+    // Suspended provider cannot toggle -> 403
+    const suspRes = await fetch(`${baseUrl}/api/me/provider/availability`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'x-test-uid': 'uid_prov_suspended' },
+      body: JSON.stringify({ isAvailable: true }),
+    });
+    assert.equal(suspRes.status, 403);
+    assert.equal(((await suspRes.json()) as { code: string }).code, 'ACCOUNT_SUSPENDED');
+
+    // Approved provider toggles ONLINE -> persisted immediately in Firestore
+    const onlineRes = await fetch(`${baseUrl}/api/me/provider/availability`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'x-test-uid': 'uid_prov_avail' },
+      body: JSON.stringify({ isAvailable: true }),
+    });
+    assert.equal(onlineRes.status, 200);
+    const onlineJson = (await onlineRes.json()) as {
+      ok: boolean;
+      data: { providerProfile: { isAvailable: boolean; availabilityStatus: string } };
+    };
+    assert.equal(onlineJson.ok, true);
+    assert.equal(onlineJson.data.providerProfile.isAvailable, true);
+    assert.equal(onlineJson.data.providerProfile.availabilityStatus, 'ONLINE');
+    assert.equal(db.readRaw('users/uid_prov_avail')?.isAvailable, true);
+
+    // Simulated Page Refresh / Re-login: fresh GET /api/me/state MUST still return isAvailable === true
+    const refreshRes = await fetch(`${baseUrl}/api/me/state`, {
+      headers: { 'x-test-uid': 'uid_prov_avail' },
+    });
+    assert.equal(refreshRes.status, 200);
+    const refreshJson = (await refreshRes.json()) as {
+      ok: boolean;
+      data: Parameters<typeof mergeCloudAccountStateIntoMarketplace>[1];
+    };
+    assert.equal(refreshJson.data.account.providerProfile?.isAvailable, true);
+    assert.equal(refreshJson.data.account.providerProfile?.availabilityStatus, 'ONLINE');
+
+    // Hydrating clean frontend state after refresh preserves isAvailable === true
+    const hydratedAfterRefresh = mergeCloudAccountStateIntoMarketplace(
+      createInitialMarketplaceState(),
+      refreshJson.data
+    );
+    const hydratedProv = hydratedAfterRefresh.providers.find((p) => p.id === 'uid_prov_avail');
+    assert.ok(hydratedProv);
+    assert.equal(hydratedProv.isAvailable, true);
+
+    // Toggle back OFFLINE -> persisted in Firestore and confirmed on refresh
+    const offlineRes = await fetch(`${baseUrl}/api/me/provider/availability`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'x-test-uid': 'uid_prov_avail' },
+      body: JSON.stringify({ isAvailable: false }),
+    });
+    assert.equal(offlineRes.status, 200);
+    assert.equal(db.readRaw('users/uid_prov_avail')?.isAvailable, false);
+
+    const refreshOfflineRes = await fetch(`${baseUrl}/api/me/state`, {
+      headers: { 'x-test-uid': 'uid_prov_avail' },
+    });
+    const refreshOfflineJson = (await refreshOfflineRes.json()) as {
+      data: { account: { providerProfile: { isAvailable: boolean; availabilityStatus: string } } };
+    };
+    assert.equal(refreshOfflineJson.data.account.providerProfile.isAvailable, false);
+    assert.equal(refreshOfflineJson.data.account.providerProfile.availabilityStatus, 'OFFLINE');
+
+    // Dual-role provider with private.providerEnabled === true also persists cleanly
+    const dualRes = await fetch(`${baseUrl}/api/me/provider/availability`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'x-test-uid': 'uid_dual_avail' },
+      body: JSON.stringify({ isAvailable: true }),
+    });
+    assert.equal(dualRes.status, 200);
+    assert.equal(db.readRaw('users/uid_dual_avail')?.isAvailable, true);
+    assert.equal(db.readRaw('users/uid_dual_avail')?.role, 'PROVIDER');
+  });
+});
+
