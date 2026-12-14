@@ -1,0 +1,277 @@
+import { auth } from './firebase';
+import type { AdminActorIdentity } from '../domain/profileReview';
+import type {
+  AccountStatus,
+  CorrectionFieldKey,
+  FeeResolverScope,
+  FeeSide,
+  JobActivityType,
+  UserRole,
+} from '../domain/types';
+import { isPersistenceUnavailableResponse, type ServerApiFailure } from './jobsClient';
+
+export type AdminApiResult<T> = ({ ok: true } & T) | ServerApiFailure;
+
+async function getAdminHeaders(localDevActor?: AdminActorIdentity): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  const currentUser = auth.currentUser;
+  if (currentUser) {
+    try {
+      const idToken = await currentUser.getIdToken();
+      if (idToken) {
+        headers.Authorization = `Bearer ${idToken}`;
+      }
+    } catch {
+      // Server returns authoritative 401 when Bearer token is missing/invalid
+    }
+  } else if (localDevActor) {
+    // Only respected by backend when ADMIN_AUTH_MODE=local_dev (blocked in NODE_ENV=production)
+    headers['x-actor-uid'] = localDevActor.uid;
+    if (localDevActor.email) headers['x-actor-email'] = localDevActor.email;
+    if (localDevActor.displayName) headers['x-actor-name'] = localDevActor.displayName;
+    headers['x-actor-email-verified'] = String(Boolean(localDevActor.emailVerified));
+  }
+  return headers;
+}
+
+async function requestAdminJson<T>(
+  path: string,
+  options: {
+    method?: 'GET' | 'POST' | 'DELETE';
+    body?: unknown;
+    localDevActor?: AdminActorIdentity;
+  } = {}
+): Promise<AdminApiResult<T>> {
+  try {
+    const headers = await getAdminHeaders(options.localDevActor);
+    const res = await fetch(`/api/admin${path}`, {
+      method: options.method ?? 'GET',
+      headers,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+    const contentType = res.headers.get('content-type');
+    let parsed: Record<string, unknown> | null = null;
+    if (contentType && contentType.includes('application/json')) {
+      try {
+        parsed = (await res.json()) as Record<string, unknown>;
+      } catch {
+        parsed = null;
+      }
+    }
+    const code = typeof parsed?.code === 'string' ? parsed.code : `HTTP_${res.status}`;
+    if (isPersistenceUnavailableResponse(res.status, contentType, code)) {
+      return {
+        ok: false,
+        httpStatus: res.status,
+        code: 'PERSISTENCE_REQUIRED',
+        messageEn: 'Admin Firestore persistence is not enabled in local preview mode.',
+        messageAr: 'قاعدة البيانات الإدارية الدائمة غير مفعلة في وضع المعاينة المحلية.',
+        persistenceUnavailable: true,
+      };
+    }
+    if (!res.ok || parsed?.ok === false) {
+      return {
+        ok: false,
+        httpStatus: res.status,
+        code,
+        messageEn:
+          typeof parsed?.messageEn === 'string'
+            ? parsed.messageEn
+            : `Admin request failed (${res.status}).`,
+        messageAr:
+          typeof parsed?.messageAr === 'string'
+            ? parsed.messageAr
+            : `تعذر تنفيذ العملية الإدارية على الخادم (${res.status}).`,
+        persistenceUnavailable: false,
+      };
+    }
+    return {
+      ok: true,
+      ...(parsed as T),
+    };
+  } catch {
+    return {
+      ok: false,
+      httpStatus: 0,
+      code: 'NETWORK_ERROR',
+      messageEn: 'Unable to reach admin backend server.',
+      messageAr: 'تعذر الاتصال بخادم الإدارة.',
+      persistenceUnavailable: true,
+    };
+  }
+}
+
+export function decideProfileReviewViaServer(
+  payload: {
+    profileId: string;
+    decisionType: 'APPROVED' | 'REJECTED' | 'CHANGES_REQUESTED';
+    reason?: string;
+    internalNote?: string;
+    requestedFields?: Partial<Record<CorrectionFieldKey, string>>;
+    expectedVersion?: number;
+    idempotencyKey?: string;
+  },
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ reviewRecord?: Record<string, unknown>; duplicate?: boolean }>> {
+  return requestAdminJson(`/profiles/${encodeURIComponent(payload.profileId)}/decision`, {
+    method: 'POST',
+    localDevActor,
+    body: {
+      decisionType: payload.decisionType,
+      reason: payload.reason,
+      internalNote: payload.internalNote,
+      requestedFields: payload.requestedFields,
+      expectedVersion: payload.expectedVersion,
+      idempotencyKey: payload.idempotencyKey,
+    },
+  });
+}
+
+export function addProfileNoteViaServer(
+  payload: {
+    profileId: string;
+    note: string;
+    idempotencyKey?: string;
+  },
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ reviewNote?: Record<string, unknown>; duplicate?: boolean }>> {
+  return requestAdminJson(`/profiles/${encodeURIComponent(payload.profileId)}/notes`, {
+    method: 'POST',
+    localDevActor,
+    body: {
+      note: payload.note,
+      idempotencyKey: payload.idempotencyKey,
+    },
+  });
+}
+
+export function assignProfileReviewAdminViaServer(
+  payload: {
+    targetIdentifier: string;
+    reason: string;
+    idempotencyKey?: string;
+  },
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ assignment?: Record<string, unknown> }>> {
+  return requestAdminJson('/roles/profile-review-admins', {
+    method: 'POST',
+    localDevActor,
+    body: payload,
+  });
+}
+
+export function revokeProfileReviewAdminViaServer(
+  payload: {
+    targetUserId: string;
+    reason: string;
+    idempotencyKey?: string;
+  },
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ assignment?: Record<string, unknown> }>> {
+  return requestAdminJson(
+    `/roles/profile-review-admins/${encodeURIComponent(payload.targetUserId)}`,
+    {
+      method: 'DELETE',
+      localDevActor,
+      body: {
+        reason: payload.reason,
+        idempotencyKey: payload.idempotencyKey,
+      },
+    }
+  );
+}
+
+export function updateAccountStatusViaServer(
+  payload: {
+    userId: string;
+    targetRole: Exclude<UserRole, 'ADMIN'>;
+    nextStatus: AccountStatus;
+    visibleReason: string;
+    internalNote?: string;
+  },
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ userId: string; accountStatus: AccountStatus }>> {
+  return requestAdminJson('/accounts/status', {
+    method: 'POST',
+    localDevActor,
+    body: payload,
+  });
+}
+
+export function upsertFeeConfigViaServer(
+  payload: {
+    side: FeeSide;
+    scope: FeeResolverScope;
+    categoryId?: string | null;
+    activityType?: JobActivityType | null;
+    amountEgp: number;
+  },
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ feeConfig?: Record<string, unknown> }>> {
+  return requestAdminJson('/fees', {
+    method: 'POST',
+    localDevActor,
+    body: payload,
+  });
+}
+
+export function updatePlatformSettingsViaServer(
+  payload: {
+    jobOpenWindowMinutes?: number;
+    communicationWindowHours?: number;
+    minTopUpEgp?: number;
+    defaultCustomerFeeEgp?: number;
+    defaultProviderFeeEgp?: number;
+  },
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ settings?: Record<string, unknown> }>> {
+  return requestAdminJson('/settings', {
+    method: 'POST',
+    localDevActor,
+    body: payload,
+  });
+}
+
+export function adjustWalletViaServer(
+  payload: {
+    userId: string;
+    amountEgp: number;
+    reason?: string;
+    idempotencyKey: string;
+  },
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ balance?: Record<string, unknown> }>> {
+  return requestAdminJson('/wallet/adjust', {
+    method: 'POST',
+    localDevActor,
+    body: payload,
+  });
+}
+
+export function runMaintenanceViaServer(
+  localDevActor?: AdminActorIdentity
+): Promise<
+  AdminApiResult<{
+    expiredJobsCount: number;
+    releasedReservationsCount: number;
+    expiredCreditsCount: number;
+    reconciliationRequiredCount?: number;
+  }>
+> {
+  return requestAdminJson('/maintenance/run', {
+    method: 'POST',
+    localDevActor,
+    body: {},
+  });
+}
+
+export function fetchFounderOwnershipFromServer(
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ initialized: boolean; ownership: Record<string, unknown> | null }>> {
+  return requestAdminJson('/ownership/founder', {
+    method: 'GET',
+    localDevActor,
+  });
+}

@@ -653,14 +653,10 @@ test('firestore.indexes.json, firebase-blueprint.json, and firestore.rules stay 
   const rulesText = readFileSync(resolve(root, 'firestore.rules'), 'utf8');
 
   assert.equal(indexesJson.indexes.length, 30, 'Expected 30 verified composite indexes');
-  assert.ok(
-    (indexesJson.fieldOverrides ?? []).some(
-      (f) =>
-        f.collectionGroup === 'private' &&
-        f.fieldPath === 'email' &&
-        f.indexes.some((i) => i.queryScope === 'COLLECTION_GROUP' && i.order === 'ASCENDING')
-    ),
-    'Expected COLLECTION_GROUP ASCENDING fieldOverride on private.email for O(1) backend email lookup'
+  assert.equal(
+    indexesJson.fieldOverrides,
+    undefined,
+    'Expected fieldOverrides to be omitted for Firestore Enterprise Edition compatibility'
   );
 
   // Every composite index must end with __name__ whose order matches the preceding sort field (or ASCENDING)

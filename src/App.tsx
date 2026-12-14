@@ -71,6 +71,7 @@ import {
   syncAuditLogToFirestore,
   syncJobStatusToFirestore,
   syncPlatformSettingsToFirestore,
+  syncOwnerKycDocumentsToFirestore,
   syncPromotionCreditsToFirestore,
   syncPublishedJobToFirestore,
   syncWalletLedgerToFirestore,
@@ -81,6 +82,21 @@ import { backfillGeohashesInState } from './domain/geohash';
 import { marketplaceListenerManager } from './lib/realtimeStore';
 import { labelAdminRole, labelKycStatus } from './i18n/translations';
 import { fetchPaymobPaymentStatus } from './lib/paymobClient';
+import {
+  acceptJobViaServer,
+  cancelJobViaServer,
+  publishJobViaServer,
+} from './lib/jobsClient';
+import {
+  addProfileNoteViaServer,
+  assignProfileReviewAdminViaServer,
+  decideProfileReviewViaServer,
+  revokeProfileReviewAdminViaServer,
+  runMaintenanceViaServer,
+  updateAccountStatusViaServer,
+  updatePlatformSettingsViaServer,
+  upsertFeeConfigViaServer,
+} from './lib/adminClient';
 import type { CustomerTab } from './components/CustomerWorkspace';
 import type { ProviderTab } from './components/ProviderWorkspace';
 import type { AdminTab } from './components/AdminWorkspace';
@@ -874,94 +890,222 @@ export default function App() {
               locale={locale}
               nowMs={nowMs}
               onCreateJob={(payload) => {
-                const res = createAndOptionallyPublishJob(state, {
-                  customerId: activeCustomer.id,
+                const runLocalCreateAndSync = () => {
+                  const res = createAndOptionallyPublishJob(state, {
+                    customerId: activeCustomer.id,
+                    craftId: payload.craftId,
+                    activityType: payload.activityType,
+                    regionId: payload.regionId,
+                    location: { lat: payload.lat, lng: payload.lng },
+                    addressDetails: payload.addressDetails,
+                    title: payload.title,
+                    description: payload.description,
+                    budgetText: payload.budgetText,
+                    publishImmediately: payload.publishImmediately,
+                  });
+                  const data = applyResult(
+                    res,
+                    payload.publishImmediately
+                      ? res.ok && res.data.eligibleCount === 0
+                        ? 'لم يتوفر مقدمو خدمة مؤهلون — تم فك الحجز المالي تلقائياً.'
+                        : 'تم نشر الطلب وتثبيت اللقطة التجارية وحجز الرسوم.'
+                      : 'تم حفظ الطلب كمسودة بنجاح.',
+                    payload.publishImmediately
+                      ? res.ok && res.data.eligibleCount === 0
+                        ? 'No eligible providers found — job expired and hold released.'
+                        : 'Job published with immutable commercial snapshot & reservation.'
+                      : 'Job request saved as draft.'
+                  );
+                  if (data && data.job.snapshot && firebaseUser?.emailVerified) {
+                    void syncPublishedJobToFirestore({
+                      id: data.job.id,
+                      craftId: data.job.craftId,
+                      activityType: data.job.activityType,
+                      regionId: data.job.regionId,
+                      lat: data.job.location.lat,
+                      lng: data.job.location.lng,
+                      title: data.job.title,
+                      description: data.job.description,
+                      budgetText: data.job.budgetText,
+                      status: data.job.status,
+                      customerGrossFee: data.job.snapshot.customerGrossFeeEgp,
+                      providerGrossFee: data.job.snapshot.providerGrossFeeEgp,
+                      openWindowMinutes: data.job.snapshot.openWindowMinutes,
+                    });
+                  }
+                };
+
+                if (!payload.publishImmediately || !firebaseUser?.emailVerified) {
+                  runLocalCreateAndSync();
+                  return;
+                }
+
+                const idemKey = `jobpub_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+                void publishJobViaServer({
                   craftId: payload.craftId,
                   activityType: payload.activityType,
                   regionId: payload.regionId,
-                  location: { lat: payload.lat, lng: payload.lng },
-                  addressDetails: payload.addressDetails,
                   title: payload.title,
                   description: payload.description,
                   budgetText: payload.budgetText,
-                  publishImmediately: payload.publishImmediately,
-                });
-                const data = applyResult(
-                  res,
-                  payload.publishImmediately
-                    ? res.ok && res.data.eligibleCount === 0
-                      ? 'لم يتوفر مقدمو خدمة مؤهلون — تم فك الحجز المالي تلقائياً.'
-                      : 'تم نشر الطلب وتثبيت اللقطة التجارية وحجز الرسوم.'
-                    : 'تم حفظ الطلب كمسودة بنجاح.',
-                  payload.publishImmediately
-                    ? res.ok && res.data.eligibleCount === 0
-                      ? 'No eligible providers found — job expired and hold released.'
-                      : 'Job published with immutable commercial snapshot & reservation.'
-                    : 'Job request saved as draft.'
-                );
-                if (data && data.job.snapshot && firebaseUser?.emailVerified) {
-                  void syncPublishedJobToFirestore({
-                    id: data.job.id,
-                    craftId: data.job.craftId,
-                    activityType: data.job.activityType,
-                    regionId: data.job.regionId,
-                    lat: data.job.location.lat,
-                    lng: data.job.location.lng,
-                    title: data.job.title,
-                    description: data.job.description,
-                    budgetText: data.job.budgetText,
-                    status: data.job.status,
-                    customerGrossFee: data.job.snapshot.customerGrossFeeEgp,
-                    providerGrossFee: data.job.snapshot.providerGrossFeeEgp,
-                    openWindowMinutes: data.job.snapshot.openWindowMinutes,
+                  lat: payload.lat,
+                  lng: payload.lng,
+                  idempotencyKey: idemKey,
+                }).then((srv) => {
+                  if (srv.ok) {
+                    const localRes = createAndOptionallyPublishJob(state, {
+                      customerId: activeCustomer.id,
+                      craftId: payload.craftId,
+                      activityType: payload.activityType,
+                      regionId: payload.regionId,
+                      location: { lat: payload.lat, lng: payload.lng },
+                      addressDetails: payload.addressDetails,
+                      title: payload.title,
+                      description: payload.description,
+                      budgetText: payload.budgetText,
+                      publishImmediately: true,
+                    });
+                    if (localRes.ok) {
+                      setState(localRes.state);
+                    }
+                    setToast({
+                      kind: 'success',
+                      text: isAr
+                        ? 'تم نشر الطلب وحجز الرسوم وتأكيدهما عبر الخادم بنجاح.'
+                        : 'Job published and Match Fee reserved authoritatively on the server.',
+                    });
+                    return;
+                  }
+                  if (srv.persistenceUnavailable) {
+                    runLocalCreateAndSync();
+                    return;
+                  }
+                  setToast({
+                    kind: 'error',
+                    text: isAr ? srv.messageAr : srv.messageEn,
                   });
-                }
+                });
               }}
               onPublishDraft={(jobId) => {
-                const res = publishDraftJob(state, {
-                  jobId,
-                  customerId: activeCustomer.id,
-                });
-                const data = applyResult(
-                  res,
-                  res.ok && res.data.eligibleCount === 0
-                    ? 'لم يتوفر مقدمو خدمة مؤهلون — انتهى الطلب وفُك الحجز المالي تلقائياً.'
-                    : 'تم نشر المسودة وحجز رسوم المطابقة بنجاح.',
-                  res.ok && res.data.eligibleCount === 0
-                    ? 'No eligible providers found — job expired and hold released.'
-                    : 'Draft published and fee reserved.'
-                );
-                if (data && data.job.snapshot && firebaseUser?.emailVerified) {
-                  void syncPublishedJobToFirestore({
-                    id: data.job.id,
-                    craftId: data.job.craftId,
-                    activityType: data.job.activityType,
-                    regionId: data.job.regionId,
-                    lat: data.job.location.lat,
-                    lng: data.job.location.lng,
-                    title: data.job.title,
-                    description: data.job.description,
-                    budgetText: data.job.budgetText,
-                    status: data.job.status,
-                    customerGrossFee: data.job.snapshot.customerGrossFeeEgp,
-                    providerGrossFee: data.job.snapshot.providerGrossFeeEgp,
-                    openWindowMinutes: data.job.snapshot.openWindowMinutes,
+                const draft = state.jobs.find((j) => j.id === jobId);
+                const runLocalPublishAndSync = () => {
+                  const res = publishDraftJob(state, {
+                    jobId,
+                    customerId: activeCustomer.id,
                   });
+                  const data = applyResult(
+                    res,
+                    res.ok && res.data.eligibleCount === 0
+                      ? 'لم يتوفر مقدمو خدمة مؤهلون — انتهى الطلب وفُك الحجز المالي تلقائياً.'
+                      : 'تم نشر المسودة وحجز رسوم المطابقة بنجاح.',
+                    res.ok && res.data.eligibleCount === 0
+                      ? 'No eligible providers found — job expired and hold released.'
+                      : 'Draft published and fee reserved.'
+                  );
+                  if (data && data.job.snapshot && firebaseUser?.emailVerified) {
+                    void syncPublishedJobToFirestore({
+                      id: data.job.id,
+                      craftId: data.job.craftId,
+                      activityType: data.job.activityType,
+                      regionId: data.job.regionId,
+                      lat: data.job.location.lat,
+                      lng: data.job.location.lng,
+                      title: data.job.title,
+                      description: data.job.description,
+                      budgetText: data.job.budgetText,
+                      status: data.job.status,
+                      customerGrossFee: data.job.snapshot.customerGrossFeeEgp,
+                      providerGrossFee: data.job.snapshot.providerGrossFeeEgp,
+                      openWindowMinutes: data.job.snapshot.openWindowMinutes,
+                    });
+                  }
+                };
+
+                if (!firebaseUser?.emailVerified || !draft) {
+                  runLocalPublishAndSync();
+                  return;
                 }
+
+                void publishJobViaServer({
+                  craftId: draft.craftId,
+                  activityType: draft.activityType,
+                  regionId: draft.regionId,
+                  title: draft.title,
+                  description: draft.description,
+                  budgetText: draft.budgetText,
+                  lat: draft.location.lat,
+                  lng: draft.location.lng,
+                  idempotencyKey: `draftpub_${jobId}`,
+                }).then((srv) => {
+                  if (srv.ok) {
+                    const localRes = publishDraftJob(state, {
+                      jobId,
+                      customerId: activeCustomer.id,
+                    });
+                    if (localRes.ok) setState(localRes.state);
+                    setToast({
+                      kind: 'success',
+                      text: isAr
+                        ? 'تم نشر المسودة وحجز الرسوم على الخادم بنجاح.'
+                        : 'Draft published and fee reserved on the server.',
+                    });
+                    return;
+                  }
+                  if (srv.persistenceUnavailable) {
+                    runLocalPublishAndSync();
+                    return;
+                  }
+                  setToast({
+                    kind: 'error',
+                    text: isAr ? srv.messageAr : srv.messageEn,
+                  });
+                });
               }}
               onCancelOpenJob={(jobId) => {
-                const res = customerCancelOpenJob(state, {
-                  jobId,
-                  customerId: activeCustomer.id,
-                });
-                const data = applyResult(
-                  res,
-                  'تم إلغاء الطلب المفتوح وفك الحجز المالي بنجاح.',
-                  'Open request cancelled and reservation released.'
-                );
-                if (data && firebaseUser?.emailVerified) {
-                  void syncJobStatusToFirestore(jobId, 'EXPIRED');
+                const runLocalCancel = () => {
+                  const res = customerCancelOpenJob(state, {
+                    jobId,
+                    customerId: activeCustomer.id,
+                  });
+                  const data = applyResult(
+                    res,
+                    'تم إلغاء الطلب المفتوح وفك الحجز المالي بنجاح.',
+                    'Open request cancelled and reservation released.'
+                  );
+                  if (data && firebaseUser?.emailVerified) {
+                    void syncJobStatusToFirestore(jobId, 'EXPIRED');
+                  }
+                };
+
+                if (!firebaseUser?.emailVerified) {
+                  runLocalCancel();
+                  return;
                 }
+
+                void cancelJobViaServer(jobId).then((srv) => {
+                  if (srv.ok) {
+                    const localRes = customerCancelOpenJob(state, {
+                      jobId,
+                      customerId: activeCustomer.id,
+                    });
+                    if (localRes.ok) setState(localRes.state);
+                    setToast({
+                      kind: 'success',
+                      text: isAr
+                        ? 'تم إلغاء الطلب وفك الحجز المالي على الخادم بنجاح.'
+                        : 'Open request cancelled and hold released on the server.',
+                    });
+                    return;
+                  }
+                  if (srv.persistenceUnavailable) {
+                    runLocalCancel();
+                    return;
+                  }
+                  setToast({
+                    kind: 'error',
+                    text: isAr ? srv.messageAr : srv.messageEn,
+                  });
+                });
               }}
               onDeleteDraftJob={(jobId) => {
                 const res = customerDeleteDraftJob(state, {
@@ -987,29 +1131,78 @@ export default function App() {
               locale={locale}
               nowMs={nowMs}
               onAcceptJob={(jobId) => {
-                const res = acceptJobMatch(state, {
-                  jobId,
-                  providerId: activeProvider.id,
-                });
-                const data = applyResult(
-                  res,
-                  'تم قبول الطلب بنجاح وإنشاء المطابقة وكشف بيانات التواصل.',
-                  'Job accepted atomically! Match created and contacts revealed.'
-                );
-                if (data) {
-                  setOpenMatchId(data.match.id);
+                const runLocalAccept = () => {
+                  const res = acceptJobMatch(state, {
+                    jobId,
+                    providerId: activeProvider.id,
+                  });
+                  const data = applyResult(
+                    res,
+                    'تم قبول الطلب بنجاح وإنشاء المطابقة وكشف بيانات التواصل.',
+                    'Job accepted atomically! Match created and contacts revealed.'
+                  );
+                  if (data) {
+                    setOpenMatchId(data.match.id);
+                  }
+                };
+
+                if (!firebaseUser?.emailVerified) {
+                  runLocalAccept();
+                  return;
                 }
+
+                void acceptJobViaServer(jobId).then((srv) => {
+                  if (srv.ok) {
+                    const localRes = acceptJobMatch(state, {
+                      jobId,
+                      providerId: activeProvider.id,
+                    });
+                    if (localRes.ok) {
+                      setState(localRes.state);
+                      setOpenMatchId(localRes.data.match.id);
+                    }
+                    setToast({
+                      kind: 'success',
+                      text: isAr
+                        ? 'تم قبول الطلب وتأكيد المطابقة على الخادم بنجاح.'
+                        : 'Job accepted atomically on the server! Match created.',
+                    });
+                    return;
+                  }
+                  if (srv.persistenceUnavailable) {
+                    runLocalAccept();
+                    return;
+                  }
+                  setToast({
+                    kind: 'error',
+                    text: isAr ? srv.messageAr : srv.messageEn,
+                  });
+                });
               }}
               onUpdateProfile={(payload) => {
                 const res = providerUpdateOperationalProfile(state, {
                   providerId: activeProvider.id,
                   ...payload,
                 });
-                applyResult(
+                const ok = applyResult(
                   res,
-                  'تم تحديث إعدادات التشغيل بنجاح.',
-                  'Operational settings updated.'
+                  'تم تحديث إعدادات التشغيل والمستندات بنجاح.',
+                  'Operational settings and documents updated.'
                 );
+                if (
+                  ok !== null &&
+                  firebaseUser?.emailVerified &&
+                  (payload.nationalIdFrontUrl ||
+                    payload.nationalIdBackUrl ||
+                    payload.storefrontPhotoUrl)
+                ) {
+                  void syncOwnerKycDocumentsToFirestore({
+                    ownerUid: firebaseUser.uid,
+                    nationalIdFrontUrl: payload.nationalIdFrontUrl,
+                    nationalIdBackUrl: payload.nationalIdBackUrl,
+                    storefrontPhotoUrl: payload.storefrontPhotoUrl,
+                  });
+                }
               }}
               onHandleCorrection={(mode, updates) => {
                 const res = providerHandleCorrection(state, {
@@ -1017,7 +1210,7 @@ export default function App() {
                   mode,
                   updates,
                 });
-                applyResult(
+                const ok = applyResult(
                   res,
                   mode === 'SAVE'
                     ? 'تم حفظ تعديلات التصحيح كمسودة.'
@@ -1026,6 +1219,17 @@ export default function App() {
                     ? 'Correction draft saved.'
                     : 'Corrections resubmitted for Admin review.'
                 );
+                if (
+                  ok !== null &&
+                  firebaseUser?.emailVerified &&
+                  (updates.nationalIdFrontUrl || updates.nationalIdBackUrl)
+                ) {
+                  void syncOwnerKycDocumentsToFirestore({
+                    ownerUid: firebaseUser.uid,
+                    nationalIdFrontUrl: updates.nationalIdFrontUrl,
+                    nationalIdBackUrl: updates.nationalIdBackUrl,
+                  });
+                }
               }}
               onSubmitCategoryRequest={(payload) => {
                 const res = submitCategoryChangeRequest(state, {
@@ -1093,99 +1297,245 @@ export default function App() {
               activeAdminActor={activeAdminActor}
               locale={locale}
               onDecideProfileReview={(payload) => {
-                const res = decideProfileReview(state, {
-                  actor: activeAdminActor,
-                  ...payload,
-                });
-                const data = applyResult(
-                  res,
-                  payload.decisionType === 'APPROVED'
-                    ? 'تم اعتماد الملف الشخصي وتسجيل القرار في سجل المراجعة.'
-                    : payload.decisionType === 'REJECTED'
-                    ? 'تم رفض الملف الشخصي وتسجيل السبب في سجل المراجعة.'
-                    : 'تم إرسال طلب التعديلات للمستخدم وتسجيله في سجل المراجعة.',
-                  payload.decisionType === 'APPROVED'
-                    ? 'Profile approved and recorded in append-only review history.'
-                    : payload.decisionType === 'REJECTED'
-                    ? 'Profile rejected and reason recorded in audit trail.'
-                    : 'Change request sent to profile owner and recorded in review history.'
-                );
-                if (data && cloudAdminRole) {
-                  void recordProfileReviewDecisionInFirestore({
-                    reviewId: data.reviewRecord.id,
-                    profileId: data.reviewRecord.profileId,
-                    profileOwnerId: data.reviewRecord.profileOwnerId,
-                    profileType: data.reviewRecord.profileType,
-                    previousStatus: data.reviewRecord.previousStatus,
-                    newStatus: data.reviewRecord.newStatus,
-                    decisionType: data.reviewRecord.decisionType,
-                    reason: data.reviewRecord.reason,
-                    internalNote: data.reviewRecord.internalNote,
-                    reviewRound: data.reviewRecord.reviewRound,
-                    previousVersion: data.reviewRecord.previousVersion,
-                    newVersion: data.reviewRecord.newVersion,
+                const runLocalAndDirectSync = () => {
+                  const res = decideProfileReview(state, {
+                    actor: activeAdminActor,
+                    ...payload,
                   });
+                  const data = applyResult(
+                    res,
+                    payload.decisionType === 'APPROVED'
+                      ? 'تم اعتماد الملف الشخصي وتسجيل القرار في سجل المراجعة.'
+                      : payload.decisionType === 'REJECTED'
+                      ? 'تم رفض الملف الشخصي وتسجيل السبب في سجل المراجعة.'
+                      : 'تم إرسال طلب التعديلات للمستخدم وتسجيله في سجل المراجعة.',
+                    payload.decisionType === 'APPROVED'
+                      ? 'Profile approved and recorded in append-only review history.'
+                      : payload.decisionType === 'REJECTED'
+                      ? 'Profile rejected and reason recorded in audit trail.'
+                      : 'Change request sent to profile owner and recorded in review history.'
+                  );
+                  if (data && cloudAdminRole) {
+                    void recordProfileReviewDecisionInFirestore({
+                      reviewId: data.reviewRecord.id,
+                      profileId: data.reviewRecord.profileId,
+                      profileOwnerId: data.reviewRecord.profileOwnerId,
+                      profileType: data.reviewRecord.profileType,
+                      previousStatus: data.reviewRecord.previousStatus,
+                      newStatus: data.reviewRecord.newStatus,
+                      decisionType: data.reviewRecord.decisionType,
+                      reason: data.reviewRecord.reason,
+                      internalNote: data.reviewRecord.internalNote,
+                      reviewRound: data.reviewRecord.reviewRound,
+                      previousVersion: data.reviewRecord.previousVersion,
+                      newVersion: data.reviewRecord.newVersion,
+                    });
+                  }
+                };
+
+                if (!firebaseUser?.emailVerified || !cloudAdminRole) {
+                  runLocalAndDirectSync();
+                  return;
                 }
+
+                void decideProfileReviewViaServer({
+                  profileId: payload.profileId,
+                  decisionType: payload.decisionType,
+                  reason: payload.reason,
+                  internalNote: payload.internalNote,
+                  requestedFields: payload.requestedFields,
+                  expectedVersion: payload.expectedVersion,
+                }).then((srv) => {
+                  if (srv.ok) {
+                    const localRes = decideProfileReview(state, {
+                      actor: activeAdminActor,
+                      ...payload,
+                    });
+                    if (localRes.ok) setState(localRes.state);
+                    setToast({
+                      kind: 'success',
+                      text: isAr
+                        ? 'تم تسجيل قرار المراجعة واعتماده على الخادم بنجاح.'
+                        : 'Profile review decision recorded on the backend server.',
+                    });
+                    return;
+                  }
+                  if (srv.persistenceUnavailable) {
+                    runLocalAndDirectSync();
+                    return;
+                  }
+                  setToast({
+                    kind: 'error',
+                    text: isAr ? srv.messageAr : srv.messageEn,
+                  });
+                });
               }}
               onAddProfileNote={(payload) => {
-                const res = addProfileInternalReviewNote(state, {
-                  actor: activeAdminActor,
-                  ...payload,
-                });
-                const data = applyResult(
-                  res,
-                  'تم حفظ الملاحظة الداخلية في سجل المراجعة.',
-                  'Internal review note saved (reviewers only).'
-                );
-                if (data && cloudAdminRole) {
-                  void recordProfileReviewNoteInFirestore({
-                    noteId: data.reviewNote.id,
-                    profileId: data.reviewNote.profileId,
-                    profileOwnerId: data.reviewNote.profileOwnerId,
-                    profileType: data.reviewNote.profileType,
-                    note: data.reviewNote.note,
+                const runLocalAndDirectSync = () => {
+                  const res = addProfileInternalReviewNote(state, {
+                    actor: activeAdminActor,
+                    ...payload,
                   });
+                  const data = applyResult(
+                    res,
+                    'تم حفظ الملاحظة الداخلية في سجل المراجعة.',
+                    'Internal review note saved (reviewers only).'
+                  );
+                  if (data && cloudAdminRole) {
+                    void recordProfileReviewNoteInFirestore({
+                      noteId: data.reviewNote.id,
+                      profileId: data.reviewNote.profileId,
+                      profileOwnerId: data.reviewNote.profileOwnerId,
+                      profileType: data.reviewNote.profileType,
+                      note: data.reviewNote.note,
+                    });
+                  }
+                };
+
+                if (!firebaseUser?.emailVerified || !cloudAdminRole) {
+                  runLocalAndDirectSync();
+                  return;
                 }
+
+                void addProfileNoteViaServer({
+                  profileId: payload.profileId,
+                  note: payload.note,
+                }).then((srv) => {
+                  if (srv.ok) {
+                    const localRes = addProfileInternalReviewNote(state, {
+                      actor: activeAdminActor,
+                      ...payload,
+                    });
+                    if (localRes.ok) setState(localRes.state);
+                    setToast({
+                      kind: 'success',
+                      text: isAr
+                        ? 'تم حفظ الملاحظة الداخلية على الخادم بنجاح.'
+                        : 'Internal review note saved on the server.',
+                    });
+                    return;
+                  }
+                  if (srv.persistenceUnavailable) {
+                    runLocalAndDirectSync();
+                    return;
+                  }
+                  setToast({
+                    kind: 'error',
+                    text: isAr ? srv.messageAr : srv.messageEn,
+                  });
+                });
               }}
               onAssignProfileReviewAdmin={(payload) => {
-                const res = assignProfileReviewAdminRole(state, {
-                  actor: activeAdminActor,
-                  targetIdentifier: payload.targetIdentifier,
-                  reason: payload.reason,
-                });
-                const data = applyResult(
-                  res,
-                  'تم تعيين دور مشرف مراجعة الملفات (PROFILE_REVIEW_ADMIN) بنجاح.',
-                  'PROFILE_REVIEW_ADMIN role assigned successfully.'
-                );
-                if (data && cloudAdminRole === 'SUPER_ADMIN') {
-                  void assignProfileReviewAdminInFirestore({
-                    targetUserId: data.assignment.userId,
-                    targetEmail: data.assignment.email,
-                    historyId: data.historyEntry.id,
-                    reason: data.historyEntry.reason,
+                const runLocalAndDirectSync = () => {
+                  const res = assignProfileReviewAdminRole(state, {
+                    actor: activeAdminActor,
+                    targetIdentifier: payload.targetIdentifier,
+                    reason: payload.reason,
                   });
+                  const data = applyResult(
+                    res,
+                    'تم تعيين دور مشرف مراجعة الملفات (PROFILE_REVIEW_ADMIN) بنجاح.',
+                    'PROFILE_REVIEW_ADMIN role assigned successfully.'
+                  );
+                  if (data && cloudAdminRole === 'SUPER_ADMIN') {
+                    void assignProfileReviewAdminInFirestore({
+                      targetUserId: data.assignment.userId,
+                      targetEmail: data.assignment.email,
+                      historyId: data.historyEntry.id,
+                      reason: data.historyEntry.reason,
+                    });
+                  }
+                };
+
+                if (!firebaseUser?.emailVerified || cloudAdminRole !== 'SUPER_ADMIN') {
+                  runLocalAndDirectSync();
+                  return;
                 }
+
+                void assignProfileReviewAdminViaServer({
+                  targetIdentifier: payload.targetIdentifier,
+                  reason: payload.reason ?? '',
+                }).then((srv) => {
+                  if (srv.ok) {
+                    const localRes = assignProfileReviewAdminRole(state, {
+                      actor: activeAdminActor,
+                      targetIdentifier: payload.targetIdentifier,
+                      reason: payload.reason,
+                    });
+                    if (localRes.ok) setState(localRes.state);
+                    setToast({
+                      kind: 'success',
+                      text: isAr
+                        ? 'تم تعيين مشرف المراجعة عبر الخادم بنجاح.'
+                        : 'PROFILE_REVIEW_ADMIN role assigned via backend server.',
+                    });
+                    return;
+                  }
+                  if (srv.persistenceUnavailable) {
+                    runLocalAndDirectSync();
+                    return;
+                  }
+                  setToast({
+                    kind: 'error',
+                    text: isAr ? srv.messageAr : srv.messageEn,
+                  });
+                });
               }}
               onRevokeProfileReviewAdmin={(payload) => {
-                const res = revokeProfileReviewAdminRole(state, {
-                  actor: activeAdminActor,
+                const runLocalAndDirectSync = () => {
+                  const res = revokeProfileReviewAdminRole(state, {
+                    actor: activeAdminActor,
+                    targetUserId: payload.targetUserId,
+                    reason: payload.reason,
+                  });
+                  const data = applyResult(
+                    res,
+                    'تم سحب صلاحية مشرف مراجعة الملفات بأثر فوري.',
+                    'PROFILE_REVIEW_ADMIN role revoked with immediate effect.'
+                  );
+                  if (data && cloudAdminRole === 'SUPER_ADMIN') {
+                    void revokeProfileReviewAdminInFirestore({
+                      targetUserId: data.assignment.userId,
+                      targetEmail: data.assignment.email,
+                      historyId: data.historyEntry.id,
+                      reason: data.historyEntry.reason,
+                    });
+                  }
+                };
+
+                if (!firebaseUser?.emailVerified || cloudAdminRole !== 'SUPER_ADMIN') {
+                  runLocalAndDirectSync();
+                  return;
+                }
+
+                void revokeProfileReviewAdminViaServer({
                   targetUserId: payload.targetUserId,
                   reason: payload.reason,
-                });
-                const data = applyResult(
-                  res,
-                  'تم سحب صلاحية مشرف مراجعة الملفات بأثر فوري.',
-                  'PROFILE_REVIEW_ADMIN role revoked with immediate effect.'
-                );
-                if (data && cloudAdminRole === 'SUPER_ADMIN') {
-                  void revokeProfileReviewAdminInFirestore({
-                    targetUserId: data.assignment.userId,
-                    targetEmail: data.assignment.email,
-                    historyId: data.historyEntry.id,
-                    reason: data.historyEntry.reason,
+                }).then((srv) => {
+                  if (srv.ok) {
+                    const localRes = revokeProfileReviewAdminRole(state, {
+                      actor: activeAdminActor,
+                      targetUserId: payload.targetUserId,
+                      reason: payload.reason,
+                    });
+                    if (localRes.ok) setState(localRes.state);
+                    setToast({
+                      kind: 'success',
+                      text: isAr
+                        ? 'تم سحب الصلاحية على الخادم بأثر فوري.'
+                        : 'PROFILE_REVIEW_ADMIN role revoked on the server.',
+                    });
+                    return;
+                  }
+                  if (srv.persistenceUnavailable) {
+                    runLocalAndDirectSync();
+                    return;
+                  }
+                  setToast({
+                    kind: 'error',
+                    text: isAr ? srv.messageAr : srv.messageEn,
                   });
-                }
+                });
               }}
               onReviewKyc={(payload) => {
                 const res = adminReviewKyc(state, payload);
@@ -1196,24 +1546,93 @@ export default function App() {
                 );
               }}
               onSetAccountStatus={(payload) => {
-                const res = adminSetAccountStatus(state, payload);
-                applyResult(
-                  res,
-                  payload.nextStatus === 'SUSPENDED'
-                    ? 'تم تعليق الحساب وإخطار المستخدم.'
-                    : 'تمت إعادة تفعيل الحساب بنجاح.',
-                  payload.nextStatus === 'SUSPENDED'
-                    ? 'Account suspended and user notified.'
-                    : 'Account reactivated successfully.'
-                );
+                const runLocalStatus = () => {
+                  const res = adminSetAccountStatus(state, payload);
+                  applyResult(
+                    res,
+                    payload.nextStatus === 'SUSPENDED'
+                      ? 'تم تعليق الحساب وإخطار المستخدم.'
+                      : 'تمت إعادة تفعيل الحساب بنجاح.',
+                    payload.nextStatus === 'SUSPENDED'
+                      ? 'Account suspended and user notified.'
+                      : 'Account reactivated successfully.'
+                  );
+                };
+
+                if (!firebaseUser?.emailVerified || !isCloudAdmin) {
+                  runLocalStatus();
+                  return;
+                }
+
+                void updateAccountStatusViaServer({
+                  userId: payload.userId,
+                  targetRole: payload.targetRole,
+                  nextStatus: payload.nextStatus,
+                  visibleReason: payload.visibleReason,
+                  internalNote: payload.internalNote,
+                }).then((srv) => {
+                  if (srv.ok) {
+                    const localRes = adminSetAccountStatus(state, payload);
+                    if (localRes.ok) setState(localRes.state);
+                    setToast({
+                      kind: 'success',
+                      text:
+                        payload.nextStatus === 'SUSPENDED'
+                          ? isAr
+                            ? 'تم تعليق الحساب على الخادم وإخطار المستخدم.'
+                            : 'Account suspended on the server and user notified.'
+                          : isAr
+                          ? 'تمت إعادة تفعيل الحساب على الخادم بنجاح.'
+                          : 'Account reactivated on the server.',
+                    });
+                    return;
+                  }
+                  if (srv.persistenceUnavailable) {
+                    runLocalStatus();
+                    return;
+                  }
+                  setToast({
+                    kind: 'error',
+                    text: isAr ? srv.messageAr : srv.messageEn,
+                  });
+                });
               }}
               onUpsertFeeConfig={(payload) => {
-                const res = adminUpsertFeeConfig(state, payload);
-                applyResult(
-                  res,
-                  'تم تحديث قاعدة التسعير (تُطبق على الطلبات الجديدة فقط).',
-                  'Match fee rule saved (applies to future jobs only).'
-                );
+                const runLocalFees = () => {
+                  const res = adminUpsertFeeConfig(state, payload);
+                  applyResult(
+                    res,
+                    'تم تحديث قاعدة التسعير (تُطبق على الطلبات الجديدة فقط).',
+                    'Match fee rule saved (applies to future jobs only).'
+                  );
+                };
+
+                if (!firebaseUser?.emailVerified || !isCloudAdmin) {
+                  runLocalFees();
+                  return;
+                }
+
+                void upsertFeeConfigViaServer(payload).then((srv) => {
+                  if (srv.ok) {
+                    const localRes = adminUpsertFeeConfig(state, payload);
+                    if (localRes.ok) setState(localRes.state);
+                    setToast({
+                      kind: 'success',
+                      text: isAr
+                        ? 'تم حفظ قاعدة التسعير على الخادم بنجاح.'
+                        : 'Match fee rule saved on the backend server.',
+                    });
+                    return;
+                  }
+                  if (srv.persistenceUnavailable) {
+                    runLocalFees();
+                    return;
+                  }
+                  setToast({
+                    kind: 'error',
+                    text: isAr ? srv.messageAr : srv.messageEn,
+                  });
+                });
               }}
               onUpdateCategory={(payload) => {
                 const res = adminUpdateCategoryConfig(state, payload);
@@ -1224,31 +1643,64 @@ export default function App() {
                 );
               }}
               onUpdateSettings={(payload) => {
-                const res = adminUpdatePlatformSettings(state, payload);
-                const ok = applyResult(
-                  res,
-                  'تم تحديث إعدادات المنصة العالمية.',
-                  'Global platform settings updated.'
-                );
-                if (ok && res.ok && isCloudAdmin) {
-                  const s = res.state.settings;
-                  const custFee =
-                    res.state.feeConfigs.find(
-                      (f) => f.side === 'CUSTOMER' && f.scope === 'GENERAL_DEFAULT'
-                    )?.amountEgp ?? 20;
-                  const provFee =
-                    res.state.feeConfigs.find(
-                      (f) => f.side === 'PROVIDER' && f.scope === 'GENERAL_DEFAULT'
-                    )?.amountEgp ?? 30;
-                  void syncPlatformSettingsToFirestore({
-                    jobOpenWindowMinutes: s.jobOpenWindowMinutes,
-                    maxOpenWindowMinutes: s.maxOpenWindowMinutes,
-                    communicationWindowHours: s.communicationWindowHours,
-                    minTopUpEgp: s.minTopUpEgp,
-                    defaultCustomerFeeEgp: custFee,
-                    defaultProviderFeeEgp: provFee,
-                  });
+                const runLocalSettings = () => {
+                  const res = adminUpdatePlatformSettings(state, payload);
+                  const ok = applyResult(
+                    res,
+                    'تم تحديث إعدادات المنصة العالمية.',
+                    'Global platform settings updated.'
+                  );
+                  if (ok && res.ok && isCloudAdmin) {
+                    const s = res.state.settings;
+                    const custFee =
+                      res.state.feeConfigs.find(
+                        (f) => f.side === 'CUSTOMER' && f.scope === 'GENERAL_DEFAULT'
+                      )?.amountEgp ?? 20;
+                    const provFee =
+                      res.state.feeConfigs.find(
+                        (f) => f.side === 'PROVIDER' && f.scope === 'GENERAL_DEFAULT'
+                      )?.amountEgp ?? 30;
+                    void syncPlatformSettingsToFirestore({
+                      jobOpenWindowMinutes: s.jobOpenWindowMinutes,
+                      maxOpenWindowMinutes: s.maxOpenWindowMinutes,
+                      communicationWindowHours: s.communicationWindowHours,
+                      minTopUpEgp: s.minTopUpEgp,
+                      defaultCustomerFeeEgp: custFee,
+                      defaultProviderFeeEgp: provFee,
+                    });
+                  }
+                };
+
+                if (!firebaseUser?.emailVerified || !isCloudAdmin) {
+                  runLocalSettings();
+                  return;
                 }
+
+                void updatePlatformSettingsViaServer({
+                  jobOpenWindowMinutes: payload.jobOpenWindowMinutes,
+                  communicationWindowHours: payload.communicationWindowHours,
+                  minTopUpEgp: payload.minTopUpEgp,
+                }).then((srv) => {
+                  if (srv.ok) {
+                    const localRes = adminUpdatePlatformSettings(state, payload);
+                    if (localRes.ok) setState(localRes.state);
+                    setToast({
+                      kind: 'success',
+                      text: isAr
+                        ? 'تم تحديث إعدادات المنصة على الخادم بنجاح.'
+                        : 'Platform settings updated on the server.',
+                    });
+                    return;
+                  }
+                  if (srv.persistenceUnavailable) {
+                    runLocalSettings();
+                    return;
+                  }
+                  setToast({
+                    kind: 'error',
+                    text: isAr ? srv.messageAr : srv.messageEn,
+                  });
+                });
               }}
               onDecideCategoryRequest={(requestId, decision, adminNote) => {
                 const res = adminDecideCategoryChangeRequest(state, {
@@ -1383,14 +1835,43 @@ export default function App() {
                 );
               }}
               onRunMaintenance={() => {
-                const res = runFinancialMaintenance(state);
-                if (res.ok) {
-                  applyResult(
-                    res,
-                    `اكتملت الصيانة المالية: إنهاء ${res.data.expiredJobsCount} طلبات، فك ${res.data.releasedReservationsCount} حجوزات، وإنهاء ${res.data.expiredCreditsCount} أرصدة منتهية.`,
-                    `Maintenance completed: ${res.data.expiredJobsCount} jobs expired, ${res.data.releasedReservationsCount} holds released, ${res.data.expiredCreditsCount} credits expired.`
-                  );
+                const runLocalMaintenance = () => {
+                  const res = runFinancialMaintenance(state);
+                  if (res.ok) {
+                    applyResult(
+                      res,
+                      `اكتملت الصيانة المالية: إنهاء ${res.data.expiredJobsCount} طلبات، فك ${res.data.releasedReservationsCount} حجوزات، وإنهاء ${res.data.expiredCreditsCount} أرصدة منتهية.`,
+                      `Maintenance completed: ${res.data.expiredJobsCount} jobs expired, ${res.data.releasedReservationsCount} holds released, ${res.data.expiredCreditsCount} credits expired.`
+                    );
+                  }
+                };
+
+                if (!firebaseUser?.emailVerified || !isCloudAdmin) {
+                  runLocalMaintenance();
+                  return;
                 }
+
+                void runMaintenanceViaServer().then((srv) => {
+                  if (srv.ok) {
+                    const localRes = runFinancialMaintenance(state);
+                    if (localRes.ok) setState(localRes.state);
+                    setToast({
+                      kind: 'success',
+                      text: isAr
+                        ? `اكتملت الصيانة المالية على الخادم: إنهاء ${srv.expiredJobsCount} طلبات وفك ${srv.releasedReservationsCount} حجوزات.`
+                        : `Server maintenance completed: ${srv.expiredJobsCount} jobs expired, ${srv.releasedReservationsCount} holds released.`,
+                    });
+                    return;
+                  }
+                  if (srv.persistenceUnavailable) {
+                    runLocalMaintenance();
+                    return;
+                  }
+                  setToast({
+                    kind: 'error',
+                    text: isAr ? srv.messageAr : srv.messageEn,
+                  });
+                });
               }}
             />
           )}

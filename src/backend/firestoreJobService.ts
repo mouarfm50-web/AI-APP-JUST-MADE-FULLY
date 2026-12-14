@@ -1394,6 +1394,91 @@ export class FirestoreJobService {
     return retryRes.value;
   }
 
+  /**
+   * Lists jobs owned by the authenticated caller using composite index #1
+   * (`customerId ASC, createdAt DESC, __name__ DESC`), strictly bounded <= 50.
+   */
+  async listCustomerJobs(params: {
+    actor: JobActorIdentity | null | undefined;
+    limit?: number;
+  }): Promise<JobServiceResult<{ jobs: PublishedJobSummary[] }>> {
+    if (!params.actor || !params.actor.uid || !VALID_ID_REGEX.test(params.actor.uid)) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        code: 'UNAUTHENTICATED',
+        messageEn: 'Authentication is required to list your jobs.',
+        messageAr: 'يجب تسجيل الدخول لعرض طلباتك.',
+      };
+    }
+
+    const safeLimit = Math.min(50, Math.max(1, Math.floor(Number(params.limit ?? 25) || 25)));
+    const fallbackIso = new Date().toISOString();
+    const snap = await this.db
+      .collection('jobs')
+      .where('customerId', '==', params.actor.uid)
+      .orderBy('createdAt', 'desc')
+      .orderBy('__name__', 'desc')
+      .limit(safeLimit)
+      .get();
+
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: {
+        jobs: snap.docs.map((d) =>
+          this.deserializeJob(d.id, (d.data() ?? {}) as Record<string, unknown>, fallbackIso)
+        ),
+      },
+    };
+  }
+
+  /**
+   * Lists OPEN jobs using composite index #3/#4 when `regionId` is specified
+   * or single-field `status == 'OPEN'` index otherwise, strictly bounded <= 50.
+   */
+  async listOpenJobs(params: {
+    actor: JobActorIdentity | null | undefined;
+    regionId?: string;
+    craftId?: string;
+    limit?: number;
+  }): Promise<JobServiceResult<{ jobs: PublishedJobSummary[] }>> {
+    if (!params.actor || !params.actor.uid || !VALID_ID_REGEX.test(params.actor.uid)) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        code: 'UNAUTHENTICATED',
+        messageEn: 'Authentication is required to view open jobs.',
+        messageAr: 'يجب تسجيل الدخول لعرض الطلبات المفتوحة.',
+      };
+    }
+
+    const safeLimit = Math.min(50, Math.max(1, Math.floor(Number(params.limit ?? 25) || 25)));
+    const regionId = clampString(params.regionId, 128);
+    const craftId = clampString(params.craftId, 128);
+    const fallbackIso = new Date().toISOString();
+
+    let queryRef = this.db.collection('jobs').where('status', '==', 'OPEN');
+    if (regionId) {
+      queryRef = queryRef.where('regionId', '==', regionId);
+      if (craftId) {
+        queryRef = queryRef.where('craftId', '==', craftId);
+      }
+      queryRef = queryRef.orderBy('createdAt', 'desc').orderBy('__name__', 'desc');
+    }
+
+    const snap = await queryRef.limit(safeLimit).get();
+    const jobs = snap.docs
+      .map((d) => this.deserializeJob(d.id, (d.data() ?? {}) as Record<string, unknown>, fallbackIso))
+      .filter((job) => (craftId && !regionId ? job.craftId === craftId : true));
+
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: { jobs },
+    };
+  }
+
   private deserializeJob(
     id: string,
     d: Record<string, unknown>,
@@ -1473,6 +1558,41 @@ export function createJobsRouter(
     };
   };
 
+  router.get(
+    '/mine',
+    asyncRoute(async (req, res) => {
+      const actor = await options.resolveActor(req);
+      const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      const result = await service.listCustomerJobs({ actor, limit: limitRaw });
+      if (!result.ok) {
+        res.status(result.httpStatus).json(result);
+        return;
+      }
+      res.status(result.httpStatus).json({ ok: true, ...result.data });
+    })
+  );
+
+  router.get(
+    '/open',
+    asyncRoute(async (req, res) => {
+      const actor = await options.resolveActor(req);
+      const regionId = typeof req.query.regionId === 'string' ? req.query.regionId : undefined;
+      const craftId = typeof req.query.craftId === 'string' ? req.query.craftId : undefined;
+      const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      const result = await service.listOpenJobs({
+        actor,
+        regionId,
+        craftId,
+        limit: limitRaw,
+      });
+      if (!result.ok) {
+        res.status(result.httpStatus).json(result);
+        return;
+      }
+      res.status(result.httpStatus).json({ ok: true, ...result.data });
+    })
+  );
+
   router.post(
     '/publish',
     asyncRoute(async (req, res) => {
@@ -1524,7 +1644,48 @@ export function createJobsRouter(
     })
   );
 
+  router.post(
+    '/:jobId/accept',
+    asyncRoute(async (req, res) => {
+      const actor = await options.resolveActor(req);
+      const result = await service.acceptJobForMatch({
+        provider: actor,
+        jobId: String(req.params.jobId ?? ''),
+      });
+
+      if (!result.ok) {
+        res.status(result.httpStatus).json(result);
+        return;
+      }
+      res.status(result.httpStatus).json({ ok: true, ...result.data });
+    })
+  );
+
   router.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (
+      err &&
+      typeof err === 'object' &&
+      'httpStatus' in err &&
+      'code' in err &&
+      typeof (err as { httpStatus?: unknown }).httpStatus === 'number' &&
+      (err as { httpStatus: number }).httpStatus >= 400 &&
+      (err as { httpStatus: number }).httpStatus < 500
+    ) {
+      const authErr = err as {
+        httpStatus: number;
+        code: string;
+        messageEn?: string;
+        messageAr?: string;
+      };
+      res.status(authErr.httpStatus).json({
+        ok: false,
+        code: authErr.code,
+        messageEn: authErr.messageEn ?? 'Authentication or request validation error.',
+        messageAr: authErr.messageAr ?? 'فشل التحقق من الهوية أو صحة الطلب.',
+      });
+      return;
+    }
+
     const classified = classifyFirestoreError(err);
     res.status(classified.httpStatus).json({
       ok: false,

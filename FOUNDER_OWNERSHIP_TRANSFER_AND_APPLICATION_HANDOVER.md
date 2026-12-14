@@ -35,7 +35,7 @@ firebase deploy --only firestore:rules,firestore:indexes
 ```
 
 Verify in Firebase Console → Firestore (`ai-studio-remixsanayeecraf-80c59a5b-b59d-4fbd-8780-44e112b992d0`):
-- All **30 composite indexes** and **1 `private.email` `COLLECTION_GROUP` fieldOverride** reach `READY`.
+- All **30 composite indexes** reach `READY` (`fieldOverrides` omitted for Firestore Enterprise Edition; exact-email backend lookup prioritizes `firebase-admin/auth` `getUserByEmail`).
 - Updated `firestore.rules` includes `/platform_ownership/{docId}`, `/founder_transfers/{transferId}`, `/reservation_reconciliations/{jobId}`, and `/reversal_shortfalls/{shortfallId}/recoveries/{recoveryId}` (with `allow write: if false;` on all backend-only ledger, reservation, and ownership collections).
 
 ---

@@ -1549,6 +1549,9 @@ export function providerUpdateOperationalProfile(
     isAvailable?: boolean;
     customMatchRadiusMeters?: number;
     workRegionIds?: string[];
+    nationalIdFrontUrl?: string;
+    nationalIdBackUrl?: string;
+    storefrontPhotoUrl?: string;
   }
 ): EngineResult {
   const provider = state.providers.find((p) => p.id === params.providerId);
@@ -1599,6 +1602,15 @@ export function providerUpdateOperationalProfile(
               typeof params.isAvailable === 'boolean' ? params.isAvailable : p.isAvailable,
             customMatchRadiusMeters: nextRadius,
             workRegionIds: nextRegions,
+            ...(params.nationalIdFrontUrl?.trim()
+              ? { nationalIdFrontUrl: params.nationalIdFrontUrl.trim() }
+              : {}),
+            ...(params.nationalIdBackUrl?.trim()
+              ? { nationalIdBackUrl: params.nationalIdBackUrl.trim() }
+              : {}),
+            ...(params.storefrontPhotoUrl?.trim()
+              ? { storefrontPhotoUrl: params.storefrontPhotoUrl.trim() }
+              : {}),
           }
         : p
     ),

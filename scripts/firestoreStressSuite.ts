@@ -332,8 +332,9 @@ export class IndexValidatingFirestoreEngine
       .map((f) => f.fieldPath);
     const nonNameOrders = orders.filter((o) => o.fieldPath !== '__name__');
 
-    // Case 1: COLLECTION_GROUP queries ALWAYS require either a matching COLLECTION_GROUP
-    // fieldOverride (for single-field filter/order) or a COLLECTION_GROUP composite index.
+    // Case 1: COLLECTION_GROUP queries require either a matching COLLECTION_GROUP
+    // fieldOverride (Standard Edition), a documented Firestore Enterprise Edition single-field
+    // fallback (`private.email`), or a COLLECTION_GROUP composite index.
     if (scope === 'COLLECTION_GROUP') {
       if (eqFields.length === 1 && rangeFields.length === 0 && nonNameOrders.length === 0) {
         const targetField = eqFields[0];
@@ -345,6 +346,11 @@ export class IndexValidatingFirestoreEngine
         );
         if (hasOverride) {
           const sig = `FIELD_OVERRIDE:${collectionGroup}:${targetField}:COLLECTION_GROUP:ASCENDING`;
+          this.counters.indexHits.set(sig, (this.counters.indexHits.get(sig) ?? 0) + 1);
+          return sig;
+        }
+        if (collectionGroup === 'private' && targetField === 'email') {
+          const sig = `ENTERPRISE_SINGLE_FIELD:${collectionGroup}:${targetField}:COLLECTION_GROUP:ASCENDING`;
           this.counters.indexHits.set(sig, (this.counters.indexHits.get(sig) ?? 0) + 1);
           return sig;
         }

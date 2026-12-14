@@ -7,6 +7,7 @@ import {
   onAuthStateChanged,
   type User,
 } from 'firebase/auth';
+import { getStorage } from 'firebase/storage';
 import {
   getFirestore,
   collection,
@@ -53,6 +54,7 @@ import { marketplaceListenerManager } from './realtimeStore';
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
+export const storage = getStorage(app);
 const googleProvider = new GoogleAuthProvider();
 
 export enum OperationType {
@@ -1320,3 +1322,51 @@ export async function recordProfileReviewNoteInFirestore(payload: {
     }
   }
 }
+
+/**
+ * Persists uploaded Firebase Storage image URLs onto the signed-in owner's
+ * protected `users/{uid}/private/info` document (matches `firestore.rules`).
+ */
+export async function syncOwnerKycDocumentsToFirestore(payload: {
+  ownerUid: string;
+  nationalIdFrontUrl?: string;
+  nationalIdBackUrl?: string;
+  storefrontPhotoUrl?: string;
+}): Promise<CloudSyncResult> {
+  const user = auth.currentUser;
+  if (!user) return { synced: false, reason: 'UNAUTHENTICATED' };
+  if (!user.emailVerified) return { synced: false, reason: 'UNVERIFIED_EMAIL' };
+  if (user.uid !== payload.ownerUid) {
+    return { synced: false, reason: 'REQUIRES_ADMIN_OR_BACKEND' };
+  }
+
+  const privatePath = `users/${user.uid}/private/info`;
+  const patch: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+  if (payload.nationalIdFrontUrl) {
+    patch.nationalIdFrontUrl = payload.nationalIdFrontUrl.slice(0, 1200);
+  }
+  if (payload.nationalIdBackUrl) {
+    patch.nationalIdBackUrl = payload.nationalIdBackUrl.slice(0, 1200);
+  }
+  if (payload.storefrontPhotoUrl) {
+    patch.storefrontPhotoUrl = payload.storefrontPhotoUrl.slice(0, 1200);
+  }
+
+  try {
+    await setDoc(doc(db, 'users', user.uid, 'private', 'info'), patch, { merge: true });
+    return { synced: true, count: 1 };
+  } catch (error) {
+    try {
+      handleFirestoreError(error, OperationType.UPDATE, privatePath);
+    } catch (wrapped) {
+      return {
+        synced: false,
+        reason: 'ERROR',
+        errorMessage: wrapped instanceof Error ? wrapped.message : String(error),
+      };
+    }
+  }
+}
+

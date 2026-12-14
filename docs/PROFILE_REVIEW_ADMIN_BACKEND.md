@@ -64,9 +64,9 @@ Every read and write maps directly to existing entities in `firebase-blueprint.j
 
 ## 4. Schema, Indexing, Ownership Handover & Verification References
 
-1. **Composite Indexes & Field Override (`firestore.indexes.json` — 30 composite indexes + 1 `fieldOverride`)**:
+1. **Composite Indexes (`firestore.indexes.json` — 30 composite indexes, Enterprise Edition)**:
    - Retains all 30 composite indexes, including `users (role ASC, createdAt DESC, __name__ DESC)` alongside `(role, kycStatus, createdAt)` and `(role, profileReviewStatus, createdAt)`.
-   - Adds a `fieldOverrides` entry for `collectionGroup: "private", fieldPath: "email"` (`ASCENDING` on `COLLECTION` and `COLLECTION_GROUP`) for O(1) trusted backend email resolution while `firestore.rules` keeps `allow list: if false` for clients.
+   - `fieldOverrides` is omitted because the target database runs Firestore Enterprise Edition; exact-email admin resolution prioritizes `firebase-admin/auth` `getUserByEmail` before falling back to `collectionGroup('private')` while `firestore.rules` keeps `allow list: if false` for clients.
 2. **Legacy `/users/{userId}` Compatibility**:
    - Existing user documents lacking `reviewVersion` or `reviewRound` default safely to `1` and increment to `2` on their first review decision (matching `firestore.rules`).
 3. **One-Time Authoritative Founder Bootstrap & Handover (Zero Hardcoded Email)**:
@@ -85,7 +85,7 @@ Every read and write maps directly to existing entities in `firebase-blueprint.j
      - `POST /reversals/shortfalls/:paymentId/reconcile` (alias: `POST /payments/shortfalls/:paymentId/reconcile`)
    - All 7 legacy full-admin operations (`adjustWallet`, `createLedgerEntry`, `updateFeeConfig`, `updatePlatformSettings`, `getPaymentConfig`/`updatePaymentConfig`, `updateAccountStatus`, `runMaintenance`) and `reconcileReversalShortfall` run transactionally via `FirestoreAdminOperationsAdapter` with strict integer piastres accounting and `releaseJobReservationStrictInTx` discrepancy detection.
 6. **Indexing Audit & Synthetic Stress Suite**:
-   - Full query inventory, 6-category 30-index + 1-fieldOverride reconciliation matrix, reconciled cost model, worker-fenced stress harness, and 14-scenario synthetic stress/resilience benchmark results (`npm run stress:firestore`) are documented in `docs/FIRESTORE_INDEXING_PERFORMANCE_AND_STRESS_QUALIFICATION.md` and `docs/CRITICAL_ARCHITECTURE_CLOSURE_REPORT.md`.
+   - Full query inventory, 6-category 30-index reconciliation matrix, reconciled cost model, worker-fenced stress harness, and 14-scenario synthetic stress/resilience benchmark results (`npm run stress:firestore`) are documented in `docs/FIRESTORE_INDEXING_PERFORMANCE_AND_STRESS_QUALIFICATION.md` and `docs/CRITICAL_ARCHITECTURE_CLOSURE_REPORT.md`.
 
 
 

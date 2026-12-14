@@ -166,7 +166,7 @@ firebase emulators:start --only firestore,auth
 ```bash
 firebase use scenic-slate-d4cnq
 firebase deploy --only firestore:rules,firestore:indexes
-# Confirm all 30 composite indexes + 1 private.email COLLECTION_GROUP fieldOverride reach READY state
+# Confirm all 30 composite indexes reach READY state (fieldOverrides omitted for Enterprise Edition)
 # Then run the one-time Founder bootstrap & immediately disable FOUNDER_BOOTSTRAP_ENABLED
 # (see FOUNDER_OWNERSHIP_TRANSFER_AND_APPLICATION_HANDOVER.md).
 ```

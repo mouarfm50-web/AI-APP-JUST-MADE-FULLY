@@ -31,22 +31,22 @@
 
 ---
 
-## 2. Priority 5E — Complete 6-Category Audit of All 30 Composite Indexes + 1 Field Override (`firestore.indexes.json`)
+## 2. Priority 5E — Complete 6-Category Audit of All 30 Composite Indexes (`firestore.indexes.json`, Enterprise Edition)
 
-Every single entry in `/firestore.indexes.json` was verified line-by-line against actual query implementations (`src/lib/firebase.ts`, `src/backend/*.ts`, `scripts/firestoreStressSuite.ts`) and reconciled into the 6 required categories:
+Every single entry in `/firestore.indexes.json` was verified line-by-line against actual query implementations (`src/lib/firebase.ts`, `src/backend/*.ts`, `scripts/firestoreStressSuite.ts`) and reconciled into the 6 required categories (`fieldOverrides` omitted for Firestore Enterprise Edition compatibility):
 
 ### 2.1 Category Summary
 
 | Category | Count | Meaning |
 | :--- | :---: | :--- |
-| **1. Harness-exercised** | **18 composite + 1 fieldOverride** | Directly executed and index-signature validated in `scripts/firestoreStressSuite.ts` and/or backend Firestore regression suites (`adminOperationsClosure.test.ts`, `firestoreProfileReviewAdapter.test.ts`, `firestorePaymobAdapter.test.ts`). |
+| **1. Harness-exercised** | **18 composite** | Directly executed and index-signature validated in `scripts/firestoreStressSuite.ts` and/or backend Firestore regression suites (`adminOperationsClosure.test.ts`, `firestoreProfileReviewAdapter.test.ts`, `firestorePaymobAdapter.test.ts`). |
 | **2. Structurally reviewed** | **9 composite** | Verified field-for-field against active client/backend queries or `firestore.rules` scopes (`src/lib/firebase.ts`, `firestore.rules`), not directly invoked in the synthetic stress harness. |
 | **3. Required but not exercised** | **0** | Zero missing or unindexed active production queries discovered. |
 | **4. Planned** | **3 composite** | Forward-declared for documented upcoming admin/promotion query paths. |
 | **5. Redundant** | **0** | Zero duplicate or redundant index definitions (`scalability.test.ts` enforces exact 30-index parity). |
-| **6. Unverified (Live Cloud Firestore / Emulator)** | **All 30 composite + 1 fieldOverride** | Validated locally against `IndexValidatingFirestoreEngine` only; **NOT YET deployed or verified against live Cloud Firestore or Firebase Local Emulator**. |
+| **6. Live Deployment Status** | **Deployed (`firestore.rules` + `30 composite indexes`)** | Founder deployed `firestore.rules` and `firestore.indexes.json` (`Deploy complete`) to Enterprise Edition DB on `scenic-slate-d4cnq`. Runtime end-to-end staging tests remain pending live server deployment. |
 
-### 2.2 Complete 30-Index + 1-FieldOverride Reconciliation Table (Exact Order of `firestore.indexes.json`)
+### 2.2 Complete 30-Index Reconciliation Table (Exact Order of `firestore.indexes.json`)
 
 | # | Collection / Scope | Exact Indexed Fields (`firestore.indexes.json`) | Category | Actual Consumer / Notes |
 | :---: | :--- | :--- | :--- | :--- |
@@ -80,9 +80,9 @@ Every single entry in `/firestore.indexes.json` was verified line-by-line agains
 | 28 | `profile_review_notes` (`COLLECTION`) | `profileId ASC, createdAt DESC, __name__ DESC` | **Harness-exercised** | Internal reviewer notes timeline (50 stress hits) |
 | 29 | `admin_role_history` (`COLLECTION`) | `targetUserId ASC, createdAt DESC, __name__ DESC` | Planned | Per-user admin role history view |
 | 30 | `users` (`COLLECTION`) | `role ASC, createdAt DESC, __name__ DESC` | **Harness-exercised** | Unfiltered role queue pagination (356 stress hits) |
-| Override #1 | `private` (`COLLECTION` & `COLLECTION_GROUP`) | `email ASC` | **Harness-exercised** | Backend exact-email resolution fallback + duplicate-email conflict detection (238 stress hits) |
+| Enterprise Single-Field | `private` (`COLLECTION_GROUP`) | `email ASC` | **Harness-exercised** | Secondary fallback if Auth unavailable (`firebase-admin/auth` `getUserByEmail` is primary; `fieldOverrides` omitted in Enterprise Edition `firestore.indexes.json`) |
 
-*Note: All 30 composite indexes + 1 `fieldOverride` are simultaneously classified as **Unverified (Live Cloud Firestore / Emulator)** until deployed to `scenic-slate-d4cnq`.*
+*Note: `firestore.rules` and all 30 composite indexes have been deployed to `scenic-slate-d4cnq` Enterprise Edition (`Deploy complete`), while runtime end-to-end verification against live Cloud Run staging remains pending.*
 
 ---
 

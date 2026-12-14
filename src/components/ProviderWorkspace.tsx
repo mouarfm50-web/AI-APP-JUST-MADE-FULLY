@@ -26,6 +26,7 @@ import {
   statusColorClass,
 } from '../i18n/translations';
 import { WalletPanel } from './WalletPanel';
+import { ImageUploadField } from './ImageUploadField';
 
 export type ProviderTab = 'feed' | 'matches' | 'profile' | 'wallet';
 
@@ -41,6 +42,9 @@ interface ProviderWorkspaceProps {
     isAvailable?: boolean;
     customMatchRadiusMeters?: number;
     workRegionIds?: string[];
+    nationalIdFrontUrl?: string;
+    nationalIdBackUrl?: string;
+    storefrontPhotoUrl?: string;
   }) => void;
   onHandleCorrection: (
     mode: 'SAVE' | 'RESUBMIT',
@@ -405,21 +409,29 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                     />
                   )}
                   {fieldKey === 'national_id_front_url' && (
-                    <input
+                    <ImageUploadField
                       id={`corr-${fieldKey}`}
-                      type="text"
+                      label={isAr ? 'صورة وجه البطاقة' : 'National ID Front'}
                       value={corrFrontUrl}
-                      onChange={(e) => setCorrFrontUrl(e.target.value)}
-                      className="w-full min-h-[38px] px-3 py-1.5 text-sm font-mono-num border border-stone-300 rounded-lg"
+                      onChange={setCorrFrontUrl}
+                      category="kyc"
+                      docKey="national_id_front"
+                      locale={locale}
+                      disabled={isSuspended}
+                      placeholder="kyc/id_front.jpg"
                     />
                   )}
                   {fieldKey === 'national_id_back_url' && (
-                    <input
+                    <ImageUploadField
                       id={`corr-${fieldKey}`}
-                      type="text"
+                      label={isAr ? 'صورة ظهر البطاقة' : 'National ID Back'}
                       value={corrBackUrl}
-                      onChange={(e) => setCorrBackUrl(e.target.value)}
-                      className="w-full min-h-[38px] px-3 py-1.5 text-sm font-mono-num border border-stone-300 rounded-lg"
+                      onChange={setCorrBackUrl}
+                      category="kyc"
+                      docKey="national_id_back"
+                      locale={locale}
+                      disabled={isSuspended}
+                      placeholder="kyc/id_back.jpg"
                     />
                   )}
                   {fieldKey === 'base_location' && (
@@ -911,22 +923,40 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                 </div>
               </div>
 
-              <div className="pt-3 border-t border-stone-100 text-xs text-stone-600 space-y-1">
-                <p className="font-semibold text-stone-700">
-                  {isAr ? 'مستندات التوثيق المسجلة' : 'Recorded KYC Documents'}
-                </p>
+              <div className="pt-3 border-t border-stone-100 text-xs text-stone-600 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="font-semibold text-stone-700">
+                    {isAr ? 'مستندات التوثيق والصور' : 'KYC Documents & Photos'}
+                  </p>
+                  <span className="font-mono-num text-[11px] text-stone-500">
+                    {isAr ? 'جولة المراجعة' : 'Review Round'}: #{provider.reviewRound}
+                  </span>
+                </div>
                 <p>
                   {isAr ? 'العنوان' : 'Address'}: {provider.baseLocationAddress}
                 </p>
-                <p className="font-mono-num text-[11px] text-stone-500">
-                  {isAr ? 'وجه البطاقة' : 'ID Front'}: {provider.nationalIdFrontUrl}
-                </p>
-                <p className="font-mono-num text-[11px] text-stone-500">
-                  {isAr ? 'ظهر البطاقة' : 'ID Back'}: {provider.nationalIdBackUrl}
-                </p>
-                <p className="font-mono-num text-[11px] text-stone-500">
-                  {isAr ? 'جولة المراجعة' : 'Review Round'}: #{provider.reviewRound}
-                </p>
+                <ImageUploadField
+                  id="provider-profile-id-front"
+                  label={isAr ? 'صورة وجه البطاقة الشخصية' : 'National ID Front Photo'}
+                  value={provider.nationalIdFrontUrl}
+                  onChange={(nextUrl) => onUpdateProfile({ nationalIdFrontUrl: nextUrl })}
+                  category="kyc"
+                  docKey="national_id_front"
+                  locale={locale}
+                  disabled={isSuspended}
+                  placeholder="kyc/id_front.jpg"
+                />
+                <ImageUploadField
+                  id="provider-profile-id-back"
+                  label={isAr ? 'صورة ظهر البطاقة الشخصية' : 'National ID Back Photo'}
+                  value={provider.nationalIdBackUrl}
+                  onChange={(nextUrl) => onUpdateProfile({ nationalIdBackUrl: nextUrl })}
+                  category="kyc"
+                  docKey="national_id_back"
+                  locale={locale}
+                  disabled={isSuspended}
+                  placeholder="kyc/id_back.jpg"
+                />
               </div>
             </section>
 
@@ -1247,16 +1277,16 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label htmlFor="reclass-storefront" className="block text-xs font-semibold text-stone-700 mb-1">
-                    {isAr ? 'رابط/مرجع صورة واجهة المحل' : 'Storefront Photo Evidence'}
-                  </label>
-                  <input
+                  <ImageUploadField
                     id="reclass-storefront"
-                    type="text"
+                    label={isAr ? 'صورة واجهة المحل / الورشة' : 'Storefront Photo Evidence'}
                     value={storefrontUrl}
-                    onChange={(e) => setStorefrontUrl(e.target.value)}
+                    onChange={setStorefrontUrl}
+                    category="storefront"
+                    docKey="storefront_photo"
+                    locale={locale}
+                    disabled={isSuspended}
                     placeholder="kyc/storefront_photo.jpg"
-                    className="w-full min-h-[38px] px-3 py-2 text-xs font-mono-num border border-stone-300 rounded-lg"
                   />
                 </div>
                 <div>

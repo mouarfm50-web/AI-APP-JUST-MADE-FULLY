@@ -1,0 +1,57 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isAuthenticatedVerified() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isValidImageUpload() {
+      return request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|webp)');
+    }
+
+    function isReviewerClaim() {
+      return isAuthenticatedVerified()
+        && (request.auth.token.adminRole == 'SUPER_ADMIN'
+          || request.auth.token.adminRole == 'ADMIN'
+          || request.auth.token.adminRole == 'PROFILE_REVIEW_ADMIN');
+    }
+
+    // Provider / customer KYC documents (National ID front/back, verification photos)
+    match /users/{userId}/kyc/{fileName} {
+      allow get: if isAuthenticatedVerified() && (request.auth.uid == userId || isReviewerClaim());
+      allow list: if false;
+      allow create, update: if isAuthenticatedVerified()
+        && request.auth.uid == userId
+        && isValidImageUpload();
+      allow delete: if false;
+    }
+
+    // Provider storefront evidence for activity reclassification
+    match /users/{userId}/storefront/{fileName} {
+      allow get: if isAuthenticatedVerified() && (request.auth.uid == userId || isReviewerClaim());
+      allow list: if false;
+      allow create, update: if isAuthenticatedVerified()
+        && request.auth.uid == userId
+        && isValidImageUpload();
+      allow delete: if false;
+    }
+
+    // Profile avatar / general user image
+    match /users/{userId}/profile/{fileName} {
+      allow get: if isAuthenticatedVerified();
+      allow list: if false;
+      allow create, update: if isAuthenticatedVerified()
+        && request.auth.uid == userId
+        && isValidImageUpload();
+      allow delete: if false;
+    }
+
+    // Default deny for all other paths
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

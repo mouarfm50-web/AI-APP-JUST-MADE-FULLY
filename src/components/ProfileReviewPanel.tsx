@@ -37,6 +37,7 @@ import {
   statusColorClass,
 } from '../i18n/translations';
 import { ConfirmDialog } from './ConfirmDialog';
+import { isRenderableImageSrc } from '../lib/storageUpload';
 
 interface ProfileReviewPanelProps {
   state: MarketplaceState;
@@ -521,9 +522,29 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
                               )}
                             </p>
                             {hasDoc ? (
-                              <p className="text-[11px] font-mono-num text-stone-600 break-all">
-                                {docItem.url}
-                              </p>
+                              <div className="space-y-1.5">
+                                {isRenderableImageSrc(docItem.url) && (
+                                  <a
+                                    href={docItem.url ?? undefined}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="block"
+                                  >
+                                    <img
+                                      src={docItem.url ?? ''}
+                                      alt={isAr ? docItem.labelAr : docItem.labelEn}
+                                      className="w-full max-h-28 object-cover rounded border border-emerald-200 bg-white"
+                                    />
+                                  </a>
+                                )}
+                                <p className="text-[11px] font-mono-num text-stone-600 break-all">
+                                  {docItem.url?.startsWith('data:image/')
+                                    ? isAr
+                                      ? 'صورة مرفوعة (معاينة محلية)'
+                                      : 'Uploaded image (local preview)'
+                                    : docItem.url}
+                                </p>
+                              </div>
                             ) : (
                               <p className="text-[11px] text-stone-500">
                                 {docItem.required

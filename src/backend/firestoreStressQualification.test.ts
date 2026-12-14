@@ -26,7 +26,15 @@ test('Index-enforcing simulator rejects undeclared composite queries and accepts
     /FAILED_PRECONDITION: The query requires an index/
   );
 
-  // Declared COLLECTION_GROUP fieldOverride on private.email succeeds in 1 read
+  // Enterprise Edition single-field private.email COLLECTION_GROUP fallback succeeds in 1 read,
+  // while undeclared COLLECTION_GROUP queries still throw FAILED_PRECONDITION.
+  await assert.rejects(
+    async () => {
+      await db.collectionGroup('jobs').where('craftId', '==', 'plumbing').limit(5).get();
+    },
+    /FAILED_PRECONDITION: The query requires an index/
+  );
+
   db.resetCounters();
   const snap = await db
     .collectionGroup('private')
@@ -166,9 +174,9 @@ test('Full 8-scenario synthetic stress qualification passes with zero unexpected
   assert.equal(sameAcc30.expectedConflicts, 29);
   assert.equal(sameAcc30.unexpectedErrors, 0);
 
-  // Verify all key composite & collection-group indexes were hit
+  // Verify all key composite & Enterprise collection-group indexes were hit
   const sigs = report.verifiedIndexSignatures.map((s) => s.signature);
-  assert.ok(sigs.some((s) => s.includes('FIELD_OVERRIDE:private:email:COLLECTION_GROUP:ASCENDING')));
+  assert.ok(sigs.some((s) => s.includes('ENTERPRISE_SINGLE_FIELD:private:email:COLLECTION_GROUP:ASCENDING')));
   assert.ok(sigs.some((s) => s.includes('COMPOSITE:users:COLLECTION:role:ASCENDING,kycStatus:ASCENDING')));
   assert.ok(sigs.some((s) => s.includes('COMPOSITE:users:COLLECTION:role:ASCENDING,profileReviewStatus:ASCENDING')));
   assert.ok(sigs.some((s) => s.includes('COMPOSITE:users:COLLECTION:role:ASCENDING,createdAt:DESCENDING')));
