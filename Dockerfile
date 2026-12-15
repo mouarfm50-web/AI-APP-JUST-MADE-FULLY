@@ -10,8 +10,8 @@ FROM node:22-slim AS builder
 
 WORKDIR /app
 
-COPY package.json ./
-RUN npm install --no-audit --no-fund
+COPY package.json package-lock.json ./
+RUN npm ci --no-audit --no-fund
 
 COPY index.html vite.config.ts tsconfig.json firebase-applet-config.json ./
 COPY src ./src
@@ -21,8 +21,8 @@ FROM node:22-slim AS runtime
 
 WORKDIR /app
 
-COPY package.json ./
-RUN npm install --omit=dev --no-audit --no-fund \
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund \
   && npm cache clean --force
 
 COPY server.ts firebase-applet-config.json ./
