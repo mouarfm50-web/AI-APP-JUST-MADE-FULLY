@@ -33,7 +33,7 @@ import {
   type QueryDocumentSnapshot,
   type DocumentData,
 } from 'firebase/firestore';
-import firebaseConfig from '../../firebase-applet-config.json';
+import firebaseConfig from '../../firebase-applet-config.json' with { type: 'json' };
 import { calculateDistanceMeters } from '../domain/eligibility';
 import {
   chunkGeohashCells,

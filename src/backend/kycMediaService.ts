@@ -1,4 +1,5 @@
-import firebaseConfig from '../../firebase-applet-config.json';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   DEFAULT_ALLOWED_STORAGE_BUCKETS,
   getKycDocumentFieldSpec,
@@ -11,6 +12,22 @@ import {
   resolveAuthoritativeAdminRoleFromSnapshots,
 } from './firestoreFounderOwnership.ts';
 import type { ProfileReviewFirestoreClient } from './firestoreProfileReviewAdapter.ts';
+
+function readFirebaseAppletConfigFile(
+  configPath: string = path.resolve(process.cwd(), 'firebase-applet-config.json')
+): { projectId?: string; storageBucket?: string } {
+  if (!fs.existsSync(configPath)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+    return {
+      projectId: typeof parsed.projectId === 'string' ? parsed.projectId.trim() : undefined,
+      storageBucket:
+        typeof parsed.storageBucket === 'string' ? parsed.storageBucket.trim() : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
 
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 
@@ -77,17 +94,20 @@ export function clampKycSignedUrlTtlSeconds(raw?: number): number {
 }
 
 export function resolveConfiguredStorageBucket(
-  env: Record<string, string | undefined> = process.env
+  env: Record<string, string | undefined> = process.env,
+  configPath?: string
 ): string {
   const fromEnv = (env.FIREBASE_STORAGE_BUCKET ?? env.STORAGE_BUCKET ?? '').trim();
   if (fromEnv) return fromEnv;
-  if (typeof firebaseConfig.storageBucket === 'string' && firebaseConfig.storageBucket.trim()) {
-    return firebaseConfig.storageBucket.trim();
+  const firebaseConfig = readFirebaseAppletConfigFile(configPath);
+  if (firebaseConfig.storageBucket) {
+    return firebaseConfig.storageBucket;
   }
   const projectId = (
     env.FIREBASE_PROJECT_ID ??
     env.GOOGLE_CLOUD_PROJECT ??
-    (typeof firebaseConfig.projectId === 'string' ? firebaseConfig.projectId : '')
+    firebaseConfig.projectId ??
+    ''
   ).trim();
   return projectId ? `${projectId}.firebasestorage.app` : '';
 }
