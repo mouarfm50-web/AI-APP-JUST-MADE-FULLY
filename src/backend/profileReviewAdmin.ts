@@ -1985,6 +1985,7 @@ export function createAdminRouter(
 
   router.get(
     '/profiles',
+    requirePermission('profile:read'),
     asyncRoute(async (req, res) => {
       const rawType = typeof req.query.type === 'string' ? req.query.type.toUpperCase() : 'ALL';
       const profileType: 'ALL' | ProfileTargetType =
@@ -2025,6 +2026,7 @@ export function createAdminRouter(
 
   router.get(
     '/profiles/:profileId',
+    requirePermission('profile:history'),
     asyncRoute(async (req, res) => {
       const profileId = String(req.params.profileId ?? '').trim();
       sendResult(
@@ -2160,6 +2162,7 @@ export function createAdminRouter(
 
   router.get(
     '/roles/search',
+    requirePermission('roles:read'),
     asyncRoute(async (req, res) => {
       const query = typeof req.query.q === 'string' ? req.query.q : '';
       sendResult(
@@ -2174,6 +2177,7 @@ export function createAdminRouter(
 
   router.get(
     '/roles',
+    requirePermission('roles:read'),
     asyncRoute(async (req, res) => {
       sendResult(res, await service.listRoleAssignments(req.resolvedActor));
     })
@@ -2688,6 +2692,7 @@ export function createAdminRouter(
 
   router.get(
     '/ownership/founder',
+    requirePermission('audit:read'),
     asyncRoute(async (req, res) => {
       sendResult(
         res,

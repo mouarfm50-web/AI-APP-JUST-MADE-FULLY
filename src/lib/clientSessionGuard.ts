@@ -39,6 +39,32 @@ export function isSyntheticDemoAccountId(id: string | null | undefined): boolean
   return SYNTHETIC_DEMO_ACCOUNT_IDS.has(id);
 }
 
+export const AUTHORIZED_ADMIN_ROLES: ReadonlySet<AdminRole> = new Set<AdminRole>([
+  'SUPER_ADMIN',
+  'ADMIN',
+  'PROFILE_REVIEW_ADMIN',
+]);
+
+/**
+ * Fail-closed UI gate for the Platform Management (Admin Console) section.
+ * Grants visibility ONLY to an authenticated, email-verified user holding an
+ * active RBAC admin role resolved authoritatively from Firestore / server state.
+ * Always denies Guests, Customers, Providers, unverified users, and revoked admins.
+ */
+export function canAccessAdminConsole(params: {
+  isAuthenticated: boolean;
+  emailVerified: boolean;
+  adminRole: AdminRole | null | undefined;
+}): boolean {
+  if (!params.isAuthenticated || !params.emailVerified) {
+    return false;
+  }
+  if (!params.adminRole) {
+    return false;
+  }
+  return AUTHORIZED_ADMIN_ROLES.has(params.adminRole);
+}
+
 /**
  * P1-01 Guard:
  * Authenticated Firebase users must NEVER fall back to local/Demo mutations on any
@@ -476,6 +502,7 @@ export interface SignOutCleanupDeps {
   setActiveAdminActorId: (next: string) => void;
   setFirebaseUser?: (next: null) => void;
   setShowNotifications?: (next: boolean) => void;
+  setActiveRole?: (next: 'CUSTOMER') => void;
   createCleanState?: () => MarketplaceState;
 }
 
@@ -520,6 +547,7 @@ export function executeUnifiedSignOutCleanup(deps: SignOutCleanupDeps): number {
   deps.setActiveCustomerId('cust_nour');
   deps.setActiveProviderId('prov_hassan');
   deps.setActiveAdminActorId('admin_ops');
+  deps.setActiveRole?.('CUSTOMER');
 
   return nextSeq;
 }

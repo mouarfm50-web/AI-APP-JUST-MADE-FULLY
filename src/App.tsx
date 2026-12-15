@@ -50,7 +50,6 @@ import {
   addProfileInternalReviewNote,
   assignProfileReviewAdminRole,
   decideProfileReview,
-  resolveEffectiveAdminRole,
   revokeProfileReviewAdminRole,
   type AdminActorIdentity,
 } from './domain/profileReview';
@@ -129,6 +128,7 @@ import {
 } from './lib/adminClient';
 import {
   beginAuthenticatedSession,
+  canAccessAdminConsole,
   canFallbackToDemoMutation,
   clearDemoStateStorage,
   createAuthenticatedCustomerStub,
@@ -302,6 +302,7 @@ export default function App() {
       setActiveAdminActorId,
       setFirebaseUser,
       setShowNotifications,
+      setActiveRole,
     });
   }, []);
 
@@ -323,10 +324,17 @@ export default function App() {
       const acc = meRes.data.account;
       setCloudAccount(acc);
       setIncomingFounderTransfer(meRes.data.incomingFounderTransfer ?? null);
-      if (acc.adminRole) {
-        setIsCloudAdmin(true);
-        setCloudAdminRole(acc.adminRole);
-      }
+      const authoritativeAdminRole: AdminRole | null =
+        user.emailVerified &&
+        (acc.adminRole === 'SUPER_ADMIN' ||
+          acc.adminRole === 'ADMIN' ||
+          acc.adminRole === 'PROFILE_REVIEW_ADMIN')
+          ? acc.adminRole
+          : null;
+      setCloudAdminRole(authoritativeAdminRole);
+      setIsCloudAdmin(
+        authoritativeAdminRole === 'SUPER_ADMIN' || authoritativeAdminRole === 'ADMIN'
+      );
 
       let openServerJobs: Array<Record<string, unknown> & { id: string }> = [];
       if (acc.providerProfile?.kycStatus === 'APPROVED') {
@@ -758,23 +766,33 @@ export default function App() {
     [activeAdminSelection, firebaseUser]
   );
 
-  const resolvedAdmin = useMemo(
-    () => resolveEffectiveAdminRole(state, activeAdminActor),
-    [state, activeAdminActor]
-  );
+  // Fail-closed RBAC gate for Platform Management (Admin Console):
+  // NEVER visible or accessible to Guests, Customers, Providers, unverified users, or revoked admins.
+  const canAccessAdmin = canAccessAdminConsole({
+    isAuthenticated: Boolean(firebaseUser),
+    emailVerified: Boolean(firebaseUser?.emailVerified),
+    adminRole: cloudAdminRole,
+  });
 
-  const activeAdminRole: AdminRole = firebaseUser
-    ? cloudAdminRole ?? 'PROFILE_REVIEW_ADMIN'
-    : resolvedAdmin?.role ?? 'SUPER_ADMIN';
+  const activeAdminRole: AdminRole =
+    canAccessAdmin && cloudAdminRole ? cloudAdminRole : 'PROFILE_REVIEW_ADMIN';
+
+  // Immediately exit ADMIN workspace if the user signs out, is unverified, or lacks/loses an admin role
+  useEffect(() => {
+    if (activeRole === 'ADMIN' && !canAccessAdmin) {
+      setActiveRole('CUSTOMER');
+    }
+  }, [activeRole, canAccessAdmin]);
 
   // Immediately lock restricted admin tabs whenever switching to PROFILE_REVIEW_ADMIN
   useEffect(() => {
+    if (!canAccessAdmin) return;
     if (activeAdminRole === 'PROFILE_REVIEW_ADMIN' && adminTab !== 'profile_review') {
       setAdminTab('profile_review');
     } else if (activeAdminRole !== 'SUPER_ADMIN' && adminTab === 'roles') {
       setAdminTab('profile_review');
     }
-  }, [activeAdminRole, adminTab]);
+  }, [canAccessAdmin, activeAdminRole, adminTab]);
 
   const activeActorId =
     activeRole === 'CUSTOMER'
@@ -1027,56 +1045,56 @@ export default function App() {
   };
 
   const topBarTitle =
-    activeRole === 'CUSTOMER'
-      ? isAr
-        ? 'بوابة العميل'
-        : 'Customer Workspace'
-      : activeRole === 'PROVIDER'
+    activeRole === 'PROVIDER'
       ? isAr
         ? 'بوابة مقدم الخدمة'
         : 'Provider Workspace'
-      : activeAdminRole === 'PROFILE_REVIEW_ADMIN'
-      ? isAr
-        ? 'بوابة مراجعة الملفات'
-        : 'Profile Review Console'
+      : activeRole === 'ADMIN' && canAccessAdmin
+      ? activeAdminRole === 'PROFILE_REVIEW_ADMIN'
+        ? isAr
+          ? 'بوابة مراجعة الملفات'
+          : 'Profile Review Console'
+        : isAr
+        ? 'لوحة عمليات الإدارة'
+        : 'Admin Operations Console'
       : isAr
-      ? 'لوحة عمليات الإدارة'
-      : 'Admin Operations Console';
+      ? 'بوابة العميل'
+      : 'Customer Workspace';
 
   const activeSubSectionLabel = useMemo(() => {
-    if (activeRole === 'CUSTOMER') {
-      if (customerTab === 'request') return isAr ? 'إنشاء طلب جديد' : 'New Request';
-      if (customerTab === 'jobs') return isAr ? 'طلباتي والمطابقات' : 'My Jobs & Matches';
-      return isAr ? 'المحفظة التشغيلية' : 'Operational Wallet';
-    }
     if (activeRole === 'PROVIDER') {
       if (providerTab === 'feed') return isAr ? 'الطلبات المتاحة' : 'Live Job Feed';
       if (providerTab === 'matches') return isAr ? 'مطابقاتي والمحادثات' : 'Matches & Chat';
       if (providerTab === 'profile') return isAr ? 'النطاق والفئات والخدمات' : 'Radius & Services';
       return isAr ? 'المحفظة التشغيلية' : 'Operational Wallet';
     }
-    if (adminTab === 'profile_review') return isAr ? 'مراجعة الملفات' : 'Profile Review';
-    if (adminTab === 'roles') return isAr ? 'مشرفو المراجعة' : 'Review Admins';
-    if (adminTab === 'kyc') return isAr ? 'مراجعة التوثيق' : 'KYC Review Queue';
-    if (adminTab === 'accounts') return isAr ? 'إدارة الحسابات' : 'Account Control';
-    if (adminTab === 'fees') return isAr ? 'الفئات والرسوم' : 'Categories & Fees';
-    if (adminTab === 'ops') return isAr ? 'الأرصدة والاعتمادات' : 'Credits & Approvals';
-    return isAr ? 'سجل التدقيق' : 'Audit Log';
-  }, [activeRole, customerTab, providerTab, adminTab, isAr]);
+    if (activeRole === 'ADMIN' && canAccessAdmin) {
+      if (adminTab === 'profile_review') return isAr ? 'مراجعة الملفات' : 'Profile Review';
+      if (adminTab === 'roles') return isAr ? 'مشرفو المراجعة' : 'Review Admins';
+      if (adminTab === 'kyc') return isAr ? 'مراجعة التوثيق' : 'KYC Review Queue';
+      if (adminTab === 'accounts') return isAr ? 'إدارة الحسابات' : 'Account Control';
+      if (adminTab === 'fees') return isAr ? 'الفئات والرسوم' : 'Categories & Fees';
+      if (adminTab === 'ops') return isAr ? 'الأرصدة والاعتمادات' : 'Credits & Approvals';
+      return isAr ? 'سجل التدقيق' : 'Audit Log';
+    }
+    if (customerTab === 'request') return isAr ? 'إنشاء طلب جديد' : 'New Request';
+    if (customerTab === 'jobs') return isAr ? 'طلباتي والمطابقات' : 'My Jobs & Matches';
+    return isAr ? 'المحفظة التشغيلية' : 'Operational Wallet';
+  }, [activeRole, canAccessAdmin, customerTab, providerTab, adminTab, isAr]);
 
   const activeActorDisplayName =
-    activeRole === 'CUSTOMER'
-      ? isAr
-        ? activeCustomer.fullNameAr
-        : activeCustomer.fullNameEn
-      : activeRole === 'PROVIDER'
+    activeRole === 'PROVIDER'
       ? isAr
         ? activeProvider.fullNameAr
         : activeProvider.fullNameEn
-      : `${isAr ? activeAdminSelection.fullNameAr : activeAdminSelection.fullNameEn} · ${labelAdminRole(
+      : activeRole === 'ADMIN' && canAccessAdmin
+      ? `${isAr ? activeAdminSelection.fullNameAr : activeAdminSelection.fullNameEn} · ${labelAdminRole(
           activeAdminRole,
           locale
-        )}`;
+        )}`
+      : isAr
+      ? activeCustomer.fullNameAr
+      : activeCustomer.fullNameEn;
 
   const BreadcrumbChevron = isAr ? ChevronLeft : ChevronRight;
 
@@ -1141,21 +1159,25 @@ export default function App() {
               <span>{isAr ? 'بوابة مقدم الخدمة' : 'Provider Portal'}</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setActiveRole('ADMIN');
-                setMobileMenuOpen(false);
-              }}
-              className={`w-full min-h-[40px] px-3 py-2 text-sm font-semibold rounded-lg flex items-center gap-2.5 whitespace-nowrap ${
-                activeRole === 'ADMIN'
-                  ? 'bg-[#0F766E] text-white'
-                  : 'text-stone-700 hover:bg-stone-100'
-              }`}
-            >
-              <Shield className="w-4 h-4 shrink-0" />
-              <span>{isAr ? 'إدارة المنصة' : 'Admin Console'}</span>
-            </button>
+            {canAccessAdmin && (
+              <button
+                type="button"
+                data-testid="nav-admin-console-btn"
+                onClick={() => {
+                  if (!canAccessAdmin) return;
+                  setActiveRole('ADMIN');
+                  setMobileMenuOpen(false);
+                }}
+                className={`w-full min-h-[40px] px-3 py-2 text-sm font-semibold rounded-lg flex items-center gap-2.5 whitespace-nowrap ${
+                  activeRole === 'ADMIN'
+                    ? 'bg-[#0F766E] text-white'
+                    : 'text-stone-700 hover:bg-stone-100'
+                }`}
+              >
+                <Shield className="w-4 h-4 shrink-0" />
+                <span>{isAr ? 'إدارة المنصة' : 'Admin Console'}</span>
+              </button>
+            )}
           </nav>
         </div>
 
@@ -1237,7 +1259,7 @@ export default function App() {
           </div>
         )}
 
-        {activeRole === 'ADMIN' && (
+        {activeRole === 'ADMIN' && canAccessAdmin && (
           <div className="pt-4 border-t border-stone-100 space-y-1.5">
             <label
               htmlFor="active-admin-select"
@@ -2355,7 +2377,7 @@ export default function App() {
             />
           )}
 
-          {activeRole === 'ADMIN' && (
+          {activeRole === 'ADMIN' && canAccessAdmin && (
             <AdminWorkspace
               state={workspaceState}
               activeTab={adminTab}

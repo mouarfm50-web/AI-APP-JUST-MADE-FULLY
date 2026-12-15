@@ -51,7 +51,7 @@ import {
 import { ConfirmDialog } from './ConfirmDialog';
 import { ProfileReviewPanel } from './ProfileReviewPanel';
 import { AdminRolesPanel } from './AdminRolesPanel';
-import { isSyntheticDemoAccountId } from '../lib/clientSessionGuard';
+import { canAccessAdminConsole, isSyntheticDemoAccountId } from '../lib/clientSessionGuard';
 import {
   adjustWalletViaServer,
   createLedgerEntryViaServer,
@@ -233,10 +233,15 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   const isAr = locale === 'ar';
   const isProfileReviewOnly = activeAdminRole === 'PROFILE_REVIEW_ADMIN';
   const isSuperAdmin = activeAdminRole === 'SUPER_ADMIN';
-  const cloudAdminEnabled = Boolean(cloudAccount?.emailVerified && cloudAccount?.adminRole);
+  const isAuthorizedAdminSession = canAccessAdminConsole({
+    isAuthenticated: Boolean(cloudAccount?.uid),
+    emailVerified: Boolean(cloudAccount?.emailVerified),
+    adminRole: cloudAccount?.adminRole ?? null,
+  });
+  const cloudAdminEnabled = isAuthorizedAdminSession;
   const isFullCloudAdmin = Boolean(
-    cloudAccount?.emailVerified &&
-      (cloudAccount.adminRole === 'SUPER_ADMIN' || cloudAccount.adminRole === 'ADMIN')
+    isAuthorizedAdminSession &&
+      (cloudAccount?.adminRole === 'SUPER_ADMIN' || cloudAccount?.adminRole === 'ADMIN')
   );
   const [cloudPendingCount, setCloudPendingCount] = useState<number | null>(null);
 
@@ -1059,6 +1064,25 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
     }
     setPendingConfirm(null);
   };
+
+  if (!isAuthorizedAdminSession) {
+    return (
+      <div
+        data-testid="admin-access-denied"
+        className="bg-white border border-rose-200 rounded-xl p-6 text-center space-y-2 max-w-lg mx-auto my-8"
+      >
+        <ShieldOff className="w-8 h-8 text-rose-600 mx-auto" />
+        <h2 className="text-base font-bold text-[#14171A]">
+          {isAr ? 'غير مصرح بالوصول إلى إدارة المنصة' : 'Platform Management Access Denied'}
+        </h2>
+        <p className="text-sm text-stone-600">
+          {isAr
+            ? 'يتطلب الوصول إلى لوحة إدارة المنصة تسجيل الدخول بحساب موثق يملك صلاحية إدارية نشطة.'
+            : 'Access to Platform Management requires a verified authenticated account with an active administrative role.'}
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
