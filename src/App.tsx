@@ -63,6 +63,7 @@ import type {
   Locale,
   MarketplaceState,
   MatchRecord,
+  PromotionCredit,
   UserRole,
 } from './domain/types';
 import {
@@ -111,6 +112,8 @@ import {
   addProfileNoteViaServer,
   assignProfileReviewAdminViaServer,
   decideProfileReviewViaServer,
+  executeCloudSinglePromoGrant,
+  grantAdminPromotion,
   revokeProfileReviewAdminViaServer,
   runMaintenanceViaServer,
   updateAccountStatusViaServer,
@@ -2842,23 +2845,81 @@ export default function App() {
                   'Reclassification proposed — awaiting provider confirmation.'
                 );
               }}
-              onGrantPromo={(payload) => {
-                const guard = guardCloudOnlyLocalMutation({
-                  isAuthenticatedCloudUser: Boolean(firebaseUser),
-                  locale,
-                  actionLabelAr: 'منح الأرصدة الترويجية',
-                  actionLabelEn: 'Granting promotional credits',
-                });
-                if (!guard.allowed) {
-                  setToast({ kind: 'error', text: guard.message });
+              onGrantPromo={async (payload) => {
+                if (!firebaseUser) {
+                  const res = adminGrantPromotionCredit(state, payload);
+                  applyResult(
+                    res,
+                    'تم منح الرصيد المنصي بنجاح وإخطار المستخدم.',
+                    'Platform credit issued and user notified.'
+                  );
                   return;
                 }
-                const res = adminGrantPromotionCredit(state, payload);
-                applyResult(
-                  res,
-                  'تم منح الرصيد المنصي بنجاح وإخطار المستخدم.',
-                  'Platform credit issued and user notified.'
-                );
+                if (!firebaseUser.emailVerified || !isCloudAdmin) {
+                  setToast({
+                    kind: 'error',
+                    text: isAr
+                      ? 'منح الأرصدة الترويجية مقتصر على مسؤولي المنصة المعتمدين.'
+                      : 'Granting promotional credits requires an authorized platform administrator.',
+                  });
+                  return;
+                }
+
+                const reqSessionGen = authSessionGenRef.current;
+                const reqUid = firebaseUser.uid;
+                const reqUser = firebaseUser;
+                await executeCloudSinglePromoGrant({
+                  payload,
+                  locale,
+                  sessionRefs,
+                  reqSessionGen,
+                  reqUid,
+                  grantFn: grantAdminPromotion,
+                  onSuccess: (srv) => {
+                    if (srv.promotion.targetUserId === reqUid) {
+                      setState((prev) => {
+                        const mapped: PromotionCredit = {
+                          id: srv.promotion.id,
+                          userId: srv.promotion.targetUserId,
+                          code: srv.promotion.code,
+                          titleAr: srv.promotion.titleAr,
+                          titleEn: srv.promotion.titleEn,
+                          targetRole: srv.promotion.targetRole,
+                          discountType: srv.promotion.discountType,
+                          valueEgp: srv.promotion.value,
+                          status: srv.promotion.status,
+                          expiresAt: srv.promotion.validTo,
+                          usedAt: null,
+                          matchId: null,
+                        };
+                        if (prev.promotionCredits.some((c) => c.id === mapped.id)) {
+                          return prev;
+                        }
+                        return {
+                          ...prev,
+                          promotionCredits: [mapped, ...prev.promotionCredits],
+                        };
+                      });
+                    }
+                    void syncCloudAccountFromServer(reqUser, reqSessionGen);
+                    setToast({
+                      kind: 'success',
+                      text: srv.duplicate
+                        ? isAr
+                          ? `تم تأكيد الرصيد المنصي (${srv.promotion.code}) مسبقاً عبر مفتاح عدم التكرار.`
+                          : `Platform credit (${srv.promotion.code}) was already recorded (idempotent replay).`
+                        : isAr
+                        ? 'تم منح الرصيد المنصي على الخادم بنجاح.'
+                        : 'Platform credit issued on the backend server.',
+                    });
+                  },
+                  onError: (message) => {
+                    setToast({
+                      kind: 'error',
+                      text: message,
+                    });
+                  },
+                });
               }}
               onGrantBulkPromo={(payload) => {
                 const guard = guardCloudOnlyLocalMutation({

@@ -196,7 +196,7 @@ export function selectBestPromotionCredit(params: {
     const c = source[i];
     if (!userCredits && c.userId !== userId) continue;
     if (c.status !== 'ACTIVE') continue;
-    if (c.targetRole !== side && c.targetRole !== 'BOTH') continue;
+    if (c.targetRole !== side) continue;
     const expMs = Date.parse(c.expiresAt);
     if (!(expMs > nowMs)) continue;
     if (excludeCreditIds && excludeCreditIds.has(c.id)) continue;

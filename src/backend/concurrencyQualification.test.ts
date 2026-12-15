@@ -142,8 +142,20 @@ function seedQualificationEnv(db: IndexValidatingFirestoreEngine) {
     role: 'PROVIDER',
     kycStatus: 'APPROVED',
     accountStatus: 'ACTIVE',
+    isAvailable: true,
+    activityType: 'SERVICES',
+    lat: 30.0444,
+    lng: 31.2357,
+    customMatchRadiusMeters: 4000,
     emailVerified: true,
     createdAt: ts,
+    updatedAt: ts,
+  });
+  db.seed('users/prov_1/private/info', {
+    uid: 'prov_1',
+    primaryCategoryId: 'plumbing',
+    secondaryCategoryIds: [],
+    workRegionIds: ['cairo'],
     updatedAt: ts,
   });
   db.seed('wallets/prov_1', {
@@ -332,6 +344,8 @@ test('Phase 6.2: Concurrent acceptJobForMatch vs cancelJob and acceptJobForMatch
     regionId: 'cairo',
     title: 'Race A job',
     description: 'Accept vs cancel race',
+    lat: 30.0444,
+    lng: 31.2357,
     idempotencyKey: 'race_a_1',
     nowIso: '2026-12-13T10:00:00.000Z',
   });
@@ -362,6 +376,8 @@ test('Phase 6.2: Concurrent acceptJobForMatch vs cancelJob and acceptJobForMatch
     regionId: 'cairo',
     title: 'Race B job',
     description: 'Expire vs accept race',
+    lat: 30.0444,
+    lng: 31.2357,
     idempotencyKey: 'race_b_1',
     nowIso: '2026-12-13T11:00:00.000Z',
   });

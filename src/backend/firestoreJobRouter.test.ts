@@ -98,12 +98,18 @@ test('Jobs router exposes POST /publish, GET /mine, GET /open, POST /:jobId/acce
     role: 'PROVIDER',
     kycStatus: 'APPROVED',
     accountStatus: 'ACTIVE',
-    craftIds: ['cat_plumbing'],
-    serviceRegionIds: ['reg_maadi'],
+    isAvailable: true,
     activityType: 'SERVICES',
+    lat: 29.9602,
+    lng: 31.2569,
+    customMatchRadiusMeters: 4000,
   });
   db.seed('users/prov_route_1/private/info', {
+    uid: 'prov_route_1',
     phone: '+201004445566',
+    primaryCategoryId: 'cat_plumbing',
+    secondaryCategoryIds: ['cat_carpentry'],
+    workRegionIds: ['reg_maadi'],
   });
   db.seed('users/outsider_1', {
     uid: 'outsider_1',
@@ -141,6 +147,8 @@ test('Jobs router exposes POST /publish, GET /mine, GET /open, POST /:jobId/acce
         regionId: 'reg_maadi',
         title: 'Leaking pipe repair',
         description: 'Under sink leak needs urgent replacement',
+        lat: 29.9602,
+        lng: 31.2569,
         idempotencyKey: 'idem_pub_route_1',
       }),
     });
@@ -292,6 +300,8 @@ test('Jobs router exposes POST /publish, GET /mine, GET /open, POST /:jobId/acce
     regionId: 'reg_maadi',
     title: 'Fix wooden door hinge',
     description: 'Door hinge needs alignment and tightening',
+    lat: 29.9602,
+    lng: 31.2569,
     idempotencyKey: 'idem_pub_cat_48h',
     nowIso: '2026-12-14T10:00:00.000Z',
   });

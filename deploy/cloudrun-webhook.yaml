@@ -7,6 +7,13 @@
 #   REGION:     europe-west2 (or me-west1 / europe-west1)
 #   SA_EMAIL:   sanayee-paymob-webhook@scenic-slate-d4cnq.iam.gserviceaccount.com
 
+# HTTP Security (P1-07):
+#   - NODE_ENV=production + WEBHOOK_ONLY_MODE=true automatically emits Strict-Transport-Security
+#     (max-age=31536000; includeSubDomains) and strict default-src 'none' CSP because Cloud Run
+#     terminates HTTPS unconditionally. Do not set an http:// APP_URL on this service.
+#   - Paymob server-to-server webhooks are intentionally exempt from browser CORS and Express
+#     rate limiting; HMAC-SHA512 verification and transactional idempotency remain authoritative.
+
 apiVersion: serving.knative.dev/v1
 kind: Service
 metadata:

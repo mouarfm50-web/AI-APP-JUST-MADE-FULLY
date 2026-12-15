@@ -7,6 +7,17 @@
 #   REGION:     europe-west2
 #   SA_EMAIL:   sanayee-app-backend@scenic-slate-d4cnq.iam.gserviceaccount.com
 
+# Security & Deployment Requirements (P1-07):
+#   1. APP_URL MUST be replaced with the real public HTTPS origin (e.g., https://<your-service-domain>)
+#      before deploying. Leaving <PUBLIC_APP_URL> unreplaced causes normalizeOrigin() to reject it,
+#      resulting in an empty production CORS allowlist (fail-closed 403 CORS_ORIGIN_FORBIDDEN on all
+#      cross-origin browser requests) and disables HSTS. Wildcard `*` is never permitted.
+#   2. Optional additional trusted HTTPS browser origins may be configured via comma-separated
+#      CORS_ALLOWED_ORIGINS (never `*`).
+#   3. Distributed Rate Limiting: This manifest sets autoscaling.knative.dev/maxScale="5".
+#      Express in-process MemoryStore rate limiters enforce per-instance throttling only; global
+#      multi-instance enforcement requires Google Cloud Armor and/or shared Redis/Memorystore.
+
 apiVersion: serving.knative.dev/v1
 kind: Service
 metadata:
@@ -61,8 +72,13 @@ spec:
               value: "6104343"
             - name: PAYMOB_WALLET_ENABLED
               value: "false"
+            # REQUIRED before deployment: set to the real HTTPS origin (https://<domain>).
+            # Controls strict CORS allowlist and HSTS emission; never use '*' or an unreplaced placeholder.
             - name: APP_URL
               value: "<PUBLIC_APP_URL>"
+            # Optional: comma-separated additional trusted HTTPS origins for CORS (never '*').
+            # - name: CORS_ALLOWED_ORIGINS
+            #   value: "https://<secondary-domain>"
             - name: PAYMOB_WEBHOOK_URL
               value: "<WEBHOOK_SERVICE_URL>/api/payments/paymob/webhook"
             - name: FOUNDER_BOOTSTRAP_ENABLED

@@ -19,6 +19,12 @@ import {
   initializeWebhookPersistenceFromEnv,
   type WebhookPersistenceMode,
 } from './src/backend/firestorePaymobAdapter.ts';
+import {
+  createCorsMiddleware,
+  createHelmetMiddleware,
+  createRouteRateLimiters,
+  type HttpSecurityOptions,
+} from './src/backend/httpSecurity.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -400,6 +406,7 @@ export interface WebhookOnlyAppOptions {
   /** When true (staging/production/Cloud Run), refuses webhook settlement & marks /readyz 503 if durable Firestore adapter is missing. */
   strictPersistence?: boolean;
   persistenceMode?: WebhookPersistenceMode;
+  securityOptions?: Pick<HttpSecurityOptions, 'isProduction' | 'appUrl' | 'enableHsts'>;
   readinessProbe?: () => Promise<{
     ok: boolean;
     code?: string;
@@ -415,11 +422,17 @@ export function createWebhookOnlyApp(
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
+  app.use(
+    createHelmetMiddleware({
+      isProduction: options?.securityOptions?.isProduction,
+      appUrl: options?.securityOptions?.appUrl,
+      enableHsts: options?.securityOptions?.enableHsts,
+      webhookOnly: true,
+    })
+  );
   app.use(express.json({ limit: '256kb' }));
   app.use((_req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     next();
   });
 
@@ -600,12 +613,34 @@ export function createApiApp(
     paymobOptions?: PaymobRouterOptions;
     requirePersistence?: boolean;
     adminPersistenceMode?: 'firestore' | 'memory' | 'disabled_fail_closed';
+    securityOptions?: HttpSecurityOptions;
   }
 ): Express {
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
+  app.use(
+    createHelmetMiddleware({
+      isProduction: options?.securityOptions?.isProduction,
+      appUrl: options?.securityOptions?.appUrl,
+      enableHsts: options?.securityOptions?.enableHsts,
+      cspFrameAncestors: options?.securityOptions?.cspFrameAncestors,
+    })
+  );
+  app.use(
+    createCorsMiddleware({
+      isProduction: options?.securityOptions?.isProduction,
+      appUrl: options?.securityOptions?.appUrl,
+      additionalAllowedOrigins: options?.securityOptions?.additionalAllowedOrigins,
+      bypassPaths: ['/api/payments/paymob/webhook'],
+    })
+  );
   app.use(express.json({ limit: '256kb' }));
+
+  const rateLimiters = createRouteRateLimiters({
+    overrides: options?.securityOptions?.rateLimitOverrides,
+    resolveIdentityUid: options?.securityOptions?.resolveIdentityUid,
+  });
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true, service: 'sanayee-marketplace-server' });
@@ -680,15 +715,29 @@ export function createApiApp(
     })
   );
 
+  // Route-specific rate limits (Paymob webhook POST /api/payments/paymob/webhook is intentionally excluded
+  // so legitimate Paymob retries are never dropped; HMAC + idempotency remain enforced unconditionally).
+  app.get('/api/payments/paymob/config', rateLimiters.paymobRead);
+  app.get('/api/payments/paymob/status/:paymentId', rateLimiters.paymobRead);
+  app.get('/api/payments/paymob/user/:userId', rateLimiters.paymobRead);
+  app.get('/api/payments/paymob/callback', rateLimiters.paymobRead);
+  app.post('/api/payments/paymob/intention', rateLimiters.paymobIntention);
   app.use('/api/payments/paymob', createPaymobRouter(service, options?.paymobOptions));
   if (options?.adminRouter) {
-    app.use('/api/admin', options.adminRouter);
+    app.use('/api/admin', rateLimiters.admin, options.adminRouter);
   }
   if (options?.jobsRouter) {
+    app.get('/api/jobs/mine', rateLimiters.jobsMine);
+    app.get('/api/jobs/open', rateLimiters.jobsOpen);
+    app.post('/api/jobs/publish', rateLimiters.jobsPublish);
+    app.post('/api/jobs/:jobId/accept', rateLimiters.jobsAccept);
+    app.post('/api/jobs/:jobId/cancel', rateLimiters.jobsCancel);
+    app.get('/api/jobs/matches/:matchId/messages', rateLimiters.matchMessages);
+    app.post('/api/jobs/matches/:matchId/messages', rateLimiters.matchMessages);
     app.use('/api/jobs', options.jobsRouter);
   }
   if (options?.meRouter) {
-    app.use('/api/me', options.meRouter);
+    app.use('/api/me', rateLimiters.me, options.meRouter);
   }
   app.use(sanitizedJsonErrorHandler);
   return app;
@@ -830,6 +879,10 @@ async function startServer(): Promise<void> {
       meRouter: failClosedRouter,
       requirePersistence: true,
       adminPersistenceMode: 'disabled_fail_closed',
+      securityOptions: {
+        isProduction,
+        appUrl: process.env.APP_URL,
+      },
       paymobOptions: {
         requireAuth: true,
         requirePersistence: true,
@@ -913,13 +966,29 @@ async function startServer(): Promise<void> {
       });
     }
 
+    // Per-request memoization so Firebase ID token verification is performed at most ONCE
+    // even when both the UID-based rate limiter and the route handler resolve the actor.
+    const actorMemo = new WeakMap<
+      Request,
+      Promise<Awaited<ReturnType<typeof resolveActor>>>
+    >();
+    const memoizedResolveActor = (
+      req: Request
+    ): Promise<Awaited<ReturnType<typeof resolveActor>>> => {
+      const cached = actorMemo.get(req);
+      if (cached) return cached;
+      const promise = Promise.resolve(resolveActor(req));
+      actorMemo.set(req, promise);
+      return promise;
+    };
+
     const jobsRouter = profileReviewPersistence
       ? createJobsRouter(
           new FirestoreJobService({
             db: profileReviewPersistence.getDb(),
             toTimestamp: profileReviewPersistence.getToTimestamp(),
           }),
-          { resolveActor }
+          { resolveActor: memoizedResolveActor }
         )
       : undefined;
     const meRouter = profileReviewPersistence
@@ -928,15 +997,30 @@ async function startServer(): Promise<void> {
             db: profileReviewPersistence.getDb(),
             toTimestamp: profileReviewPersistence.getToTimestamp(),
           }),
-          { resolveActor, kycMediaService }
+          { resolveActor: memoizedResolveActor, kycMediaService }
         )
       : undefined;
     app = createApiApp(service, {
-      adminRouter: createAdminRouter(adminService, { resolveActor, kycMediaService }),
+      adminRouter: createAdminRouter(adminService, {
+        resolveActor: memoizedResolveActor,
+        kycMediaService,
+      }),
       jobsRouter,
       meRouter,
       requirePersistence: isProduction,
       adminPersistenceMode: adminPersistenceMode as 'firestore' | 'memory',
+      securityOptions: {
+        isProduction,
+        appUrl: process.env.APP_URL,
+        resolveIdentityUid: async (req) => {
+          try {
+            const actor = await memoizedResolveActor(req);
+            return actor && actor.uid ? actor.uid : null;
+          } catch {
+            return null;
+          }
+        },
+      },
       paymobOptions:
         adminConfig.authMode === 'firebase'
           ? {
@@ -944,7 +1028,7 @@ async function startServer(): Promise<void> {
               requirePersistence: isProduction,
               resolveActor: async (req) => {
                 try {
-                  const actor = await resolveActor(req);
+                  const actor = await memoizedResolveActor(req);
                   if (!actor || !actor.uid) {
                     return {
                       ok: false,

@@ -8,12 +8,15 @@ import type {
   JobActivityType,
   KycReviewTask,
   KycStatus,
+  Locale,
   ProfileReviewNote,
   ProfileReviewRecord,
   ProfileTargetType,
+  PromotionTargetRole,
   UserRole,
 } from '../domain/types';
 import { isPersistenceUnavailableResponse, type ServerApiFailure } from './jobsClient';
+import { isSessionActiveFor, type SessionGuardState } from './clientSessionGuard';
 
 export type AdminApiResult<T> = ({ ok: true } & T) | ServerApiFailure;
 
@@ -46,11 +49,15 @@ async function requestAdminJson<T>(
   options: {
     method?: 'GET' | 'POST' | 'DELETE';
     body?: unknown;
+    idempotencyKey?: string;
     localDevActor?: AdminActorIdentity;
   } = {}
 ): Promise<AdminApiResult<T>> {
   try {
     const headers = await getAdminHeaders(options.localDevActor);
+    if (options.idempotencyKey && options.idempotencyKey.trim()) {
+      headers['X-Idempotency-Key'] = options.idempotencyKey.trim();
+    }
     const res = await fetch(`/api/admin${path}`, {
       method: options.method ?? 'GET',
       headers,
@@ -447,3 +454,108 @@ export function cancelFounderTransferViaServer(
     body: payload,
   });
 }
+
+export interface ClientPersistedPromotion {
+  id: string;
+  code: string;
+  targetRole: PromotionTargetRole;
+  targetUserId: string;
+  discountType: 'FREE_MATCH' | 'FIXED_EGP';
+  value: number;
+  titleAr: string;
+  titleEn: string;
+  status: 'ACTIVE' | 'USED' | 'EXPIRED' | 'REVOKED';
+  validFrom: string;
+  validTo: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function grantAdminPromotion(
+  payload: {
+    targetUserId: string;
+    targetRole: PromotionTargetRole;
+    code: string;
+    discountType: 'FREE_MATCH' | 'FIXED_EGP';
+    valueEgp: number;
+    validDays: number;
+    titleAr?: string;
+    titleEn?: string;
+    idempotencyKey?: string;
+  },
+  localDevActor?: AdminActorIdentity
+): Promise<
+  AdminApiResult<{
+    duplicate: boolean;
+    promotion: ClientPersistedPromotion;
+  }>
+> {
+  const idemKey =
+    payload.idempotencyKey && payload.idempotencyKey.trim().length >= 3
+      ? payload.idempotencyKey.trim()
+      : `promo_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  return requestAdminJson('/promotions', {
+    method: 'POST',
+    idempotencyKey: idemKey,
+    localDevActor,
+    body: {
+      targetUserId: payload.targetUserId,
+      targetRole: payload.targetRole,
+      code: payload.code,
+      discountType: payload.discountType,
+      valueEgp: payload.valueEgp,
+      validDays: payload.validDays,
+      titleAr: payload.titleAr,
+      titleEn: payload.titleEn,
+      idempotencyKey: idemKey,
+    },
+  });
+}
+
+export async function executeCloudSinglePromoGrant(params: {
+  payload: {
+    userId: string;
+    code: string;
+    titleAr: string;
+    titleEn: string;
+    targetRole: PromotionTargetRole;
+    discountType: 'FREE_MATCH' | 'FIXED_EGP';
+    valueEgp: number;
+    validDays: number;
+    idempotencyKey?: string;
+  };
+  locale: Locale;
+  sessionRefs: SessionGuardState;
+  reqSessionGen: number;
+  reqUid: string;
+  grantFn?: typeof grantAdminPromotion;
+  onSuccess: (srv: { duplicate: boolean; promotion: ClientPersistedPromotion }) => void;
+  onError: (message: string) => void;
+}): Promise<boolean> {
+  const isAr = params.locale === 'ar';
+  const invoke = params.grantFn ?? grantAdminPromotion;
+  const srv = await invoke({
+    targetUserId: params.payload.userId,
+    targetRole: params.payload.targetRole,
+    code: params.payload.code,
+    titleAr: params.payload.titleAr,
+    titleEn: params.payload.titleEn,
+    discountType: params.payload.discountType,
+    valueEgp: params.payload.valueEgp,
+    validDays: params.payload.validDays,
+    idempotencyKey: params.payload.idempotencyKey,
+  });
+  if (!isSessionActiveFor(params.sessionRefs, params.reqSessionGen, params.reqUid)) {
+    return false;
+  }
+  if (!srv.ok) {
+    params.onError(isAr ? srv.messageAr : srv.messageEn);
+    return false;
+  }
+  params.onSuccess({
+    duplicate: srv.duplicate,
+    promotion: srv.promotion,
+  });
+  return true;
+}
+

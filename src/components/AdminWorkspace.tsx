@@ -46,6 +46,7 @@ import {
 import { ConfirmDialog } from './ConfirmDialog';
 import { ProfileReviewPanel } from './ProfileReviewPanel';
 import { AdminRolesPanel } from './AdminRolesPanel';
+import { isSyntheticDemoAccountId } from '../lib/clientSessionGuard';
 
 export type AdminTab = 'profile_review' | 'roles' | 'kyc' | 'accounts' | 'fees' | 'ops' | 'audit';
 
@@ -139,7 +140,7 @@ interface AdminWorkspaceProps {
     discountType: 'FREE_MATCH' | 'FIXED_EGP';
     valueEgp: number;
     validDays: number;
-  }) => void;
+  }) => Promise<void> | void;
   onGrantBulkPromo: (payload: {
     scope: BulkPromoScope;
     code: string;
@@ -309,7 +310,11 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   }, [state.settings]);
 
   // Platform Credit (Single + Bulk) state
-  const [promoUserId, setPromoUserId] = useState<string>(state.customers[0]?.id ?? '');
+  const [promoUserId, setPromoUserId] = useState<string>(() =>
+    cloudAdminEnabled ? '' : state.customers[0]?.id ?? state.providers[0]?.id ?? ''
+  );
+  const [promoTargetRole, setPromoTargetRole] = useState<PromotionTargetRole>('CUSTOMER');
+  const [isGrantingSinglePromo, setIsGrantingSinglePromo] = useState(false);
   const [promoCode, setPromoCode] = useState('BONUS20');
   const [promoDiscountType, setPromoDiscountType] = useState<'FIXED_EGP' | 'FREE_MATCH'>('FIXED_EGP');
   const [promoValue, setPromoValue] = useState('20');
@@ -317,6 +322,12 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   const [promoCustomTitle, setPromoCustomTitle] = useState('');
   const [promoOnlyActive, setPromoOnlyActive] = useState(true);
   const [promoError, setPromoError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (cloudAdminEnabled && isSyntheticDemoAccountId(promoUserId)) {
+      setPromoUserId('');
+    }
+  }, [cloudAdminEnabled, promoUserId]);
 
   // Admin-Initiated Reclassification form state
   const [showProposeReclass, setShowProposeReclass] = useState(false);
@@ -609,11 +620,12 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
 
   const validatePromoInputs = () => {
     const cleanCode = promoCode.trim().toUpperCase();
-    if (!/^[A-Z0-9_-]{2,32}$/.test(cleanCode)) {
+    const minCodeLen = cloudAdminEnabled ? 3 : 2;
+    if (cleanCode.length < minCodeLen || cleanCode.length > 32 || !/^[A-Z0-9_-]+$/.test(cleanCode)) {
       setPromoError(
         isAr
-          ? 'كود الرصيد يجب أن يتكون من 2 إلى 32 حرفاً إنجليزياً أو أرقاماً (مثل BONUS20).'
-          : 'Promo code must be 2–32 uppercase letters, digits, _ or - (e.g. BONUS20).'
+          ? `كود الرصيد يجب أن يتكون من ${minCodeLen} إلى 32 حرفاً إنجليزياً أو أرقاماً (مثل BONUS20).`
+          : `Promo code must be ${minCodeLen}–32 uppercase letters, digits, _ or - (e.g. BONUS20).`
       );
       return null;
     }
@@ -685,20 +697,44 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
     });
   };
 
-  const handleSinglePromoGrant = () => {
+  const handleSinglePromoGrant = async () => {
     const validated = validatePromoInputs();
     if (!validated) return;
-    const isCustomer = customerMap.has(promoUserId);
-    onGrantPromo({
-      userId: promoUserId,
-      code: validated.cleanCode,
-      titleAr: validated.titleAr,
-      titleEn: validated.titleEn,
-      targetRole: isCustomer ? 'CUSTOMER' : 'PROVIDER',
-      discountType: promoDiscountType,
-      valueEgp: validated.valueEgp,
-      validDays: validated.validDays,
-    });
+    const cleanUserId = promoUserId.trim();
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(cleanUserId)) {
+      setPromoError(
+        isAr
+          ? 'يرجى اختيار مستخدم من القائمة أو إدخال معرف مستخدم صالح (UID).'
+          : 'Please select a listed user or enter a valid target user ID.'
+      );
+      return;
+    }
+    if (cloudAdminEnabled && isSyntheticDemoAccountId(cleanUserId)) {
+      setPromoError(
+        isAr
+          ? 'لا يمكن منح أرصدة لحسابات العرض التجريبية في الوضع السحابي.'
+          : 'Synthetic Demo accounts cannot receive server promotion grants.'
+      );
+      return;
+    }
+    const resolvedTargetRole: PromotionTargetRole =
+      promoTargetRole === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER';
+    setPromoError(null);
+    setIsGrantingSinglePromo(true);
+    try {
+      await onGrantPromo({
+        userId: cleanUserId,
+        code: validated.cleanCode,
+        titleAr: validated.titleAr,
+        titleEn: validated.titleEn,
+        targetRole: resolvedTargetRole,
+        discountType: promoDiscountType,
+        valueEgp: validated.valueEgp,
+        validDays: validated.validDays,
+      });
+    } finally {
+      setIsGrantingSinglePromo(false);
+    }
   };
 
   const handleProposeReclassSubmit = () => {
@@ -1956,39 +1992,112 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
             </div>
 
             {/* Individual User Grant */}
-            <div className="pt-3 border-t border-stone-100 flex flex-col sm:flex-row items-stretch sm:items-end gap-3">
-              <div className="flex-1">
+            <div className="pt-3 border-t border-stone-100 grid grid-cols-1 sm:grid-cols-12 items-end gap-3">
+              <div className="sm:col-span-4">
                 <label htmlFor="single-promo-user" className="block text-xs font-semibold text-stone-700 mb-1">
-                  {isAr ? 'أو منح لمستخدم محدد فقط' : 'Or Grant to a Specific User'}
+                  {isAr ? 'اختر من المستخدمين المتاحين' : 'Select Listed User'}
                 </label>
                 <select
                   id="single-promo-user"
-                  value={promoUserId}
-                  onChange={(e) => setPromoUserId(e.target.value)}
+                  value={
+                    customerMap.has(promoUserId) || providerMap.has(promoUserId) ? promoUserId : ''
+                  }
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setPromoUserId(nextId);
+                    if (customerMap.has(nextId)) {
+                      setPromoTargetRole('CUSTOMER');
+                    } else if (providerMap.has(nextId)) {
+                      setPromoTargetRole('PROVIDER');
+                    }
+                    setPromoError(null);
+                  }}
                   className="w-full min-h-[38px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
                 >
-                  <optgroup label={isAr ? 'العملاء' : 'Customers'}>
-                    {state.customers.slice(0, 100).map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {isAr ? c.fullNameAr : c.fullNameEn}
-                      </option>
-                    ))}
-                  </optgroup>
-                  <optgroup label={isAr ? 'مقدمو الخدمة' : 'Providers'}>
-                    {state.providers.slice(0, 100).map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {isAr ? p.fullNameAr : p.fullNameEn}
-                      </option>
-                    ))}
-                  </optgroup>
+                  <option value="">
+                    {isAr ? '— اختر أو أدخل المعرف —' : '— Select or enter UID —'}
+                  </option>
+                  {state.customers.filter((c) => !cloudAdminEnabled || !isSyntheticDemoAccountId(c.id)).length > 0 && (
+                    <optgroup label={isAr ? 'العملاء' : 'Customers'}>
+                      {state.customers
+                        .filter((c) => !cloudAdminEnabled || !isSyntheticDemoAccountId(c.id))
+                        .slice(0, 100)
+                        .map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {isAr ? c.fullNameAr : c.fullNameEn}
+                          </option>
+                        ))}
+                    </optgroup>
+                  )}
+                  {state.providers.filter((p) => !cloudAdminEnabled || !isSyntheticDemoAccountId(p.id)).length > 0 && (
+                    <optgroup label={isAr ? 'مقدمو الخدمة' : 'Providers'}>
+                      {state.providers
+                        .filter((p) => !cloudAdminEnabled || !isSyntheticDemoAccountId(p.id))
+                        .slice(0, 100)
+                        .map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {isAr ? p.fullNameAr : p.fullNameEn}
+                          </option>
+                        ))}
+                    </optgroup>
+                  )}
+                </select>
+              </div>
+              <div className="sm:col-span-3">
+                <label htmlFor="single-promo-user-id" className="block text-xs font-semibold text-stone-700 mb-1">
+                  {isAr ? 'معرف المستخدم (UID)' : 'Target User ID'}
+                </label>
+                <input
+                  id="single-promo-user-id"
+                  type="text"
+                  value={promoUserId}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setPromoUserId(val);
+                    if (customerMap.has(val.trim())) {
+                      setPromoTargetRole('CUSTOMER');
+                    } else if (providerMap.has(val.trim())) {
+                      setPromoTargetRole('PROVIDER');
+                    }
+                    setPromoError(null);
+                  }}
+                  placeholder={isAr ? 'أدخل UID المستهدف' : 'Enter target UID'}
+                  className="w-full min-h-[38px] px-3 py-2 text-xs font-mono-num bg-white border border-stone-300 rounded-lg"
+                />
+              </div>
+              <div className="sm:col-span-3">
+                <label htmlFor="single-promo-target-role" className="block text-xs font-semibold text-stone-700 mb-1">
+                  {isAr ? 'الدور المستهدف' : 'Target Role'}
+                </label>
+                <select
+                  id="single-promo-target-role"
+                  value={promoTargetRole}
+                  onChange={(e) => {
+                    setPromoTargetRole(e.target.value === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER');
+                    setPromoError(null);
+                  }}
+                  className="w-full min-h-[38px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
+                >
+                  <option value="CUSTOMER">{isAr ? 'عميل (CUSTOMER)' : 'Customer (CUSTOMER)'}</option>
+                  <option value="PROVIDER">
+                    {isAr ? 'مقدم خدمة (PROVIDER)' : 'Provider (PROVIDER)'}
+                  </option>
                 </select>
               </div>
               <button
                 type="button"
-                onClick={handleSinglePromoGrant}
-                className="min-h-[38px] px-4 py-2 text-xs font-semibold text-stone-800 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg whitespace-nowrap shrink-0"
+                data-testid="single-promo-grant-btn"
+                disabled={isGrantingSinglePromo}
+                onClick={() => void handleSinglePromoGrant()}
+                className="sm:col-span-2 min-h-[38px] px-4 py-2 text-xs font-semibold text-stone-800 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg whitespace-nowrap disabled:opacity-50"
               >
-                {isAr ? 'إصدار للمستخدم المختار' : 'Issue to Selected User'}
+                {isGrantingSinglePromo
+                  ? isAr
+                    ? 'جارٍ المنح...'
+                    : 'Issuing...'
+                  : isAr
+                  ? 'إصدار للمستخدم'
+                  : 'Issue Credit'}
               </button>
             </div>
           </section>

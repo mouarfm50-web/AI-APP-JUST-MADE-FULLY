@@ -56,7 +56,19 @@ function seedBaseMarketplaceForJobs(
     role: 'PROVIDER',
     kycStatus: 'APPROVED',
     accountStatus: 'ACTIVE',
+    isAvailable: true,
+    activityType: 'SERVICES',
+    lat: 30.0444,
+    lng: 31.2357,
+    customMatchRadiusMeters: 4000,
     createdAt: ts,
+    updatedAt: ts,
+  });
+  db.seed('users/prov_resv_1/private/info', {
+    uid: 'prov_resv_1',
+    primaryCategoryId: 'plumbing',
+    secondaryCategoryIds: [],
+    workRegionIds: ['cairo'],
     updatedAt: ts,
   });
   db.seed('wallets/prov_resv_1', {
@@ -479,6 +491,8 @@ test('Phase 3.2: Hardened acceptJobForMatch blocks missing/invalid reservations 
     craftId: 'plumbing',
     activityType: 'SERVICES',
     regionId: 'cairo',
+    lat: 30.0444,
+    lng: 31.2357,
     title: 'No resv match',
     description: 'Should reject match without active reservation',
     status: 'OPEN',

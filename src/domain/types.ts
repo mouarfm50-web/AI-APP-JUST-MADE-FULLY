@@ -52,7 +52,7 @@ export type LedgerEntryType =
   | 'TECHNICAL_REFUND'
   | 'ADMIN_ADJUSTMENT';
 
-export type PromotionTargetRole = 'CUSTOMER' | 'PROVIDER' | 'BOTH';
+export type PromotionTargetRole = 'CUSTOMER' | 'PROVIDER';
 
 export type BulkPromoScope = 'ALL_CUSTOMERS' | 'ALL_PROVIDERS' | 'ALL_USERS';
 

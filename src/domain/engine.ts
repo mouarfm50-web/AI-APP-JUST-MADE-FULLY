@@ -2609,10 +2609,18 @@ export function adminGrantPromotionCredit(
     };
   }
 
+  if (params.targetRole !== 'CUSTOMER' && params.targetRole !== 'PROVIDER') {
+    return {
+      ok: false,
+      code: 'INVALID_TARGET_ROLE',
+      messageAr: 'دور المستفيد يجب أن يكون عميل أو مقدم خدمة.',
+      messageEn: 'Promotion targetRole must be CUSTOMER or PROVIDER.',
+    };
+  }
+
   const recipientNameAr = customer?.fullNameAr ?? provider!.fullNameAr;
   const recipientNameEn = customer?.fullNameEn ?? provider!.fullNameEn;
-  const resolvedRole: PromotionTargetRole =
-    params.targetRole === 'BOTH' ? (customer ? 'CUSTOMER' : 'PROVIDER') : params.targetRole;
+  const resolvedRole: PromotionTargetRole = params.targetRole;
 
   const creditId = nextId('promo');
   const expiresAt = new Date(

@@ -1,5 +1,6 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import {
+  adminGrantPromotionCredit,
   adminSetAccountStatus,
   adminUpdatePlatformSettings,
   adminUpsertFeeConfig,
@@ -50,6 +51,7 @@ import type {
 import type {
   AdminLedgerEntryType,
   FirestoreAdminOperationsBackend,
+  PersistedPromotionRecord,
   ReconcileShortfallResult,
   ShortfallRecoverySource,
 } from './firestoreAdminOperationsAdapter.ts';
@@ -846,6 +848,99 @@ export class ProfileReviewAdminService {
     return { ok: true, httpStatus: 200, data: { status: params.nextStatus } };
   }
 
+  async grantPromotion(params: {
+    actor: AdminActorIdentity | null | undefined;
+    targetUserId: string;
+    targetRole: 'CUSTOMER' | 'PROVIDER';
+    code: string;
+    discountType: 'FREE_MATCH' | 'FIXED_EGP';
+    valueEgp: number;
+    validDays: number;
+    titleAr?: string;
+    titleEn?: string;
+    idempotencyKey: string;
+    nowIso?: string;
+  }): Promise<AdminServiceResult<{ promotion: PersistedPromotionRecord; duplicate: boolean }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.grantPromotion({
+        actor: params.actor,
+        targetUserId: params.targetUserId,
+        targetRole: params.targetRole,
+        code: params.code,
+        discountType: params.discountType,
+        valueEgp: params.valueEgp,
+        validDays: params.validDays,
+        titleAr: params.titleAr,
+        titleEn: params.titleEn,
+        idempotencyKey: params.idempotencyKey,
+        nowIso: params.nowIso,
+      });
+    }
+
+    const authz = await this.authorize(params.actor, 'promotions:manage');
+    if (!authz.ok) return authz;
+
+    if (params.targetRole !== 'CUSTOMER' && params.targetRole !== 'PROVIDER') {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_TARGET_ROLE',
+        messageEn: 'targetRole must be CUSTOMER or PROVIDER.',
+        messageAr: 'يجب أن يكون دور المستفيد CUSTOMER أو PROVIDER.',
+      };
+    }
+    if (params.discountType !== 'FREE_MATCH' && params.discountType !== 'FIXED_EGP') {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_DISCOUNT_TYPE',
+        messageEn: 'discountType must be FREE_MATCH or FIXED_EGP.',
+        messageAr: 'يجب أن يكون نوع الخصم FREE_MATCH أو FIXED_EGP.',
+      };
+    }
+
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const res = adminGrantPromotionCredit(this.state, {
+      userId: params.targetUserId,
+      code: params.code,
+      titleAr: params.titleAr ?? '',
+      titleEn: params.titleEn ?? '',
+      targetRole: params.targetRole,
+      discountType: params.discountType,
+      valueEgp: params.discountType === 'FREE_MATCH' ? 0 : params.valueEgp,
+      validDays: params.validDays,
+      nowIso,
+    });
+    if (!res.ok) return toServiceFailure(res);
+    this.state = res.state;
+    const created = res.state.promotionCredits.find((c) => c.id === res.data.creditId)!;
+    const promotion: PersistedPromotionRecord = {
+      id: created.id,
+      code: created.code,
+      targetRole: params.targetRole,
+      targetUserId: created.userId,
+      discountType: created.discountType,
+      value: created.valueEgp,
+      status: 'ACTIVE',
+      validFrom: nowIso,
+      validTo: created.expiresAt,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      titleAr: created.titleAr,
+      titleEn: created.titleEn,
+    };
+    return { ok: true, httpStatus: 201, data: { promotion, duplicate: false } };
+  }
+
   // ===========================================================================
   // Founder Ownership Lifecycle & Two-Step Transfer
   // ===========================================================================
@@ -1559,6 +1654,41 @@ export function createAdminRouter(
           nextStatus,
           visibleReason: typeof body.visibleReason === 'string' ? body.visibleReason : '',
           internalNote: typeof body.internalNote === 'string' ? body.internalNote : '',
+        })
+      );
+    })
+  );
+
+  router.post(
+    '/promotions',
+    requirePermission('promotions:manage'),
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const targetRole =
+        body.targetRole === 'PROVIDER'
+          ? 'PROVIDER'
+          : body.targetRole === 'CUSTOMER'
+            ? 'CUSTOMER'
+            : ('' as 'CUSTOMER' | 'PROVIDER');
+      const discountType =
+        body.discountType === 'FREE_MATCH'
+          ? 'FREE_MATCH'
+          : body.discountType === 'FIXED_EGP'
+            ? 'FIXED_EGP'
+            : ('' as 'FREE_MATCH' | 'FIXED_EGP');
+      sendResult(
+        res,
+        await service.grantPromotion({
+          actor: req.resolvedActor,
+          targetUserId: typeof body.targetUserId === 'string' ? body.targetUserId : '',
+          targetRole,
+          code: typeof body.code === 'string' ? body.code : '',
+          discountType,
+          valueEgp: Number(body.valueEgp ?? body.value ?? 0),
+          validDays: Number(body.validDays),
+          titleAr: typeof body.titleAr === 'string' ? body.titleAr : undefined,
+          titleEn: typeof body.titleEn === 'string' ? body.titleEn : undefined,
+          idempotencyKey: readIdempotencyKey(req, body) ?? '',
         })
       );
     })

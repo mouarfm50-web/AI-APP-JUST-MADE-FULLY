@@ -134,6 +134,22 @@ export interface ReconcileShortfallResult {
   } | null;
 }
 
+export interface PersistedPromotionRecord {
+  id: string;
+  code: string;
+  targetRole: 'CUSTOMER' | 'PROVIDER';
+  targetUserId: string;
+  discountType: 'FIXED_EGP' | 'FREE_MATCH';
+  value: number;
+  titleAr: string;
+  titleEn: string;
+  status: 'ACTIVE' | 'USED' | 'EXPIRED' | 'REVOKED';
+  validFrom: string;
+  validTo: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface FirestoreAdminOperationsBackend {
   adjustWallet(params: {
     actor: AdminActorIdentity;
@@ -238,6 +254,20 @@ export interface FirestoreAdminOperationsBackend {
     note?: string;
     nowIso?: string;
   }): Promise<AdminOpResult<ReconcileShortfallResult>>;
+
+  grantPromotion(params: {
+    actor: AdminActorIdentity;
+    targetUserId: string;
+    targetRole: 'CUSTOMER' | 'PROVIDER';
+    code: string;
+    discountType: 'FREE_MATCH' | 'FIXED_EGP';
+    valueEgp: number;
+    validDays: number;
+    titleAr?: string;
+    titleEn?: string;
+    idempotencyKey: string;
+    nowIso?: string;
+  }): Promise<AdminOpResult<{ duplicate: boolean; promotion: PersistedPromotionRecord }>>;
 }
 
 function normalizeEmail(email: string | undefined | null): string {
@@ -1530,6 +1560,16 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
               tx.get(walletRef),
             ]);
 
+            const earmarkedPromoId =
+              resvSnap.exists &&
+              resvSnap.data() &&
+              typeof resvSnap.data()!.promotionCreditId === 'string' &&
+              VALID_ID_REGEX.test(String(resvSnap.data()!.promotionCreditId).trim())
+                ? String(resvSnap.data()!.promotionCreditId).trim()
+                : null;
+            const promoRef = earmarkedPromoId ? this.db.doc(`promotions/${earmarkedPromoId}`) : undefined;
+            const promoSnap = promoRef ? await tx.get(promoRef) : undefined;
+
             const expectedFeeEgp =
               typeof freshJob.customerGrossFee === 'number' &&
               Number.isFinite(freshJob.customerGrossFee)
@@ -1547,6 +1587,8 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
               walletSnap,
               reconciliationRef: reconRef,
               auditRef: reconAuditRef,
+              promoRef,
+              promoSnap,
               triggerSource: 'MAINTENANCE_EXPIRE',
               releaseReason: 'JOB_EXPIRED_MAINTENANCE',
               actorId: reAuth.actorId,
@@ -2027,6 +2069,297 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             },
           };
         }),
+      { maxAttempts: 5, baseDelayMs: 25, maxDelayMs: 600 }
+    );
+
+    return retryRes.value;
+  }
+
+  /**
+   * Trusted backend Admin SDK write path for `/promotions/{promoId}` following the established
+   * `adminGrantPromotionCredit` domain contract (`promotions:manage` RBAC for ADMIN/SUPER_ADMIN,
+   * `firebase-blueprint.json` `targetRole: 'CUSTOMER' | 'PROVIDER'`, integer piastres, composite
+   * index #14 duplicate active-code prevention, SHA-256 idempotency, and immutable audit log).
+   */
+  async grantPromotion(params: {
+    actor: AdminActorIdentity;
+    targetUserId: string;
+    targetRole: 'CUSTOMER' | 'PROVIDER';
+    code: string;
+    discountType: 'FREE_MATCH' | 'FIXED_EGP';
+    valueEgp: number;
+    validDays: number;
+    titleAr?: string;
+    titleEn?: string;
+    idempotencyKey: string;
+    nowIso?: string;
+  }): Promise<AdminOpResult<{ duplicate: boolean; promotion: PersistedPromotionRecord }>> {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const nowMs = Date.parse(nowIso);
+    const targetUserId = clampString(params.targetUserId, 128);
+    const cleanCode = clampString(params.code, 32).toUpperCase();
+    const idemKey = clampString(params.idempotencyKey, 128);
+
+    if (!targetUserId || !VALID_ID_REGEX.test(targetUserId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_USER_ID',
+        messageEn: 'Invalid targetUserId.',
+        messageAr: 'معرف المستخدم المستهدف غير صالح.',
+      };
+    }
+
+    if (params.targetRole !== 'CUSTOMER' && params.targetRole !== 'PROVIDER') {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_TARGET_ROLE',
+        messageEn: 'targetRole must be CUSTOMER or PROVIDER.',
+        messageAr: 'دور المستفيد يجب أن يكون عميل أو مقدم خدمة.',
+      };
+    }
+
+    if (!/^[A-Z0-9_-]{3,32}$/.test(cleanCode)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_PROMO_CODE',
+        messageEn: 'Promotion code must be 3–32 characters (A–Z, 0–9, _, -).',
+        messageAr: 'كود الرصيد يجب أن يتكون من 3 إلى 32 حرفاً (A–Z, 0–9, _, -).',
+      };
+    }
+
+    if (params.discountType !== 'FREE_MATCH' && params.discountType !== 'FIXED_EGP') {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_DISCOUNT_TYPE',
+        messageEn: 'discountType must be FREE_MATCH or FIXED_EGP.',
+        messageAr: 'نوع الخصم يجب أن يكون FREE_MATCH أو FIXED_EGP.',
+      };
+    }
+
+    let valueCents = 0;
+    if (params.discountType === 'FIXED_EGP') {
+      const parsedCents = toPiastresStrict(params.valueEgp);
+      if (parsedCents === null || parsedCents <= 0 || parsedCents > MAX_FEE_AMOUNT_EGP * 100) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: 'INVALID_PROMO_VALUE',
+          messageEn: `Fixed credit value must be between 0.01 and ${MAX_FEE_AMOUNT_EGP} EGP.`,
+          messageAr: `قيمة الرصيد الثابت يجب أن تكون بين 0.01 و${MAX_FEE_AMOUNT_EGP} ج.م.`,
+        };
+      }
+      valueCents = parsedCents;
+    }
+
+    const validDays = Math.round(Number(params.validDays));
+    if (!Number.isFinite(validDays) || validDays < 1 || validDays > 365) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_VALIDITY',
+        messageEn: 'Validity duration must be between 1 and 365 days.',
+        messageAr: 'مدة الصلاحية يجب أن تكون بين يوم واحد و365 يوماً.',
+      };
+    }
+
+    if (idemKey.length < 3) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'MISSING_IDEMPOTENCY_KEY',
+        messageEn: 'An idempotencyKey (min 3 characters) is mandatory when granting promotions.',
+        messageAr: 'مفتاح عدم التكرار مطلوب عند منح الرصيد الترويجي.',
+      };
+    }
+
+    const valueEgpNormalized = fromPiastresStrict(valueCents);
+    const titleAr =
+      clampString(params.titleAr, 140) ||
+      (params.discountType === 'FREE_MATCH'
+        ? 'رصيد منصي — مطابقة مجانية'
+        : `رصيد منصي ${valueEgpNormalized} ج.م`);
+    const titleEn =
+      clampString(params.titleEn, 140) ||
+      (params.discountType === 'FREE_MATCH'
+        ? 'Platform Credit — Free Match'
+        : `${valueEgpNormalized} EGP Platform Credit`);
+
+    const payloadHash = shortSha256(
+      JSON.stringify({
+        targetUserId,
+        targetRole: params.targetRole,
+        code: cleanCode,
+        discountType: params.discountType,
+        valueCents,
+        validDays,
+      }),
+      32
+    );
+
+    const promoId = `promo_${shortSha256(`${targetUserId}:${cleanCode}:${idemKey}`, 24)}`;
+    const promoRef = this.db.doc(`promotions/${promoId}`);
+    const userRef = this.db.doc(`users/${targetUserId}`);
+    const auditRef = this.db.doc(`audit_logs/aud_${promoId}`);
+
+    const retryRes = await runWithContentionRetry(
+      async () => {
+        // Pre-tx duplicate active-code lookup using verified composite index #14
+        // promotions(code ASC, status ASC, targetUserId ASC, __name__ ASC)
+        const dupSnap = await this.db
+          .collection('promotions')
+          .where('code', '==', cleanCode)
+          .where('status', '==', 'ACTIVE')
+          .where('targetUserId', '==', targetUserId)
+          .limit(10)
+          .get();
+        const dupRefs = dupSnap.docs
+          .filter((d) => d.id !== promoId && VALID_ID_REGEX.test(d.id))
+          .map((d) => ({ id: d.id, ref: this.db.doc(`promotions/${d.id}`) }));
+
+        return this.db.runTransaction(async (tx) => {
+          const authz = await this.verifyActorInTx(tx, params.actor, 'promotions:manage');
+          if (!authz.ok) return authz;
+
+          const [existingPromoSnap, userSnap, ...dupTxSnaps] = await Promise.all([
+            tx.get(promoRef),
+            tx.get(userRef),
+            ...dupRefs.map((entry) => tx.get(entry.ref)),
+          ]);
+
+          if (existingPromoSnap.exists && existingPromoSnap.data()) {
+            const existing = existingPromoSnap.data()!;
+            if (existing.payloadHash && existing.payloadHash !== payloadHash) {
+              return {
+                ok: false as const,
+                httpStatus: 409,
+                code: 'IDEMPOTENCY_KEY_CONFLICT',
+                messageEn: `Idempotency key "${idemKey}" was already used with different promotion parameters.`,
+                messageAr: 'مفتاح عدم التكرار مستخدم مسبقاً ببيانات عرض ترويجي مختلفة.',
+              };
+            }
+            const existingTargetRole: 'CUSTOMER' | 'PROVIDER' =
+              existing.targetRole === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER';
+            const existingDiscountType: 'FIXED_EGP' | 'FREE_MATCH' =
+              existing.discountType === 'FREE_MATCH' ? 'FREE_MATCH' : 'FIXED_EGP';
+            const existingStatus: 'ACTIVE' | 'USED' | 'EXPIRED' | 'REVOKED' =
+              existing.status === 'USED' ||
+              existing.status === 'EXPIRED' ||
+              existing.status === 'REVOKED'
+                ? existing.status
+                : 'ACTIVE';
+            const replayPromo: PersistedPromotionRecord = {
+              id: promoId,
+              code: String(existing.code ?? cleanCode),
+              targetRole: existingTargetRole,
+              targetUserId: String(existing.targetUserId ?? targetUserId),
+              discountType: existingDiscountType,
+              value: Number(existing.value ?? 0),
+              titleAr: String(existing.titleAr ?? titleAr),
+              titleEn: String(existing.titleEn ?? titleEn),
+              status: existingStatus,
+              validFrom: toIsoString(existing.validFrom, nowIso),
+              validTo: toIsoString(existing.validTo, nowIso),
+              createdAt: toIsoString(existing.createdAt, nowIso),
+              updatedAt: toIsoString(existing.updatedAt, nowIso),
+            };
+            return {
+              ok: true as const,
+              httpStatus: 200,
+              data: {
+                duplicate: true,
+                promotion: replayPromo,
+              },
+            };
+          }
+
+          if (!userSnap.exists || !userSnap.data()) {
+            return {
+              ok: false as const,
+              httpStatus: 404,
+              code: 'USER_NOT_FOUND',
+              messageEn: `Target user "${targetUserId}" was not found.`,
+              messageAr: 'المستخدم المستهدف غير موجود.',
+            };
+          }
+
+          // Re-verify duplicate active unexpired promotion with identical code inside tx
+          for (const snap of dupTxSnaps) {
+            if (!snap.exists || !snap.data()) continue;
+            const d = snap.data()!;
+            if (d.status !== 'ACTIVE') continue;
+            const vTo = toIsoString(d.validTo, '');
+            if (vTo && Date.parse(vTo) > nowMs) {
+              return {
+                ok: false as const,
+                httpStatus: 409,
+                code: 'DUPLICATE_ACTIVE_PROMO',
+                messageEn: `User "${targetUserId}" already holds an active credit with code ${cleanCode}.`,
+                messageAr: `هذا المستخدم لديه بالفعل رصيد نشط بنفس الكود (${cleanCode}).`,
+              };
+            }
+          }
+
+          const validToIso = new Date(nowMs + validDays * 86_400_000).toISOString();
+          const nowTs = this.toTimestamp(nowIso);
+          const validToTs = this.toTimestamp(validToIso);
+
+          tx.set(promoRef, {
+            id: promoId,
+            code: cleanCode,
+            targetRole: params.targetRole,
+            targetUserId,
+            discountType: params.discountType,
+            value: valueEgpNormalized,
+            titleAr,
+            titleEn,
+            status: 'ACTIVE',
+            validFrom: nowTs,
+            validTo: validToTs,
+            idempotencyKey: idemKey,
+            payloadHash,
+            grantedBy: authz.actorId,
+            createdAt: nowTs,
+            updatedAt: nowTs,
+          });
+
+          tx.set(auditRef, {
+            id: `aud_${promoId}`,
+            actorId: authz.actorId,
+            action: 'PROMOTION_GRANTED',
+            targetType: 'PROMOTION',
+            targetId: promoId,
+            summary: `Admin ${authz.actorId} granted ${params.discountType} (${valueEgpNormalized} EGP, code=${cleanCode}, role=${params.targetRole}) to ${targetUserId} for ${validDays}d.`,
+            createdAt: nowTs,
+          });
+
+          return {
+            ok: true as const,
+            httpStatus: 201,
+            data: {
+              duplicate: false,
+              promotion: {
+                id: promoId,
+                code: cleanCode,
+                targetRole: params.targetRole,
+                targetUserId,
+                discountType: params.discountType,
+                value: valueEgpNormalized,
+                titleAr,
+                titleEn,
+                status: 'ACTIVE' as const,
+                validFrom: nowIso,
+                validTo: validToIso,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              },
+            },
+          };
+        });
+      },
       { maxAttempts: 5, baseDelayMs: 25, maxDelayMs: 600 }
     );
 

@@ -22,6 +22,7 @@ COPY server.ts ./server.ts
 COPY firebase-applet-config.json ./firebase-applet-config.json
 COPY src/backend/paymob.ts ./src/backend/paymob.ts
 COPY src/backend/firestorePaymobAdapter.ts ./src/backend/firestorePaymobAdapter.ts
+COPY src/backend/httpSecurity.ts ./src/backend/httpSecurity.ts
 COPY src/lib/shardedCounters.ts ./src/lib/shardedCounters.ts
 
 ENV NODE_ENV=production

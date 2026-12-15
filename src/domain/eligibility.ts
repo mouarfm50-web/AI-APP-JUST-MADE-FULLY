@@ -374,7 +374,7 @@ export function findEligibleJobsForProvider(params: {
     (c) =>
       c.userId === provider.id &&
       c.status === 'ACTIVE' &&
-      (c.targetRole === 'PROVIDER' || c.targetRole === 'BOTH') &&
+      c.targetRole === 'PROVIDER' &&
       Date.parse(c.expiresAt) > nowMs
   );
 

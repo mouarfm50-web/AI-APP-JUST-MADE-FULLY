@@ -41,7 +41,9 @@ import {
 } from './jobsClient.ts';
 import {
   decideProfileReviewViaServer,
+  executeCloudSinglePromoGrant,
   fetchFounderOwnershipFromServer,
+  grantAdminPromotion,
   listProfilesForReviewViaServer,
   updatePlatformSettingsViaServer,
 } from './adminClient.ts';
@@ -584,12 +586,21 @@ test('P1-01/02/03 structural guards: App.tsx enforces unified sign-out cleanup, 
     'AdminWorkspace.tsx must not default promoUserId to synthetic Demo persona cust_nour'
   );
 
-  // P1-01B: All 16 local-only mutation handlers + handleResetDemo invoke guardCloudOnlyLocalMutation
+  // P1-01B: All 15 remaining local-only mutation handlers (including bulk promo) + handleResetDemo invoke guardCloudOnlyLocalMutation,
+  // while single-promo grant (onGrantPromo) is wired to POST /api/admin/promotions via grantAdminPromotion.
   const localGuardCalls = appSource.match(/guardCloudOnlyLocalMutation\(/g) ?? [];
   assert.ok(
-    localGuardCalls.length >= 17,
-    `Expected at least 17 guardCloudOnlyLocalMutation calls in App.tsx (16 handlers + reset), found ${localGuardCalls.length}`
+    localGuardCalls.length >= 16,
+    `Expected at least 16 guardCloudOnlyLocalMutation calls in App.tsx (15 local handlers + reset), found ${localGuardCalls.length}`
   );
+  assert.ok(appSource.includes('grantAdminPromotion'));
+  assert.ok(appSource.includes('executeCloudSinglePromoGrant'));
+  const roleSelectStart = adminWorkspaceSource.indexOf('id="single-promo-target-role"');
+  assert.ok(roleSelectStart >= 0, 'Expected single-promo-target-role select in AdminWorkspace.tsx');
+  const roleSelectEnd = adminWorkspaceSource.indexOf('</select>', roleSelectStart);
+  const roleSelectSnippet = adminWorkspaceSource.slice(roleSelectStart, roleSelectEnd);
+  assert.equal(roleSelectSnippet.includes('BOTH'), false);
+  assert.ok(roleSelectSnippet.includes('CUSTOMER') && roleSelectSnippet.includes('PROVIDER'));
 
   // P1-02: Demo localStorage persistence effect waits for authResolved && !firebaseUser
   assert.ok(
@@ -879,4 +890,254 @@ test('P1-03B: pending async operations from Session A cannot modify state after 
   assert.equal(isSessionActiveFor(sessionRefs, sessionGenB, 'uid_session_B'), false);
   assert.equal(isSessionActiveFor(sessionRefs, sessionGenC, 'uid_session_C'), true);
 });
+
+// =============================================================================
+// Phase 3 Functional Closure: Single-Promo Admin Client & App Flow Regression
+// =============================================================================
+
+test('Phase 3 Closure: grantAdminPromotion sends X-Idempotency-Key, handles success, and returns persistenceUnavailable: false on HTTP/network errors', async () => {
+  let capturedUrl = '';
+  let capturedHeaders: Record<string, string> = {};
+  let capturedBody: Record<string, unknown> = {};
+
+  const successFetch: typeof globalThis.fetch = async (input, init) => {
+    capturedUrl = String(input);
+    capturedHeaders = Object.fromEntries(new Headers(init?.headers).entries());
+    capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        duplicate: false,
+        promotion: {
+          id: 'promo_srv_1',
+          code: 'WELCOME50',
+          targetRole: 'CUSTOMER',
+          targetUserId: 'uid_cust_101',
+          discountType: 'FIXED_EGP',
+          value: 50,
+          titleAr: 'رصيد ترحيبي',
+          titleEn: 'Welcome Credit',
+          status: 'ACTIVE',
+          validFrom: '2026-06-15T12:00:00.000Z',
+          validTo: '2026-06-29T12:00:00.000Z',
+          createdAt: '2026-06-15T12:00:00.000Z',
+          updatedAt: '2026-06-15T12:00:00.000Z',
+        },
+      }),
+      { status: 201, headers: { 'content-type': 'application/json' } }
+    );
+  };
+
+  await withMockedFetch(successFetch, async () => {
+    const res = await grantAdminPromotion(
+      {
+        targetUserId: 'uid_cust_101',
+        targetRole: 'CUSTOMER',
+        code: 'WELCOME50',
+        discountType: 'FIXED_EGP',
+        valueEgp: 50,
+        validDays: 14,
+        titleAr: 'رصيد ترحيبي',
+        titleEn: 'Welcome Credit',
+        idempotencyKey: 'idem_promo_ui_1',
+      },
+      {
+        uid: 'uid_admin_1',
+        email: 'admin@sanayee.eg',
+        displayName: 'Ops Admin',
+        emailVerified: true,
+      }
+    );
+    assert.equal(capturedUrl, '/api/admin/promotions');
+    assert.equal(capturedHeaders['x-idempotency-key'], 'idem_promo_ui_1');
+    assert.equal(capturedBody.targetUserId, 'uid_cust_101');
+    assert.equal(capturedBody.targetRole, 'CUSTOMER');
+    assert.equal(capturedBody.code, 'WELCOME50');
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.promotion.id, 'promo_srv_1');
+      assert.equal(res.duplicate, false);
+    }
+  });
+
+  // HTTP 409 / 403 / 404 server rejection & network errors return persistenceUnavailable: false
+  for (const status of [403, 404, 409] as const) {
+    const rejectFetch: typeof globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          ok: false,
+          code: status === 409 ? 'DUPLICATE_ACTIVE_PROMO' : status === 404 ? 'USER_NOT_FOUND' : 'FORBIDDEN',
+          messageEn: `Server rejected (${status})`,
+          messageAr: `رفض الخادم (${status})`,
+        }),
+        { status, headers: { 'content-type': 'application/json' } }
+      );
+    await withMockedFetch(rejectFetch, async () => {
+      const errRes = await grantAdminPromotion({
+        targetUserId: 'uid_cust_101',
+        targetRole: 'CUSTOMER',
+        code: 'WELCOME50',
+        discountType: 'FIXED_EGP',
+        valueEgp: 50,
+        validDays: 14,
+      });
+      assert.equal(errRes.ok, false);
+      if (!errRes.ok) {
+        assert.equal(errRes.httpStatus, status);
+        assert.equal(errRes.persistenceUnavailable, false);
+      }
+    });
+  }
+
+  const netFailFetch: typeof globalThis.fetch = async () => {
+    throw new TypeError('Failed to fetch');
+  };
+  await withMockedFetch(netFailFetch, async () => {
+    const netRes = await grantAdminPromotion({
+      targetUserId: 'uid_cust_101',
+      targetRole: 'PROVIDER',
+      code: 'PROV25',
+      discountType: 'FIXED_EGP',
+      valueEgp: 25,
+      validDays: 7,
+    });
+    assert.equal(netRes.ok, false);
+    if (!netRes.ok) {
+      assert.equal(netRes.code, 'NETWORK_ERROR');
+      assert.equal(netRes.persistenceUnavailable, false);
+    }
+  });
+});
+
+test('Phase 3 Closure: executeCloudSinglePromoGrant updates only on server ok, surfaces errors without fallback, and respects isSessionActiveFor', async () => {
+  const sessionRefs: SessionGuardState = {
+    authSessionGenRef: { current: 0 },
+    cloudSyncSeqRef: { current: 0 },
+    activeAuthUidRef: { current: null },
+  };
+  const { sessionGen } = beginAuthenticatedSession(sessionRefs, 'uid_cloud_admin_1');
+
+  const payload = {
+    userId: 'uid_target_cust_1',
+    code: 'PROMO30',
+    titleAr: 'رصيد',
+    titleEn: 'Credit',
+    targetRole: 'CUSTOMER' as const,
+    discountType: 'FIXED_EGP' as const,
+    valueEgp: 30,
+    validDays: 10,
+  };
+
+  // 1. Success path while session is active
+  let successCount = 0;
+  let errorCount = 0;
+  const okOutcome = await executeCloudSinglePromoGrant({
+    payload,
+    locale: 'en',
+    sessionRefs,
+    reqSessionGen: sessionGen,
+    reqUid: 'uid_cloud_admin_1',
+    grantFn: async () => ({
+      ok: true,
+      duplicate: false,
+      promotion: {
+        id: 'promo_ok_1',
+        code: 'PROMO30',
+        targetRole: 'CUSTOMER',
+        targetUserId: 'uid_target_cust_1',
+        discountType: 'FIXED_EGP',
+        value: 30,
+        titleAr: 'رصيد',
+        titleEn: 'Credit',
+        status: 'ACTIVE',
+        validFrom: '2026-06-15T12:00:00.000Z',
+        validTo: '2026-06-25T12:00:00.000Z',
+        createdAt: '2026-06-15T12:00:00.000Z',
+        updatedAt: '2026-06-15T12:00:00.000Z',
+      },
+    }),
+    onSuccess: () => {
+      successCount += 1;
+    },
+    onError: () => {
+      errorCount += 1;
+    },
+  });
+  assert.equal(okOutcome, true);
+  assert.equal(successCount, 1);
+  assert.equal(errorCount, 0);
+
+  // 2. Server rejection (409) surfaces error and NEVER invokes onSuccess
+  let lastErr = '';
+  const errOutcome = await executeCloudSinglePromoGrant({
+    payload,
+    locale: 'en',
+    sessionRefs,
+    reqSessionGen: sessionGen,
+    reqUid: 'uid_cloud_admin_1',
+    grantFn: async () => ({
+      ok: false,
+      httpStatus: 409,
+      code: 'DUPLICATE_ACTIVE_PROMO',
+      messageEn: 'Duplicate active promotion code.',
+      messageAr: 'كود نشط مكرر.',
+      persistenceUnavailable: false,
+    }),
+    onSuccess: () => {
+      successCount += 1;
+    },
+    onError: (msg) => {
+      errorCount += 1;
+      lastErr = msg;
+    },
+  });
+  assert.equal(errOutcome, false);
+  assert.equal(successCount, 1);
+  assert.equal(errorCount, 1);
+  assert.equal(lastErr, 'Duplicate active promotion code.');
+
+  // 3. Stale session (admin signs out / switches while request is in-flight) blocks callbacks
+  let staleSuccess = 0;
+  let staleError = 0;
+  const staleOutcome = await executeCloudSinglePromoGrant({
+    payload,
+    locale: 'en',
+    sessionRefs,
+    reqSessionGen: sessionGen,
+    reqUid: 'uid_cloud_admin_1',
+    grantFn: async () => {
+      // Simulate account switch before response resolves
+      beginAuthenticatedSession(sessionRefs, 'uid_other_user_2');
+      return {
+        ok: true,
+        duplicate: false,
+        promotion: {
+          id: 'promo_stale_1',
+          code: 'PROMO30',
+          targetRole: 'CUSTOMER',
+          targetUserId: 'uid_target_cust_1',
+          discountType: 'FIXED_EGP',
+          value: 30,
+          titleAr: 'رصيد',
+          titleEn: 'Credit',
+          status: 'ACTIVE',
+          validFrom: '2026-06-15T12:00:00.000Z',
+          validTo: '2026-06-25T12:00:00.000Z',
+          createdAt: '2026-06-15T12:00:00.000Z',
+          updatedAt: '2026-06-15T12:00:00.000Z',
+        },
+      };
+    },
+    onSuccess: () => {
+      staleSuccess += 1;
+    },
+    onError: () => {
+      staleError += 1;
+    },
+  });
+  assert.equal(staleOutcome, false);
+  assert.equal(staleSuccess, 0);
+  assert.equal(staleError, 0);
+});
+
 

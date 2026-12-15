@@ -163,6 +163,8 @@ export function releaseJobReservationStrictInTx(params: {
   walletSnap: ProfileReviewDocSnapshotLike;
   reconciliationRef: ProfileReviewDocRefLike;
   auditRef: ProfileReviewDocRefLike;
+  promoRef?: ProfileReviewDocRefLike;
+  promoSnap?: ProfileReviewDocSnapshotLike;
   triggerSource: ReservationReleaseTrigger;
   releaseReason: string;
   actorId: string;
@@ -179,11 +181,28 @@ export function releaseJobReservationStrictInTx(params: {
     walletSnap,
     reconciliationRef,
     auditRef,
+    promoRef,
+    promoSnap,
     triggerSource,
     releaseReason,
     actorId,
     nowDate,
   } = params;
+
+  const clearEarmarkIfMatched = () => {
+    if (!promoRef || !promoSnap?.exists) return;
+    const pd = promoSnap.data();
+    if (pd && pd.status === 'ACTIVE' && pd.earmarkedJobId === jobId) {
+      tx.set(
+        promoRef,
+        {
+          earmarkedJobId: null,
+          updatedAt: nowDate,
+        },
+        { merge: true }
+      );
+    }
+  };
 
   const expectedJobFeeCents =
     expectedJobFeeEgp !== null ? toPiastresStrict(expectedJobFeeEgp) : null;
@@ -310,7 +329,7 @@ export function releaseJobReservationStrictInTx(params: {
     );
   }
 
-  // 4. Verify finite non-negative reservation amount & match against job fee
+  // 4. Verify finite non-negative reservation amount & match against job fee (including earmarked promo coverage if any)
   const resvCents = toPiastresStrict(resvData.reservedAmountEgp);
   if (resvCents === null || resvCents < 0) {
     return flagReconciliation(
@@ -320,12 +339,47 @@ export function releaseJobReservationStrictInTx(params: {
     );
   }
 
-  if (expectedJobFeeCents !== null && resvCents !== expectedJobFeeCents) {
+  const rawPromoId =
+    typeof resvData.promotionCreditId === 'string' && resvData.promotionCreditId.trim()
+      ? resvData.promotionCreditId.trim()
+      : null;
+  const rawPromoCov = resvData.promotionCoverageEgp;
+  const promoCoverageCents =
+    rawPromoCov === undefined || rawPromoCov === null ? 0 : toPiastresStrict(rawPromoCov);
+
+  if (
+    promoCoverageCents === null ||
+    promoCoverageCents < 0 ||
+    (rawPromoId !== null && promoCoverageCents <= 0) ||
+    (rawPromoId === null && promoCoverageCents > 0)
+  ) {
     return flagReconciliation(
-      'RESERVATION_AMOUNT_MISMATCH',
-      `job_reservations/${jobId} reservedAmountEgp (${fromPiastresStrict(resvCents)}) does not match job customerGrossFee (${fromPiastresStrict(expectedJobFeeCents)}).`,
+      'RESERVATION_AMOUNT_INVALID',
+      `job_reservations/${jobId} has inconsistent promotion coverage fields (promotionCreditId=${String(rawPromoId)}, promotionCoverageEgp=${String(rawPromoCov)}).`,
       resvCents
     );
+  }
+
+  if (expectedJobFeeCents !== null) {
+    if (resvData.grossFeeEgp !== undefined && resvData.grossFeeEgp !== null) {
+      const recordedGrossCents = toPiastresStrict(resvData.grossFeeEgp);
+      if (recordedGrossCents === null || recordedGrossCents !== expectedJobFeeCents) {
+        return flagReconciliation(
+          'RESERVATION_AMOUNT_MISMATCH',
+          `job_reservations/${jobId} grossFeeEgp (${String(resvData.grossFeeEgp)}) does not match job customerGrossFee (${fromPiastresStrict(expectedJobFeeCents)}).`,
+          resvCents
+        );
+      }
+    }
+
+    const totalCoveredCents = resvCents + promoCoverageCents;
+    if (totalCoveredCents !== expectedJobFeeCents) {
+      return flagReconciliation(
+        'RESERVATION_AMOUNT_MISMATCH',
+        `job_reservations/${jobId} reservedAmountEgp (${fromPiastresStrict(resvCents)}) + promotionCoverageEgp (${fromPiastresStrict(promoCoverageCents)}) does not match job customerGrossFee (${fromPiastresStrict(expectedJobFeeCents)}).`,
+        resvCents
+      );
+    }
   }
 
   // Zero-fee active reservation can be cleanly marked released without mutating wallet
@@ -341,6 +395,7 @@ export function releaseJobReservationStrictInTx(params: {
       },
       { merge: true }
     );
+    clearEarmarkIfMatched();
     return {
       outcome: 'RELEASED',
       releasedAmountEgp: 0,
@@ -412,6 +467,7 @@ export function releaseJobReservationStrictInTx(params: {
     },
     { merge: true }
   );
+  clearEarmarkIfMatched();
 
   return {
     outcome: 'RELEASED',

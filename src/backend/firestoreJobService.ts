@@ -23,9 +23,10 @@
 
 import crypto from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { encodeGeohash } from '../domain/geohash.ts';
+import { encodeGeohash, isValidCoordinate } from '../domain/geohash.ts';
+import { calculateDistanceMeters, isActivityCompatible } from '../domain/eligibility.ts';
 import { runWithContentionRetry } from '../lib/shardedCounters.ts';
-import type { JobActivityType } from '../domain/types.ts';
+import type { ActivityType, JobActivityType } from '../domain/types.ts';
 import {
   classifyFirestoreError,
   type FirestoreTimestampFactory,
@@ -76,6 +77,137 @@ const DEFAULT_CUSTOMER_FEE_EGP = 25;
 const DEFAULT_PROVIDER_FEE_EGP = 35;
 const DEFAULT_OPEN_WINDOW_MINUTES = 30;
 const DEFAULT_COMM_WINDOW_HOURS = 24;
+const MIN_MATCH_RADIUS_METERS = 300;
+const MAX_MATCH_RADIUS_METERS = 5000;
+
+interface CandidatePromotionSnapshot {
+  id: string;
+  ref: ReturnType<ProfileReviewFirestoreClient['doc']>;
+  data: Record<string, unknown>;
+}
+
+interface SelectedPromotionInPiastres {
+  promoId: string | null;
+  promoCode: string | null;
+  promoRef: ReturnType<ProfileReviewFirestoreClient['doc']> | null;
+  promoData: Record<string, unknown> | null;
+  coverageCents: number;
+  netDueCents: number;
+}
+
+function normalizeStringArray(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function selectBestPromotionInPiastres(params: {
+  candidates: CandidatePromotionSnapshot[];
+  userId: string;
+  targetRole: 'CUSTOMER' | 'PROVIDER';
+  grossFeeCents: number;
+  nowMs: number;
+  excludePromoIds?: ReadonlySet<string>;
+  allowEarmarkedJobId?: string;
+}): SelectedPromotionInPiastres {
+  const {
+    candidates,
+    userId,
+    targetRole,
+    grossFeeCents,
+    nowMs,
+    excludePromoIds,
+    allowEarmarkedJobId,
+  } = params;
+  if (!Number.isInteger(grossFeeCents) || grossFeeCents <= 0) {
+    return {
+      promoId: null,
+      promoCode: null,
+      promoRef: null,
+      promoData: null,
+      coverageCents: 0,
+      netDueCents: Math.max(0, grossFeeCents),
+    };
+  }
+
+  const eligible: Array<{
+    candidate: CandidatePromotionSnapshot;
+    coverageCents: number;
+    validToMs: number;
+  }> = [];
+
+  for (const candidate of candidates) {
+    if (excludePromoIds?.has(candidate.id)) continue;
+    const d = candidate.data;
+    if (d.status !== 'ACTIVE') continue;
+    const earmarkedFor =
+      typeof d.earmarkedJobId === 'string' && d.earmarkedJobId.trim()
+        ? d.earmarkedJobId.trim()
+        : null;
+    if (earmarkedFor && earmarkedFor !== allowEarmarkedJobId) continue;
+    if (String(d.targetUserId ?? '') !== userId) continue;
+    if (d.targetRole !== targetRole) continue;
+
+    const validFromMs = parseStrictExpiryMs(d.validFrom);
+    const validToMs = parseStrictExpiryMs(d.validTo);
+    if (validFromMs === null || validToMs === null) continue;
+    if (validFromMs > nowMs || validToMs <= nowMs) continue;
+
+    let coverageCents = 0;
+    if (d.discountType === 'FREE_MATCH') {
+      coverageCents = grossFeeCents;
+    } else if (d.discountType === 'FIXED_EGP') {
+      const valueCents = toPiastresStrict(d.value);
+      if (valueCents === null || valueCents <= 0) continue;
+      coverageCents = Math.min(grossFeeCents, valueCents);
+    } else {
+      continue;
+    }
+
+    if (coverageCents <= 0) continue;
+    eligible.push({ candidate, coverageCents, validToMs });
+  }
+
+  if (eligible.length === 0) {
+    return {
+      promoId: null,
+      promoCode: null,
+      promoRef: null,
+      promoData: null,
+      coverageCents: 0,
+      netDueCents: grossFeeCents,
+    };
+  }
+
+  eligible.sort((a, b) => {
+    if (b.coverageCents !== a.coverageCents) return b.coverageCents - a.coverageCents;
+    if (a.validToMs !== b.validToMs) return a.validToMs - b.validToMs;
+    return a.candidate.id.localeCompare(b.candidate.id);
+  });
+
+  const best = eligible[0];
+  const promoCode =
+    typeof best.candidate.data.code === 'string' && best.candidate.data.code.trim()
+      ? best.candidate.data.code.trim()
+      : best.candidate.id;
+
+  return {
+    promoId: best.candidate.id,
+    promoCode,
+    promoRef: best.candidate.ref,
+    promoData: best.candidate.data,
+    coverageCents: best.coverageCents,
+    netDueCents: grossFeeCents - best.coverageCents,
+  };
+}
 
 export interface JobActorIdentity {
   uid: string;
@@ -136,6 +268,8 @@ export interface JobReservationRecord {
   status: 'ACTIVE' | 'CONSUMED' | 'RELEASED' | 'RECONCILIATION_REQUIRED';
   reservedAmountEgp: number;
   grossFeeEgp: number;
+  promotionCreditId: string | null;
+  promotionCoverageEgp: number;
   idempotencyKey: string;
   createdAt: string;
   updatedAt: string;
@@ -199,6 +333,122 @@ export class FirestoreJobService {
   }) {
     this.db = options.db;
     this.toTimestamp = options.toTimestamp ?? ((iso) => new Date(iso));
+  }
+
+  /**
+   * Loads unexpired ACTIVE promotion IDs for `targetUid` using composite index #12
+   * (`promotions(targetUserId ASC, status ASC, validTo ASC, __name__ ASC)`).
+   *
+   * - Filters `validTo > nowTs` directly in the index so >20 unswept expired ACTIVE records
+   *   can NEVER starve valid promotions.
+   * - Paginates deterministically up to 200 unexpired candidates via `startAfter`.
+   * - NEVER swallows Firestore query/index/transient errors — errors propagate to
+   *   `runWithContentionRetry` (retrying transient faults and failing closed otherwise).
+   */
+  private async loadCandidatePromoIds(targetUid: string, nowIso: string): Promise<string[]> {
+    if (!targetUid || !VALID_ID_REGEX.test(targetUid)) return [];
+    const nowTs = this.toTimestamp(nowIso);
+    const ids: string[] = [];
+    const seen = new Set<string>();
+    const PAGE_SIZE = 50;
+    const MAX_PAGES = 4;
+    let cursorValidTo: unknown = undefined;
+    let cursorDocId: string | null = null;
+
+    for (let page = 0; page < MAX_PAGES; page += 1) {
+      let q = this.db
+        .collection('promotions')
+        .where('targetUserId', '==', targetUid)
+        .where('status', '==', 'ACTIVE')
+        .where('validTo', '>', nowTs)
+        .orderBy('validTo', 'asc')
+        .orderBy('__name__', 'asc');
+
+      if (cursorDocId !== null && cursorValidTo !== undefined && typeof q.startAfter === 'function') {
+        q = q.startAfter(cursorValidTo, cursorDocId);
+      }
+
+      const snap = await q.limit(PAGE_SIZE).get();
+      for (const docSnap of snap.docs) {
+        if (VALID_ID_REGEX.test(docSnap.id) && !seen.has(docSnap.id)) {
+          seen.add(docSnap.id);
+          ids.push(docSnap.id);
+        }
+      }
+
+      if (snap.docs.length < PAGE_SIZE || typeof q.startAfter !== 'function') {
+        break;
+      }
+
+      const lastDoc = snap.docs[snap.docs.length - 1];
+      const lastData = lastDoc?.data();
+      if (!lastDoc || !lastData || lastData.validTo === undefined) {
+        break;
+      }
+      cursorValidTo = lastData.validTo;
+      cursorDocId = lastDoc.id;
+    }
+
+    return ids;
+  }
+
+  /**
+   * Loads active reservation document IDs for `customerId` (single-field index on `customerId`).
+   * All returned reservation refs are authoritatively re-read via `tx.get()` inside the transaction
+   * to prevent double-earmarking of a promotion across multiple OPEN jobs.
+   */
+  private async loadActiveCustomerReservationIds(customerId: string): Promise<string[]> {
+    if (!customerId || !VALID_ID_REGEX.test(customerId)) return [];
+    const snap = await this.db
+      .collection('job_reservations')
+      .where('customerId', '==', customerId)
+      .limit(100)
+      .get();
+    const ids: string[] = [];
+    for (const d of snap.docs) {
+      const data = d.data();
+      if (data && data.status === 'ACTIVE' && VALID_ID_REGEX.test(d.id)) {
+        ids.push(d.id);
+      }
+    }
+    return ids;
+  }
+
+  private buildPromotionLookupFailure(
+    err: unknown,
+    context: 'publish' | 'accept'
+  ): {
+    ok: false;
+    httpStatus: number;
+    code: string;
+    messageEn: string;
+    messageAr: string;
+  } {
+    const classified = classifyFirestoreError(err);
+    const errObj = (err && typeof err === 'object' ? err : {}) as {
+      code?: unknown;
+      message?: unknown;
+    };
+    const rawCode = String(errObj.code ?? '').toLowerCase();
+    const rawMsg = String(errObj.message ?? err ?? '').toLowerCase();
+    const isIndexOrPrecondition =
+      rawCode === '9' ||
+      rawCode === 'failed-precondition' ||
+      rawCode === 'failed_precondition' ||
+      rawMsg.includes('failed_precondition') ||
+      rawMsg.includes('index');
+
+    const actionEn = context === 'publish' ? 'publishing job' : 'accepting job';
+    const actionAr = context === 'publish' ? 'نشر الطلب' : 'قبول الطلب';
+    return {
+      ok: false,
+      httpStatus: classified.httpStatus >= 500 ? classified.httpStatus : 503,
+      code: 'PROMOTION_LOOKUP_FAILED',
+      messageEn: isIndexOrPrecondition
+        ? `Unable to verify eligible promotions while ${actionEn} (required Firestore index/query precondition failed). No fees were charged.`
+        : `Unable to verify eligible promotions while ${actionEn} (${classified.code}). Please retry; no fees were charged.`,
+      messageAr: `تعذر التحقق من الأرصدة الترويجية المؤهلة أثناء ${actionAr}. لم يتم خصم أي رسوم، يرجى المحاولة مرة أخرى.`,
+    };
   }
 
   /**
@@ -367,352 +617,443 @@ export class FirestoreJobService {
     const newReservationRef = this.db.doc(`job_reservations/${newJobId}`);
     const auditRef = this.db.doc(`audit_logs/aud_jobpub_${newJobId}`);
 
-    const retryRes = await runWithContentionRetry(
-      () =>
-        this.db.runTransaction(async (tx) => {
-          // Phase 1: ALL reads before ANY writes
-          const [
-            idemSnap,
-            userSnap,
-            privateSnap,
-            walletSnap,
-            categorySnap,
-            settingsSnap,
-            custCatFeeSnap,
-            custActFeeSnap,
-            custGenFeeSnap,
-            provCatFeeSnap,
-            provActFeeSnap,
-            provGenFeeSnap,
-          ] = await Promise.all([
-            tx.get(idemRef),
-            tx.get(userRef),
-            tx.get(privateRef),
-            tx.get(walletRef),
-            tx.get(categoryRef),
-            tx.get(settingsRef),
-            tx.get(custCatFeeRef),
-            tx.get(custActFeeRef),
-            tx.get(custGenFeeRef),
-            tx.get(provCatFeeRef),
-            tx.get(provActFeeRef),
-            tx.get(provGenFeeRef),
+    let failureStage: 'lookup' | 'transaction' = 'lookup';
+    try {
+      const retryRes = await runWithContentionRetry(
+        async () => {
+          // Pre-transaction authoritative lookup (re-executed on every contention retry;
+          // every candidate promotion and active reservation is re-read via tx.get() inside runTransaction).
+          failureStage = 'lookup';
+          const [customerPromoIds, activeResvIds] = await Promise.all([
+            this.loadCandidatePromoIds(customerId, nowIso),
+            this.loadActiveCustomerReservationIds(customerId),
           ]);
+          const customerPromoRefs = customerPromoIds.map((id) => ({
+            id,
+            ref: this.db.doc(`promotions/${id}`),
+          }));
+          const activeResvRefs = activeResvIds.map((id) => ({
+            id,
+            ref: this.db.doc(`job_reservations/${id}`),
+          }));
 
-          // Check caller existence, role, and account status BEFORE exposing replay data
-          if (!userSnap.exists || !userSnap.data()) {
-            return {
-              ok: false as const,
-              httpStatus: 404,
-              code: 'USER_NOT_FOUND',
-              messageEn: 'Customer profile was not found.',
-              messageAr: 'حساب العميل غير موجود.',
-            };
-          }
+          failureStage = 'transaction';
+          return this.db.runTransaction(async (tx) => {
+            // Phase 1: ALL reads before ANY writes
+            const [
+              idemSnap,
+              userSnap,
+              privateSnap,
+              walletSnap,
+              categorySnap,
+              settingsSnap,
+              custCatFeeSnap,
+              custActFeeSnap,
+              custGenFeeSnap,
+              provCatFeeSnap,
+              provActFeeSnap,
+              provGenFeeSnap,
+              ...promoAndResvSnaps
+            ] = await Promise.all([
+              tx.get(idemRef),
+              tx.get(userRef),
+              tx.get(privateRef),
+              tx.get(walletRef),
+              tx.get(categoryRef),
+              tx.get(settingsRef),
+              tx.get(custCatFeeRef),
+              tx.get(custActFeeRef),
+              tx.get(custGenFeeRef),
+              tx.get(provCatFeeRef),
+              tx.get(provActFeeRef),
+              tx.get(provGenFeeRef),
+              ...customerPromoRefs.map((entry) => tx.get(entry.ref)),
+              ...activeResvRefs.map((entry) => tx.get(entry.ref)),
+            ]);
 
-          const userData = userSnap.data()!;
-          const privateData = privateSnap.exists ? privateSnap.data() ?? {} : {};
-          const canPublishAsCustomer =
-            userData.role === 'CUSTOMER' ||
-            (userData.role === 'PROVIDER' && privateData.customerEnabled === true);
-          if (!canPublishAsCustomer) {
-            return {
-              ok: false as const,
-              httpStatus: 403,
-              code: 'ROLE_MISMATCH',
-              messageEn: 'Only CUSTOMER accounts are permitted to publish jobs.',
-              messageAr: 'نشر الطلبات متاح لحسابات العملاء فقط.',
-            };
-          }
-
-          if (userData.accountStatus !== 'ACTIVE') {
-            return {
-              ok: false as const,
-              httpStatus: 403,
-              code: 'ACCOUNT_SUSPENDED',
-              messageEn: 'Suspended accounts cannot publish new jobs.',
-              messageAr: 'لا يمكن للحسابات الموقوفة نشر طلبات جديدة.',
-            };
-          }
-
-          // Idempotency replay vs payload conflict check
-          if (idemSnap.exists && idemSnap.data()) {
-            const idemData = idemSnap.data()!;
-            if (idemData.payloadHash !== payloadHash) {
+            // Check caller existence, role, and account status BEFORE exposing replay data
+            if (!userSnap.exists || !userSnap.data()) {
               return {
                 ok: false as const,
-                httpStatus: 409,
-                code: 'IDEMPOTENCY_KEY_CONFLICT',
-                messageEn: `Idempotency key "${idempotencyKey}" was already used with a different job payload.`,
-                messageAr: 'مفتاح عدم التكرار مستخدم مسبقاً ببيانات طلب مختلفة.',
+                httpStatus: 404,
+                code: 'USER_NOT_FOUND',
+                messageEn: 'Customer profile was not found.',
+                messageAr: 'حساب العميل غير موجود.',
               };
             }
 
-            const existingJobId = String(idemData.jobId ?? '');
-            const [existingJobSnap, existingResvSnap] = await Promise.all([
-              tx.get(this.db.doc(`jobs/${existingJobId}`)),
-              tx.get(this.db.doc(`job_reservations/${existingJobId}`)),
-            ]);
-            const jd = existingJobSnap.data() ?? {};
-            const rd = existingResvSnap.data() ?? {};
-            const wd = walletSnap.exists ? walletSnap.data() ?? {} : {};
-            const book = fromCents(toCents(Number(wd.bookBalance ?? 0)));
-            const reserved = fromCents(toCents(Number(wd.reservedBalance ?? 0)));
-            const available = fromCents(toCents(Number(wd.availableBalance ?? book - reserved)));
+            const userData = userSnap.data()!;
+            const privateData = privateSnap.exists ? privateSnap.data() ?? {} : {};
+            const canPublishAsCustomer =
+              userData.role === 'CUSTOMER' ||
+              (userData.role === 'PROVIDER' && privateData.customerEnabled === true);
+            if (!canPublishAsCustomer) {
+              return {
+                ok: false as const,
+                httpStatus: 403,
+                code: 'ROLE_MISMATCH',
+                messageEn: 'Only CUSTOMER accounts are permitted to publish jobs.',
+                messageAr: 'نشر الطلبات متاح لحسابات العملاء فقط.',
+              };
+            }
+
+            if (userData.accountStatus !== 'ACTIVE') {
+              return {
+                ok: false as const,
+                httpStatus: 403,
+                code: 'ACCOUNT_SUSPENDED',
+                messageEn: 'Suspended accounts cannot publish new jobs.',
+                messageAr: 'لا يمكن للحسابات الموقوفة نشر طلبات جديدة.',
+              };
+            }
+
+            // Idempotency replay vs payload conflict check
+            if (idemSnap.exists && idemSnap.data()) {
+              const idemData = idemSnap.data()!;
+              if (idemData.payloadHash !== payloadHash) {
+                return {
+                  ok: false as const,
+                  httpStatus: 409,
+                  code: 'IDEMPOTENCY_KEY_CONFLICT',
+                  messageEn: `Idempotency key "${idempotencyKey}" was already used with a different job payload.`,
+                  messageAr: 'مفتاح عدم التكرار مستخدم مسبقاً ببيانات طلب مختلفة.',
+                };
+              }
+
+              const existingJobId = String(idemData.jobId ?? '');
+              const [existingJobSnap, existingResvSnap] = await Promise.all([
+                tx.get(this.db.doc(`jobs/${existingJobId}`)),
+                tx.get(this.db.doc(`job_reservations/${existingJobId}`)),
+              ]);
+              const jd = existingJobSnap.data() ?? {};
+              const rd = existingResvSnap.data() ?? {};
+              const wd = walletSnap.exists ? walletSnap.data() ?? {} : {};
+              const book = fromCents(toCents(Number(wd.bookBalance ?? 0)));
+              const reserved = fromCents(toCents(Number(wd.reservedBalance ?? 0)));
+              const available = fromCents(toCents(Number(wd.availableBalance ?? book - reserved)));
+
+              return {
+                ok: true as const,
+                httpStatus: 200,
+                data: {
+                  duplicate: true,
+                  job: this.deserializeJob(existingJobId, jd, nowIso),
+                  reservation: this.deserializeReservation(existingJobId, rd, nowIso),
+                  walletSnapshot: {
+                    bookBalance: book,
+                    reservedBalance: reserved,
+                    availableBalance: available,
+                  },
+                },
+              };
+            }
+
+            // Resolve authoritative server-side fees & open window (NEVER trust client)
+            const settings = settingsSnap.exists ? settingsSnap.data() ?? {} : {};
+            const category = categorySnap.exists ? categorySnap.data() ?? {} : {};
+
+            const pickFee = (
+              catSnap: { exists: boolean; data(): Record<string, unknown> | undefined },
+              actSnap: { exists: boolean; data(): Record<string, unknown> | undefined },
+              genSnap: { exists: boolean; data(): Record<string, unknown> | undefined },
+              settingsFallback: number
+            ): number => {
+              for (const s of [catSnap, actSnap, genSnap]) {
+                if (s.exists && s.data() && Number.isFinite(Number(s.data()!.amountEgp))) {
+                  const v = Number(s.data()!.amountEgp);
+                  if (v >= 0 && v <= 10_000) return v;
+                }
+              }
+              return settingsFallback;
+            };
+
+            const settingsCustFee = Number.isFinite(Number(settings.defaultCustomerFeeEgp))
+              ? Number(settings.defaultCustomerFeeEgp)
+              : DEFAULT_CUSTOMER_FEE_EGP;
+            const settingsProvFee = Number.isFinite(Number(settings.defaultProviderFeeEgp))
+              ? Number(settings.defaultProviderFeeEgp)
+              : DEFAULT_PROVIDER_FEE_EGP;
+
+            const customerFeeCents = toCents(
+              pickFee(custCatFeeSnap, custActFeeSnap, custGenFeeSnap, settingsCustFee)
+            );
+            const providerFeeCents = toCents(
+              pickFee(provCatFeeSnap, provActFeeSnap, provGenFeeSnap, settingsProvFee)
+            );
+            const customerGrossFee = fromCents(customerFeeCents);
+            const providerGrossFee = fromCents(providerFeeCents);
+
+            const openWindowMinutesRaw = Number(
+              category.openWindowMinutes ?? settings.jobOpenWindowMinutes ?? DEFAULT_OPEN_WINDOW_MINUTES
+            );
+            const openWindowMinutes =
+              Number.isFinite(openWindowMinutesRaw) &&
+              openWindowMinutesRaw >= 1 &&
+              openWindowMinutesRaw <= 1440
+                ? Math.round(openWindowMinutesRaw)
+                : DEFAULT_OPEN_WINDOW_MINUTES;
+
+            // Evaluate publish-time customer promotion & earmark (matching engine.ts publishDraftJob)
+            const customerPromoCandidates: CandidatePromotionSnapshot[] = [];
+            for (let i = 0; i < customerPromoRefs.length; i += 1) {
+              const snap = promoAndResvSnaps[i];
+              if (snap?.exists && snap.data()) {
+                customerPromoCandidates.push({
+                  id: customerPromoRefs[i].id,
+                  ref: customerPromoRefs[i].ref,
+                  data: snap.data()!,
+                });
+              }
+            }
+
+            const earmarkedPromoIds = new Set<string>();
+            for (let i = 0; i < activeResvRefs.length; i += 1) {
+              const snap = promoAndResvSnaps[customerPromoRefs.length + i];
+              const rd = snap?.exists ? snap.data() : undefined;
+              if (
+                rd &&
+                rd.status === 'ACTIVE' &&
+                String(rd.customerId ?? '') === customerId &&
+                typeof rd.promotionCreditId === 'string' &&
+                rd.promotionCreditId.trim()
+              ) {
+                earmarkedPromoIds.add(rd.promotionCreditId.trim());
+              }
+            }
+
+            const customerPromo = selectBestPromotionInPiastres({
+              candidates: customerPromoCandidates,
+              userId: customerId,
+              targetRole: 'CUSTOMER',
+              grossFeeCents: customerFeeCents,
+              nowMs,
+              excludePromoIds: earmarkedPromoIds,
+            });
+            const promoCoverageCents = customerPromo.coverageCents;
+            const netReserveCents = customerPromo.netDueCents;
+            const promoCoverageEgp = fromPiastresStrict(promoCoverageCents);
+            const reservedAmountEgp = fromPiastresStrict(netReserveCents);
+
+            // Validate wallet balances in integer piastres
+            const prevWallet = walletSnap.exists ? walletSnap.data() ?? {} : {};
+            const prevBookRaw = Number(prevWallet.bookBalance ?? 0);
+            const prevReservedRaw = Number(prevWallet.reservedBalance ?? 0);
+            const prevAvailableRaw = walletSnap.exists
+              ? Number(prevWallet.availableBalance ?? prevBookRaw - prevReservedRaw)
+              : 0;
+
+            if (
+              !Number.isFinite(prevBookRaw) ||
+              !Number.isFinite(prevReservedRaw) ||
+              !Number.isFinite(prevAvailableRaw)
+            ) {
+              return {
+                ok: false as const,
+                httpStatus: 500,
+                code: 'WALLET_CORRUPTION',
+                messageEn: 'Customer wallet contains invalid non-finite balance.',
+                messageAr: 'رصيد محفظة العميل غير صالح.',
+              };
+            }
+
+            const prevBookCents = toCents(prevBookRaw);
+            const prevReservedCents = toCents(prevReservedRaw);
+            const prevAvailableCents = toCents(prevAvailableRaw);
+
+            if (
+              prevBookCents < 0 ||
+              prevReservedCents < 0 ||
+              prevAvailableCents < 0 ||
+              prevBookCents !== prevReservedCents + prevAvailableCents
+            ) {
+              return {
+                ok: false as const,
+                httpStatus: 500,
+                code: 'WALLET_INVARIANT_BROKEN',
+                messageEn: 'Customer wallet invariant violated before publishing.',
+                messageAr: 'تم اكتشاف خلل في توازن محفظة العميل.',
+              };
+            }
+
+            if (prevAvailableCents < netReserveCents) {
+              return {
+                ok: false as const,
+                httpStatus: 400,
+                code: 'INSUFFICIENT_BALANCE',
+                messageEn: `Insufficient available balance (${fromCents(prevAvailableCents)} EGP) to reserve Match Fee (${reservedAmountEgp} EGP).`,
+                messageAr: `الرصيد المتاح (${fromCents(prevAvailableCents)} ج.م) غير كافٍ لحجز رسوم المطابقة (${reservedAmountEgp} ج.م).`,
+              };
+            }
+
+            const nextBookCents = prevBookCents;
+            const nextReservedCents = prevReservedCents + netReserveCents;
+            const nextAvailableCents = prevAvailableCents - netReserveCents;
+
+            if (
+              nextAvailableCents < 0 ||
+              nextBookCents !== nextReservedCents + nextAvailableCents
+            ) {
+              return {
+                ok: false as const,
+                httpStatus: 500,
+                code: 'WALLET_INVARIANT_BROKEN',
+                messageEn: 'Wallet reservation invariant check failed.',
+                messageAr: 'فشل التحقق من توازن حجز المحفظة.',
+              };
+            }
+
+            const nextBook = fromCents(nextBookCents);
+            const nextReserved = fromCents(nextReservedCents);
+            const nextAvailable = fromCents(nextAvailableCents);
+            const expiresAtIso = new Date(nowMs + openWindowMinutes * 60_000).toISOString();
+
+            const jobDoc: Record<string, unknown> = {
+              id: newJobId,
+              customerId,
+              craftId,
+              activityType: input.activityType,
+              regionId,
+              title,
+              description,
+              status: 'OPEN',
+              customerGrossFee,
+              providerGrossFee,
+              openWindowMinutes,
+              expiresAt: this.toTimestamp(expiresAtIso),
+              createdAt: this.toTimestamp(nowIso),
+              updatedAt: this.toTimestamp(nowIso),
+            };
+            if (budgetText) jobDoc.budgetText = budgetText;
+            if (lat !== undefined && lng !== undefined) {
+              jobDoc.lat = lat;
+              jobDoc.lng = lng;
+              if (geohash5) jobDoc.geohash5 = geohash5;
+              if (geohash6) jobDoc.geohash6 = geohash6;
+            }
+
+            const reservationDoc: Record<string, unknown> = {
+              id: newJobId,
+              jobId: newJobId,
+              customerId,
+              status: 'ACTIVE',
+              reservedAmountEgp,
+              grossFeeEgp: customerGrossFee,
+              promotionCreditId: customerPromo.promoId,
+              promotionCoverageEgp: promoCoverageEgp,
+              idempotencyKey,
+              createdAt: this.toTimestamp(nowIso),
+              updatedAt: this.toTimestamp(nowIso),
+            };
+
+            // Phase 2: Atomic writes
+            // Writing walletRef even when netReserveCents === 0 serializes concurrent publishJob calls
+            // for the same customer so a single promotion can NEVER be double-earmarked.
+            tx.set(walletRef, {
+              ownerId: customerId,
+              currency: 'EGP',
+              bookBalance: nextBook,
+              reservedBalance: nextReserved,
+              availableBalance: nextAvailable,
+              updatedAt: this.toTimestamp(nowIso),
+            });
+
+            tx.set(newJobRef, jobDoc);
+            tx.set(newReservationRef, reservationDoc);
+
+            // Earmark the selected customer promotion inside the transaction (keeping status: 'ACTIVE')
+            // so even internal Firestore SDK transaction retries see the latest earmarkedJobId via tx.get().
+            if (customerPromo.promoRef && customerPromo.promoId) {
+              tx.set(
+                customerPromo.promoRef,
+                {
+                  earmarkedJobId: newJobId,
+                  updatedAt: this.toTimestamp(nowIso),
+                },
+                { merge: true }
+              );
+            }
+
+            tx.set(idemRef, {
+              id: idemDocId,
+              customerId,
+              jobId: newJobId,
+              idempotencyKey,
+              payloadHash,
+              createdAt: this.toTimestamp(nowIso),
+            });
+
+            tx.set(auditRef, {
+              id: `aud_jobpub_${newJobId}`,
+              actorId: customerId,
+              action: 'JOB_PUBLISHED_ATOMIC',
+              targetType: 'JOB',
+              targetId: newJobId,
+              summary: `Customer ${customerId} published OPEN job ${newJobId} (craft=${craftId}, grossFee=${customerGrossFee} EGP, promoCoverage=${promoCoverageEgp} EGP, reservedFee=${reservedAmountEgp} EGP, providerFee=${providerGrossFee} EGP, window=${openWindowMinutes}m).`,
+              createdAt: this.toTimestamp(nowIso),
+            });
+
+            const jobSummary: PublishedJobSummary = {
+              id: newJobId,
+              customerId,
+              craftId,
+              activityType: input.activityType,
+              regionId,
+              title,
+              description,
+              budgetText,
+              lat,
+              lng,
+              geohash5,
+              geohash6,
+              status: 'OPEN',
+              customerGrossFee,
+              providerGrossFee,
+              openWindowMinutes,
+              expiresAt: expiresAtIso,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            };
+
+            const reservationSummary: JobReservationRecord = {
+              id: newJobId,
+              jobId: newJobId,
+              customerId,
+              status: 'ACTIVE',
+              reservedAmountEgp,
+              grossFeeEgp: customerGrossFee,
+              promotionCreditId: customerPromo.promoId,
+              promotionCoverageEgp: promoCoverageEgp,
+              idempotencyKey,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            };
 
             return {
               ok: true as const,
-              httpStatus: 200,
+              httpStatus: 201,
               data: {
-                duplicate: true,
-                job: this.deserializeJob(existingJobId, jd, nowIso),
-                reservation: this.deserializeReservation(existingJobId, rd, nowIso),
+                duplicate: false,
+                job: jobSummary,
+                reservation: reservationSummary,
                 walletSnapshot: {
-                  bookBalance: book,
-                  reservedBalance: reserved,
-                  availableBalance: available,
+                  bookBalance: nextBook,
+                  reservedBalance: nextReserved,
+                  availableBalance: nextAvailable,
                 },
               },
             };
-          }
-
-          // Resolve authoritative server-side fees & open window (NEVER trust client)
-          const settings = settingsSnap.exists ? settingsSnap.data() ?? {} : {};
-          const category = categorySnap.exists ? categorySnap.data() ?? {} : {};
-
-          const pickFee = (
-            catSnap: { exists: boolean; data(): Record<string, unknown> | undefined },
-            actSnap: { exists: boolean; data(): Record<string, unknown> | undefined },
-            genSnap: { exists: boolean; data(): Record<string, unknown> | undefined },
-            settingsFallback: number
-          ): number => {
-            for (const s of [catSnap, actSnap, genSnap]) {
-              if (s.exists && s.data() && Number.isFinite(Number(s.data()!.amountEgp))) {
-                const v = Number(s.data()!.amountEgp);
-                if (v >= 0 && v <= 10_000) return v;
-              }
-            }
-            return settingsFallback;
-          };
-
-          const settingsCustFee = Number.isFinite(Number(settings.defaultCustomerFeeEgp))
-            ? Number(settings.defaultCustomerFeeEgp)
-            : DEFAULT_CUSTOMER_FEE_EGP;
-          const settingsProvFee = Number.isFinite(Number(settings.defaultProviderFeeEgp))
-            ? Number(settings.defaultProviderFeeEgp)
-            : DEFAULT_PROVIDER_FEE_EGP;
-
-          const customerFeeCents = toCents(
-            pickFee(custCatFeeSnap, custActFeeSnap, custGenFeeSnap, settingsCustFee)
-          );
-          const providerFeeCents = toCents(
-            pickFee(provCatFeeSnap, provActFeeSnap, provGenFeeSnap, settingsProvFee)
-          );
-          const customerGrossFee = fromCents(customerFeeCents);
-          const providerGrossFee = fromCents(providerFeeCents);
-
-          const openWindowMinutesRaw = Number(
-            category.openWindowMinutes ?? settings.jobOpenWindowMinutes ?? DEFAULT_OPEN_WINDOW_MINUTES
-          );
-          const openWindowMinutes =
-            Number.isFinite(openWindowMinutesRaw) && openWindowMinutesRaw >= 1 && openWindowMinutesRaw <= 1440
-              ? Math.round(openWindowMinutesRaw)
-              : DEFAULT_OPEN_WINDOW_MINUTES;
-
-          // Validate wallet balances in integer piastres
-          const prevWallet = walletSnap.exists ? walletSnap.data() ?? {} : {};
-          const prevBookRaw = Number(prevWallet.bookBalance ?? 0);
-          const prevReservedRaw = Number(prevWallet.reservedBalance ?? 0);
-          const prevAvailableRaw = walletSnap.exists
-            ? Number(prevWallet.availableBalance ?? prevBookRaw - prevReservedRaw)
-            : 0;
-
-          if (
-            !Number.isFinite(prevBookRaw) ||
-            !Number.isFinite(prevReservedRaw) ||
-            !Number.isFinite(prevAvailableRaw)
-          ) {
-            return {
-              ok: false as const,
-              httpStatus: 500,
-              code: 'WALLET_CORRUPTION',
-              messageEn: 'Customer wallet contains invalid non-finite balance.',
-              messageAr: 'رصيد محفظة العميل غير صالح.',
-            };
-          }
-
-          const prevBookCents = toCents(prevBookRaw);
-          const prevReservedCents = toCents(prevReservedRaw);
-          const prevAvailableCents = toCents(prevAvailableRaw);
-
-          if (
-            prevBookCents < 0 ||
-            prevReservedCents < 0 ||
-            prevAvailableCents < 0 ||
-            prevBookCents !== prevReservedCents + prevAvailableCents
-          ) {
-            return {
-              ok: false as const,
-              httpStatus: 500,
-              code: 'WALLET_INVARIANT_BROKEN',
-              messageEn: 'Customer wallet invariant violated before publishing.',
-              messageAr: 'تم اكتشاف خلل في توازن محفظة العميل.',
-            };
-          }
-
-          if (prevAvailableCents < customerFeeCents) {
-            return {
-              ok: false as const,
-              httpStatus: 400,
-              code: 'INSUFFICIENT_BALANCE',
-              messageEn: `Insufficient available balance (${fromCents(prevAvailableCents)} EGP) to reserve Match Fee (${customerGrossFee} EGP).`,
-              messageAr: `الرصيد المتاح (${fromCents(prevAvailableCents)} ج.م) غير كافٍ لحجز رسوم المطابقة (${customerGrossFee} ج.م).`,
-            };
-          }
-
-          const nextBookCents = prevBookCents;
-          const nextReservedCents = prevReservedCents + customerFeeCents;
-          const nextAvailableCents = prevAvailableCents - customerFeeCents;
-
-          if (
-            nextAvailableCents < 0 ||
-            nextBookCents !== nextReservedCents + nextAvailableCents
-          ) {
-            return {
-              ok: false as const,
-              httpStatus: 500,
-              code: 'WALLET_INVARIANT_BROKEN',
-              messageEn: 'Wallet reservation invariant check failed.',
-              messageAr: 'فشل التحقق من توازن حجز المحفظة.',
-            };
-          }
-
-          const nextBook = fromCents(nextBookCents);
-          const nextReserved = fromCents(nextReservedCents);
-          const nextAvailable = fromCents(nextAvailableCents);
-          const expiresAtIso = new Date(nowMs + openWindowMinutes * 60_000).toISOString();
-
-          const jobDoc: Record<string, unknown> = {
-            id: newJobId,
-            customerId,
-            craftId,
-            activityType: input.activityType,
-            regionId,
-            title,
-            description,
-            status: 'OPEN',
-            customerGrossFee,
-            providerGrossFee,
-            openWindowMinutes,
-            expiresAt: this.toTimestamp(expiresAtIso),
-            createdAt: this.toTimestamp(nowIso),
-            updatedAt: this.toTimestamp(nowIso),
-          };
-          if (budgetText) jobDoc.budgetText = budgetText;
-          if (lat !== undefined && lng !== undefined) {
-            jobDoc.lat = lat;
-            jobDoc.lng = lng;
-            if (geohash5) jobDoc.geohash5 = geohash5;
-            if (geohash6) jobDoc.geohash6 = geohash6;
-          }
-
-          const reservationDoc: Record<string, unknown> = {
-            id: newJobId,
-            jobId: newJobId,
-            customerId,
-            status: 'ACTIVE',
-            reservedAmountEgp: customerGrossFee,
-            grossFeeEgp: customerGrossFee,
-            idempotencyKey,
-            createdAt: this.toTimestamp(nowIso),
-            updatedAt: this.toTimestamp(nowIso),
-          };
-
-          // Phase 2: Atomic writes
-          tx.set(walletRef, {
-            ownerId: customerId,
-            currency: 'EGP',
-            bookBalance: nextBook,
-            reservedBalance: nextReserved,
-            availableBalance: nextAvailable,
-            updatedAt: this.toTimestamp(nowIso),
           });
+        },
+        { maxAttempts: 5, baseDelayMs: 25, maxDelayMs: 600 }
+      );
 
-          tx.set(newJobRef, jobDoc);
-          tx.set(newReservationRef, reservationDoc);
-
-          tx.set(idemRef, {
-            id: idemDocId,
-            customerId,
-            jobId: newJobId,
-            idempotencyKey,
-            payloadHash,
-            createdAt: this.toTimestamp(nowIso),
-          });
-
-          tx.set(auditRef, {
-            id: `aud_jobpub_${newJobId}`,
-            actorId: customerId,
-            action: 'JOB_PUBLISHED_ATOMIC',
-            targetType: 'JOB',
-            targetId: newJobId,
-            summary: `Customer ${customerId} published OPEN job ${newJobId} (craft=${craftId}, reservedFee=${customerGrossFee} EGP, providerFee=${providerGrossFee} EGP, window=${openWindowMinutes}m).`,
-            createdAt: this.toTimestamp(nowIso),
-          });
-
-          const jobSummary: PublishedJobSummary = {
-            id: newJobId,
-            customerId,
-            craftId,
-            activityType: input.activityType,
-            regionId,
-            title,
-            description,
-            budgetText,
-            lat,
-            lng,
-            geohash5,
-            geohash6,
-            status: 'OPEN',
-            customerGrossFee,
-            providerGrossFee,
-            openWindowMinutes,
-            expiresAt: expiresAtIso,
-            createdAt: nowIso,
-            updatedAt: nowIso,
-          };
-
-          const reservationSummary: JobReservationRecord = {
-            id: newJobId,
-            jobId: newJobId,
-            customerId,
-            status: 'ACTIVE',
-            reservedAmountEgp: customerGrossFee,
-            grossFeeEgp: customerGrossFee,
-            idempotencyKey,
-            createdAt: nowIso,
-            updatedAt: nowIso,
-          };
-
-          return {
-            ok: true as const,
-            httpStatus: 201,
-            data: {
-              duplicate: false,
-              job: jobSummary,
-              reservation: reservationSummary,
-              walletSnapshot: {
-                bookBalance: nextBook,
-                reservedBalance: nextReserved,
-                availableBalance: nextAvailable,
-              },
-            },
-          };
-        }),
-      { maxAttempts: 5, baseDelayMs: 25, maxDelayMs: 600 }
-    );
-
-    return retryRes.value;
+      return retryRes.value;
+    } catch (err) {
+      if (failureStage === 'lookup') {
+        return this.buildPromotionLookupFailure(err, 'publish');
+      }
+      throw err;
+    }
   }
 
   /**
@@ -838,6 +1179,16 @@ export class FirestoreJobService {
             };
           }
 
+          const earmarkedPromoId =
+            resvSnap.exists &&
+            resvSnap.data() &&
+            typeof resvSnap.data()!.promotionCreditId === 'string' &&
+            VALID_ID_REGEX.test(String(resvSnap.data()!.promotionCreditId).trim())
+              ? String(resvSnap.data()!.promotionCreditId).trim()
+              : null;
+          const promoRef = earmarkedPromoId ? this.db.doc(`promotions/${earmarkedPromoId}`) : undefined;
+          const promoSnap = promoRef ? await tx.get(promoRef) : undefined;
+
           const expectedJobFeeEgp =
             typeof jd.customerGrossFee === 'number' && Number.isFinite(jd.customerGrossFee)
               ? jd.customerGrossFee
@@ -855,6 +1206,8 @@ export class FirestoreJobService {
             walletSnap,
             reconciliationRef,
             auditRef: reconciliationAuditRef,
+            promoRef,
+            promoSnap,
             triggerSource: 'CUSTOMER_CANCEL',
             releaseReason: 'CUSTOMER_CANCELLED',
             actorId: customerId,
@@ -999,6 +1352,16 @@ export class FirestoreJobService {
           const walletRef = this.db.doc(`wallets/${customerId}`);
           const [resvSnap, walletSnap] = await Promise.all([tx.get(resvRef), tx.get(walletRef)]);
 
+          const earmarkedPromoId =
+            resvSnap.exists &&
+            resvSnap.data() &&
+            typeof resvSnap.data()!.promotionCreditId === 'string' &&
+            VALID_ID_REGEX.test(String(resvSnap.data()!.promotionCreditId).trim())
+              ? String(resvSnap.data()!.promotionCreditId).trim()
+              : null;
+          const promoRef = earmarkedPromoId ? this.db.doc(`promotions/${earmarkedPromoId}`) : undefined;
+          const promoSnap = promoRef ? await tx.get(promoRef) : undefined;
+
           const expectedJobFeeEgp =
             typeof jd.customerGrossFee === 'number' && Number.isFinite(jd.customerGrossFee)
               ? jd.customerGrossFee
@@ -1016,6 +1379,8 @@ export class FirestoreJobService {
             walletSnap,
             reconciliationRef,
             auditRef: reconciliationAuditRef,
+            promoRef,
+            promoSnap,
             triggerSource: 'JOB_EXPIRE',
             releaseReason: 'JOB_EXPIRED',
             actorId: 'job_expiry_system',
@@ -1066,9 +1431,14 @@ export class FirestoreJobService {
   }
 
   /**
-   * Atomic First-Valid-Accept matching guard.
-   * Ensures cancelled or expired jobs (`status !== 'OPEN'` or `expiresAt <= now`)
-   * can NEVER be matched (`409 JOB_NOT_OPEN` / `409 JOB_EXPIRED`).
+   * Atomic First-Valid-Accept matching guard (P1-05 + P1-06 hardened).
+   * Enforces authoritatively inside the Firestore transaction:
+   * - Verified Firebase Auth email (`emailVerified === true`)
+   * - Active, KYC-approved, available (`isAvailable === true`) PROVIDER profile
+   * - Self-match prohibition, job OPEN & unexpired check
+   * - Craft, activityType, workRegionIds, valid coordinates & Haversine distance <= customMatchRadiusMeters
+   * - Authoritative promotion selection and atomic consumption in integer piastres
+   * - Exact Match Fee, reservation consumption, wallet invariants, and double-entry ledgers
    */
   async acceptJobForMatch(params: {
     provider: JobActorIdentity | null | undefined;
@@ -1082,6 +1452,12 @@ export class FirestoreJobService {
       providerId: string;
       customerFee: number;
       providerFee: number;
+      customerCoverage: number;
+      providerCoverage: number;
+      customerNetFee: number;
+      providerNetFee: number;
+      customerPromotionId: string | null;
+      providerPromotionId: string | null;
       communicationWindowHours: number;
       communicationExpiresAt: string;
       customerPhoneRevealed: string;
@@ -1097,6 +1473,16 @@ export class FirestoreJobService {
         code: 'UNAUTHENTICATED',
         messageEn: 'Authentication is required to accept a job.',
         messageAr: 'يجب تسجيل الدخول لقبول الطلب.',
+      };
+    }
+
+    if (params.provider.emailVerified !== true) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'EMAIL_NOT_VERIFIED',
+        messageEn: 'A verified email address is required to accept jobs.',
+        messageAr: 'يجب توثيق البريد الإلكتروني قبل قبول الطلبات.',
       };
     }
 
@@ -1120,9 +1506,48 @@ export class FirestoreJobService {
     const providerWalletRef = this.db.doc(`wallets/${providerId}`);
     const settingsRef = this.db.doc('platform_settings/global');
 
-    const retryRes = await runWithContentionRetry(
-      () =>
-        this.db.runTransaction(async (tx) => {
+    let failureStage: 'lookup' | 'transaction' = 'lookup';
+    try {
+      const retryRes = await runWithContentionRetry(
+        async () => {
+          // Pre-transaction candidate promotion & active reservation lookup (re-fetched on every
+          // contention retry; NEVER silently swallows errors; every candidate doc is re-read via
+          // tx.get() inside runTransaction).
+          failureStage = 'lookup';
+          const peekJobSnap = await jobRef.get();
+          const peekedCustomerId =
+            peekJobSnap.exists && peekJobSnap.data()
+              ? clampString(peekJobSnap.data()!.customerId, 128)
+              : '';
+
+          const [providerPromoIds, customerPromoIds, customerActiveResvIds] = await Promise.all([
+            this.loadCandidatePromoIds(providerId, nowIso),
+            peekedCustomerId && peekedCustomerId !== providerId
+              ? this.loadCandidatePromoIds(peekedCustomerId, nowIso)
+              : Promise.resolve([]),
+            peekedCustomerId && peekedCustomerId !== providerId
+              ? this.loadActiveCustomerReservationIds(peekedCustomerId)
+              : Promise.resolve([]),
+          ]);
+
+          const providerPromoRefs = providerPromoIds.map((id) => ({
+            id,
+            ref: this.db.doc(`promotions/${id}`),
+          }));
+          const customerPromoRefs = customerPromoIds.map((id) => ({
+            id,
+            ref: this.db.doc(`promotions/${id}`),
+          }));
+          const otherCustomerResvRefs = customerActiveResvIds
+            .filter((id) => id !== jobId)
+            .map((id) => ({
+              id,
+              ref: this.db.doc(`job_reservations/${id}`),
+            }));
+
+          failureStage = 'transaction';
+          return this.db.runTransaction(async (tx) => {
+          // Phase 1: ALL reads strictly before ANY writes
           const [
             jobSnap,
             resvSnap,
@@ -1194,6 +1619,16 @@ export class FirestoreJobService {
             };
           }
 
+          if (pd.isAvailable !== true) {
+            return {
+              ok: false as const,
+              httpStatus: 403,
+              code: 'PROVIDER_UNAVAILABLE',
+              messageEn: 'Provider must be available/online to accept jobs.',
+              messageAr: 'يجب تفعيل حالة التوفر لاستقبال وقبول الطلبات.',
+            };
+          }
+
           const customerId = String(jd.customerId);
           if (customerId === providerId) {
             return {
@@ -1205,19 +1640,232 @@ export class FirestoreJobService {
             };
           }
 
-          const craftId = clampString(jd.craftId, 128) || 'cat_plumbing';
+          // P1-06A: Authoritative craft & activity compatibility
+          const pPriv = providerPrivateSnap.exists ? providerPrivateSnap.data() ?? {} : {};
+          const craftId = clampString(jd.craftId, 128);
+          const primaryCategoryId =
+            clampString(pPriv.primaryCategoryId, 128) || clampString(pd.primaryCategoryId, 128);
+          const secondaryCategoryIds =
+            Array.isArray(pPriv.secondaryCategoryIds)
+              ? normalizeStringArray(pPriv.secondaryCategoryIds)
+              : normalizeStringArray(pd.secondaryCategoryIds);
+
+          const hasCraftMatch =
+            Boolean(craftId) &&
+            Boolean(primaryCategoryId) &&
+            (primaryCategoryId === craftId || secondaryCategoryIds.includes(craftId));
+
+          if (!hasCraftMatch) {
+            return {
+              ok: false as const,
+              httpStatus: 403,
+              code: 'PROVIDER_CRAFT_MISMATCH',
+              messageEn: 'This job craft/category is outside your approved provider specialties.',
+              messageAr: 'هذا الطلب خارج التخصصات المعتمدة لحسابك.',
+            };
+          }
+
+          const jobActivityType: JobActivityType | null =
+            jd.activityType === 'PRODUCTS_AND_GOODS'
+              ? 'PRODUCTS_AND_GOODS'
+              : jd.activityType === 'SERVICES'
+              ? 'SERVICES'
+              : null;
+          const providerActivityType: ActivityType | null =
+            pd.activityType === 'SERVICES' ||
+            pd.activityType === 'PRODUCTS_AND_GOODS' ||
+            pd.activityType === 'BOTH'
+              ? pd.activityType
+              : null;
+
+          if (
+            !jobActivityType ||
+            !providerActivityType ||
+            !isActivityCompatible(providerActivityType, jobActivityType)
+          ) {
+            return {
+              ok: false as const,
+              httpStatus: 403,
+              code: 'PROVIDER_ACTIVITY_MISMATCH',
+              messageEn: 'Your provider activity type is not compatible with this job.',
+              messageAr: 'نوع نشاط حسابك غير متوافق مع نوع هذا الطلب.',
+            };
+          }
+
+          // P1-06B: Authoritative region, coordinate validity & Haversine geodesic distance
+          const jobRegionId = clampString(jd.regionId, 128);
+          const workRegionIds =
+            Array.isArray(pPriv.workRegionIds)
+              ? normalizeStringArray(pPriv.workRegionIds)
+              : normalizeStringArray(pd.workRegionIds);
+
+          if (!jobRegionId || !workRegionIds.includes(jobRegionId)) {
+            return {
+              ok: false as const,
+              httpStatus: 403,
+              code: 'PROVIDER_REGION_MISMATCH',
+              messageEn: 'This job is outside your approved service regions.',
+              messageAr: 'هذا الطلب خارج مناطق عملك المعتمدة.',
+            };
+          }
+
+          const jobLat = jd.lat;
+          const jobLng = jd.lng;
+          const provLat = pd.lat;
+          const provLng = pd.lng;
+
+          if (
+            typeof jobLat !== 'number' ||
+            typeof jobLng !== 'number' ||
+            !isValidCoordinate({ lat: jobLat, lng: jobLng }) ||
+            typeof provLat !== 'number' ||
+            typeof provLng !== 'number' ||
+            !isValidCoordinate({ lat: provLat, lng: provLng })
+          ) {
+            return {
+              ok: false as const,
+              httpStatus: 400,
+              code: 'INVALID_MATCH_COORDINATES',
+              messageEn:
+                'Valid geographic coordinates for both the job and provider are required to verify match eligibility.',
+              messageAr: 'يلزم توفر إحداثيات موقع صالحة لكل من الطلب ومقدم الخدمة للتحقق من أهلية المطابقة.',
+            };
+          }
+
+          let providerRadiusMeters = MAX_MATCH_RADIUS_METERS;
+          if (pd.customMatchRadiusMeters !== undefined && pd.customMatchRadiusMeters !== null) {
+            if (
+              typeof pd.customMatchRadiusMeters !== 'number' ||
+              !Number.isFinite(pd.customMatchRadiusMeters) ||
+              pd.customMatchRadiusMeters <= 0
+            ) {
+              return {
+                ok: false as const,
+                httpStatus: 400,
+                code: 'INVALID_MATCH_RADIUS',
+                messageEn: 'Provider match radius configuration is invalid.',
+                messageAr: 'إعداد نطاق المطابقة لحساب الصنايعي غير صالح.',
+              };
+            }
+            providerRadiusMeters = Math.min(
+              MAX_MATCH_RADIUS_METERS,
+              Math.max(MIN_MATCH_RADIUS_METERS, Math.round(pd.customMatchRadiusMeters))
+            );
+          }
+
+          const distanceMeters = calculateDistanceMeters(
+            { lat: provLat, lng: provLng },
+            { lat: jobLat, lng: jobLng }
+          );
+          if (distanceMeters > providerRadiusMeters) {
+            return {
+              ok: false as const,
+              httpStatus: 403,
+              code: 'OUTSIDE_CUSTOM_RADIUS',
+              messageEn: `Job distance (${distanceMeters}m) exceeds your configured match radius (${providerRadiusMeters}m).`,
+              messageAr: `المسافة إلى الطلب (${distanceMeters}م) تتجاوز نطاق المطابقة المخصص لك (${providerRadiusMeters}م).`,
+            };
+          }
+
+          // Second read batch (strictly before ANY writes): customer docs, category, candidate promotions,
+          // other active customer reservations, and any earmarked promotion directly referenced by resvSnap
           const customerRef = this.db.doc(`users/${customerId}`);
           const customerPrivateRef = this.db.doc(`users/${customerId}/private/info`);
           const customerWalletRef = this.db.doc(`wallets/${customerId}`);
           const categoryRef = this.db.doc(`categories/${craftId}`);
 
-          const [customerSnap, customerPrivateSnap, customerWalletSnap, categorySnap] =
-            await Promise.all([
-              tx.get(customerRef),
-              tx.get(customerPrivateRef),
-              tx.get(customerWalletRef),
-              tx.get(categoryRef),
-            ]);
+          const resvDataRaw = resvSnap.exists ? resvSnap.data() : undefined;
+          const earmarkedPromoId =
+            resvDataRaw &&
+            typeof resvDataRaw.promotionCreditId === 'string' &&
+            VALID_ID_REGEX.test(resvDataRaw.promotionCreditId.trim())
+              ? resvDataRaw.promotionCreditId.trim()
+              : null;
+          const needExtraEarmarkedRead =
+            earmarkedPromoId !== null && !customerPromoRefs.some((e) => e.id === earmarkedPromoId);
+          const extraEarmarkedRef = needExtraEarmarkedRead
+            ? this.db.doc(`promotions/${earmarkedPromoId}`)
+            : null;
+
+          const [
+            customerSnap,
+            customerPrivateSnap,
+            customerWalletSnap,
+            categorySnap,
+            ...dynamicSnaps
+          ] = await Promise.all([
+            tx.get(customerRef),
+            tx.get(customerPrivateRef),
+            tx.get(customerWalletRef),
+            tx.get(categoryRef),
+            ...providerPromoRefs.map((entry) => tx.get(entry.ref)),
+            ...customerPromoRefs.map((entry) => tx.get(entry.ref)),
+            ...otherCustomerResvRefs.map((entry) => tx.get(entry.ref)),
+            ...(extraEarmarkedRef ? [tx.get(extraEarmarkedRef)] : []),
+          ]);
+
+          const cd = customerSnap.exists ? customerSnap.data() ?? {} : {};
+          if (customerSnap.exists && cd.accountStatus && cd.accountStatus !== 'ACTIVE') {
+            return {
+              ok: false as const,
+              httpStatus: 403,
+              code: 'ACCOUNT_SUSPENDED',
+              messageEn: 'Customer account is suspended; match cannot proceed.',
+              messageAr: 'حساب العميل معلق حالياً ولا يمكن إتمام المطابقة.',
+            };
+          }
+
+          const providerPromoCandidates: CandidatePromotionSnapshot[] = [];
+          for (let i = 0; i < providerPromoRefs.length; i++) {
+            const snap = dynamicSnaps[i];
+            if (snap?.exists && snap.data()) {
+              providerPromoCandidates.push({
+                id: providerPromoRefs[i].id,
+                ref: providerPromoRefs[i].ref,
+                data: snap.data()!,
+              });
+            }
+          }
+
+          const customerPromoCandidates: CandidatePromotionSnapshot[] = [];
+          const custPromoOffset = providerPromoRefs.length;
+          for (let i = 0; i < customerPromoRefs.length; i++) {
+            const snap = dynamicSnaps[custPromoOffset + i];
+            if (snap?.exists && snap.data()) {
+              customerPromoCandidates.push({
+                id: customerPromoRefs[i].id,
+                ref: customerPromoRefs[i].ref,
+                data: snap.data()!,
+              });
+            }
+          }
+
+          const otherResvOffset = custPromoOffset + customerPromoRefs.length;
+          const otherEarmarkedPromoIds = new Set<string>();
+          for (let i = 0; i < otherCustomerResvRefs.length; i++) {
+            const snap = dynamicSnaps[otherResvOffset + i];
+            const ord = snap?.exists ? snap.data() : undefined;
+            if (
+              ord &&
+              ord.status === 'ACTIVE' &&
+              String(ord.customerId ?? '') === customerId &&
+              typeof ord.promotionCreditId === 'string' &&
+              ord.promotionCreditId.trim()
+            ) {
+              otherEarmarkedPromoIds.add(ord.promotionCreditId.trim());
+            }
+          }
+
+          if (extraEarmarkedRef && earmarkedPromoId) {
+            const extraSnap = dynamicSnaps[otherResvOffset + otherCustomerResvRefs.length];
+            if (extraSnap?.exists && extraSnap.data()) {
+              customerPromoCandidates.push({
+                id: earmarkedPromoId,
+                ref: extraEarmarkedRef,
+                data: extraSnap.data()!,
+              });
+            }
+          }
 
           const settingsData = settingsSnap.exists ? settingsSnap.data() ?? {} : {};
           const categoryData = categorySnap.exists ? categorySnap.data() ?? {} : {};
@@ -1233,16 +1881,12 @@ export class FirestoreJobService {
             nowMs + communicationWindowHours * 3_600_000
           ).toISOString();
 
-          const cd = customerSnap.exists ? customerSnap.data() ?? {} : {};
           const cPriv = customerPrivateSnap.exists ? customerPrivateSnap.data() ?? {} : {};
-          const pPriv = providerPrivateSnap.exists ? providerPrivateSnap.data() ?? {} : {};
           const customerPhoneRevealed = clampString(cPriv.phone ?? cd.phone, 32);
           const providerPhoneRevealed = clampString(pPriv.phone ?? pd.phone, 32);
           const customerDisplayName = clampString(cd.displayName, 120);
           const providerDisplayName = clampString(pd.displayName, 120);
           const jobTitle = clampString(jd.title, 140);
-          const activityType =
-            jd.activityType === 'PRODUCTS_AND_GOODS' ? 'PRODUCTS_AND_GOODS' : 'SERVICES';
 
           const customerFeeCents = toPiastresStrict(jd.customerGrossFee ?? 0);
           const providerFeeCents = toPiastresStrict(jd.providerGrossFee ?? 0);
@@ -1261,37 +1905,9 @@ export class FirestoreJobService {
             };
           }
 
-          let pBookCents = 0;
-          let pResvCents = 0;
-          let pAvailCents = 0;
-          const pwd = providerWalletSnap.exists ? providerWalletSnap.data() ?? {} : {};
-          if (providerWalletSnap.exists) {
-            const pWalletCheck = extractValidWalletCents(providerWalletSnap.data());
-            if (!pWalletCheck.ok) {
-              return {
-                ok: false as const,
-                httpStatus: 409,
-                code: pWalletCheck.code,
-                messageEn: pWalletCheck.reason,
-                messageAr: 'تعذر التحقق من سلامة محفظة الصنايعي.',
-              };
-            }
-            pBookCents = pWalletCheck.bookCents;
-            pResvCents = pWalletCheck.reservedCents;
-            pAvailCents = pWalletCheck.availableCents;
-          }
-
-          if (pAvailCents < providerFeeCents) {
-            return {
-              ok: false as const,
-              httpStatus: 400,
-              code: 'PROVIDER_INSUFFICIENT_BALANCE',
-              messageEn: `Provider available balance (${fromPiastresStrict(pAvailCents)} EGP) is below required Match Fee (${fromPiastresStrict(providerFeeCents)} EGP).`,
-              messageAr: 'رصيد الصنايعي المتاح غير كافٍ لسداد رسوم المطابقة.',
-            };
-          }
-
-          // Strict reservation record verification
+          // Strict reservation record verification (supports publish-time earmarked promo coverage
+          // as well as legacy full-gross reservations).
+          let recordedResvCents = 0;
           if (customerFeeCents > 0) {
             if (!resvSnap.exists || !resvSnap.data()) {
               return {
@@ -1321,16 +1937,55 @@ export class FirestoreJobService {
                 messageAr: 'مالك حجز الرسوم لا يطابق صاحب الطلب.',
               };
             }
-            const recordedResvCents = toPiastresStrict(rd.reservedAmountEgp);
-            if (recordedResvCents !== customerFeeCents) {
+            const parsedResvCents = toPiastresStrict(rd.reservedAmountEgp);
+            if (parsedResvCents === null || parsedResvCents < 0) {
               return {
                 ok: false as const,
                 httpStatus: 409,
                 code: 'RESERVATION_AMOUNT_MISMATCH',
-                messageEn: 'Reserved amount does not match the authoritative customer Match Fee.',
-                messageAr: 'مبلغ الحجز لا يطابق رسوم العميل المعتمدة.',
+                messageEn: 'Reserved amount is invalid.',
+                messageAr: 'مبلغ الحجز غير صالح.',
               };
             }
+            const rawRecCov = rd.promotionCoverageEgp;
+            const recordedCovCents =
+              rawRecCov === undefined || rawRecCov === null ? 0 : toPiastresStrict(rawRecCov);
+            if (
+              recordedCovCents === null ||
+              recordedCovCents < 0 ||
+              (earmarkedPromoId !== null && recordedCovCents <= 0) ||
+              (earmarkedPromoId === null && recordedCovCents > 0)
+            ) {
+              return {
+                ok: false as const,
+                httpStatus: 409,
+                code: 'RESERVATION_AMOUNT_MISMATCH',
+                messageEn: 'Reservation promotion coverage metadata is inconsistent.',
+                messageAr: 'بيانات تغطية العرض الترويجي في الحجز غير متسقة.',
+              };
+            }
+            if (rd.grossFeeEgp !== undefined && rd.grossFeeEgp !== null) {
+              const recordedGrossCents = toPiastresStrict(rd.grossFeeEgp);
+              if (recordedGrossCents === null || recordedGrossCents !== customerFeeCents) {
+                return {
+                  ok: false as const,
+                  httpStatus: 409,
+                  code: 'RESERVATION_AMOUNT_MISMATCH',
+                  messageEn: 'Reservation gross fee does not match the authoritative customer Match Fee.',
+                  messageAr: 'رسوم الحجز الإجمالية لا تطابق رسوم العميل المعتمدة.',
+                };
+              }
+            }
+            if (parsedResvCents + recordedCovCents !== customerFeeCents) {
+              return {
+                ok: false as const,
+                httpStatus: 409,
+                code: 'RESERVATION_AMOUNT_MISMATCH',
+                messageEn: 'Reserved amount plus earmarked coverage does not match the authoritative customer Match Fee.',
+                messageAr: 'مبلغ الحجز مع التغطية الترويجية لا يطابق رسوم العميل المعتمدة.',
+              };
+            }
+            recordedResvCents = parsedResvCents;
           } else if (resvSnap.exists && resvSnap.data()) {
             const rd = resvSnap.data()!;
             if (
@@ -1346,13 +2001,80 @@ export class FirestoreJobService {
                 messageAr: 'بيانات حجز الرسوم غير متسقة.',
               };
             }
+            recordedResvCents = 0;
+          }
+
+          // P1-06C: Authoritative promotion resolution in integer piastres (atomic inside tx)
+          const providerPromo = selectBestPromotionInPiastres({
+            candidates: providerPromoCandidates,
+            userId: providerId,
+            targetRole: 'PROVIDER',
+            grossFeeCents: providerFeeCents,
+            nowMs,
+          });
+
+          // Customer promotion resolution matches engine.ts contract:
+          // - If publishJob earmarked a promotion on this reservation, re-verify THAT exact promotion
+          //   (if expired/revoked/used mid-window, coverage drops to 0 and solvency is verified below).
+          // - Otherwise (job published before a promo was granted), select best non-earmarked active promo.
+          const customerPromo = earmarkedPromoId
+            ? selectBestPromotionInPiastres({
+                candidates: customerPromoCandidates.filter((c) => c.id === earmarkedPromoId),
+                userId: customerId,
+                targetRole: 'CUSTOMER',
+                grossFeeCents: customerFeeCents,
+                nowMs,
+                allowEarmarkedJobId: jobId,
+              })
+            : selectBestPromotionInPiastres({
+                candidates: customerPromoCandidates,
+                userId: customerId,
+                targetRole: 'CUSTOMER',
+                grossFeeCents: customerFeeCents,
+                nowMs,
+                excludePromoIds: otherEarmarkedPromoIds,
+              });
+
+          const providerCoverageCents = providerPromo.coverageCents;
+          const providerNetCents = providerPromo.netDueCents;
+          const customerCoverageCents = customerPromo.coverageCents;
+          const customerNetCents = customerPromo.netDueCents;
+
+          let pBookCents = 0;
+          let pResvCents = 0;
+          let pAvailCents = 0;
+          const pwd = providerWalletSnap.exists ? providerWalletSnap.data() ?? {} : {};
+          if (providerWalletSnap.exists) {
+            const pWalletCheck = extractValidWalletCents(providerWalletSnap.data());
+            if (!pWalletCheck.ok) {
+              return {
+                ok: false as const,
+                httpStatus: 409,
+                code: pWalletCheck.code,
+                messageEn: pWalletCheck.reason,
+                messageAr: 'تعذر التحقق من سلامة محفظة الصنايعي.',
+              };
+            }
+            pBookCents = pWalletCheck.bookCents;
+            pResvCents = pWalletCheck.reservedCents;
+            pAvailCents = pWalletCheck.availableCents;
+          }
+
+          if (pAvailCents < providerNetCents) {
+            return {
+              ok: false as const,
+              httpStatus: 400,
+              code: 'PROVIDER_INSUFFICIENT_BALANCE',
+              messageEn: `Provider available balance (${fromPiastresStrict(pAvailCents)} EGP) is below required Match Fee (${fromPiastresStrict(providerNetCents)} EGP).`,
+              messageAr: 'رصيد الصنايعي المتاح غير كافٍ لسداد رسوم المطابقة.',
+            };
           }
 
           let cBookCents = 0;
           let cResvCents = 0;
           let cAvailCents = 0;
           const cwd = customerWalletSnap.exists ? customerWalletSnap.data() ?? {} : {};
-          if (customerWalletSnap.exists || customerFeeCents > 0) {
+          if (customerWalletSnap.exists || recordedResvCents > 0 || customerNetCents > 0) {
             const cWalletCheck = extractValidWalletCents(
               customerWalletSnap.exists ? customerWalletSnap.data() : undefined
             );
@@ -1370,7 +2092,7 @@ export class FirestoreJobService {
             cAvailCents = cWalletCheck.availableCents;
           }
 
-          if (cResvCents < customerFeeCents) {
+          if (cResvCents < recordedResvCents) {
             return {
               ok: false as const,
               httpStatus: 409,
@@ -1380,15 +2102,32 @@ export class FirestoreJobService {
             };
           }
 
-          // Consume customer reservation + deduct provider fee atomically
-          const nextCBookCents = cBookCents - customerFeeCents;
-          const nextCResvCents = cResvCents - customerFeeCents;
-          const nextPBookCents = pBookCents - providerFeeCents;
-          const nextPAvailCents = pAvailCents - providerFeeCents;
+          // Customer solvency invariant (handles mid-window promo expiration without overdraft)
+          if (cAvailCents + recordedResvCents < customerNetCents) {
+            return {
+              ok: false as const,
+              httpStatus: 400,
+              code: 'CUSTOMER_INSUFFICIENT_BALANCE',
+              messageEn:
+                'Customer promotion credit is no longer active and available funds cannot cover the match fee (0 EGP charged).',
+              messageAr:
+                'انتهت صلاحية الرصيد الترويجي للعميل ولم يعد رصيده كافياً لتغطية رسوم المطابقة (لم يتم خصم أي رسوم).',
+            };
+          }
+
+          // Consume exact recorded customer reservation, settle net customer fee, and return any excess
+          // reservation back to availableBalance (or draw remaining shortfall from availableBalance if
+          // earmarked promo expired and customer has sufficient cash) — strictly in integer piastres.
+          const nextCResvCents = cResvCents - recordedResvCents;
+          const nextCAvailCents = cAvailCents + recordedResvCents - customerNetCents;
+          const nextCBookCents = cBookCents - customerNetCents;
+          const nextPBookCents = pBookCents - providerNetCents;
+          const nextPAvailCents = pAvailCents - providerNetCents;
           if (
             nextCBookCents < 0 ||
             nextCResvCents < 0 ||
-            nextCBookCents !== nextCResvCents + cAvailCents ||
+            nextCAvailCents < 0 ||
+            nextCBookCents !== nextCResvCents + nextCAvailCents ||
             nextPBookCents < 0 ||
             nextPAvailCents < 0 ||
             nextPBookCents !== pResvCents + nextPAvailCents
@@ -1402,13 +2141,14 @@ export class FirestoreJobService {
             };
           }
 
+          // Phase 2: Atomic writes
           tx.set(customerWalletRef, {
             ...cwd,
             ownerId: customerId,
             currency: 'EGP',
             bookBalance: fromPiastresStrict(nextCBookCents),
             reservedBalance: fromPiastresStrict(nextCResvCents),
-            availableBalance: fromPiastresStrict(cAvailCents),
+            availableBalance: fromPiastresStrict(nextCAvailCents),
             updatedAt: this.toTimestamp(nowIso),
           });
 
@@ -1434,6 +2174,19 @@ export class FirestoreJobService {
             });
           }
 
+          if (customerCoverageCents > 0 && customerPromo.promoId) {
+            tx.set(this.db.doc(`wallets/${customerId}/ledgers/led_promo_c_${jobId}`), {
+              id: `led_promo_c_${jobId}`,
+              ownerId: customerId,
+              entryType: 'PROMOTION_COVERAGE',
+              amount: fromPiastresStrict(customerCoverageCents),
+              idempotencyKey: `promo_c_${jobId}`,
+              promotionId: customerPromo.promoId,
+              note: `Promotion credit coverage (${customerPromo.promoCode ?? customerPromo.promoId}) for job ${jobId}`,
+              createdAt: this.toTimestamp(nowIso),
+            });
+          }
+
           if (providerFeeCents > 0) {
             tx.set(this.db.doc(`wallets/${providerId}/ledgers/led_match_p_${jobId}`), {
               id: `led_match_p_${jobId}`,
@@ -1443,6 +2196,52 @@ export class FirestoreJobService {
               idempotencyKey: `match_p_${jobId}`,
               note: `Provider Match Fee consumed on First-Valid-Accept for job ${jobId}`,
               createdAt: this.toTimestamp(nowIso),
+            });
+          }
+
+          if (providerCoverageCents > 0 && providerPromo.promoId) {
+            tx.set(this.db.doc(`wallets/${providerId}/ledgers/led_promo_p_${jobId}`), {
+              id: `led_promo_p_${jobId}`,
+              ownerId: providerId,
+              entryType: 'PROMOTION_COVERAGE',
+              amount: fromPiastresStrict(providerCoverageCents),
+              idempotencyKey: `promo_p_${jobId}`,
+              promotionId: providerPromo.promoId,
+              note: `Promotion credit coverage (${providerPromo.promoCode ?? providerPromo.promoId}) for job ${jobId}`,
+              createdAt: this.toTimestamp(nowIso),
+            });
+          }
+
+          if (customerPromo.promoRef && customerPromo.promoData) {
+            tx.set(customerPromo.promoRef, {
+              ...customerPromo.promoData,
+              status: 'USED',
+              earmarkedJobId: null,
+              usedAt: this.toTimestamp(nowIso),
+              usedOnMatchId: jobId,
+              updatedAt: this.toTimestamp(nowIso),
+            });
+          } else if (earmarkedPromoId) {
+            const expiredEarmarked = customerPromoCandidates.find((c) => c.id === earmarkedPromoId);
+            if (expiredEarmarked && expiredEarmarked.data.earmarkedJobId === jobId) {
+              tx.set(
+                expiredEarmarked.ref,
+                {
+                  earmarkedJobId: null,
+                  updatedAt: this.toTimestamp(nowIso),
+                },
+                { merge: true }
+              );
+            }
+          }
+
+          if (providerPromo.promoRef && providerPromo.promoData) {
+            tx.set(providerPromo.promoRef, {
+              ...providerPromo.promoData,
+              status: 'USED',
+              usedAt: this.toTimestamp(nowIso),
+              usedOnMatchId: jobId,
+              updatedAt: this.toTimestamp(nowIso),
             });
           }
 
@@ -1467,11 +2266,15 @@ export class FirestoreJobService {
             customerId,
             providerId,
             craftId,
-            activityType,
-            customerFee: fromCents(customerFeeCents),
-            providerFee: fromCents(providerFeeCents),
-            customerCoverage: 0,
-            providerCoverage: 0,
+            activityType: jobActivityType,
+            customerFee: fromPiastresStrict(customerFeeCents),
+            providerFee: fromPiastresStrict(providerFeeCents),
+            customerCoverage: fromPiastresStrict(customerCoverageCents),
+            providerCoverage: fromPiastresStrict(providerCoverageCents),
+            customerNetFee: fromPiastresStrict(customerNetCents),
+            providerNetFee: fromPiastresStrict(providerNetCents),
+            ...(customerPromo.promoId ? { customerPromotionId: customerPromo.promoId } : {}),
+            ...(providerPromo.promoId ? { providerPromotionId: providerPromo.promoId } : {}),
             communicationWindowHours,
             communicationExpiresAt: this.toTimestamp(communicationExpiresAtIso),
             ...(customerPhoneRevealed ? { customerPhoneRevealed } : {}),
@@ -1490,19 +2293,32 @@ export class FirestoreJobService {
               jobId,
               customerId,
               providerId,
-              customerFee: fromCents(customerFeeCents),
-              providerFee: fromCents(providerFeeCents),
+              customerFee: fromPiastresStrict(customerFeeCents),
+              providerFee: fromPiastresStrict(providerFeeCents),
+              customerCoverage: fromPiastresStrict(customerCoverageCents),
+              providerCoverage: fromPiastresStrict(providerCoverageCents),
+              customerNetFee: fromPiastresStrict(customerNetCents),
+              providerNetFee: fromPiastresStrict(providerNetCents),
+              customerPromotionId: customerPromo.promoId,
+              providerPromotionId: providerPromo.promoId,
               communicationWindowHours,
               communicationExpiresAt: communicationExpiresAtIso,
               customerPhoneRevealed,
               providerPhoneRevealed,
             },
           };
-        }),
+        });
+      },
       { maxAttempts: 5, baseDelayMs: 25, maxDelayMs: 600 }
     );
 
-    return retryRes.value;
+      return retryRes.value;
+    } catch (err) {
+      if (failureStage === 'lookup') {
+        return this.buildPromotionLookupFailure(err, 'accept');
+      }
+      throw err;
+    }
   }
 
   /**
@@ -2065,6 +2881,11 @@ export class FirestoreJobService {
               : 'ACTIVE',
       reservedAmountEgp: Number(d.reservedAmountEgp ?? 0),
       grossFeeEgp: Number(d.grossFeeEgp ?? 0),
+      promotionCreditId:
+        typeof d.promotionCreditId === 'string' && d.promotionCreditId.trim()
+          ? d.promotionCreditId.trim()
+          : null,
+      promotionCoverageEgp: Number(d.promotionCoverageEgp ?? 0),
       idempotencyKey: String(d.idempotencyKey ?? ''),
       createdAt: toIsoString(d.createdAt, fallbackIso),
       updatedAt: toIsoString(d.updatedAt, fallbackIso),
@@ -2153,8 +2974,8 @@ export function createJobsRouter(
         title: typeof body.title === 'string' ? body.title : '',
         description: typeof body.description === 'string' ? body.description : '',
         budgetText: typeof body.budgetText === 'string' ? body.budgetText : undefined,
-        lat: typeof body.lat === 'number' ? body.lat : undefined,
-        lng: typeof body.lng === 'number' ? body.lng : undefined,
+        lat: body.lat !== undefined ? (body.lat as number) : undefined,
+        lng: body.lng !== undefined ? (body.lng as number) : undefined,
         idempotencyKey,
       });
 

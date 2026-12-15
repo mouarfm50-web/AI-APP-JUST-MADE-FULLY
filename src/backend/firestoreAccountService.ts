@@ -617,6 +617,7 @@ export class FirestoreAccountService {
         .collection('promotions')
         .where('targetUserId', '==', uid)
         .where('status', '==', 'ACTIVE')
+        .where('validTo', '>', this.toTimestamp(nowIso))
         .orderBy('validTo', 'asc')
         .orderBy('__name__', 'asc')
         .limit(30)

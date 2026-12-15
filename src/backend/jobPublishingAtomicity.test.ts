@@ -95,7 +95,19 @@ function createJobTestDb(initialCustomerBalance = 100): IndexValidatingFirestore
     role: 'PROVIDER',
     accountStatus: 'ACTIVE',
     kycStatus: 'APPROVED',
+    isAvailable: true,
+    activityType: 'SERVICES',
+    lat: 30.0444,
+    lng: 31.2357,
+    customMatchRadiusMeters: 4000,
     createdAt: ts,
+    updatedAt: ts,
+  });
+  db.seed('users/prov_job_1/private/info', {
+    uid: 'prov_job_1',
+    primaryCategoryId: 'plumbing',
+    secondaryCategoryIds: [],
+    workRegionIds: ['cairo'],
     updatedAt: ts,
   });
   db.seed('wallets/prov_job_1', {
@@ -372,15 +384,18 @@ test('P3.10 & P3.11: Transient tx contention retry succeeds; hard failure leaves
   assert.equal(recovered.ok, true);
   assert.equal(db.countCollection('jobs'), 1);
 
-  // Inject hard permanent failure -> throws and leaves ZERO additional job or reservation
+  // Inject hard permanent failure -> fails closed (503 PROMOTION_LOOKUP_FAILED or thrown error)
+  // and leaves ZERO additional job or reservation
   db.setFaultInjector(() => {
     const err = new Error('14 UNAVAILABLE: Hard outage') as Error & { code?: number };
     err.code = 14;
     return err;
   });
 
-  await assert.rejects(() =>
-    service.publishJob({
+  let outageThrew = false;
+  let outageResult: Awaited<ReturnType<typeof service.publishJob>> | null = null;
+  try {
+    outageResult = await service.publishJob({
       actor: CUSTOMER_ACTOR,
       craftId: 'plumbing',
       activityType: 'SERVICES',
@@ -388,8 +403,15 @@ test('P3.10 & P3.11: Transient tx contention retry succeeds; hard failure leaves
       title: 'Failed outage job',
       description: 'Must leave zero partial state',
       idempotencyKey: 'pub_outage_fail',
-    })
-  );
+    });
+  } catch {
+    outageThrew = true;
+  }
+  if (!outageThrew) {
+    assert.ok(outageResult && !outageResult.ok);
+    assert.equal(outageResult.httpStatus, 503);
+    assert.equal(outageResult.code, 'PROMOTION_LOOKUP_FAILED');
+  }
   assert.equal(db.countCollection('jobs'), 1);
   assert.equal(db.countCollection('job_reservations'), 1);
   assert.equal(db.readRaw('wallets/cust_job_1')?.reservedBalance, 30);
