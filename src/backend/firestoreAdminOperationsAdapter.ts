@@ -52,6 +52,11 @@ import {
   releaseJobReservationStrictInTx,
   toPiastresStrict,
 } from './reservationRelease.ts';
+import {
+  normalizeAccountStatus,
+  type AccountDeletionSweepSummary,
+  type FirestoreAccountDeletionService,
+} from './firestoreAccountDeletionService.ts';
 
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 const MAX_WALLET_ADJUSTMENT_EGP = 100_000;
@@ -120,6 +125,12 @@ export interface AdminMaintenanceRunResult {
   nextCursorJob?: string | null;
   nextCursorPromo?: string | null;
   hasMore?: boolean;
+  processedDeletionsCount?: number;
+  completedDeletionsCount?: number;
+  blockedDeletionsCount?: number;
+  retriedDeletionsCount?: number;
+  failedDeletionsCount?: number;
+  hasMoreDeletions?: boolean;
 }
 
 export type ShortfallRecoverySource = 'WALLET_DEBIT' | 'EXTERNAL_SETTLEMENT';
@@ -479,6 +490,8 @@ export interface FirestoreAdminOperationsBackend {
     moderationNote?: string;
     nowIso?: string;
   }): Promise<AdminOpResult<{ review: AdminReviewRecord }>>;
+
+  setAccountDeletionService(service: FirestoreAccountDeletionService): void;
 }
 
 function normalizeEmail(email: string | undefined | null): string {
@@ -580,15 +593,22 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
   private readonly db: ProfileReviewFirestoreClient;
   private readonly toTimestamp: FirestoreTimestampFactory;
   private readonly envSource: () => Record<string, string | undefined>;
+  private accountDeletionService?: FirestoreAccountDeletionService;
 
   constructor(options: {
     db: ProfileReviewFirestoreClient;
     toTimestamp?: FirestoreTimestampFactory;
     envSource?: () => Record<string, string | undefined>;
+    accountDeletionService?: FirestoreAccountDeletionService;
   }) {
     this.db = options.db;
     this.toTimestamp = options.toTimestamp ?? ((iso) => new Date(iso));
     this.envSource = options.envSource ?? (() => process.env);
+    this.accountDeletionService = options.accountDeletionService;
+  }
+
+  setAccountDeletionService(service: FirestoreAccountDeletionService): void {
+    this.accountDeletionService = service;
   }
 
   /**
@@ -2163,9 +2183,27 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
       if (promoOutcome.value) expiredCreditsCount += 1;
     }
 
-    const hasMore = hasMoreJobs || hasMorePromos;
+    // 7C. Process due / retryable / stale-lease Account Deletion requests via unified maintenance worker
+    let deletionSweep: AccountDeletionSweepSummary = {
+      processedDeletionsCount: 0,
+      completedDeletionsCount: 0,
+      blockedDeletionsCount: 0,
+      retriedDeletionsCount: 0,
+      failedDeletionsCount: 0,
+      skippedDeletionsCount: 0,
+      hasMoreDeletions: false,
+    };
+    if (this.accountDeletionService) {
+      deletionSweep = await this.accountDeletionService.processDueDeletions({
+        workerId: `${params.mode.toLowerCase()}:${runId}`,
+        batchLimit,
+        nowIso,
+      });
+    }
 
-    // 7C. Record durable COMPLETED maintenance run + immutable audit log
+    const hasMore = hasMoreJobs || hasMorePromos || deletionSweep.hasMoreDeletions;
+
+    // 7D. Record durable COMPLETED maintenance run + immutable audit log
     const auditId = `aud_maint_${shortSha256(`${runId}:${nowIso}`, 24)}`;
     const auditRef = this.db.doc(`audit_logs/${auditId}`);
     const reconciliationIdsList = Array.from(reconciliationJobIds);
@@ -2181,6 +2219,12 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
         reconciliationFlaggedCount,
         reconciliationJobIds: reconciliationIdsList,
         expiredCreditsCount,
+        processedDeletionsCount: deletionSweep.processedDeletionsCount,
+        completedDeletionsCount: deletionSweep.completedDeletionsCount,
+        blockedDeletionsCount: deletionSweep.blockedDeletionsCount,
+        retriedDeletionsCount: deletionSweep.retriedDeletionsCount,
+        failedDeletionsCount: deletionSweep.failedDeletionsCount,
+        hasMoreDeletions: deletionSweep.hasMoreDeletions,
         cursorJobId: nextCursorJobId,
         cursorPromoId: nextCursorPromoId,
         nextCursorJob,
@@ -2196,7 +2240,7 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
           params.mode === 'SCHEDULER' ? 'SCHEDULED_MAINTENANCE_RUN' : 'ADMIN_MAINTENANCE_RUN',
         targetType: 'SYSTEM',
         targetId: runId,
-        summary: `Maintenance run ${runId} (${params.mode}): expiredJobs=${expiredJobsCount}, releasedReservations=${releasedReservationsCount}, reconciliationFlagged=${reconciliationFlaggedCount}, expiredPromotions=${expiredCreditsCount}, hasMore=${hasMore}.`,
+        summary: `Maintenance run ${runId} (${params.mode}): expiredJobs=${expiredJobsCount}, releasedReservations=${releasedReservationsCount}, reconciliationFlagged=${reconciliationFlaggedCount}, expiredPromotions=${expiredCreditsCount}, deletionsProcessed=${deletionSweep.processedDeletionsCount} (completed=${deletionSweep.completedDeletionsCount}, blocked=${deletionSweep.blockedDeletionsCount}, failed=${deletionSweep.failedDeletionsCount}), hasMore=${hasMore}.`,
         createdAt: this.toTimestamp(nowIso),
       });
     });
@@ -2213,6 +2257,12 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
         reconciliationFlaggedCount,
         reconciliationJobIds: reconciliationIdsList,
         expiredCreditsCount,
+        processedDeletionsCount: deletionSweep.processedDeletionsCount,
+        completedDeletionsCount: deletionSweep.completedDeletionsCount,
+        blockedDeletionsCount: deletionSweep.blockedDeletionsCount,
+        retriedDeletionsCount: deletionSweep.retriedDeletionsCount,
+        failedDeletionsCount: deletionSweep.failedDeletionsCount,
+        hasMoreDeletions: deletionSweep.hasMoreDeletions,
         cursorJobId: nextCursorJobId,
         cursorPromoId: nextCursorPromoId,
         nextCursorJob,
@@ -3126,7 +3176,7 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
       const wd = walletSnaps[idx]?.exists ? walletSnaps[idx].data() ?? {} : {};
       const role: 'CUSTOMER' | 'PROVIDER' | 'ADMIN' =
         ud.role === 'PROVIDER' ? 'PROVIDER' : ud.role === 'ADMIN' ? 'ADMIN' : 'CUSTOMER';
-      const accountStatus: AccountStatus = ud.accountStatus === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE';
+      const accountStatus: AccountStatus = normalizeAccountStatus(ud.accountStatus);
       const wCheck = extractValidWalletCents(wd);
       const item: AdminAccountSummaryRecord = {
         uid: doc.id,

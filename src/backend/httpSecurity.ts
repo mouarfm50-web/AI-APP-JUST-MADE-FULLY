@@ -38,6 +38,7 @@ export interface RateLimitOverrides {
   admin?: Partial<RouteRateLimitConfig>;
   marketplaceConfig?: Partial<RouteRateLimitConfig>;
   internalMaintenance?: Partial<RouteRateLimitConfig>;
+  accountDeletion?: Partial<RouteRateLimitConfig>;
 }
 
 export interface HttpSecurityOptions {
@@ -75,6 +76,7 @@ const DEFAULT_RATE_LIMITS: Record<keyof RateLimitOverrides, RouteRateLimitConfig
   admin: { windowMs: 60_000, maxPerIdentity: 60, maxPerIp: 120 },
   marketplaceConfig: { windowMs: 60_000, maxPerIdentity: 120, maxPerIp: 240 },
   internalMaintenance: { windowMs: 60_000, maxPerIdentity: 15, maxPerIp: 30 },
+  accountDeletion: { windowMs: 60_000, maxPerIdentity: 15, maxPerIp: 45 },
 };
 
 export function normalizeOrigin(raw: string | undefined | null): string | null {
@@ -404,6 +406,7 @@ export interface RouteRateLimiters {
   admin: RequestHandler;
   marketplaceConfig: RequestHandler;
   internalMaintenance: RequestHandler;
+  accountDeletion: RequestHandler;
 }
 
 export function createRouteRateLimiters(options?: {
@@ -466,6 +469,11 @@ export function createRouteRateLimiters(options?: {
     internalMaintenance: createTwoLayerRouteLimiter(
       'internal_maintenance',
       mergeCfg('internalMaintenance'),
+      options?.resolveIdentityUid
+    ),
+    accountDeletion: createTwoLayerRouteLimiter(
+      'account_deletion',
+      mergeCfg('accountDeletion'),
       options?.resolveIdentityUid
     ),
   };

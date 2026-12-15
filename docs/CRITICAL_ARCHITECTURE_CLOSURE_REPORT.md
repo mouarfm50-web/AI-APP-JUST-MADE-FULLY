@@ -1,13 +1,13 @@
 # Sanayee (`سوق الصنايعية`) — Critical Architecture Closure Report
 
-**Date:** 2026-12-13  
+**Date:** 2026-12-15  
 **Repository:** `mouarfm50-web/AI-APP-JUST-MADE-FULLY`  
 **Previous Baseline Commit:** `3ca9678a10f759fda38ab62c10a2af36450e4e09`  
 **Firebase / GCP Project ID:** `scenic-slate-d4cnq`  
 **Named Firestore Database ID:** `ai-studio-remixsanayeecraf-80c59a5b-b59d-4fbd-8780-44e112b992d0`  
 **Authoritative Founder Ownership Model:** `/platform_ownership/founder` (one-time locked bootstrap + atomic two-step transfer via `/founder_transfers/{transferId}`; **zero permanent email bypasses**)
 
-> **Honest Verification Scope Notice:** All code, security rules, regression & qualification tests (`118/118` across 17 test suites), synthetic stress & resilience scenarios (`14/14` across 30 runs), static builds, dependency audits, and isolated Node 22 fail-closed boot checks are **IMPLEMENTED** and **LOCALLY TESTED**. Firebase Local Emulator execution is **BLOCKED BY ENVIRONMENT** (`Error: Could not spawn java -version` — no Java JRE installed in container), live Cloud Firestore / Cloud Run staging verification is **BLOCKED BY ENVIRONMENT / REQUIRES FOUNDER ACTION** (`7 PERMISSION_DENIED` on shared AI Studio sandbox SA), and GitHub commit/push is **BLOCKED BY ENVIRONMENT / REQUIRES FOUNDER ACTION** (no `.git` directory in workspace). No deployments, billing changes, or rule/index pushes were executed.
+> **Honest Verification Scope Notice:** All code, security rules, regression & qualification tests (`227/227` across all `src/**/*.test.ts` suites including 28 Account Deletion & Data Retention tests), synthetic stress & resilience scenarios (`14/14` across 30 runs), static builds (`vite build`), TypeScript (`tsc --noEmit`), and Firestore rules ESLint checks are **IMPLEMENTED** and **LOCALLY TESTED**. Firebase Local Emulator execution is **BLOCKED BY ENVIRONMENT** (`Error: Could not spawn java -version` — no Java JRE installed in container), live Cloud Firestore / Cloud Run / IAM / Scheduler staging deployment is **NOT EXECUTED** (Workspace Only scope), and GitHub commit/push is **NOT EXECUTED**. No deployments, billing changes, or remote rule/index pushes were executed.
 
 ---
 
@@ -24,6 +24,7 @@
 | **Phase 2 & 3** | **Strict Match Fee Reservation Release & Accept** | `Math.min()` silent balance truncation in reservation release masked ledger/wallet discrepancies as `RELEASED`; `acceptJobForMatch` lacked strict `job_reservations/{jobId}` integrity checks. | `src/backend/reservationRelease.ts`, `src/backend/firestoreAdminOperationsAdapter.ts`, `src/backend/firestoreJobService.ts`, `firestore.rules`, `firebase-blueprint.json` | `IMPLEMENTED`, `LOCALLY TESTED` (`reservationRelease.test.ts` + `jobPublishingAtomicity.test.ts`) |
 | **Phase 4** | **Reversal Shortfall Lifecycle Reconciliation** | `reversal_shortfalls/{paymentId}` lacked exposed API reconciliation routes and canonical lifecycle tracking (`originalAmountEgp`, `reversedAmountEgp`, `outstandingAmountEgp`, `recoveryLedgerEntryIds`, `recoveryIds`, `closedAt`, `closedBy`). | `src/backend/firestorePaymobAdapter.ts`, `src/backend/firestoreAdminOperationsAdapter.ts`, `src/backend/profileReviewAdmin.ts`, `firestore.rules`, `firebase-blueprint.json` | `IMPLEMENTED`, `LOCALLY TESTED` (`shortfallLifecycle.test.ts` 10 scenarios) |
 | **Phase 6 & 7** | **Cross-System Concurrency & Schema Parity** | Concurrent ownership accept races, simultaneous reservation cancel vs accept races, replay/tampered Paymob HMAC cases, and `firestore.rules` / `firebase-blueprint.json` sync for newly hardened collections. | `src/backend/concurrencyQualification.test.ts`, `firestore.rules`, `firebase-blueprint.json`, `FOUNDER_OWNERSHIP_TRANSFER_AND_APPLICATION_HANDOVER.md` | `IMPLEMENTED`, `LOCALLY TESTED` (`concurrencyQualification.test.ts` + `eslint firestore.rules`) |
+| **Account Deletion v1.0** | **Account Deletion & Data Retention** | End-to-end 30-day grace lifecycle (`PENDING_DELETION` -> `DELETION_PROCESSING`/`DELETION_BLOCKED` -> `DELETED`), fresh re-auth (`auth_time <= 300s`), token revocation, wallet forfeiture ledger, open/draft & promo cleanup, Sole Founder/match/Paymob/dispute/`securityHold` blockers, 7-step checkpointed worker (`maintenance/run`), verified Storage cleanup, and bilingual AR/EN UX. | `src/backend/firestoreAccountDeletionService.ts`, `src/backend/firebaseAdminAuth.ts`, `server.ts`, `src/components/AccountDeletionPanel.tsx`, `src/lib/accountDeletionClient.ts`, `firestore.rules`, `firestore.indexes.json`, `docs/ACCOUNT_DELETION_AND_DATA_RETENTION.md` | `IMPLEMENTED`, `LOCALLY TESTED` (`src/backend/accountDeletion.test.ts`: 28/28 pass; full suite: 227/227 pass) |
 
 ---
 
@@ -166,7 +167,8 @@ firebase emulators:start --only firestore,auth
 ```bash
 firebase use scenic-slate-d4cnq
 firebase deploy --only firestore:rules,firestore:indexes
-# Confirm all 30 composite indexes reach READY state (fieldOverrides omitted for Enterprise Edition)
+# Confirm all 34 composite indexes reach READY state (fieldOverrides omitted for Enterprise Edition)
+# Ensure full-app Cloud Run SA also has roles/firebaseauth.admin & roles/storage.objectAdmin and Cloud Scheduler triggers POST /api/internal/maintenance/run (see docs/ACCOUNT_DELETION_AND_DATA_RETENTION.md)
 # Then run the one-time Founder bootstrap & immediately disable FOUNDER_BOOTSTRAP_ENABLED
 # (see FOUNDER_OWNERSHIP_TRANSFER_AND_APPLICATION_HANDOVER.md).
 ```

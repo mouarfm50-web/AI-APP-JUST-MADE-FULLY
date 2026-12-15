@@ -30,8 +30,9 @@ import {
 } from '../i18n/translations';
 import { ConfirmDialog } from './ConfirmDialog';
 import { WalletPanel } from './WalletPanel';
+import { AccountDeletionPanel } from './AccountDeletionPanel';
 
-export type CustomerTab = 'request' | 'jobs' | 'wallet';
+export type CustomerTab = 'request' | 'jobs' | 'wallet' | 'account';
 
 interface CustomerWorkspaceProps {
   state: MarketplaceState;
@@ -56,7 +57,9 @@ interface CustomerWorkspaceProps {
   onCancelOpenJob: (jobId: string) => void;
   onDeleteDraftJob: (jobId: string) => void;
   signedInUid?: string | null;
+  signedInEmail?: string | null;
   signedInDisplayName?: string | null;
+  signedInEmailVerified?: boolean;
   cloudWalletBalance?: {
     bookBalance: number;
     reservedBalance: number;
@@ -64,6 +67,8 @@ interface CustomerWorkspaceProps {
   } | null;
   onSwitchToSignedInCustomer?: () => void;
   onRefreshCloudState?: () => Promise<void> | void;
+  onSignOut?: () => Promise<void> | void;
+  onSignInRequested?: () => Promise<void> | void;
   onTopUp: (amountEgp: number, idempotencyKey: string) => void;
   onOpenMatch: (match: MatchRecord) => void;
 }
@@ -80,10 +85,14 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
   onCancelOpenJob,
   onDeleteDraftJob,
   signedInUid,
+  signedInEmail,
   signedInDisplayName,
+  signedInEmailVerified,
   cloudWalletBalance,
   onSwitchToSignedInCustomer,
   onRefreshCloudState,
+  onSignOut,
+  onSignInRequested,
   onTopUp,
   onOpenMatch,
 }) => {
@@ -417,6 +426,18 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
             }`}
           >
             {isAr ? 'المحفظة التشغيلية' : 'Operational Wallet'}
+          </button>
+          <button
+            type="button"
+            data-testid="customer-tab-account"
+            onClick={() => onTabChange('account')}
+            className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+              activeTab === 'account'
+                ? 'bg-white text-[#14171A] shadow-xs'
+                : 'text-stone-600 hover:text-[#14171A]'
+            }`}
+          >
+            {isAr ? 'إدارة وحذف الحساب' : 'Account & Deletion'}
           </button>
         </div>
 
@@ -1008,6 +1029,28 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
           onSwitchToSignedInCustomer={onSwitchToSignedInCustomer}
           onRefreshCloudState={onRefreshCloudState}
           onTopUp={onTopUp}
+        />
+      )}
+
+      {/* TAB 4: Account & Deletion */}
+      {activeTab === 'account' && (
+        <AccountDeletionPanel
+          locale={locale}
+          nowMs={nowMs}
+          signedInUser={
+            signedInUid
+              ? {
+                  uid: signedInUid,
+                  email: signedInEmail ?? customer.email,
+                  displayName: signedInDisplayName ?? customer.fullNameEn,
+                  emailVerified: signedInEmailVerified,
+                }
+              : null
+          }
+          accountStatus={customer.accountStatus}
+          onAccountStatusChanged={onRefreshCloudState}
+          onSignOut={onSignOut}
+          onSignInRequested={onSignInRequested}
         />
       )}
 

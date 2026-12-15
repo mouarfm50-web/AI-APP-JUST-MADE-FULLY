@@ -13,7 +13,13 @@ export type ProfileReviewDecisionType =
   | 'REJECTED'
   | 'CHANGES_REQUESTED';
 
-export type AccountStatus = 'ACTIVE' | 'SUSPENDED';
+export type AccountStatus =
+  | 'ACTIVE'
+  | 'SUSPENDED'
+  | 'PENDING_DELETION'
+  | 'DELETION_PROCESSING'
+  | 'DELETION_BLOCKED'
+  | 'DELETED';
 
 export type KycStatus =
   | 'DRAFT'
@@ -50,7 +56,8 @@ export type LedgerEntryType =
   | 'MATCH_FEE'
   | 'PROMOTION_COVERAGE'
   | 'TECHNICAL_REFUND'
-  | 'ADMIN_ADJUSTMENT';
+  | 'ADMIN_ADJUSTMENT'
+  | 'ACCOUNT_DELETION_FORFEIT';
 
 export type PromotionTargetRole = 'CUSTOMER' | 'PROVIDER';
 
@@ -515,3 +522,105 @@ export interface WalletSummary {
   activeReservationsCount: number;
   activePromotionCreditsCount: number;
 }
+
+export type AccountDeletionRequestStatus =
+  | 'PENDING_DELETION'
+  | 'DELETION_PROCESSING'
+  | 'DELETION_BLOCKED'
+  | 'CANCELLED'
+  | 'DELETED';
+
+export type DeletionBlockerCode =
+  | 'SOLE_FOUNDER_OWNERSHIP'
+  | 'ACTIVE_MATCH_OBLIGATION'
+  | 'PENDING_PAYMOB_TRANSACTION'
+  | 'ACTIVE_REFUND_OR_SETTLEMENT'
+  | 'OPEN_DISPUTE'
+  | 'SECURITY_RESTRICTION'
+  | 'WALLET_INTEGRITY_FAILURE'
+  | 'STORAGE_CLEANUP_RETRY_PENDING'
+  | 'AUTH_CLEANUP_RETRY_PENDING';
+
+export type DeletionBlockerCategory =
+  | 'PERMANENT_USER_ACTION'
+  | 'TEMPORARY_RETRYABLE'
+  | 'TECHNICAL_RETRYABLE'
+  | 'INTEGRITY_FAILURE';
+
+export interface AccountDeletionBlocker {
+  code: DeletionBlockerCode;
+  category: DeletionBlockerCategory;
+  messageEn: string;
+  messageAr: string;
+  actionRequiredEn: string;
+  actionRequiredAr: string;
+}
+
+export interface AccountDeletionStepsCompleted {
+  financialClosure: boolean;
+  personalDataCleanup: boolean;
+  storageCleanup: boolean;
+  firebaseAuthCleanup: boolean;
+  finalized: boolean;
+}
+
+export interface AccountDeletionRequestRecord {
+  id: string;
+  uid: string;
+  role: 'CUSTOMER' | 'PROVIDER';
+  status: AccountDeletionRequestStatus;
+  requestedAt: string;
+  gracePeriodEndsAt: string;
+  cancelledAt: string | null;
+  cancelledBy: string | null;
+  processedAt: string | null;
+  currency: 'EGP';
+  balanceAtRequest: number;
+  balanceAtExecution: number | null;
+  acknowledgedBalanceForfeiture: boolean;
+  acknowledgedAt: string | null;
+  forfeitLedgerEntryId: string | null;
+  anonymizedRef: string | null;
+  blockReasons: AccountDeletionBlocker[];
+  lastBlockerCheckAt: string | null;
+  nextRetryAt: string | null;
+  processingLeaseOwner: string | null;
+  processingLeaseExpiresAt: string | null;
+  attempts: number;
+  lastError: string | null;
+  failedStep: string | null;
+  refreshTokensRevoked: boolean;
+  cancelledOpenJobsCount: number;
+  cancelledDraftJobsCount: number;
+  releasedPromotionsCount: number;
+  expiredPromotionsCount: number;
+  pendingStorageObjectPaths: string[];
+  deletedStorageObjectPaths: string[];
+  stepsCompleted: AccountDeletionStepsCompleted;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AccountDeletionStatusSnapshot {
+  uid: string;
+  accountStatus: AccountStatus;
+  currency: 'EGP';
+  wallet: {
+    bookBalance: number;
+    reservedBalance: number;
+    availableBalance: number;
+  };
+  requiresForfeitureAcknowledgment: boolean;
+  gracePeriodDays: number;
+  reauthMaxAgeSeconds: number;
+  confirmationPhrases: {
+    en: string;
+    ar: string;
+  };
+  canRequestDeletion: boolean;
+  canCancelDeletion: boolean;
+  remainingGracePeriodMs: number | null;
+  activeRequest: AccountDeletionRequestRecord | null;
+  blockers: AccountDeletionBlocker[];
+}
+

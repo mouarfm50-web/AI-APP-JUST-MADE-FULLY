@@ -2,6 +2,7 @@ import { initializeApp } from 'firebase/app';
 import {
   getAuth,
   GoogleAuthProvider,
+  reauthenticateWithPopup,
   signInWithPopup,
   signOut,
   onAuthStateChanged,
@@ -154,6 +155,27 @@ export async function signInWithGoogle(): Promise<{ user: User | null; error?: s
     const message = error instanceof Error ? error.message : 'Google Sign-In failed';
     console.error('Google Sign-In failed:', error);
     return { user: null, error: message };
+  }
+}
+
+export async function reauthenticateWithGoogle(): Promise<{
+  ok: boolean;
+  user: User | null;
+  idToken?: string;
+  error?: string;
+}> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    return { ok: false, user: null, error: 'UNAUTHENTICATED' };
+  }
+  try {
+    const result = await reauthenticateWithPopup(currentUser, googleProvider);
+    const idToken = await result.user.getIdToken(true);
+    return { ok: true, user: result.user, idToken };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Google re-authentication failed';
+    console.error('Google re-authentication failed:', error);
+    return { ok: false, user: null, error: message };
   }
 }
 

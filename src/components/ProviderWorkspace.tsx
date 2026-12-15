@@ -27,8 +27,9 @@ import {
 } from '../i18n/translations';
 import { WalletPanel } from './WalletPanel';
 import { ImageUploadField } from './ImageUploadField';
+import { AccountDeletionPanel } from './AccountDeletionPanel';
 
-export type ProviderTab = 'feed' | 'matches' | 'profile' | 'wallet';
+export type ProviderTab = 'feed' | 'matches' | 'profile' | 'wallet' | 'account';
 
 interface ProviderWorkspaceProps {
   state: MarketplaceState;
@@ -80,7 +81,7 @@ interface ProviderWorkspaceProps {
   ) => void;
   onTopUp: (amountEgp: number, idempotencyKey: string) => void;
   onOpenMatch: (match: MatchRecord) => void;
-  signedInUser?: { uid: string; email: string; displayName: string } | null;
+  signedInUser?: { uid: string; email: string; displayName: string; emailVerified?: boolean } | null;
   hasCloudProviderProfile?: boolean;
   cloudWalletBalance?: {
     bookBalance: number;
@@ -105,6 +106,8 @@ interface ProviderWorkspaceProps {
   }) => Promise<{ ok: boolean; message?: string }>;
   onSwitchToSignedInProvider?: () => void;
   onRefreshCloudState?: () => Promise<void> | void;
+  onSignOut?: () => Promise<void> | void;
+  onSignInRequested?: () => Promise<void> | void;
 }
 
 export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
@@ -129,6 +132,8 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
   onActivateCloudProvider,
   onSwitchToSignedInProvider,
   onRefreshCloudState,
+  onSignOut,
+  onSignInRequested,
 }) => {
   const isAr = locale === 'ar';
   const nowIso = new Date(nowMs).toISOString();
@@ -1158,6 +1163,18 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
         >
           {isAr ? 'المحفظة التشغيلية' : 'Operational Wallet'}
         </button>
+        <button
+          type="button"
+          data-testid="provider-tab-account"
+          onClick={() => onTabChange('account')}
+          className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+            activeTab === 'account'
+              ? 'bg-white text-[#14171A] shadow-xs'
+              : 'text-stone-600 hover:text-[#14171A]'
+          }`}
+        >
+          {isAr ? 'إدارة وحذف الحساب' : 'Account & Deletion'}
+        </button>
       </div>
 
       {/* TAB 1: Live Broadcast Discovery Feed */}
@@ -1837,6 +1854,19 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
           onSwitchToSignedInCustomer={onSwitchToSignedInProvider}
           onRefreshCloudState={onRefreshCloudState}
           onTopUp={onTopUp}
+        />
+      )}
+
+      {/* TAB 5: Account & Deletion */}
+      {activeTab === 'account' && (
+        <AccountDeletionPanel
+          locale={locale}
+          nowMs={nowMs}
+          signedInUser={signedInUser ?? null}
+          accountStatus={provider.accountStatus}
+          onAccountStatusChanged={onRefreshCloudState}
+          onSignOut={onSignOut}
+          onSignInRequested={onSignInRequested}
         />
       )}
     </div>

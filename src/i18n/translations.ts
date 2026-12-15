@@ -74,13 +74,15 @@ export function labelKycStatus(status: KycStatus, locale: Locale): string {
 }
 
 export function labelAccountStatus(status: AccountStatus, locale: Locale): string {
-  return status === 'ACTIVE'
-    ? locale === 'ar'
-      ? 'نشط'
-      : 'Active'
-    : locale === 'ar'
-    ? 'معلق'
-    : 'Suspended';
+  const map: Record<AccountStatus, { ar: string; en: string }> = {
+    ACTIVE: { ar: 'نشط', en: 'Active' },
+    SUSPENDED: { ar: 'معلق', en: 'Suspended' },
+    PENDING_DELETION: { ar: 'قيد الحذف (فترة السماح)', en: 'Pending Deletion' },
+    DELETION_PROCESSING: { ar: 'جارٍ تنفيذ الحذف', en: 'Deletion Processing' },
+    DELETION_BLOCKED: { ar: 'الحذف معلّق بانتظار إنهاء التزامات', en: 'Deletion Blocked' },
+    DELETED: { ar: 'حساب محذوف', en: 'Deleted Account' },
+  };
+  return (map[status] ?? map.SUSPENDED)[locale];
 }
 
 export function labelUserRole(role: UserRole, locale: Locale): string {
@@ -129,6 +131,7 @@ export function labelLedgerType(type: LedgerEntryType, locale: Locale): string {
     PROMOTION_COVERAGE: { ar: 'تغطية ترويجية', en: 'Promo Coverage' },
     TECHNICAL_REFUND: { ar: 'استرداد تقني', en: 'Technical Refund' },
     ADMIN_ADJUSTMENT: { ar: 'تسوية إدارية', en: 'Admin Adjustment' },
+    ACCOUNT_DELETION_FORFEIT: { ar: 'تسوية إغلاق رصيد عند حذف الحساب', en: 'Account Deletion Balance Forfeit' },
   };
   return map[type][locale];
 }

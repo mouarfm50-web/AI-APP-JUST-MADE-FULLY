@@ -43,6 +43,10 @@ import {
   toPiastresStrict,
   type ReservationDiscrepancyCode,
 } from './reservationRelease.ts';
+import {
+  buildInactiveAccountRejection,
+  normalizeAccountStatus,
+} from './firestoreAccountDeletionService.ts';
 
 function parseStrictExpiryMs(raw: unknown): number | null {
   if (raw === null || raw === undefined) return null;
@@ -727,13 +731,11 @@ export class FirestoreJobService {
             }
 
             if (userData.accountStatus !== 'ACTIVE') {
-              return {
-                ok: false as const,
-                httpStatus: 403,
-                code: 'ACCOUNT_SUSPENDED',
-                messageEn: 'Suspended accounts cannot publish new jobs.',
-                messageAr: 'لا يمكن للحسابات الموقوفة نشر طلبات جديدة.',
-              };
+              return buildInactiveAccountRejection(
+                userData.accountStatus,
+                'publish new jobs',
+                'نشر طلبات جديدة'
+              );
             }
 
             // Idempotency replay vs payload conflict check
@@ -1874,13 +1876,11 @@ export class FirestoreJobService {
 
           const cd = customerSnap.exists ? customerSnap.data() ?? {} : {};
           if (customerSnap.exists && cd.accountStatus && cd.accountStatus !== 'ACTIVE') {
-            return {
-              ok: false as const,
-              httpStatus: 403,
-              code: 'ACCOUNT_SUSPENDED',
-              messageEn: 'Customer account is suspended; match cannot proceed.',
-              messageAr: 'حساب العميل معلق حالياً ولا يمكن إتمام المطابقة.',
-            };
+            return buildInactiveAccountRejection(
+              cd.accountStatus,
+              'complete job matching',
+              'إتمام المطابقة على هذا الطلب'
+            );
           }
 
           const providerPromoCandidates: CandidatePromotionSnapshot[] = [];
@@ -2629,13 +2629,11 @@ export class FirestoreJobService {
 
           const senderData = senderSnap.data()!;
           if (senderData.accountStatus !== 'ACTIVE') {
-            return {
-              ok: false as const,
-              httpStatus: 403,
-              code: 'ACCOUNT_SUSPENDED',
-              messageEn: 'Your account is suspended; chat is currently read-only.',
-              messageAr: 'حسابك معلق حالياً؛ المحادثة متاحة للقراءة فقط.',
-            };
+            return buildInactiveAccountRejection(
+              senderData.accountStatus,
+              'send chat messages',
+              'إرسال رسائل في المحادثة'
+            );
           }
 
           const { communicationExpiresAtIso } = this.resolveMatchExpiresAtIso(md, nowIso);
@@ -2822,13 +2820,11 @@ export class FirestoreJobService {
           };
         }
         if (ud.accountStatus !== 'ACTIVE') {
-          return {
-            ok: false as const,
-            httpStatus: 403,
-            code: 'ACCOUNT_SUSPENDED',
-            messageEn: 'Suspended accounts cannot save drafts.',
-            messageAr: 'لا يمكن للحسابات الموقوفة حفظ مسودات.',
-          };
+          return buildInactiveAccountRejection(
+            ud.accountStatus,
+            'save job drafts',
+            'حفظ مسودات الطلبات'
+          );
         }
         if (existingSnap.exists && existingSnap.data()) {
           const ex = existingSnap.data()!;
@@ -2925,9 +2921,17 @@ export class FirestoreJobService {
 
     const customerId = params.actor.uid;
     const jobRef = this.db.doc(`jobs/${jobId}`);
+    const userRef = this.db.doc(`users/${customerId}`);
     const retryRes = await runWithContentionRetry(() =>
       this.db.runTransaction(async (tx) => {
-        const snap = await tx.get(jobRef);
+        const [snap, userSnap] = await Promise.all([tx.get(jobRef), tx.get(userRef)]);
+        if (userSnap.exists && normalizeAccountStatus(userSnap.data()?.accountStatus) !== 'ACTIVE') {
+          return buildInactiveAccountRejection(
+            userSnap.data()?.accountStatus,
+            'delete draft jobs',
+            'حذف مسودات الطلبات'
+          );
+        }
         if (!snap.exists || !snap.data()) {
           return {
             ok: false as const,
@@ -3054,14 +3058,12 @@ export class FirestoreJobService {
             messageAr: 'يحق للعميل صاحب المطابقة فقط إرسال التقييم.',
           };
         }
-        if (userSnap.exists && userSnap.data()?.accountStatus === 'SUSPENDED') {
-          return {
-            ok: false as const,
-            httpStatus: 403,
-            code: 'ACCOUNT_SUSPENDED',
-            messageEn: 'Suspended accounts cannot submit reviews.',
-            messageAr: 'لا يمكن للحسابات الموقوفة إرسال تقييمات.',
-          };
+        if (userSnap.exists && normalizeAccountStatus(userSnap.data()?.accountStatus) !== 'ACTIVE') {
+          return buildInactiveAccountRejection(
+            userSnap.data()?.accountStatus,
+            'submit reviews',
+            'إرسال التقييمات'
+          );
         }
         if (reviewSnap.exists && reviewSnap.data()) {
           return {

@@ -59,6 +59,15 @@ export interface PaymobRouterOptions {
   requirePersistence?: boolean;
   resolveActor?: (req: Request) => Promise<PaymobActorResolution> | PaymobActorResolution;
   isFullAdmin?: (actor: PaymobAuthenticatedActor) => Promise<boolean> | boolean;
+  assertAccountActive?: (
+    uid: string
+  ) =>
+    | Promise<
+        | { ok: true }
+        | { ok: false; httpStatus: number; code: string; messageEn: string; messageAr: string }
+      >
+    | { ok: true }
+    | { ok: false; httpStatus: number; code: string; messageEn: string; messageAr: string };
 }
 
 function asyncRoute(
@@ -187,6 +196,19 @@ export function createPaymobRouter(
           return;
         }
         userId = actor.uid;
+      }
+
+      if (userId && options?.assertAccountActive) {
+        const activeCheck = await options.assertAccountActive(userId);
+        if (!activeCheck.ok) {
+          res.status(activeCheck.httpStatus).json({
+            ok: false,
+            code: activeCheck.code,
+            messageEn: activeCheck.messageEn,
+            messageAr: activeCheck.messageAr,
+          });
+          return;
+        }
       }
 
       const amountEgp = Number(body.amountEgp);
@@ -632,6 +654,7 @@ export function createApiApp(
     adminRouter?: express.Router;
     jobsRouter?: express.Router;
     meRouter?: express.Router;
+    accountDeletionRouter?: express.Router;
     internalMaintenanceHandler?: (req: Request, res: Response) => Promise<void> | void;
     marketplaceConfigProvider?: () => Promise<unknown> | unknown;
     paymobOptions?: PaymobRouterOptions;
@@ -819,6 +842,12 @@ export function createApiApp(
     // AUD-01: Never allow /api/me/* to fall through to Vite SPA HTML
     app.use('/api/me', createPersistenceRequiredRouter('account'));
   }
+  if (options?.accountDeletionRouter) {
+    app.use('/api/account', rateLimiters.accountDeletion, options.accountDeletionRouter);
+  } else {
+    // Fail-closed JSON 503 when account deletion persistence is unmounted
+    app.use('/api/account', createPersistenceRequiredRouter('account deletion'));
+  }
 
   // AUD-01: Unconditional JSON 404 catch-all for any unmatched /api/* route BEFORE SPA/Vite middleware
   app.use('/api', (_req: Request, res: Response) => {
@@ -913,6 +942,7 @@ async function startServer(): Promise<void> {
   const [
     { createAdminRouter, ProfileReviewAdminService },
     {
+      createFirebaseAdminAuthLifecycleClient,
       createFirebaseAdminIdTokenVerifier,
       createFirebaseBearerActorResolver,
       createLocalDevActorResolver,
@@ -921,6 +951,11 @@ async function startServer(): Promise<void> {
     { createLazyProfileReviewFirestoreAdapterFromEnv },
     { createJobsRouter, FirestoreJobService },
     { createMeRouter, FirestoreAccountService },
+    {
+      createAccountDeletionRouter,
+      createFirebaseAdminStorageDeletionClient,
+      FirestoreAccountDeletionService,
+    },
     {
       createFirebaseAdminStorageSigner,
       FirestoreKycMediaService,
@@ -934,6 +969,7 @@ async function startServer(): Promise<void> {
     import('./src/backend/firestoreProfileReviewAdapter.ts'),
     import('./src/backend/firestoreJobService.ts'),
     import('./src/backend/firestoreAccountService.ts'),
+    import('./src/backend/firestoreAccountDeletionService.ts'),
     import('./src/backend/kycMediaService.ts'),
     import('./src/backend/scheduledMaintenance.ts'),
   ]);
@@ -977,6 +1013,7 @@ async function startServer(): Promise<void> {
       adminRouter: failClosedRouter,
       jobsRouter: failClosedRouter,
       meRouter: failClosedRouter,
+      accountDeletionRouter: failClosedRouter,
       requirePersistence: true,
       adminPersistenceMode: 'disabled_fail_closed',
       securityOptions: {
@@ -1100,7 +1137,58 @@ async function startServer(): Promise<void> {
     const meRouter = accountService
       ? createMeRouter(accountService, { resolveActor: memoizedResolveActor, kycMediaService })
       : undefined;
+    let accountDeletionService:
+      | InstanceType<typeof FirestoreAccountDeletionService>
+      | undefined;
+    if (profileReviewPersistence) {
+      let authLifecycleClient;
+      let storageDeletionClient;
+      if (adminConfig.target?.projectId) {
+        try {
+          authLifecycleClient = await createFirebaseAdminAuthLifecycleClient({
+            projectId: adminConfig.target.projectId,
+          });
+        } catch (err) {
+          console.warn(
+            `[account-deletion] Firebase Admin Auth lifecycle client unavailable: ${
+              err instanceof Error ? err.message : String(err)
+            }`
+          );
+        }
+        try {
+          const storageBucket = resolveConfiguredStorageBucket(process.env);
+          if (storageBucket) {
+            storageDeletionClient = await createFirebaseAdminStorageDeletionClient({
+              projectId: adminConfig.target.projectId,
+              storageBucket,
+            });
+          }
+        } catch (err) {
+          console.warn(
+            `[account-deletion] Firebase Admin Storage deletion client unavailable: ${
+              err instanceof Error ? err.message : String(err)
+            }`
+          );
+        }
+      }
+      accountDeletionService = new FirestoreAccountDeletionService({
+        db: profileReviewPersistence.getDb(),
+        toTimestamp: profileReviewPersistence.getToTimestamp(),
+        authClient: authLifecycleClient,
+        storageClient: storageDeletionClient,
+      });
+    }
+
+    const accountDeletionRouter = accountDeletionService
+      ? createAccountDeletionRouter(accountDeletionService, {
+          resolveActor: memoizedResolveActor,
+        })
+      : undefined;
+
     const adminOpsAdapter = profileReviewPersistence?.getAdminOperationsAdapter();
+    if (adminOpsAdapter && accountDeletionService) {
+      adminOpsAdapter.setAccountDeletionService(accountDeletionService);
+    }
     const internalMaintenanceHandler = adminOpsAdapter
       ? createScheduledMaintenanceHandler({
           executeMaintenance: async (input) => {
@@ -1121,6 +1209,7 @@ async function startServer(): Promise<void> {
       }),
       jobsRouter,
       meRouter,
+      accountDeletionRouter,
       internalMaintenanceHandler,
       marketplaceConfigProvider: accountService
         ? () => accountService.getPublicMarketplaceConfig()
@@ -1190,6 +1279,14 @@ async function startServer(): Promise<void> {
                 );
                 return authz.ok;
               },
+              assertAccountActive: accountDeletionService
+                ? (uid) =>
+                    accountDeletionService!.assertAccountActive(
+                      uid,
+                      'initiate wallet top-up payments',
+                      'إنشاء عمليات شحن المحفظة'
+                    )
+                : undefined,
             }
           : undefined,
     });

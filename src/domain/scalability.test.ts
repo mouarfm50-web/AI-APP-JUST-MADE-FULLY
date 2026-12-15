@@ -647,7 +647,7 @@ test('firestore.indexes.json, firebase-blueprint.json, and firestore.rules stay 
   };
   const rulesText = readFileSync(resolve(root, 'firestore.rules'), 'utf8');
 
-  assert.equal(indexesJson.indexes.length, 30, 'Expected 30 verified composite indexes');
+  assert.equal(indexesJson.indexes.length, 34, 'Expected 34 verified composite indexes');
   assert.equal(
     indexesJson.fieldOverrides,
     undefined,
@@ -687,11 +687,15 @@ test('firestore.indexes.json, firebase-blueprint.json, and firestore.rules stay 
   assert.ok('/admin_role_history/{entryId}' in blueprintJson.firestore);
   assert.ok('/profile_reviews/{reviewId}' in blueprintJson.firestore);
   assert.ok('/profile_review_notes/{noteId}' in blueprintJson.firestore);
+  assert.ok('/account_deletion_requests/{requestId}' in blueprintJson.firestore);
+  assert.ok('/disputes/{disputeId}' in blueprintJson.firestore);
   assert.ok(rulesText.includes('match /counter_shards/{shardId}'));
   assert.ok(rulesText.includes('match /payment_transactions/{paymentId}'));
   assert.ok(rulesText.includes('match /admin_role_history/{entryId}'));
   assert.ok(rulesText.includes('match /profile_reviews/{reviewId}'));
   assert.ok(rulesText.includes('match /profile_review_notes/{noteId}'));
+  assert.ok(rulesText.includes('match /account_deletion_requests/{requestId}'));
+  assert.ok(rulesText.includes('match /disputes/{disputeId}'));
   assert.ok(rulesText.includes('function isSuperAdmin()'));
   assert.ok(rulesText.includes('function isFullAdmin()'));
   assert.ok(rulesText.includes('function isProfileReviewAdmin()'));

@@ -150,7 +150,11 @@ import type { CustomerTab } from './components/CustomerWorkspace';
 import type { ProviderTab } from './components/ProviderWorkspace';
 import type { AdminTab } from './components/AdminWorkspace';
 import { ConfirmDialog } from './components/ConfirmDialog';
+import { isLockedDeletionStatus } from './lib/accountDeletionClient';
 
+const AccountDeletionPanel = lazy(() =>
+  import('./components/AccountDeletionPanel').then((m) => ({ default: m.AccountDeletionPanel }))
+);
 const CustomerWorkspace = lazy(() =>
   import('./components/CustomerWorkspace').then((m) => ({ default: m.CustomerWorkspace }))
 );
@@ -214,6 +218,7 @@ export default function App() {
   const [isCloudAdmin, setIsCloudAdmin] = useState<boolean>(false);
   const [cloudAdminRole, setCloudAdminRole] = useState<AdminRole | null>(null);
   const [cloudAccount, setCloudAccount] = useState<ClientCloudAccountProfile | null>(null);
+  const [deletedAccountNotice, setDeletedAccountNotice] = useState<boolean>(false);
   const [incomingFounderTransfer, setIncomingFounderTransfer] =
     useState<ClientIncomingFounderTransfer | null>(null);
   const [founderTransferBusy, setFounderTransferBusy] = useState<boolean>(false);
@@ -284,6 +289,7 @@ export default function App() {
   const performSignOutCleanup = useCallback(() => {
     hadAuthenticatedUserRef.current = false;
     firebaseUserRef.current = null;
+    setDeletedAccountNotice(false);
     setIncomingFounderTransfer(null);
     setFounderTransferBusy(false);
     executeUnifiedSignOutCleanup({
@@ -316,12 +322,29 @@ export default function App() {
         isSessionActiveFor(sessionRefs, sessionGen, expectedUid) &&
         syncSeq === cloudSyncSeqRef.current;
 
-      await bootstrapMeViaServer(user.displayName ?? undefined);
+      const bootstrapRes = await bootstrapMeViaServer(user.displayName ?? undefined);
       if (!isSyncStillValid()) return;
+      if (!bootstrapRes.ok && bootstrapRes.code === 'ACCOUNT_DELETED') {
+        setDeletedAccountNotice(true);
+        setCloudAccount(null);
+        setIsCloudAdmin(false);
+        setCloudAdminRole(null);
+        return;
+      }
       const meRes = await fetchMeStateFromServer();
-      if (!meRes.ok || !isSyncStillValid()) return;
+      if (!isSyncStillValid()) return;
+      if (!meRes.ok) {
+        if (meRes.code === 'ACCOUNT_DELETED') {
+          setDeletedAccountNotice(true);
+          setCloudAccount(null);
+          setIsCloudAdmin(false);
+          setCloudAdminRole(null);
+        }
+        return;
+      }
 
       const acc = meRes.data.account;
+      setDeletedAccountNotice(acc.accountStatus === 'DELETED');
       setCloudAccount(acc);
       setIncomingFounderTransfer(meRes.data.incomingFounderTransfer ?? null);
       const authoritativeAdminRole: AdminRole | null =
@@ -440,6 +463,7 @@ export default function App() {
           if (hadAuthenticatedUserRef.current) {
             marketplaceListenerManager.cleanupAll();
             setOpenMatchId(null);
+            setDeletedAccountNotice(false);
             setCloudAccount(null);
             setIncomingFounderTransfer(null);
             setIsCloudAdmin(false);
@@ -491,6 +515,7 @@ export default function App() {
         } else {
           activeAuthUidRef.current = null;
           setFirebaseUser(null);
+          setDeletedAccountNotice(false);
           setCloudAccount(null);
           setIncomingFounderTransfer(null);
           setIsCloudAdmin(false);
@@ -766,13 +791,19 @@ export default function App() {
     [activeAdminSelection, firebaseUser]
   );
 
+  const isAccountDeletionLocked = Boolean(
+    firebaseUser &&
+      (deletedAccountNotice || isLockedDeletionStatus(cloudAccount?.accountStatus))
+  );
+
   // Fail-closed RBAC gate for Platform Management (Admin Console):
-  // NEVER visible or accessible to Guests, Customers, Providers, unverified users, or revoked admins.
+  // NEVER visible or accessible to Guests, Customers, Providers, unverified users,
+  // revoked admins, or accounts in deletion lifecycle states.
   const canAccessAdmin = canAccessAdminConsole({
     isAuthenticated: Boolean(firebaseUser),
     emailVerified: Boolean(firebaseUser?.emailVerified),
     adminRole: cloudAdminRole,
-  });
+  }) && !isAccountDeletionLocked;
 
   const activeAdminRole: AdminRole =
     canAccessAdmin && cloudAdminRole ? cloudAdminRole : 'PROFILE_REVIEW_ADMIN';
@@ -1044,28 +1075,35 @@ export default function App() {
     );
   };
 
-  const topBarTitle =
-    activeRole === 'PROVIDER'
+  const topBarTitle = isAccountDeletionLocked
+    ? isAr
+      ? 'حالة حذف الحساب'
+      : 'Account Deletion Status'
+    : activeRole === 'PROVIDER'
+    ? isAr
+      ? 'بوابة مقدم الخدمة'
+      : 'Provider Workspace'
+    : activeRole === 'ADMIN' && canAccessAdmin
+    ? activeAdminRole === 'PROFILE_REVIEW_ADMIN'
       ? isAr
-        ? 'بوابة مقدم الخدمة'
-        : 'Provider Workspace'
-      : activeRole === 'ADMIN' && canAccessAdmin
-      ? activeAdminRole === 'PROFILE_REVIEW_ADMIN'
-        ? isAr
-          ? 'بوابة مراجعة الملفات'
-          : 'Profile Review Console'
-        : isAr
-        ? 'لوحة عمليات الإدارة'
-        : 'Admin Operations Console'
+        ? 'بوابة مراجعة الملفات'
+        : 'Profile Review Console'
       : isAr
-      ? 'بوابة العميل'
-      : 'Customer Workspace';
+      ? 'لوحة عمليات الإدارة'
+      : 'Admin Operations Console'
+    : isAr
+    ? 'بوابة العميل'
+    : 'Customer Workspace';
 
   const activeSubSectionLabel = useMemo(() => {
+    if (isAccountDeletionLocked) {
+      return isAr ? 'حساب مقفل خلال إجراءات الحذف' : 'Deletion Lifecycle Lock';
+    }
     if (activeRole === 'PROVIDER') {
       if (providerTab === 'feed') return isAr ? 'الطلبات المتاحة' : 'Live Job Feed';
       if (providerTab === 'matches') return isAr ? 'مطابقاتي والمحادثات' : 'Matches & Chat';
       if (providerTab === 'profile') return isAr ? 'النطاق والفئات والخدمات' : 'Radius & Services';
+      if (providerTab === 'account') return isAr ? 'إدارة وحذف الحساب' : 'Account & Deletion';
       return isAr ? 'المحفظة التشغيلية' : 'Operational Wallet';
     }
     if (activeRole === 'ADMIN' && canAccessAdmin) {
@@ -1079,8 +1117,9 @@ export default function App() {
     }
     if (customerTab === 'request') return isAr ? 'إنشاء طلب جديد' : 'New Request';
     if (customerTab === 'jobs') return isAr ? 'طلباتي والمطابقات' : 'My Jobs & Matches';
+    if (customerTab === 'account') return isAr ? 'إدارة وحذف الحساب' : 'Account & Deletion';
     return isAr ? 'المحفظة التشغيلية' : 'Operational Wallet';
-  }, [activeRole, canAccessAdmin, customerTab, providerTab, adminTab, isAr]);
+  }, [isAccountDeletionLocked, activeRole, canAccessAdmin, customerTab, providerTab, adminTab, isAr]);
 
   const activeActorDisplayName =
     activeRole === 'PROVIDER'
@@ -1122,6 +1161,7 @@ export default function App() {
 
       {/* Role & Persona Switcher */}
       <div className="flex-1 overflow-y-auto p-4 space-y-6">
+        {!isAccountDeletionLocked && (
         <div className="space-y-1.5">
           <p className="px-2 text-[11px] font-semibold text-stone-400">
             {isAr ? 'اختر مساحة العمل' : 'Workspace Role'}
@@ -1180,9 +1220,10 @@ export default function App() {
             )}
           </nav>
         </div>
+        )}
 
         {/* Active Account Selector */}
-        {activeRole === 'CUSTOMER' && (
+        {!isAccountDeletionLocked && activeRole === 'CUSTOMER' && (
           <div className="space-y-1.5 pt-4 border-t border-stone-100">
             <label
               htmlFor="active-customer-select"
@@ -1219,7 +1260,7 @@ export default function App() {
           </div>
         )}
 
-        {activeRole === 'PROVIDER' && (
+        {!isAccountDeletionLocked && activeRole === 'PROVIDER' && (
           <div className="space-y-1.5 pt-4 border-t border-stone-100">
             <label
               htmlFor="active-provider-select"
@@ -1439,6 +1480,7 @@ export default function App() {
           </div>
 
           {/* Zone 3: Notifications Utility */}
+          {!isAccountDeletionLocked && (
           <div className="shrink-0">
             <button
               type="button"
@@ -1453,6 +1495,7 @@ export default function App() {
               )}
             </button>
           </div>
+          )}
         </header>
 
         {/* Inline Toast Feedback */}
@@ -1600,6 +1643,30 @@ export default function App() {
               </div>
             }
           >
+          {isAccountDeletionLocked && firebaseUser ? (
+            <AccountDeletionPanel
+              locale={locale}
+              nowMs={nowMs}
+              fullPageLock
+              forcedDeletedNotice={deletedAccountNotice}
+              accountStatus={
+                deletedAccountNotice ? 'DELETED' : cloudAccount?.accountStatus ?? 'PENDING_DELETION'
+              }
+              signedInUser={{
+                uid: firebaseUser.uid,
+                email: firebaseUser.email ?? '',
+                displayName: firebaseUser.displayName ?? firebaseUser.email ?? '',
+                emailVerified: Boolean(firebaseUser.emailVerified),
+              }}
+              onAccountStatusChanged={async () => {
+                if (firebaseUser) {
+                  await syncCloudAccountFromServer(firebaseUser, authSessionGenRef.current);
+                }
+              }}
+              onSignOut={handleSignOut}
+            />
+          ) : (
+          <>
           {activeRole === 'CUSTOMER' && (
             <CustomerWorkspace
               state={workspaceState}
@@ -1609,7 +1676,9 @@ export default function App() {
               locale={locale}
               nowMs={nowMs}
               signedInUid={firebaseUser?.uid ?? null}
+              signedInEmail={firebaseUser?.email ?? null}
               signedInDisplayName={firebaseUser?.displayName || firebaseUser?.email || null}
+              signedInEmailVerified={Boolean(firebaseUser?.emailVerified)}
               cloudWalletBalance={cloudAccount?.wallet ?? null}
               onSwitchToSignedInCustomer={() => {
                 if (firebaseUser) setActiveCustomerId(firebaseUser.uid);
@@ -1619,6 +1688,8 @@ export default function App() {
                   await syncCloudAccountFromServer(firebaseUser, authSessionGenRef.current);
                 }
               }}
+              onSignOut={handleSignOut}
+              onSignInRequested={handleGoogleSignIn}
               onCreateJob={(payload) => {
                 const runLocalCreateAndSync = () => {
                   const res = createAndOptionallyPublishJob(state, {
@@ -1954,6 +2025,7 @@ export default function App() {
                       uid: firebaseUser.uid,
                       email: firebaseUser.email ?? '',
                       displayName: firebaseUser.displayName ?? firebaseUser.email ?? '',
+                      emailVerified: Boolean(firebaseUser.emailVerified),
                     }
                   : null
               }
@@ -1969,6 +2041,8 @@ export default function App() {
                   await syncCloudAccountFromServer(firebaseUser, authSessionGenRef.current);
                 }
               }}
+              onSignOut={handleSignOut}
+              onSignInRequested={handleGoogleSignIn}
               onActivateCloudProvider={async (payload) => {
                 if (!firebaseUser) {
                   return {
@@ -3261,6 +3335,8 @@ export default function App() {
                 });
               }}
             />
+          )}
+          </>
           )}
           </Suspense>
         </main>

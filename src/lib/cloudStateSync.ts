@@ -1,5 +1,6 @@
 import { computeGeoFields } from '../domain/geohash';
 import type {
+  AccountStatus,
   CustomerProfile,
   CustomerReservation,
   JobRequest,
@@ -44,7 +45,7 @@ export function buildCustomerProfileFromAuth(params: {
   displayName: string;
   phone?: string;
   regionId?: string;
-  accountStatus?: 'ACTIVE' | 'SUSPENDED';
+  accountStatus?: AccountStatus;
   suspensionReasonVisible?: string | null;
   profileReviewStatus?: CustomerProfile['profileReviewStatus'];
   reviewRound?: number;

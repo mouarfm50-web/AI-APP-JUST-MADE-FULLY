@@ -35,8 +35,8 @@ firebase deploy --only firestore:rules,firestore:indexes
 ```
 
 Verify in Firebase Console → Firestore (`ai-studio-remixsanayeecraf-80c59a5b-b59d-4fbd-8780-44e112b992d0`):
-- All **30 composite indexes** reach `READY` (`fieldOverrides` omitted for Firestore Enterprise Edition; exact-email backend lookup prioritizes `firebase-admin/auth` `getUserByEmail`).
-- Updated `firestore.rules` includes `/platform_ownership/{docId}`, `/founder_transfers/{transferId}`, `/reservation_reconciliations/{jobId}`, and `/reversal_shortfalls/{shortfallId}/recoveries/{recoveryId}` (with `allow write: if false;` on all backend-only ledger, reservation, and ownership collections).
+- All **34 composite indexes** reach `READY` (`fieldOverrides` omitted for Firestore Enterprise Edition; exact-email backend lookup prioritizes `firebase-admin/auth` `getUserByEmail`).
+- Updated `firestore.rules` includes `/platform_ownership/{docId}`, `/founder_transfers/{transferId}`, `/reservation_reconciliations/{jobId}`, `/reversal_shortfalls/{shortfallId}/recoveries/{recoveryId}`, `/account_deletion_requests/{requestId}`, and `/deletion_locks/{uid}` (with `allow write: if false;` on all backend-only ledger, reservation, deletion, and ownership collections).
 
 ---
 
@@ -193,6 +193,12 @@ If `cancelJob`, `expireJob`, or `POST /api/admin/maintenance/run` detects missin
 - Expired `jobs/{jobId}` transition to `status: 'EXPIRED'` with `reservationReconciliationRequired: true` so providers cannot match expired work.
 - `/reservation_reconciliations/{jobId}` (`status: 'OPEN'`) and `/audit_logs/aud_resvrec_{jobId}` capture exact pre-failure balances for finance ops inspection.
 
+### 5.3 Sole Founder Account Deletion Protection (`SOLE_FOUNDER_TRANSFER_REQUIRED`)
+
+- The active authoritative Founder (`ownerUid` in `/platform_ownership/founder` with `status == 'ACTIVE'`) **cannot** complete permanent account deletion while holding sole ownership.
+- `FirestoreAccountDeletionService` enforces hard blocker `SOLE_FOUNDER_TRANSFER_REQUIRED` (`DELETION_BLOCKED`, zero PII scrubbing, zero Auth deletion) until Step 4 (`initiate` -> `accept`) completes and moves `ownerUid` to the incoming Founder.
+- See `docs/ACCOUNT_DELETION_AND_DATA_RETENTION.md` for full 30-day grace, wallet forfeiture ledger, Storage cleanup, and 7-step scheduled maintenance details.
+
 ---
 
 ## 6. External Infrastructure & Account Handover Checklist
@@ -203,7 +209,7 @@ When transferring operational custody of the full Sanayee application to the inc
 2. **Firebase / GCP Project Ownership (`scenic-slate-d4cnq`):**
    - Add incoming Owner with `roles/owner` (or project Owner via Cloud Console / Billing) on `scenic-slate-d4cnq`.
    - Verify Firebase Auth providers & authorized domains match staging/production origins.
-   - Confirm dedicated runtime service accounts (`sanayee-paymob-webhook@...` with `roles/datastore.user` + `roles/secretmanager.secretAccessor`; full-app backend SA with `roles/datastore.user` + `roles/firebaseauth.viewer` where needed) — never rely on shared sandbox service accounts in staging/production.
+   - Confirm dedicated runtime service accounts (`sanayee-paymob-webhook@...` with `roles/datastore.user` + `roles/secretmanager.secretAccessor`; full-app backend SA with `roles/datastore.user`, `roles/firebaseauth.admin`, and `roles/storage.objectAdmin` for token revocation, account deletion, and verified Storage cleanup) — never rely on shared sandbox service accounts in staging/production.
    - Remove outgoing Founder's personal GCP IAM roles after incoming Owner verifies access.
 3. **Paymob Egypt Merchant Account (`MID: 1226185` / Integration `5900404` & `6104343`):**
    - Transfer merchant portal credentials / team ownership and rotate `PAYMOB_SECRET_KEY`, `PAYMOB_PUBLIC_KEY`, and `PAYMOB_HMAC_SECRET` in Google Secret Manager if personnel access changed.

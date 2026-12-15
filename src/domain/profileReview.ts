@@ -1,5 +1,6 @@
 import type { EngineResult } from './engine.ts';
 import type {
+  AccountStatus,
   AdminRole,
   AdminRoleAssignment,
   AdminRoleHistoryEntry,
@@ -85,6 +86,8 @@ export interface AdminActorIdentity {
   email?: string;
   displayName?: string;
   emailVerified: boolean;
+  /** Firebase ID token `auth_time` (Unix epoch seconds) for recent re-authentication checks. */
+  authTime?: number;
 }
 
 export interface AssignableAccountSummary {
@@ -94,7 +97,7 @@ export interface AssignableAccountSummary {
   fullNameAr: string;
   fullNameEn: string;
   baseUserRole: 'CUSTOMER' | 'PROVIDER';
-  accountStatus: 'ACTIVE' | 'SUSPENDED';
+  accountStatus: AccountStatus;
   currentAdminRole: AdminRole | 'NONE';
 }
 
@@ -106,7 +109,7 @@ export interface ReviewableProfileSummary {
   fullNameEn: string;
   email: string;
   phone: string;
-  accountStatus: 'ACTIVE' | 'SUSPENDED';
+  accountStatus: AccountStatus;
   verificationStatus: KycStatus;
   rejectionReason: string | null;
   delayReason: string | null;

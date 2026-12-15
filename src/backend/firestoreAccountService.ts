@@ -21,6 +21,7 @@ import {
   validateSubmittedKycObjectPath,
 } from '../domain/kycMedia.ts';
 import type {
+  AccountStatus,
   ActivityType,
   AdminRegion,
   AdminRole,
@@ -55,6 +56,11 @@ import {
 import type { FirestoreKycMediaService } from './kycMediaService.ts';
 import type { ProfileReviewFirestoreClient } from './firestoreProfileReviewAdapter.ts';
 import { extractValidWalletCents, fromPiastresStrict } from './reservationRelease.ts';
+import {
+  buildInactiveAccountRejection,
+  isDeletionLifecycleStatus,
+  normalizeAccountStatus,
+} from './firestoreAccountDeletionService.ts';
 
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 
@@ -106,7 +112,7 @@ export interface CloudAccountProfileSnapshot {
   phone: string;
   regionId: string;
   role: 'CUSTOMER' | 'PROVIDER';
-  accountStatus: 'ACTIVE' | 'SUSPENDED';
+  accountStatus: AccountStatus;
   suspensionReasonVisible: string | null;
   profileReviewStatus: KycStatus;
   kycStatus: KycStatus;
@@ -348,8 +354,7 @@ export class FirestoreAccountService {
         : fallbackEmail;
     const phone = typeof privateData.phone === 'string' ? privateData.phone.trim() : '';
     const role: 'CUSTOMER' | 'PROVIDER' = userData.role === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER';
-    const accountStatus: 'ACTIVE' | 'SUSPENDED' =
-      userData.accountStatus === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE';
+    const accountStatus: AccountStatus = normalizeAccountStatus(userData.accountStatus);
     const profileReviewStatus = parseKycStatus(userData.profileReviewStatus, 'APPROVED');
     const kycStatus = parseKycStatus(userData.kycStatus, 'DRAFT');
     const reviewRound = Math.max(1, Math.round(Number(userData.reviewRound ?? 1)));
@@ -489,6 +494,7 @@ export class FirestoreAccountService {
         ]);
 
         let userData: Record<string, unknown>;
+        let inDeletionLifecycle = false;
         if (!userSnap.exists || !userSnap.data()) {
           userData = {
             uid: actor.uid,
@@ -504,52 +510,73 @@ export class FirestoreAccountService {
           tx.set(userRef, userData);
         } else {
           userData = { ...userSnap.data()! };
-          const userBackfill: Record<string, unknown> = {};
-          if (!userData.displayName && fallbackName) {
-            userData.displayName = fallbackName;
-            userBackfill.displayName = fallbackName;
+          const existingStatus = normalizeAccountStatus(userData.accountStatus);
+          if (existingStatus === 'DELETED') {
+            return buildInactiveAccountRejection(
+              'DELETED',
+              'access or reactivate this account',
+              'الوصول إلى هذا الحساب أو إعادة تفعيله'
+            );
           }
-          if (!userData.profileReviewStatus) {
-            userData.profileReviewStatus = 'APPROVED';
-            userBackfill.profileReviewStatus = 'APPROVED';
-          }
-          if (typeof userData.reviewRound !== 'number' || !Number.isFinite(userData.reviewRound)) {
-            userData.reviewRound = 1;
-            userBackfill.reviewRound = 1;
-          }
-          if (typeof userData.reviewVersion !== 'number' || !Number.isFinite(userData.reviewVersion)) {
-            userData.reviewVersion = 1;
-            userBackfill.reviewVersion = 1;
-          }
-          if (Object.keys(userBackfill).length > 0) {
-            userBackfill.updatedAt = nowTs;
-            tx.set(userRef, userBackfill, { merge: true });
+          inDeletionLifecycle = isDeletionLifecycleStatus(existingStatus);
+          if (!inDeletionLifecycle) {
+            const userBackfill: Record<string, unknown> = {};
+            if (!userData.displayName && fallbackName) {
+              userData.displayName = fallbackName;
+              userBackfill.displayName = fallbackName;
+            }
+            if (!userData.profileReviewStatus) {
+              userData.profileReviewStatus = 'APPROVED';
+              userBackfill.profileReviewStatus = 'APPROVED';
+            }
+            if (typeof userData.reviewRound !== 'number' || !Number.isFinite(userData.reviewRound)) {
+              userData.reviewRound = 1;
+              userBackfill.reviewRound = 1;
+            }
+            if (typeof userData.reviewVersion !== 'number' || !Number.isFinite(userData.reviewVersion)) {
+              userData.reviewVersion = 1;
+              userBackfill.reviewVersion = 1;
+            }
+            if (Object.keys(userBackfill).length > 0) {
+              userBackfill.updatedAt = nowTs;
+              tx.set(userRef, userBackfill, { merge: true });
+            }
           }
         }
 
         let privateData: Record<string, unknown>;
         if (!privateSnap.exists || !privateSnap.data()) {
-          privateData = {
-            uid: actor.uid,
-            email: normalizedEmail,
-            customerEnabled: true,
-            updatedAt: nowTs,
-          };
-          tx.set(privateRef, privateData);
+          if (inDeletionLifecycle) {
+            privateData = {
+              uid: actor.uid,
+              email: '',
+              customerEnabled: false,
+            };
+          } else {
+            privateData = {
+              uid: actor.uid,
+              email: normalizedEmail,
+              customerEnabled: true,
+              updatedAt: nowTs,
+            };
+            tx.set(privateRef, privateData);
+          }
         } else {
           privateData = { ...privateSnap.data()! };
-          const patch: Record<string, unknown> = {};
-          if (normalizedEmail && privateData.email !== normalizedEmail) {
-            patch.email = normalizedEmail;
-            privateData.email = normalizedEmail;
-          }
-          if (privateData.customerEnabled !== true && privateData.customerEnabled !== false) {
-            patch.customerEnabled = true;
-            privateData.customerEnabled = true;
-          }
-          if (Object.keys(patch).length > 0) {
-            patch.updatedAt = nowTs;
-            tx.set(privateRef, patch, { merge: true });
+          if (!inDeletionLifecycle) {
+            const patch: Record<string, unknown> = {};
+            if (normalizedEmail && privateData.email !== normalizedEmail) {
+              patch.email = normalizedEmail;
+              privateData.email = normalizedEmail;
+            }
+            if (privateData.customerEnabled !== true && privateData.customerEnabled !== false) {
+              patch.customerEnabled = true;
+              privateData.customerEnabled = true;
+            }
+            if (Object.keys(patch).length > 0) {
+              patch.updatedAt = nowTs;
+              tx.set(privateRef, patch, { merge: true });
+            }
           }
         }
 
@@ -1457,14 +1484,13 @@ export class FirestoreAccountService {
         ]);
 
         const existingUser = userSnap.exists ? userSnap.data() ?? {} : {};
-        if (existingUser.accountStatus === 'SUSPENDED') {
-          return {
-            ok: false,
-            httpStatus: 403,
-            code: 'ACCOUNT_SUSPENDED',
-            messageEn: 'Suspended accounts cannot submit provider KYC applications.',
-            messageAr: 'لا يمكن للحسابات الموقوفة تقديم طلب توثيق مقدم خدمة.',
-          };
+        const existingStatus = normalizeAccountStatus(existingUser.accountStatus);
+        if (existingStatus !== 'ACTIVE') {
+          return buildInactiveAccountRejection(
+            existingStatus,
+            'submit provider KYC applications',
+            'تقديم طلب توثيق مقدم خدمة'
+          );
         }
 
         const existingPrivate = privateSnap.exists ? privateSnap.data() ?? {} : {};
@@ -1483,8 +1509,7 @@ export class FirestoreAccountService {
           uid: actor.uid,
           displayName,
           role: 'PROVIDER',
-          accountStatus:
-            existingUser.accountStatus === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE',
+          accountStatus: 'ACTIVE',
           profileReviewStatus: existingUser.profileReviewStatus ?? 'APPROVED',
           kycStatus: 'PENDING_REVIEW',
           kycRejectionReason: null,
@@ -1638,14 +1663,12 @@ export class FirestoreAccountService {
         };
         privateData.providerEnabled = true;
 
-        if (userData.accountStatus !== 'ACTIVE') {
-          return {
-            ok: false,
-            httpStatus: 403,
-            code: 'ACCOUNT_SUSPENDED',
-            messageEn: 'Suspended provider accounts cannot update settings.',
-            messageAr: 'الحساب معلق ولا يمكن تعديل الإعدادات التشغيلية.',
-          };
+        if (normalizeAccountStatus(userData.accountStatus) !== 'ACTIVE') {
+          return buildInactiveAccountRejection(
+            userData.accountStatus,
+            'update operational provider settings',
+            'تعديل الإعدادات التشغيلية لمقدم الخدمة'
+          );
         }
 
         if (typeof input.isAvailable === 'boolean') {
@@ -1868,14 +1891,12 @@ export class FirestoreAccountService {
             messageAr: 'هذه الخدمة متاحة لمقدمي الخدمة المفعلين فقط.',
           };
         }
-        if (u.accountStatus === 'SUSPENDED') {
-          return {
-            ok: false,
-            httpStatus: 403,
-            code: 'ACCOUNT_SUSPENDED',
-            messageEn: 'Suspended accounts cannot submit category requests.',
-            messageAr: 'لا يمكن للحسابات الموقوفة إرسال طلبات تعديل التخصص.',
-          };
+        if (normalizeAccountStatus(u.accountStatus) !== 'ACTIVE') {
+          return buildInactiveAccountRejection(
+            u.accountStatus,
+            'submit category change requests',
+            'إرسال طلبات تعديل التخصص'
+          );
         }
 
         const record: CategoryChangeRequest = {
@@ -1950,6 +1971,13 @@ export class FirestoreAccountService {
             messageEn: 'Provider profile required.',
             messageAr: 'يجب تفعيل ملف مقدم الخدمة أولاً.',
           };
+        }
+        if (normalizeAccountStatus(u.accountStatus) !== 'ACTIVE') {
+          return buildInactiveAccountRejection(
+            u.accountStatus,
+            'update service listings',
+            'تعديل قائمة الخدمات'
+          );
         }
         if (svcSnap.exists && svcSnap.data()?.providerId && svcSnap.data()!.providerId !== actor.uid) {
           return {
@@ -2069,6 +2097,13 @@ export class FirestoreAccountService {
               messageAr: 'هذه الخدمة متاحة لمقدمي الخدمة فقط.',
             };
           }
+          if (normalizeAccountStatus(u.accountStatus) !== 'ACTIVE') {
+            return buildInactiveAccountRejection(
+              u.accountStatus,
+              'submit reclassification requests',
+              'إرسال طلبات إعادة التصنيف'
+            );
+          }
           const existingStorefront =
             typeof p.storefrontPhotoUrl === 'string' && p.storefrontPhotoUrl.trim()
               ? p.storefrontPhotoUrl.trim()
@@ -2182,6 +2217,13 @@ export class FirestoreAccountService {
               messageEn: 'You are not authorized to respond to this reclassification request.',
               messageAr: 'غير مصرح لك بالرد على هذا الطلب.',
             };
+          }
+          if (userSnap.exists && normalizeAccountStatus(userSnap.data()?.accountStatus) !== 'ACTIVE') {
+            return buildInactiveAccountRejection(
+              userSnap.data()?.accountStatus,
+              'respond to reclassification requests',
+              'الرد على طلبات إعادة التصنيف'
+            );
           }
           if (
             rd.status !== 'AWAITING_PROVIDER_CONFIRMATION' &&

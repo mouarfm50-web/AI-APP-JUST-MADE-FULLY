@@ -258,7 +258,7 @@ service cloud.firestore {
           isValidId(d.uid) &&
           d.displayName is string && d.displayName.size() >= 2 && d.displayName.size() <= 120 &&
           d.role in ['CUSTOMER', 'PROVIDER', 'ADMIN'] &&
-          d.accountStatus in ['ACTIVE', 'SUSPENDED'] &&
+          d.accountStatus in ['ACTIVE', 'SUSPENDED', 'PENDING_DELETION', 'DELETION_PROCESSING', 'DELETION_BLOCKED', 'DELETED'] &&
           (!('kycStatus' in d) || d.kycStatus in ['DRAFT', 'PENDING_REVIEW', 'APPROVED', 'REJECTED', 'SUSPENDED']) &&
           (!('profileReviewStatus' in d) || d.profileReviewStatus in ['DRAFT', 'PENDING_REVIEW', 'APPROVED', 'REJECTED', 'SUSPENDED']) &&
           (!('kycRejectionReason' in d) || (d.kycRejectionReason is string && d.kycRejectionReason.size() <= 500)) &&
@@ -312,6 +312,7 @@ service cloud.firestore {
           ) ||
           (
             isOwner(userId) &&
+            resource.data.accountStatus == 'ACTIVE' &&
             request.resource.data.role == resource.data.role &&
             request.resource.data.accountStatus == resource.data.accountStatus &&
             (!('isAvailable' in request.resource.data) || request.resource.data.isAvailable == false || (resource.data.kycStatus == 'APPROVED' && resource.data.accountStatus == 'ACTIVE')) &&
@@ -804,6 +805,28 @@ service cloud.firestore {
         resource.data.providerId == request.auth.uid ||
         isFullAdmin()
       );
+      allow create, update, delete: if false;
+    }
+
+    // Account Deletion Requests — owner get or full-admin read; strictly trusted backend Admin SDK writes only
+    match /account_deletion_requests/{requestId} {
+      allow get: if isValidId(requestId) && isSignedIn() && (
+        resource.data.uid == request.auth.uid ||
+        isFullAdmin()
+      );
+      allow list: if isFullAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // Disputes & Complaints — participant get or full-admin read; strictly trusted backend Admin SDK writes only
+    match /disputes/{disputeId} {
+      allow get: if isValidId(disputeId) && isSignedIn() && (
+        resource.data.customerId == request.auth.uid ||
+        resource.data.providerId == request.auth.uid ||
+        resource.data.userId == request.auth.uid ||
+        isFullAdmin()
+      );
+      allow list: if isFullAdmin();
       allow create, update, delete: if false;
     }
   }

@@ -1,5 +1,6 @@
 import { auth } from './firebase';
 import type {
+  AccountStatus,
   ActivityType,
   AdminRegion,
   AdminRole,
@@ -74,7 +75,7 @@ export interface ClientCloudAccountProfile {
   phone: string;
   regionId: string;
   role: 'CUSTOMER' | 'PROVIDER';
-  accountStatus: 'ACTIVE' | 'SUSPENDED';
+  accountStatus: AccountStatus;
   suspensionReasonVisible: string | null;
   profileReviewStatus: KycStatus;
   kycStatus: KycStatus;

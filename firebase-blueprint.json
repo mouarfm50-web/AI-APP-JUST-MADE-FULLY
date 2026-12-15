@@ -117,7 +117,17 @@
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "displayName": { "type": "string", "minLength": 2, "maxLength": 120 },
         "role": { "type": "string", "enum": ["CUSTOMER", "PROVIDER", "ADMIN"] },
-        "accountStatus": { "type": "string", "enum": ["ACTIVE", "SUSPENDED"] },
+        "accountStatus": {
+          "type": "string",
+          "enum": [
+            "ACTIVE",
+            "SUSPENDED",
+            "PENDING_DELETION",
+            "DELETION_PROCESSING",
+            "DELETION_BLOCKED",
+            "DELETED"
+          ]
+        },
         "kycStatus": { "type": "string", "enum": ["DRAFT", "PENDING_REVIEW", "APPROVED", "REJECTED", "SUSPENDED"] },
         "profileReviewStatus": { "type": "string", "enum": ["DRAFT", "PENDING_REVIEW", "APPROVED", "REJECTED", "SUSPENDED"] },
         "kycRejectionReason": { "type": "string", "maxLength": 500 },
@@ -299,7 +309,14 @@
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "entryType": {
           "type": "string",
-          "enum": ["TOP_UP", "MATCH_FEE", "PROMOTION_COVERAGE", "TECHNICAL_REFUND", "ADMIN_ADJUSTMENT"]
+          "enum": [
+            "TOP_UP",
+            "MATCH_FEE",
+            "PROMOTION_COVERAGE",
+            "TECHNICAL_REFUND",
+            "ADMIN_ADJUSTMENT",
+            "ACCOUNT_DELETION_FORFEIT"
+          ]
         },
         "amount": { "type": "number" },
         "idempotencyKey": { "type": "string", "minLength": 3, "maxLength": 128 },
@@ -677,6 +694,68 @@
         "decidedAt": { "type": ["string", "null"], "format": "date-time" }
       },
       "required": ["id", "providerId", "initiatedBy", "targetProviderType", "targetActivityType", "status", "reason", "createdAt"]
+    },
+    "AccountDeletionRequest": {
+      "title": "AccountDeletionRequest",
+      "description": "Server-managed account deletion lifecycle, grace period, forfeiture consent, blocker tracking, and checkpointed execution record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["CUSTOMER", "PROVIDER"] },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING_DELETION", "DELETION_PROCESSING", "DELETION_BLOCKED", "CANCELLED", "DELETED"]
+        },
+        "requestedAt": { "type": "string", "format": "date-time" },
+        "gracePeriodEndsAt": { "type": "string", "format": "date-time" },
+        "cancelledAt": { "type": "string", "format": "date-time" },
+        "processedAt": { "type": "string", "format": "date-time" },
+        "currency": { "type": "string", "enum": ["EGP"] },
+        "balanceAtRequest": { "type": "number" },
+        "balanceAtExecution": { "type": "number" },
+        "acknowledgedBalanceForfeiture": { "type": "boolean" },
+        "forfeitLedgerEntryId": { "type": "string", "maxLength": 128 },
+        "anonymizedRef": { "type": "string", "maxLength": 128 },
+        "nextRetryAt": { "type": "string", "format": "date-time" },
+        "processingLeaseOwner": { "type": "string", "maxLength": 160 },
+        "processingLeaseExpiresAt": { "type": "string", "format": "date-time" },
+        "attempts": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "uid",
+        "role",
+        "status",
+        "requestedAt",
+        "gracePeriodEndsAt",
+        "currency",
+        "balanceAtRequest",
+        "acknowledgedBalanceForfeiture",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DisputeRecord": {
+      "title": "DisputeRecord",
+      "description": "Server-managed customer/provider dispute or complaint record checked as an account deletion blocker.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "matchId": { "type": "string", "maxLength": 128 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "providerId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "status": {
+          "type": "string",
+          "enum": ["OPEN", "UNDER_REVIEW", "INVESTIGATING", "RESOLVED", "CLOSED"]
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "status", "createdAt"]
     }
   },
   "firestore": {
@@ -803,6 +882,14 @@
     "/payment_transactions/{paymentId}": {
       "schema": { "$ref": "#/entities/PaymentTransaction" },
       "description": "Server-managed Paymob payment intention and webhook settlement records."
+    },
+    "/account_deletion_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/AccountDeletionRequest" },
+      "description": "Server-managed account deletion requests, grace period schedule, forfeiture acknowledgment, blocker state, and resumable execution checkpoints."
+    },
+    "/disputes/{disputeId}": {
+      "schema": { "$ref": "#/entities/DisputeRecord" },
+      "description": "Server-managed disputes and complaints retained for audit and deletion blocker enforcement."
     }
   }
 }

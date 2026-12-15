@@ -29,6 +29,7 @@ export interface VerifiedFirebaseIdToken {
   email?: string;
   email_verified?: boolean;
   name?: string;
+  auth_time?: number;
   exp?: number;
   iat?: number;
   iss?: string;
@@ -37,6 +38,11 @@ export interface VerifiedFirebaseIdToken {
 
 export interface FirebaseIdTokenVerifier {
   verifyIdToken(idToken: string, checkRevoked?: boolean): Promise<VerifiedFirebaseIdToken>;
+}
+
+export interface AccountDeletionAuthClient {
+  revokeRefreshTokens(uid: string): Promise<{ revoked: boolean; alreadyMissing?: boolean }>;
+  deleteUser(uid: string): Promise<{ deleted: boolean; alreadyMissing?: boolean }>;
 }
 
 export class AdminAuthError extends Error {
@@ -216,6 +222,85 @@ export async function createFirebaseAdminIdTokenVerifier(options: {
 }
 
 /**
+ * Creates a Firebase Admin Auth lifecycle client for Account Deletion (`revokeRefreshTokens` + `deleteUser`).
+ * Reuses the initialized Firebase Admin app / ADC (never reads static JSON key files).
+ * Safely treats `auth/user-not-found` as already completed for idempotent retries.
+ */
+export async function createFirebaseAdminAuthLifecycleClient(options: {
+  projectId: string;
+}): Promise<AccountDeletionAuthClient> {
+  if (!options.projectId || options.projectId === 'remixed-project-id') {
+    throw new Error(
+      'INCOMPLETE_FIREBASE_AUTH_CONFIG: Valid Firebase projectId is required for Firebase Admin Auth lifecycle operations.'
+    );
+  }
+
+  const adminAppModName = 'firebase-admin/app';
+  const adminAuthModName = 'firebase-admin/auth';
+
+  let appMod: {
+    getApps: () => unknown[];
+    getApp: () => unknown;
+    initializeApp: (opts?: Record<string, unknown>) => unknown;
+  };
+  let authMod: {
+    getAuth: (app: unknown) => {
+      revokeRefreshTokens: (uid: string) => Promise<void>;
+      deleteUser: (uid: string) => Promise<void>;
+    };
+  };
+
+  try {
+    appMod = (await import(adminAppModName)) as typeof appMod;
+    authMod = (await import(adminAuthModName)) as typeof authMod;
+  } catch (err) {
+    throw new Error(
+      `Account deletion Auth lifecycle requires the "firebase-admin" package: ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+  }
+
+  const app = appMod.getApps().length
+    ? appMod.getApp()
+    : appMod.initializeApp({ projectId: options.projectId });
+  const adminAuth = authMod.getAuth(app);
+
+  const isUserNotFound = (err: unknown): boolean => {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code ?? '')
+        : '';
+    return code === 'auth/user-not-found';
+  };
+
+  return {
+    async revokeRefreshTokens(uid: string) {
+      try {
+        await adminAuth.revokeRefreshTokens(uid);
+        return { revoked: true };
+      } catch (err) {
+        if (isUserNotFound(err)) {
+          return { revoked: true, alreadyMissing: true };
+        }
+        throw err;
+      }
+    },
+    async deleteUser(uid: string) {
+      try {
+        await adminAuth.deleteUser(uid);
+        return { deleted: true };
+      } catch (err) {
+        if (isUserNotFound(err)) {
+          return { deleted: true, alreadyMissing: true };
+        }
+        throw err;
+      }
+    },
+  };
+}
+
+/**
  * Production actor resolver for `/api/admin/*`.
  * - Requires `Authorization: Bearer <Firebase ID Token>`.
  * - Ignores ALL client-supplied identity, UID, role, or permission headers.
@@ -291,11 +376,17 @@ export function createFirebaseBearerActorResolver(options: {
       );
     }
 
+    const authTime =
+      typeof decoded.auth_time === 'number' && Number.isFinite(decoded.auth_time)
+        ? Math.floor(decoded.auth_time)
+        : undefined;
+
     return {
       uid,
       email: typeof decoded.email === 'string' ? decoded.email.trim() : undefined,
       displayName: typeof decoded.name === 'string' ? decoded.name.trim() : undefined,
       emailVerified: decoded.email_verified === true,
+      authTime,
     };
   };
 }
@@ -324,11 +415,16 @@ export function createLocalDevActorResolver(): (req: Request) => AdminActorIdent
       typeof req.headers['x-actor-email-verified'] === 'string'
         ? req.headers['x-actor-email-verified'].trim().toLowerCase()
         : 'false';
+    const rawAuthTime =
+      typeof req.headers['x-actor-auth-time'] === 'string'
+        ? Number(req.headers['x-actor-auth-time'].trim())
+        : NaN;
     return {
       uid: uidHeader,
       email,
       displayName,
       emailVerified: verifiedHeader === 'true',
+      authTime: Number.isFinite(rawAuthTime) ? Math.floor(rawAuthTime) : undefined,
     };
   };
 }
