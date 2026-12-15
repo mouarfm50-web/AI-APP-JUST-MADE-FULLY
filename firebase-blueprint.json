@@ -364,18 +364,18 @@
     },
     "PromotionCredit": {
       "title": "PromotionCredit",
-      "description": "Admin-issued platform promotional credit or free-match voucher targeted to a user.",
+      "description": "Admin-issued temporary Free-Match Gift Credit targeted to a single user.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "code": { "type": "string", "minLength": 2, "maxLength": 32, "pattern": "^[A-Z0-9_\\-]+$" },
         "targetRole": { "type": "string", "enum": ["CUSTOMER", "PROVIDER"] },
         "targetUserId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "discountType": { "type": "string", "enum": ["FIXED_EGP", "FREE_MATCH"] },
-        "value": { "type": "number" },
+        "discountType": { "type": "string", "enum": ["FREE_MATCH"] },
         "titleAr": { "type": "string", "minLength": 1, "maxLength": 140 },
         "titleEn": { "type": "string", "minLength": 1, "maxLength": 140 },
-        "status": { "type": "string", "enum": ["ACTIVE", "USED", "EXPIRED", "REVOKED"] },
+        "note": { "type": ["string", "null"], "maxLength": 300 },
+        "grantGroupId": { "type": ["string", "null"], "maxLength": 128 },
+        "status": { "type": "string", "enum": ["ACTIVE", "USED", "EXPIRED"] },
         "validFrom": { "type": "string", "format": "date-time" },
         "validTo": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -383,11 +383,9 @@
       },
       "required": [
         "id",
-        "code",
         "targetRole",
         "targetUserId",
         "discountType",
-        "value",
         "titleAr",
         "titleEn",
         "status",
@@ -613,6 +611,72 @@
         "resolvedBy": { "type": ["string", "null"] }
       },
       "required": ["id", "jobId", "customerId", "triggerSource", "code", "reason", "expectedAmountEgp", "walletExists", "status", "actorId", "detectedAt", "updatedAt"]
+    },
+    "AdminRegion": {
+      "title": "AdminRegion",
+      "description": "Marketplace geographic administrative region.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "nameAr": { "type": "string" },
+        "nameEn": { "type": "string" },
+        "governorateAr": { "type": "string" },
+        "governorateEn": { "type": "string" },
+        "isActive": { "type": "boolean" }
+      },
+      "required": ["id", "nameAr", "nameEn", "governorateAr", "governorateEn", "isActive"]
+    },
+    "ProviderServiceListing": {
+      "title": "ProviderServiceListing",
+      "description": "Provider operational service listing linked to an approved category.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "providerId": { "type": "string" },
+        "categoryId": { "type": "string" },
+        "titleAr": { "type": "string" },
+        "titleEn": { "type": "string" },
+        "activityType": { "type": "string", "enum": ["SERVICES", "PRODUCTS_AND_GOODS"] },
+        "isActive": { "type": "boolean" }
+      },
+      "required": ["id", "providerId", "categoryId", "titleAr", "titleEn", "activityType", "isActive"]
+    },
+    "CategoryChangeRequest": {
+      "title": "CategoryChangeRequest",
+      "description": "Provider primary/secondary category change workflow request.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "providerId": { "type": "string" },
+        "requestType": { "type": "string", "enum": ["ADD_SECONDARY", "REMOVE_SECONDARY", "CHANGE_PRIMARY"] },
+        "targetCategoryId": { "type": "string" },
+        "retainOldPrimaryAsSecondary": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["PENDING_REVIEW", "APPROVED", "REJECTED"] },
+        "reason": { "type": "string" },
+        "adminNote": { "type": ["string", "null"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "decidedAt": { "type": ["string", "null"], "format": "date-time" }
+      },
+      "required": ["id", "providerId", "requestType", "targetCategoryId", "status", "reason", "createdAt"]
+    },
+    "ProviderReclassificationRequest": {
+      "title": "ProviderReclassificationRequest",
+      "description": "Provider type/activity reclassification workflow request.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "providerId": { "type": "string" },
+        "initiatedBy": { "type": "string", "enum": ["PROVIDER", "ADMIN"] },
+        "targetProviderType": { "type": "string" },
+        "targetActivityType": { "type": "string" },
+        "storefrontPhotoUrl": { "type": ["string", "null"] },
+        "status": { "type": "string", "enum": ["PENDING_REVIEW", "AWAITING_PROVIDER_CONFIRMATION", "APPROVED", "REJECTED", "DECLINED"] },
+        "reason": { "type": "string" },
+        "adminNote": { "type": ["string", "null"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "decidedAt": { "type": ["string", "null"], "format": "date-time" }
+      },
+      "required": ["id", "providerId", "initiatedBy", "targetProviderType", "targetActivityType", "status", "reason", "createdAt"]
     }
   },
   "firestore": {
@@ -678,7 +742,23 @@
     },
     "/promotions/{promoId}": {
       "schema": { "$ref": "#/entities/PromotionCredit" },
-      "description": "Full-admin-issued single and bulk promotional platform credits."
+      "description": "Full-admin-issued temporary Free-Match Gift Credits."
+    },
+    "/regions/{regionId}": {
+      "schema": { "$ref": "#/entities/AdminRegion" },
+      "description": "Adopted marketplace governorate regions (server-managed)."
+    },
+    "/provider_services/{serviceId}": {
+      "schema": { "$ref": "#/entities/ProviderServiceListing" },
+      "description": "Provider service listings (server-managed writes)."
+    },
+    "/category_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/CategoryChangeRequest" },
+      "description": "Provider category change workflow requests (server-managed writes)."
+    },
+    "/reclassification_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/ProviderReclassificationRequest" },
+      "description": "Provider reclassification workflow requests (server-managed writes)."
     },
     "/reviews/{reviewId}": {
       "schema": { "$ref": "#/entities/MatchReview" },

@@ -1,7 +1,15 @@
 import { auth } from './firebase';
-import type { AdminActorIdentity, ReviewableProfileSummary } from '../domain/profileReview';
+import type {
+  AdminActorIdentity,
+  AssignableAccountSummary,
+  ReviewableProfileSummary,
+} from '../domain/profileReview';
 import type {
   AccountStatus,
+  ActivityType,
+  AdminRoleAssignment,
+  AdminRoleHistoryEntry,
+  CategoryChangeRequest,
   CorrectionFieldKey,
   FeeResolverScope,
   FeeSide,
@@ -12,10 +20,18 @@ import type {
   ProfileReviewNote,
   ProfileReviewRecord,
   ProfileTargetType,
+  PromotionAudience,
   PromotionTargetRole,
+  ProviderReclassificationRequest,
+  ProviderType,
+  ServiceCategory,
   UserRole,
 } from '../domain/types';
-import { isPersistenceUnavailableResponse, type ServerApiFailure } from './jobsClient';
+import {
+  isJsonContentType,
+  isPersistenceUnavailableResponse,
+  type ServerApiFailure,
+} from './jobsClient';
 import { isSessionActiveFor, type SessionGuardState } from './clientSessionGuard';
 
 export type AdminApiResult<T> = ({ ok: true } & T) | ServerApiFailure;
@@ -64,10 +80,14 @@ async function requestAdminJson<T>(
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
     });
     const contentType = res.headers.get('content-type');
+    const hasJsonHeader = isJsonContentType(contentType);
     let parsed: Record<string, unknown> | null = null;
-    if (contentType && contentType.includes('application/json')) {
+    if (hasJsonHeader) {
       try {
-        parsed = (await res.json()) as Record<string, unknown>;
+        const raw: unknown = await res.json();
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+          parsed = raw as Record<string, unknown>;
+        }
       } catch {
         parsed = null;
       }
@@ -83,17 +103,28 @@ async function requestAdminJson<T>(
         persistenceUnavailable: true,
       };
     }
-    if (!res.ok || parsed?.ok === false) {
+    // AUD-01: Fail closed if server returned non-JSON (e.g., HTML 200 SPA fallback) or malformed JSON
+    if (!hasJsonHeader || !parsed) {
+      return {
+        ok: false,
+        httpStatus: res.status,
+        code: 'INVALID_SERVER_RESPONSE',
+        messageEn: `Admin server returned a non-JSON response (${res.status}).`,
+        messageAr: `أعاد خادم الإدارة استجابة غير صالحة (${res.status}).`,
+        persistenceUnavailable: false,
+      };
+    }
+    if (!res.ok || parsed.ok === false) {
       return {
         ok: false,
         httpStatus: res.status,
         code,
         messageEn:
-          typeof parsed?.messageEn === 'string'
+          typeof parsed.messageEn === 'string'
             ? parsed.messageEn
             : `Admin request failed (${res.status}).`,
         messageAr:
-          typeof parsed?.messageAr === 'string'
+          typeof parsed.messageAr === 'string'
             ? parsed.messageAr
             : `تعذر تنفيذ العملية الإدارية على الخادم (${res.status}).`,
         persistenceUnavailable: false,
@@ -455,18 +486,421 @@ export function cancelFounderTransferViaServer(
   });
 }
 
+export function fetchIncomingFounderTransferFromServer(
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ transfer: ClientFounderTransferRecord | null }>> {
+  return requestAdminJson('/ownership/founder/pending', {
+    method: 'GET',
+    localDevActor,
+  });
+}
+
+// =============================================================================
+// AUD-03: Server-Authoritative Admin Roles & Assignable Account Search
+// =============================================================================
+
+export function fetchAdminRolesFromServer(
+  localDevActor?: AdminActorIdentity
+): Promise<
+  AdminApiResult<{
+    activeAssignments: AdminRoleAssignment[];
+    allAssignments: AdminRoleAssignment[];
+    history: AdminRoleHistoryEntry[];
+  }>
+> {
+  return requestAdminJson('/roles', {
+    method: 'GET',
+    localDevActor,
+  });
+}
+
+export function searchAssignableAdminAccountsFromServer(
+  query: string,
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ accounts: AssignableAccountSummary[] }>> {
+  return requestAdminJson(`/roles/search?q=${encodeURIComponent(query)}`, {
+    method: 'GET',
+    localDevActor,
+  });
+}
+
+// =============================================================================
+// AUD-02 & AUD-08: Server-Authoritative Admin READ & Financial/Ops Endpoints
+// =============================================================================
+
+export interface ClientAdminAccountSummary {
+  uid: string;
+  displayName: string;
+  email: string;
+  phone: string;
+  role: 'CUSTOMER' | 'PROVIDER' | 'ADMIN';
+  accountStatus: AccountStatus;
+  kycStatus: string;
+  profileReviewStatus: string;
+  suspensionReasonVisible: string | null;
+  providerType?: ProviderType;
+  activityType?: ActivityType;
+  primaryCategoryId?: string;
+  secondaryCategoryIds?: string[];
+  workRegionIds?: string[];
+  isAvailable?: boolean;
+  wallet: {
+    bookBalance: number;
+    reservedBalance: number;
+    availableBalance: number;
+  };
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ClientAdminPaymentGatewayConfig {
+  cardEnabled: boolean;
+  walletEnabled: boolean;
+  minTopUpEgp: number;
+  maxTopUpEgp: number;
+  sandboxNoticeEn: string;
+  sandboxNoticeAr: string;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface ClientAdminOverview {
+  settings: {
+    jobOpenWindowMinutes: number;
+    communicationWindowHours: number;
+    minTopUpEgp: number;
+    defaultCustomerFeeEgp: number;
+    defaultProviderFeeEgp: number;
+    updatedAt: string;
+    updatedBy: string;
+  };
+  paymentConfig: ClientAdminPaymentGatewayConfig;
+  paymentRuntimeStatus: Record<string, unknown>;
+  counts: {
+    accounts: number;
+    openJobs: number;
+    activePromotions: number;
+    openShortfalls: number;
+    pendingCategoryRequests: number;
+    pendingReclassifications: number;
+  };
+}
+
+export interface ClientAdminFeeConfig {
+  id: string;
+  side: FeeSide;
+  scope: FeeResolverScope;
+  categoryId: string | null;
+  activityType: JobActivityType | null;
+  amountEgp: number;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface ClientAdminAuditLog {
+  id: string;
+  actorId: string;
+  action: string;
+  targetType: string;
+  targetId: string;
+  summary: string;
+  createdAt: string;
+}
+
+export interface ClientAdminShortfall {
+  paymentId: string;
+  userId: string;
+  status: 'OPEN_SHORTFALL' | 'PARTIALLY_RECOVERED' | 'RECOVERED';
+  originalAmountEgp: number;
+  reversedAmountEgp: number;
+  recoveredAmountEgp: number;
+  outstandingAmountEgp: number;
+  createdAt: string;
+  updatedAt: string;
+  closedAt: string | null;
+}
+
+export interface ClientAdminReview {
+  id: string;
+  matchId: string;
+  jobId: string;
+  customerId: string;
+  providerId: string;
+  rating: number;
+  comment: string;
+  isHidden: boolean;
+  moderationNote: string | null;
+  createdAt: string;
+}
+
+export function fetchAdminOverviewFromServer(
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<ClientAdminOverview>> {
+  return requestAdminJson('/overview', { method: 'GET', localDevActor });
+}
+
+export function fetchAdminAccountsFromServer(
+  params?: { role?: string; status?: string; search?: string; limit?: number },
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ accounts: ClientAdminAccountSummary[] }>> {
+  const qs = new URLSearchParams();
+  if (params?.role) qs.set('role', params.role);
+  if (params?.status) qs.set('status', params.status);
+  if (params?.search) qs.set('search', params.search);
+  if (params?.limit) qs.set('limit', String(params.limit));
+  const queryStr = qs.toString();
+  return requestAdminJson(`/accounts${queryStr ? `?${queryStr}` : ''}`, {
+    method: 'GET',
+    localDevActor,
+  });
+}
+
+export function fetchAdminFeeConfigsFromServer(
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ feeConfigs: ClientAdminFeeConfig[] }>> {
+  return requestAdminJson('/fees', { method: 'GET', localDevActor });
+}
+
+export function fetchAdminAuditLogsFromServer(
+  limit = 60,
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ auditLogs: ClientAdminAuditLog[] }>> {
+  return requestAdminJson(`/audit-logs?limit=${encodeURIComponent(String(limit))}`, {
+    method: 'GET',
+    localDevActor,
+  });
+}
+
+export function fetchAdminPromotionsFromServer(
+  params?: { targetUserId?: string; status?: string; limit?: number },
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ promotions: ClientPersistedPromotion[] }>> {
+  const qs = new URLSearchParams();
+  if (params?.targetUserId) qs.set('targetUserId', params.targetUserId);
+  if (params?.status) qs.set('status', params.status);
+  if (params?.limit) qs.set('limit', String(params.limit));
+  const queryStr = qs.toString();
+  return requestAdminJson(`/promotions${queryStr ? `?${queryStr}` : ''}`, {
+    method: 'GET',
+    localDevActor,
+  });
+}
+
+export function fetchAdminShortfallsFromServer(
+  limit = 50,
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ shortfalls: ClientAdminShortfall[] }>> {
+  return requestAdminJson(`/shortfalls?limit=${encodeURIComponent(String(limit))}`, {
+    method: 'GET',
+    localDevActor,
+  });
+}
+
+export function fetchAdminCategoriesFromServer(
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ categories: ServiceCategory[] }>> {
+  return requestAdminJson('/categories', { method: 'GET', localDevActor });
+}
+
+export function fetchAdminCategoryRequestsFromServer(
+  limit = 50,
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ requests: CategoryChangeRequest[] }>> {
+  return requestAdminJson(`/category-requests?limit=${encodeURIComponent(String(limit))}`, {
+    method: 'GET',
+    localDevActor,
+  });
+}
+
+export function fetchAdminReclassificationsFromServer(
+  limit = 50,
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ requests: ProviderReclassificationRequest[] }>> {
+  return requestAdminJson(`/reclassifications?limit=${encodeURIComponent(String(limit))}`, {
+    method: 'GET',
+    localDevActor,
+  });
+}
+
+export function fetchAdminReviewsFromServer(
+  limit = 50,
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ reviews: ClientAdminReview[] }>> {
+  return requestAdminJson(`/reviews?limit=${encodeURIComponent(String(limit))}`, {
+    method: 'GET',
+    localDevActor,
+  });
+}
+
+export function updateCategoryConfigViaServer(
+  payload: { categoryId: string; isActive?: boolean; openWindowMinutes?: number | null },
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ category: ServiceCategory }>> {
+  return requestAdminJson(`/categories/${encodeURIComponent(payload.categoryId)}`, {
+    method: 'POST',
+    localDevActor,
+    body: {
+      isActive: payload.isActive,
+      openWindowMinutes: payload.openWindowMinutes,
+    },
+  });
+}
+
+export function decideCategoryRequestViaServer(
+  payload: { requestId: string; approve: boolean; adminNote?: string },
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ request: CategoryChangeRequest }>> {
+  return requestAdminJson(`/category-requests/${encodeURIComponent(payload.requestId)}/decision`, {
+    method: 'POST',
+    localDevActor,
+    body: { approve: payload.approve, adminNote: payload.adminNote },
+  });
+}
+
+export function initiateReclassificationViaServer(
+  payload: {
+    providerId: string;
+    targetProviderType: ProviderType;
+    targetActivityType: ActivityType;
+    reason: string;
+  },
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ request: ProviderReclassificationRequest }>> {
+  return requestAdminJson('/reclassifications/initiate', {
+    method: 'POST',
+    localDevActor,
+    body: payload,
+  });
+}
+
+export function decideReclassificationViaServer(
+  payload: { requestId: string; approve: boolean; adminNote?: string },
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ request: ProviderReclassificationRequest }>> {
+  return requestAdminJson(`/reclassifications/${encodeURIComponent(payload.requestId)}/decision`, {
+    method: 'POST',
+    localDevActor,
+    body: { approve: payload.approve, adminNote: payload.adminNote },
+  });
+}
+
+export function toggleReviewVisibilityViaServer(
+  payload: { reviewId: string; hide: boolean; moderationNote?: string },
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ review: ClientAdminReview }>> {
+  return requestAdminJson(`/reviews/${encodeURIComponent(payload.reviewId)}/visibility`, {
+    method: 'POST',
+    localDevActor,
+    body: { hide: payload.hide, moderationNote: payload.moderationNote },
+  });
+}
+
+export function createLedgerEntryViaServer(
+  payload: {
+    userId: string;
+    amountEgp: number;
+    entryType: 'TOP_UP' | 'ADMIN_ADJUSTMENT' | 'TECHNICAL_REFUND';
+    note?: string;
+    idempotencyKey: string;
+  },
+  localDevActor?: AdminActorIdentity
+): Promise<
+  AdminApiResult<{
+    ledgerEntryId: string;
+    entryType: string;
+    duplicate: boolean;
+    bookBalance?: number;
+    reservedBalance?: number;
+    availableBalance?: number;
+  }>
+> {
+  return requestAdminJson('/ledger/entry', {
+    method: 'POST',
+    idempotencyKey: payload.idempotencyKey,
+    localDevActor,
+    body: payload,
+  });
+}
+
+export function fetchAdminPaymentConfigFromServer(
+  localDevActor?: AdminActorIdentity
+): Promise<
+  AdminApiResult<{
+    config: ClientAdminPaymentGatewayConfig;
+    runtimeStatus: Record<string, unknown>;
+  }>
+> {
+  return requestAdminJson('/payments/config', { method: 'GET', localDevActor });
+}
+
+export function updateAdminPaymentConfigViaServer(
+  patch: Partial<{
+    cardEnabled: boolean;
+    walletEnabled: boolean;
+    minTopUpEgp: number;
+    maxTopUpEgp: number;
+    sandboxNoticeEn: string;
+    sandboxNoticeAr: string;
+  }>,
+  localDevActor?: AdminActorIdentity
+): Promise<
+  AdminApiResult<{
+    allowed: boolean;
+    config: ClientAdminPaymentGatewayConfig;
+    runtimeStatus: Record<string, unknown>;
+  }>
+> {
+  return requestAdminJson('/payments/config', {
+    method: 'POST',
+    localDevActor,
+    body: patch,
+  });
+}
+
+export function reconcileReversalShortfallViaServer(
+  payload: {
+    paymentId: string;
+    recoveryAmountEgp: number;
+    recoverySource: 'WALLET_DEBIT' | 'EXTERNAL_SETTLEMENT';
+    note?: string;
+    idempotencyKey: string;
+  },
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<Record<string, unknown>>> {
+  return requestAdminJson(
+    `/reversals/shortfalls/${encodeURIComponent(payload.paymentId)}/reconcile`,
+    {
+      method: 'POST',
+      idempotencyKey: payload.idempotencyKey,
+      localDevActor,
+      body: {
+        recoveryAmountEgp: payload.recoveryAmountEgp,
+        recoverySource: payload.recoverySource,
+        note: payload.note,
+        idempotencyKey: payload.idempotencyKey,
+      },
+    }
+  );
+}
+
+// =============================================================================
+// Temporary Free-Match Gift Credits ONLY (Zero Coupon Codes, Zero FIXED_EGP)
+// =============================================================================
+
 export interface ClientPersistedPromotion {
   id: string;
-  code: string;
   targetRole: PromotionTargetRole;
   targetUserId: string;
-  discountType: 'FREE_MATCH' | 'FIXED_EGP';
-  value: number;
+  discountType: 'FREE_MATCH';
   titleAr: string;
   titleEn: string;
-  status: 'ACTIVE' | 'USED' | 'EXPIRED' | 'REVOKED';
+  note: string | null;
+  grantGroupId: string | null;
+  status: 'ACTIVE' | 'USED' | 'EXPIRED';
   validFrom: string;
   validTo: string;
+  usedAt: string | null;
+  usedOnMatchId: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -474,11 +908,12 @@ export interface ClientPersistedPromotion {
 export function grantAdminPromotion(
   payload: {
     targetUserId: string;
-    targetRole: PromotionTargetRole;
-    code: string;
-    discountType: 'FREE_MATCH' | 'FIXED_EGP';
-    valueEgp: number;
-    validDays: number;
+    audience: PromotionAudience;
+    quantity?: number;
+    validFrom?: string;
+    validTo?: string;
+    validDays?: number;
+    note?: string;
     titleAr?: string;
     titleEn?: string;
     idempotencyKey?: string;
@@ -487,6 +922,9 @@ export function grantAdminPromotion(
 ): Promise<
   AdminApiResult<{
     duplicate: boolean;
+    grantGroupId: string;
+    grantedCount: number;
+    promotions: ClientPersistedPromotion[];
     promotion: ClientPersistedPromotion;
   }>
 > {
@@ -500,11 +938,12 @@ export function grantAdminPromotion(
     localDevActor,
     body: {
       targetUserId: payload.targetUserId,
-      targetRole: payload.targetRole,
-      code: payload.code,
-      discountType: payload.discountType,
-      valueEgp: payload.valueEgp,
+      audience: payload.audience,
+      quantity: payload.quantity ?? 1,
+      validFrom: payload.validFrom,
+      validTo: payload.validTo,
       validDays: payload.validDays,
+      note: payload.note,
       titleAr: payload.titleAr,
       titleEn: payload.titleEn,
       idempotencyKey: idemKey,
@@ -515,13 +954,14 @@ export function grantAdminPromotion(
 export async function executeCloudSinglePromoGrant(params: {
   payload: {
     userId: string;
-    code: string;
-    titleAr: string;
-    titleEn: string;
-    targetRole: PromotionTargetRole;
-    discountType: 'FREE_MATCH' | 'FIXED_EGP';
-    valueEgp: number;
-    validDays: number;
+    audience: PromotionAudience;
+    quantity?: number;
+    validFrom?: string;
+    validTo?: string;
+    validDays?: number;
+    note?: string;
+    titleAr?: string;
+    titleEn?: string;
     idempotencyKey?: string;
   };
   locale: Locale;
@@ -529,20 +969,27 @@ export async function executeCloudSinglePromoGrant(params: {
   reqSessionGen: number;
   reqUid: string;
   grantFn?: typeof grantAdminPromotion;
-  onSuccess: (srv: { duplicate: boolean; promotion: ClientPersistedPromotion }) => void;
+  onSuccess: (srv: {
+    duplicate: boolean;
+    grantGroupId: string;
+    grantedCount: number;
+    promotions: ClientPersistedPromotion[];
+    promotion: ClientPersistedPromotion;
+  }) => void;
   onError: (message: string) => void;
 }): Promise<boolean> {
   const isAr = params.locale === 'ar';
   const invoke = params.grantFn ?? grantAdminPromotion;
   const srv = await invoke({
     targetUserId: params.payload.userId,
-    targetRole: params.payload.targetRole,
-    code: params.payload.code,
+    audience: params.payload.audience,
+    quantity: params.payload.quantity ?? 1,
+    validFrom: params.payload.validFrom,
+    validTo: params.payload.validTo,
+    validDays: params.payload.validDays,
+    note: params.payload.note,
     titleAr: params.payload.titleAr,
     titleEn: params.payload.titleEn,
-    discountType: params.payload.discountType,
-    valueEgp: params.payload.valueEgp,
-    validDays: params.payload.validDays,
     idempotencyKey: params.payload.idempotencyKey,
   });
   if (!isSessionActiveFor(params.sessionRefs, params.reqSessionGen, params.reqUid)) {
@@ -554,6 +1001,9 @@ export async function executeCloudSinglePromoGrant(params: {
   }
   params.onSuccess({
     duplicate: srv.duplicate,
+    grantGroupId: srv.grantGroupId,
+    grantedCount: srv.grantedCount,
+    promotions: srv.promotions,
     promotion: srv.promotion,
   });
   return true;

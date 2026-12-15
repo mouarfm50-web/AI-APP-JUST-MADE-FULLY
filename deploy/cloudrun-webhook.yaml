@@ -48,8 +48,6 @@ spec:
               value: "true"
             - name: PAYMOB_SANDBOX_MODE
               value: "true"
-            - name: PAYMOB_BASE_URL
-              value: "https://accept.paymob.com"
             - name: PAYMOB_CARD_INTEGRATION_ID
               value: "5900404"
             - name: PAYMOB_CARD_ENABLED
@@ -64,16 +62,6 @@ spec:
               value: "scenic-slate-d4cnq"
             - name: FIRESTORE_DATABASE_ID
               value: "ai-studio-remixsanayeecraf-80c59a5b-b59d-4fbd-8780-44e112b992d0"
-            - name: PAYMOB_SECRET_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: paymob-sandbox-secret-key
-                  key: latest
-            - name: PAYMOB_PUBLIC_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: paymob-sandbox-public-key
-                  key: latest
             - name: PAYMOB_HMAC_SECRET
               valueFrom:
                 secretKeyRef:

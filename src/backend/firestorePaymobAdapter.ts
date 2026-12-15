@@ -21,6 +21,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   evaluatePaymobStateTransition,
+  type OperationalPaymentConfig,
   type PaymobMode,
   type PaymobPaymentStatus,
   type PaymobPersistenceAdapter,
@@ -62,6 +63,7 @@ export interface FirestoreTransactionLike {
     data: Record<string, unknown>,
     options?: { merge?: boolean }
   ): unknown;
+  delete?(ref: FirestoreDocRefLike): unknown;
 }
 
 export interface FirestoreClientLike {
@@ -400,6 +402,54 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
     const data = snap.data();
     if (!data) return undefined;
     return fromFirestorePaymentTransactionDoc(snap.id, data);
+  }
+
+  /**
+   * Loads authoritative non-secret operational payment configuration from Firestore:
+   * - `platform_settings/global`: authoritative `minTopUpEgp`
+   * - `platform_settings/payment_config`: authoritative `cardEnabled`, `walletEnabled`,
+   *   `maxTopUpEgp`, and notices (`sandboxNoticeEn`, `sandboxNoticeAr`).
+   */
+  async loadOperationalPaymentConfig(): Promise<OperationalPaymentConfig | null> {
+    const [globalSnap, paymentCfgSnap] = await Promise.all([
+      this.db.doc('platform_settings/global').get(),
+      this.db.doc('platform_settings/payment_config').get(),
+    ]);
+    if (!globalSnap.exists && !paymentCfgSnap.exists) {
+      return null;
+    }
+
+    const globalData = globalSnap.exists ? globalSnap.data() ?? {} : {};
+    const paymentCfgData = paymentCfgSnap.exists ? paymentCfgSnap.data() ?? {} : {};
+    const out: OperationalPaymentConfig = {};
+
+    const globalMin = Number(globalData.minTopUpEgp);
+    const legacyCfgMin = Number(paymentCfgData.minTopUpEgp);
+    if (Number.isFinite(globalMin) && globalMin > 0) {
+      out.minTopUpEgp = fromCents(toCents(globalMin));
+    } else if (Number.isFinite(legacyCfgMin) && legacyCfgMin > 0) {
+      out.minTopUpEgp = fromCents(toCents(legacyCfgMin));
+    }
+
+    const rawMax = Number(paymentCfgData.maxTopUpEgp);
+    if (Number.isFinite(rawMax) && rawMax > 0) {
+      out.maxTopUpEgp = fromCents(toCents(rawMax));
+    }
+
+    if (typeof paymentCfgData.cardEnabled === 'boolean') {
+      out.cardEnabled = paymentCfgData.cardEnabled;
+    }
+    if (typeof paymentCfgData.walletEnabled === 'boolean') {
+      out.walletEnabled = paymentCfgData.walletEnabled;
+    }
+    if (typeof paymentCfgData.sandboxNoticeEn === 'string' && paymentCfgData.sandboxNoticeEn.trim()) {
+      out.sandboxNoticeEn = paymentCfgData.sandboxNoticeEn.trim();
+    }
+    if (typeof paymentCfgData.sandboxNoticeAr === 'string' && paymentCfgData.sandboxNoticeAr.trim()) {
+      out.sandboxNoticeAr = paymentCfgData.sandboxNoticeAr.trim();
+    }
+
+    return Object.keys(out).length > 0 ? out : null;
   }
 
   async saveTransaction(txRecord: PaymentTransactionRecord): Promise<void> {

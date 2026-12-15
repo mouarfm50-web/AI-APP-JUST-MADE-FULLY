@@ -16,7 +16,6 @@ import type {
   AdminKycAction,
   AppNotification,
   AuditLogEntry,
-  BulkPromoScope,
   CategoryRequestType,
   CorrectionFieldKey,
   FeeResolverScope,
@@ -27,6 +26,7 @@ import type {
   MarketplaceState,
   MatchRecord,
   PlatformSettings,
+  PromotionAudience,
   PromotionCredit,
   PromotionTargetRole,
   ProviderType,
@@ -743,12 +743,15 @@ export function acceptJobMatch(
   }
 
   // Re-verify customer promotion credit if reserved with one
+  const nowMs = Date.parse(nowIso);
   const customerPromoCredit = activeReservation.promotionCreditId
     ? state.promotionCredits.find(
         (c) =>
           c.id === activeReservation.promotionCreditId &&
           c.status === 'ACTIVE' &&
-          Date.parse(c.expiresAt) > Date.parse(nowIso)
+          c.discountType === 'FREE_MATCH' &&
+          (!c.validFrom || Date.parse(c.validFrom) <= nowMs) &&
+          Date.parse(c.expiresAt) > nowMs
       ) ?? null
     : null;
   const customerGrossFee = job.snapshot.customerGrossFeeEgp;
@@ -823,8 +826,8 @@ export function acceptJobMatch(
             amountEgp: customerCoverage,
             referenceId: matchId,
             idempotencyKey: `promo_cust_${matchId}`,
-            noteAr: `تغطية رصيد ترويجي (${customerPromoCredit?.code ?? ''})`,
-            noteEn: `Promotion credit coverage (${customerPromoCredit?.code ?? ''})`,
+            noteAr: 'تغطية هدية طلب مجاني مؤقت للعميل',
+            noteEn: 'Temporary free-match customer gift credit coverage',
             createdAt: nowIso,
           },
         ]
@@ -849,8 +852,8 @@ export function acceptJobMatch(
             amountEgp: providerPromo.coverageEgp,
             referenceId: matchId,
             idempotencyKey: `promo_prov_${matchId}`,
-            noteAr: `تغطية رصيد ترويجي (${providerPromo.credit?.code ?? ''})`,
-            noteEn: `Promotion credit coverage (${providerPromo.credit?.code ?? ''})`,
+            noteAr: 'تغطية هدية استقبال طلب مجاني مؤقت لمقدم الخدمة',
+            noteEn: 'Temporary free-match provider gift credit coverage',
             createdAt: nowIso,
           },
         ]
@@ -2523,62 +2526,119 @@ export function adminUpdatePlatformSettings(
   return { ok: true, state: nextState, data: undefined };
 }
 
-function validatePromotionInput(params: {
-  code: string;
-  discountType: 'FREE_MATCH' | 'FIXED_EGP';
-  valueEgp: number;
-  validDays: number;
-}): { ok: true; code: string; valueEgp: number; validDays: number } | { ok: false; code: string; messageAr: string; messageEn: string } {
-  const cleanCode = params.code.trim().toUpperCase();
-  if (cleanCode.length < 2 || cleanCode.length > 32 || !/^[A-Z0-9_\-]+$/.test(cleanCode)) {
+function validateFreeMatchGrantInput(params: {
+  audience: PromotionAudience;
+  quantity?: number;
+  validFrom?: string;
+  validTo?: string;
+  validDays?: number;
+  nowIso: string;
+}):
+  | {
+      ok: true;
+      roles: PromotionTargetRole[];
+      quantity: number;
+      validFromIso: string;
+      validToIso: string;
+    }
+  | { ok: false; code: string; messageAr: string; messageEn: string } {
+  if (params.audience !== 'CUSTOMER' && params.audience !== 'PROVIDER' && params.audience !== 'BOTH') {
     return {
       ok: false,
-      code: 'INVALID_PROMO_CODE',
-      messageAr: 'كود الرصيد المنصي يجب أن يكون بين 2 و 32 حرفاً إنجليزياً أو رقماً.',
-      messageEn: 'Promotion code must be 2–32 alphanumeric characters (A-Z, 0-9, _, -).',
+      code: 'INVALID_AUDIENCE',
+      messageAr: 'نطاق الهدية يجب أن يكون العميل أو مقدم الخدمة أو كلاهما.',
+      messageEn: 'Gift credit audience must be CUSTOMER, PROVIDER, or BOTH.',
     };
   }
-  const value = Math.round(params.valueEgp * 100) / 100;
-  if (
-    !Number.isFinite(value) ||
-    value > 10_000 ||
-    (params.discountType === 'FIXED_EGP' ? value <= 0 : value < 0)
-  ) {
+
+  const quantity = params.quantity === undefined ? 1 : Math.round(Number(params.quantity));
+  if (!Number.isInteger(quantity) || quantity < 1 || quantity > 20) {
     return {
       ok: false,
-      code: 'INVALID_PROMO_VALUE',
-      messageAr: 'قيمة الرصيد المنصي يجب أن تكون رقماً صالحاً أكبر من صفر (بحد أقصى 10,000 ج.م).',
-      messageEn: 'Credit value must be a valid positive number up to 10,000 EGP.',
+      code: 'INVALID_QUANTITY',
+      messageAr: 'الكمية يجب أن تكون رقماً صحيحاً بين 1 و 20.',
+      messageEn: 'Quantity must be an integer between 1 and 20.',
     };
   }
-  const days = Math.round(params.validDays);
-  if (!Number.isFinite(days) || days < 1 || days > 365) {
+
+  const nowMs = Date.parse(params.nowIso);
+  const validFromIso = (params.validFrom ?? params.nowIso).trim();
+  const validFromMs = Date.parse(validFromIso);
+  if (!Number.isFinite(validFromMs)) {
     return {
       ok: false,
-      code: 'INVALID_VALIDITY',
-      messageAr: 'مدة الصلاحية يجب أن تكون بين 1 و 365 يوماً.',
-      messageEn: 'Validity duration must be between 1 and 365 days.',
+      code: 'INVALID_VALIDITY_WINDOW',
+      messageAr: 'تاريخ بداية الصلاحية غير صالح.',
+      messageEn: 'Invalid validFrom date.',
     };
   }
-  return { ok: true, code: cleanCode, valueEgp: value, validDays: days };
+
+  let validToIso = (params.validTo ?? '').trim();
+  if (!validToIso && typeof params.validDays === 'number' && Number.isFinite(params.validDays)) {
+    const days = Math.round(params.validDays);
+    if (days >= 1 && days <= 365) {
+      validToIso = new Date(validFromMs + days * 86_400_000).toISOString();
+    }
+  }
+  const validToMs = Date.parse(validToIso);
+  if (!Number.isFinite(validToMs) || validFromMs >= validToMs || validToMs <= nowMs) {
+    return {
+      ok: false,
+      code: 'INVALID_VALIDITY_WINDOW',
+      messageAr: 'تاريخ انتهاء الصلاحية يجب أن يكون لاحقاً لتاريخ البداية وللوقت الحالي.',
+      messageEn: 'validTo must be strictly later than validFrom and in the future.',
+    };
+  }
+
+  if (validToMs - validFromMs > 366 * 86_400_000) {
+    return {
+      ok: false,
+      code: 'INVALID_VALIDITY_WINDOW',
+      messageAr: 'المدة القصوى للهدية المؤقتة هي 365 يوماً.',
+      messageEn: 'Maximum gift credit duration is 365 days.',
+    };
+  }
+
+  const roles: PromotionTargetRole[] =
+    params.audience === 'BOTH' ? ['CUSTOMER', 'PROVIDER'] : [params.audience];
+
+  return {
+    ok: true,
+    roles,
+    quantity,
+    validFromIso: new Date(validFromMs).toISOString(),
+    validToIso: new Date(validToMs).toISOString(),
+  };
 }
 
 export function adminGrantPromotionCredit(
   state: MarketplaceState,
   params: {
     userId: string;
-    code: string;
-    titleAr: string;
-    titleEn: string;
-    targetRole: PromotionTargetRole;
-    discountType: 'FREE_MATCH' | 'FIXED_EGP';
-    valueEgp: number;
-    validDays: number;
+    audience?: PromotionAudience;
+    targetRole?: PromotionTargetRole;
+    quantity?: number;
+    validFrom?: string;
+    validTo?: string;
+    validDays?: number;
+    note?: string;
+    titleAr?: string;
+    titleEn?: string;
     nowIso?: string;
   }
-): EngineResult<{ creditId: string }> {
+): EngineResult<{ creditId: string; creditIds: string[]; grantedCount: number }> {
   const nowIso = params.nowIso ?? new Date().toISOString();
-  const validation = validatePromotionInput(params);
+  const audience: PromotionAudience =
+    params.audience ?? (params.targetRole === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER');
+
+  const validation = validateFreeMatchGrantInput({
+    audience,
+    quantity: params.quantity,
+    validFrom: params.validFrom,
+    validTo: params.validTo,
+    validDays: params.validDays,
+    nowIso,
+  });
   if (!validation.ok) return validation;
 
   const customer = state.customers.find((c) => c.id === params.userId);
@@ -2592,88 +2652,63 @@ export function adminGrantPromotionCredit(
     };
   }
 
-  const nowMs = Date.parse(nowIso);
-  const hasDuplicateActive = state.promotionCredits.some(
-    (c) =>
-      c.userId === params.userId &&
-      c.code === validation.code &&
-      c.status === 'ACTIVE' &&
-      Date.parse(c.expiresAt) > nowMs
-  );
-  if (hasDuplicateActive) {
-    return {
-      ok: false,
-      code: 'DUPLICATE_ACTIVE_PROMO',
-      messageAr: `هذا المستخدم لديه بالفعل رصيد نشط بنفس الكود (${validation.code}). استخدم كوداً مختلفاً لمنع التكرار.`,
-      messageEn: `This user already holds an active credit with code ${validation.code}. Use a distinct code to prevent duplicate grants.`,
-    };
-  }
-
-  if (params.targetRole !== 'CUSTOMER' && params.targetRole !== 'PROVIDER') {
-    return {
-      ok: false,
-      code: 'INVALID_TARGET_ROLE',
-      messageAr: 'دور المستفيد يجب أن يكون عميل أو مقدم خدمة.',
-      messageEn: 'Promotion targetRole must be CUSTOMER or PROVIDER.',
-    };
-  }
-
   const recipientNameAr = customer?.fullNameAr ?? provider!.fullNameAr;
   const recipientNameEn = customer?.fullNameEn ?? provider!.fullNameEn;
-  const resolvedRole: PromotionTargetRole = params.targetRole;
+  const cleanNote = (params.note ?? '').trim().slice(0, 300) || null;
+  const grantGroupId = nextId('grp');
 
-  const creditId = nextId('promo');
-  const expiresAt = new Date(
-    Date.parse(nowIso) + validation.validDays * 86_400_000
-  ).toISOString();
+  const createdCredits: PromotionCredit[] = [];
+  for (const role of validation.roles) {
+    const defaultTitleAr =
+      role === 'CUSTOMER'
+        ? 'هدية طلب مجاني مؤقت (للعميل)'
+        : 'هدية استقبال طلب مجاني مؤقت (لمقدم الخدمة)';
+    const defaultTitleEn =
+      role === 'CUSTOMER'
+        ? 'Temporary Free-Match Customer Gift'
+        : 'Temporary Free-Match Provider Gift';
 
-  const titleAr =
-    params.titleAr.trim() ||
-    (params.discountType === 'FREE_MATCH'
-      ? 'رصيد منصي — مطابقة مجانية'
-      : `رصيد منصي ${validation.valueEgp} ج.م`);
-  const titleEn =
-    params.titleEn.trim() ||
-    (params.discountType === 'FREE_MATCH'
-      ? 'Platform Credit — Free Match'
-      : `${validation.valueEgp} EGP Platform Credit`);
+    for (let i = 0; i < validation.quantity; i += 1) {
+      createdCredits.push({
+        id: nextId('promo'),
+        userId: params.userId,
+        titleAr: (params.titleAr ?? '').trim() || defaultTitleAr,
+        titleEn: (params.titleEn ?? '').trim() || defaultTitleEn,
+        note: cleanNote,
+        grantGroupId,
+        targetRole: role,
+        discountType: 'FREE_MATCH',
+        status: 'ACTIVE',
+        validFrom: validation.validFromIso,
+        expiresAt: validation.validToIso,
+        usedAt: null,
+        matchId: null,
+        createdAt: nowIso,
+      });
+    }
+  }
+
+  const endDateStr = validation.validToIso.slice(0, 10);
+  const primaryId = createdCredits[0].id;
+  const countLabelAr =
+    validation.quantity === 1 ? 'طلب واحد مجاناً' : `${validation.quantity} طلبات مجاناً`;
+  const countLabelEn =
+    validation.quantity === 1 ? '1 free match' : `${validation.quantity} free matches`;
 
   const nextState: MarketplaceState = {
     ...state,
-    promotionCredits: [
-      {
-        id: creditId,
-        userId: params.userId,
-        code: validation.code,
-        titleAr,
-        titleEn,
-        targetRole: resolvedRole,
-        discountType: params.discountType,
-        valueEgp: validation.valueEgp,
-        status: 'ACTIVE',
-        expiresAt,
-        usedAt: null,
-        matchId: null,
-      },
-      ...state.promotionCredits,
-    ],
+    promotionCredits: [...createdCredits, ...state.promotionCredits],
     notifications: appendNotifications(
       state,
       [
         {
           userId: params.userId,
           type: 'PROMOTION_GRANTED',
-          titleAr: `تمت إضافة رصيد منصي جديد (${validation.code})`,
-          titleEn: `New Platform Credit Added (${validation.code})`,
-          bodyAr:
-            params.discountType === 'FREE_MATCH'
-              ? `تم منحك مطابقة مجانية بالكامل صالحة لمدة ${validation.validDays} يوماً.`
-              : `تمت إضافة رصيد منصي بقيمة ${validation.valueEgp} ج.م صالح لمدة ${validation.validDays} يوماً.`,
-          bodyEn:
-            params.discountType === 'FREE_MATCH'
-              ? `You received a full Free Match platform credit valid for ${validation.validDays} day(s).`
-              : `You received ${validation.valueEgp} EGP in platform match credit valid for ${validation.validDays} day(s).`,
-          referenceId: creditId,
+          titleAr: '🎁 هدية لك! تم تفعيل مطابقة مجانية مؤقتة',
+          titleEn: '🎁 Gift for you! Temporary free-match credit added',
+          bodyAr: `لديك ${countLabelAr} حتى ${endDateStr}.`,
+          bodyEn: `You have ${countLabelEn} valid until ${endDateStr}.`,
+          referenceId: primaryId,
         },
       ],
       nowIso
@@ -2685,208 +2720,9 @@ export function adminGrantPromotionCredit(
         actorName: state.admin.fullNameEn,
         action: 'PROMOTION_GRANTED',
         targetType: 'PROMOTION',
-        targetId: creditId,
-        summaryAr: `منح رصيد منصي ${validation.code} إلى ${recipientNameAr}`,
-        summaryEn: `Granted platform credit ${validation.code} to ${recipientNameEn}`,
-      },
-      nowIso
-    ),
-  };
-
-  return { ok: true, state: nextState, data: { creditId } };
-}
-
-/**
- * Bulk Platform Credit Grant:
- * Grants platform promotional credit to ALL customers, ALL providers, or ALL users at once
- * in a single atomic operation with duplicate-code prevention, financial exposure calculation,
- * per-recipient notifications, and a unified audit entry.
- */
-export function adminGrantBulkPromotionCredit(
-  state: MarketplaceState,
-  params: {
-    scope: BulkPromoScope;
-    onlyActiveAccounts?: boolean;
-    code: string;
-    titleAr: string;
-    titleEn: string;
-    discountType: 'FREE_MATCH' | 'FIXED_EGP';
-    valueEgp: number;
-    validDays: number;
-    nowIso?: string;
-  }
-): EngineResult<{
-  grantedCount: number;
-  skippedDuplicateCount: number;
-  maxExposureEgp: number;
-  recipientIds: string[];
-  creditIds: string[];
-}> {
-  const nowIso = params.nowIso ?? new Date().toISOString();
-  const validation = validatePromotionInput(params);
-  if (!validation.ok) return validation;
-
-  const onlyActive = params.onlyActiveAccounts ?? true;
-
-  const customerRecipients =
-    params.scope === 'ALL_CUSTOMERS' || params.scope === 'ALL_USERS'
-      ? state.customers
-          .filter((c) => (!onlyActive ? true : c.accountStatus === 'ACTIVE'))
-          .map((c) => ({ userId: c.id, role: 'CUSTOMER' as const }))
-      : [];
-
-  const providerRecipients =
-    params.scope === 'ALL_PROVIDERS' || params.scope === 'ALL_USERS'
-      ? state.providers
-          .filter((p) => (!onlyActive ? true : p.accountStatus === 'ACTIVE'))
-          .map((p) => ({ userId: p.id, role: 'PROVIDER' as const }))
-      : [];
-
-  const candidateRecipients = [...customerRecipients, ...providerRecipients];
-
-  if (candidateRecipients.length === 0) {
-    return {
-      ok: false,
-      code: 'NO_ELIGIBLE_RECIPIENTS',
-      messageAr: 'لا يوجد مستخدمون مؤهلون ضمن الفئة المختارة لمنح الرصيد المنصي.',
-      messageEn: 'No eligible recipients found in the selected group.',
-    };
-  }
-
-  // Duplicate prevention: skip users who already hold an ACTIVE unexpired credit with this exact code
-  const nowMs = Date.parse(nowIso);
-  const existingHolders = new Set(
-    state.promotionCredits
-      .filter(
-        (c) =>
-          c.code === validation.code &&
-          c.status === 'ACTIVE' &&
-          Date.parse(c.expiresAt) > nowMs
-      )
-      .map((c) => c.userId)
-  );
-
-  const recipients = candidateRecipients.filter((r) => !existingHolders.has(r.userId));
-  const skippedDuplicateCount = candidateRecipients.length - recipients.length;
-
-  if (recipients.length === 0) {
-    return {
-      ok: false,
-      code: 'ALL_RECIPIENTS_ALREADY_HAVE_CODE',
-      messageAr: `جميع الحسابات المؤهلة (${candidateRecipients.length}) تمتلك بالفعل رصيداً نشطاً بالكود ${validation.code}. استخدم كود حملة جديد.`,
-      messageEn: `All ${candidateRecipients.length} eligible accounts already hold an active credit for code ${validation.code}. Use a new campaign code.`,
-    };
-  }
-
-  // Calculate maximum financial exposure (exact for FIXED_EGP; max configured fee per role for FREE_MATCH)
-  const maxCustomerFee = Math.max(
-    state.settings.defaultCustomerFeeEgp,
-    ...state.feeConfigs.filter((f) => f.side === 'CUSTOMER').map((f) => f.amountEgp)
-  );
-  const maxProviderFee = Math.max(
-    state.settings.defaultProviderFeeEgp,
-    ...state.feeConfigs.filter((f) => f.side === 'PROVIDER').map((f) => f.amountEgp)
-  );
-  const maxExposureEgp =
-    Math.round(
-      recipients.reduce(
-        (sum, r) =>
-          sum +
-          (params.discountType === 'FREE_MATCH'
-            ? r.role === 'CUSTOMER'
-              ? maxCustomerFee
-              : maxProviderFee
-            : validation.valueEgp),
-        0
-      ) * 100
-    ) / 100;
-
-  const expiresAt = new Date(
-    Date.parse(nowIso) + validation.validDays * 86_400_000
-  ).toISOString();
-
-  const titleAr =
-    params.titleAr.trim() ||
-    (params.discountType === 'FREE_MATCH'
-      ? 'رصيد منصي جماعي — مطابقة مجانية'
-      : `رصيد منصي جماعي ${validation.valueEgp} ج.م`);
-  const titleEn =
-    params.titleEn.trim() ||
-    (params.discountType === 'FREE_MATCH'
-      ? 'Bulk Platform Credit — Free Match'
-      : `${validation.valueEgp} EGP Bulk Platform Credit`);
-
-  const newCredits: PromotionCredit[] = [];
-  const newNotifs: Array<Omit<AppNotification, 'id' | 'read' | 'createdAt'>> = [];
-
-  for (const recipient of recipients) {
-    const creditId = nextId('promo');
-    newCredits.push({
-      id: creditId,
-      userId: recipient.userId,
-      code: validation.code,
-      titleAr,
-      titleEn,
-      targetRole: recipient.role,
-      discountType: params.discountType,
-      valueEgp: validation.valueEgp,
-      status: 'ACTIVE',
-      expiresAt,
-      usedAt: null,
-      matchId: null,
-    });
-    newNotifs.push({
-      userId: recipient.userId,
-      type: 'PROMOTION_GRANTED',
-      titleAr: `هدية رصيد منصي (${validation.code})`,
-      titleEn: `Platform Credit Issued (${validation.code})`,
-      bodyAr:
-        params.discountType === 'FREE_MATCH'
-          ? `تمت إضافة مطابقة مجانية إلى حسابك صالحة لمدة ${validation.validDays} يوماً.`
-          : `تمت إضافة رصيد منصي بقيمة ${validation.valueEgp} ج.م إلى حسابك صالح لمدة ${validation.validDays} يوماً.`,
-      bodyEn:
-        params.discountType === 'FREE_MATCH'
-          ? `A Free Match platform credit has been added to your account for ${validation.validDays} day(s).`
-          : `${validation.valueEgp} EGP in platform credit has been added to your account for ${validation.validDays} day(s).`,
-      referenceId: creditId,
-    });
-  }
-
-  const scopeLabelAr =
-    params.scope === 'ALL_CUSTOMERS'
-      ? 'جميع العملاء'
-      : params.scope === 'ALL_PROVIDERS'
-      ? 'جميع مقدمي الخدمة'
-      : 'جميع المستخدمين';
-  const scopeLabelEn =
-    params.scope === 'ALL_CUSTOMERS'
-      ? 'all customers'
-      : params.scope === 'ALL_PROVIDERS'
-      ? 'all providers'
-      : 'all users';
-
-  const valueTextAr =
-    params.discountType === 'FREE_MATCH' ? 'مطابقة مجانية' : `${validation.valueEgp} ج.م`;
-  const valueTextEn =
-    params.discountType === 'FREE_MATCH' ? 'Free Match' : `${validation.valueEgp} EGP`;
-
-  const skipSuffixAr = skippedDuplicateCount > 0 ? `، تخطي ${skippedDuplicateCount} مكرر` : '';
-  const skipSuffixEn = skippedDuplicateCount > 0 ? `, ${skippedDuplicateCount} duplicate(s) skipped` : '';
-
-  const nextState: MarketplaceState = {
-    ...state,
-    promotionCredits: [...newCredits, ...state.promotionCredits],
-    notifications: appendNotifications(state, newNotifs, nowIso),
-    auditLogs: appendAudit(
-      state,
-      {
-        actorId: state.admin.id,
-        actorName: state.admin.fullNameEn,
-        action: 'PROMOTION_BULK_GRANTED',
-        targetType: params.scope,
-        targetId: validation.code,
-        summaryAr: `منح رصيد منصي جماعي (${validation.code} — ${valueTextAr}) إلى ${scopeLabelAr} (${recipients.length} حساب${skipSuffixAr}، أقصى تعرض ${maxExposureEgp} ج.م)`,
-        summaryEn: `Bulk granted platform credit (${validation.code} — ${valueTextEn}) to ${scopeLabelEn} (${recipients.length} accounts${skipSuffixEn}, max exposure ${maxExposureEgp} EGP)`,
+        targetId: grantGroupId,
+        summaryAr: `منح ${createdCredits.length} رصيد مطابقة مجانية مؤقتة (${audience}) إلى ${recipientNameAr}`,
+        summaryEn: `Granted ${createdCredits.length} temporary free-match credit(s) (${audience}) to ${recipientNameEn}`,
       },
       nowIso
     ),
@@ -2896,11 +2732,9 @@ export function adminGrantBulkPromotionCredit(
     ok: true,
     state: nextState,
     data: {
-      grantedCount: recipients.length,
-      skippedDuplicateCount,
-      maxExposureEgp,
-      recipientIds: recipients.map((r) => r.userId),
-      creditIds: newCredits.map((c) => c.id),
+      creditId: primaryId,
+      creditIds: createdCredits.map((c) => c.id),
+      grantedCount: createdCredits.length,
     },
   };
 }

@@ -36,6 +36,8 @@ export interface RateLimitOverrides {
   jobsCancel?: Partial<RouteRateLimitConfig>;
   matchMessages?: Partial<RouteRateLimitConfig>;
   admin?: Partial<RouteRateLimitConfig>;
+  marketplaceConfig?: Partial<RouteRateLimitConfig>;
+  internalMaintenance?: Partial<RouteRateLimitConfig>;
 }
 
 export interface HttpSecurityOptions {
@@ -71,6 +73,8 @@ const DEFAULT_RATE_LIMITS: Record<keyof RateLimitOverrides, RouteRateLimitConfig
   jobsCancel: { windowMs: 60_000, maxPerIdentity: 20, maxPerIp: 60 },
   matchMessages: { windowMs: 60_000, maxPerIdentity: 60, maxPerIp: 120 },
   admin: { windowMs: 60_000, maxPerIdentity: 60, maxPerIp: 120 },
+  marketplaceConfig: { windowMs: 60_000, maxPerIdentity: 120, maxPerIp: 240 },
+  internalMaintenance: { windowMs: 60_000, maxPerIdentity: 15, maxPerIp: 30 },
 };
 
 export function normalizeOrigin(raw: string | undefined | null): string | null {
@@ -398,6 +402,8 @@ export interface RouteRateLimiters {
   jobsCancel: RequestHandler;
   matchMessages: RequestHandler;
   admin: RequestHandler;
+  marketplaceConfig: RequestHandler;
+  internalMaintenance: RequestHandler;
 }
 
 export function createRouteRateLimiters(options?: {
@@ -452,5 +458,15 @@ export function createRouteRateLimiters(options?: {
       options?.resolveIdentityUid
     ),
     admin: createTwoLayerRouteLimiter('admin', mergeCfg('admin'), options?.resolveIdentityUid),
+    marketplaceConfig: createTwoLayerRouteLimiter(
+      'marketplace_config',
+      mergeCfg('marketplaceConfig'),
+      options?.resolveIdentityUid
+    ),
+    internalMaintenance: createTwoLayerRouteLimiter(
+      'internal_maintenance',
+      mergeCfg('internalMaintenance'),
+      options?.resolveIdentityUid
+    ),
   };
 }

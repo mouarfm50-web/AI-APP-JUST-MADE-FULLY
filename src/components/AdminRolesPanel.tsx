@@ -3,13 +3,24 @@ import { Crown, History, KeyRound, RefreshCw, Search, ShieldAlert, ShieldCheck, 
 import {
   searchAssignableAccounts,
   type AdminActorIdentity,
+  type AssignableAccountSummary,
 } from '../domain/profileReview';
-import type { AdminRole, AdminRoleAssignment, Locale, MarketplaceState } from '../domain/types';
+import type {
+  AdminRole,
+  AdminRoleAssignment,
+  AdminRoleHistoryEntry,
+  Locale,
+  MarketplaceState,
+} from '../domain/types';
 import {
+  acceptFounderTransferViaServer,
   bootstrapFounderViaServer,
   cancelFounderTransferViaServer,
+  fetchAdminRolesFromServer,
   fetchFounderOwnershipFromServer,
+  fetchIncomingFounderTransferFromServer,
   initiateFounderTransferViaServer,
+  searchAssignableAdminAccountsFromServer,
   type ClientFounderOwnershipRecord,
   type ClientFounderTransferRecord,
 } from '../lib/adminClient';
@@ -39,11 +50,11 @@ interface AdminRolesPanelProps {
   onAssignProfileReviewAdmin: (payload: {
     targetIdentifier: string;
     reason?: string;
-  }) => void;
+  }) => Promise<void> | void;
   onRevokeProfileReviewAdmin: (payload: {
     targetUserId: string;
     reason: string;
-  }) => void;
+  }) => Promise<void> | void;
 }
 
 export const AdminRolesPanel: React.FC<AdminRolesPanelProps> = ({
@@ -71,15 +82,61 @@ export const AdminRolesPanel: React.FC<AdminRolesPanelProps> = ({
   const [founderInitialized, setFounderInitialized] = useState<boolean | null>(null);
   const [founderRecord, setFounderRecord] = useState<ClientFounderOwnershipRecord | null>(null);
   const [pendingTransfer, setPendingTransfer] = useState<ClientFounderTransferRecord | null>(null);
+  const [incomingTransfer, setIncomingTransfer] = useState<ClientFounderTransferRecord | null>(null);
   const [founderNotice, setFounderNotice] = useState<string | null>(null);
   const [founderError, setFounderError] = useState<string | null>(null);
   const [transferTargetUid, setTransferTargetUid] = useState('');
   const [transferReason, setTransferReason] = useState('');
 
+  // AUD-03: Real Cloud roles & assignable accounts state
+  const isCloudSuperAdmin = Boolean(cloudAccount?.emailVerified && cloudAccount.adminRole === 'SUPER_ADMIN');
+  const [cloudAssignments, setCloudAssignments] = useState<AdminRoleAssignment[] | null>(null);
+  const [cloudRoleHistory, setCloudRoleHistory] = useState<AdminRoleHistoryEntry[] | null>(null);
+  const [cloudSearchResults, setCloudSearchResults] = useState<AssignableAccountSummary[] | null>(null);
+  const [rolesBusy, setRolesBusy] = useState(false);
+  const [rolesError, setRolesError] = useState<string | null>(null);
+
+  const refreshCloudRoles = useCallback(async () => {
+    if (!isCloudSuperAdmin) return;
+    setRolesBusy(true);
+    setRolesError(null);
+    try {
+      const res = await fetchAdminRolesFromServer();
+      if (res.ok) {
+        setCloudAssignments(res.allAssignments);
+        setCloudRoleHistory(res.history);
+      } else if (!res.persistenceUnavailable) {
+        setRolesError(isAr ? res.messageAr : res.messageEn);
+      }
+    } finally {
+      setRolesBusy(false);
+    }
+  }, [isCloudSuperAdmin, isAr]);
+
+  const refreshCloudSearch = useCallback(
+    async (queryText: string) => {
+      if (!isCloudSuperAdmin) return;
+      const res = await searchAssignableAdminAccountsFromServer(queryText);
+      if (res.ok) {
+        setCloudSearchResults(res.accounts);
+      } else if (!res.persistenceUnavailable) {
+        setRolesError(isAr ? res.messageAr : res.messageEn);
+      }
+    },
+    [isCloudSuperAdmin, isAr]
+  );
+
   const refreshFounderOwnership = useCallback(async () => {
     setFounderError(null);
     setFounderBusy(true);
     try {
+      const incomingRes = await fetchIncomingFounderTransferFromServer();
+      if (incomingRes.ok) {
+        setIncomingTransfer(incomingRes.transfer);
+      }
+      if (!cloudAccount?.adminRole) {
+        return;
+      }
       const res = await fetchFounderOwnershipFromServer();
       if (res.ok) {
         setFounderInitialized(res.initialized);
@@ -98,10 +155,28 @@ export const AdminRolesPanel: React.FC<AdminRolesPanelProps> = ({
   }, [isAr, cloudAccount]);
 
   useEffect(() => {
-    if (cloudAccount?.emailVerified && cloudAccount.adminRole) {
+    if (cloudAccount?.emailVerified) {
       void refreshFounderOwnership();
     }
   }, [cloudAccount?.emailVerified, cloudAccount?.adminRole, refreshFounderOwnership]);
+
+  useEffect(() => {
+    if (isCloudSuperAdmin) {
+      void refreshCloudRoles();
+    } else {
+      setCloudAssignments(null);
+      setCloudRoleHistory(null);
+      setCloudSearchResults(null);
+    }
+  }, [isCloudSuperAdmin, refreshCloudRoles]);
+
+  useEffect(() => {
+    if (!isCloudSuperAdmin) return;
+    const timer = window.setTimeout(() => {
+      void refreshCloudSearch(searchQuery);
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [isCloudSuperAdmin, searchQuery, refreshCloudSearch]);
 
   const handleBootstrapFounder = async () => {
     setFounderError(null);
@@ -187,17 +262,79 @@ export const AdminRolesPanel: React.FC<AdminRolesPanelProps> = ({
     }
   };
 
+  const handleAcceptIncomingTransfer = async (transferId: string) => {
+    setFounderError(null);
+    setFounderNotice(null);
+    setFounderBusy(true);
+    try {
+      const res = await acceptFounderTransferViaServer({ transferId });
+      if (!res.ok) {
+        const msg = isAr ? res.messageAr : res.messageEn;
+        setFounderError(msg);
+        onNotify?.('error', msg);
+        return;
+      }
+      setIncomingTransfer(null);
+      setFounderInitialized(true);
+      setFounderRecord(res.ownership);
+      const okMsg = isAr
+        ? 'تم قبول نقل ملكية المؤسس بنجاح وأصبح حسابك الآن SUPER_ADMIN.'
+        : 'Founder ownership transfer accepted. Your account is now SUPER_ADMIN.';
+      setFounderNotice(okMsg);
+      onNotify?.('success', okMsg);
+      await onRefreshCloudRole?.();
+      await refreshFounderOwnership();
+    } finally {
+      setFounderBusy(false);
+    }
+  };
+
+  const handleDeclineIncomingTransfer = async (transferId: string) => {
+    setFounderError(null);
+    setFounderNotice(null);
+    setFounderBusy(true);
+    try {
+      const res = await cancelFounderTransferViaServer({
+        transferId,
+        reason: 'Declined by nominated recipient',
+      });
+      if (!res.ok) {
+        const msg = isAr ? res.messageAr : res.messageEn;
+        setFounderError(msg);
+        onNotify?.('error', msg);
+        return;
+      }
+      setIncomingTransfer(null);
+      const okMsg = isAr ? 'تم رفض طلب نقل ملكية المؤسس.' : 'Incoming founder transfer declined.';
+      setFounderNotice(okMsg);
+      onNotify?.('success', okMsg);
+    } finally {
+      setFounderBusy(false);
+    }
+  };
+
   const searchResults = useMemo(() => {
+    if (isCloudSuperAdmin && cloudSearchResults !== null) {
+      return cloudSearchResults;
+    }
     const res = searchAssignableAccounts(state, { actor, query: searchQuery });
     return res.ok ? res.data : [];
-  }, [state, actor, searchQuery]);
+  }, [isCloudSuperAdmin, cloudSearchResults, state, actor, searchQuery]);
 
-  const activeAssignments = useMemo(
-    () => (state.adminRoleAssignments ?? []).filter((a) => a.status === 'ACTIVE'),
-    [state.adminRoleAssignments]
+  const activeAssignments = useMemo(() => {
+    const source = isCloudSuperAdmin && cloudAssignments !== null
+      ? cloudAssignments
+      : state.adminRoleAssignments ?? [];
+    return source.filter((a) => a.status === 'ACTIVE');
+  }, [isCloudSuperAdmin, cloudAssignments, state.adminRoleAssignments]);
+
+  const roleHistory = useMemo(
+    () =>
+      isCloudSuperAdmin && cloudRoleHistory !== null
+        ? cloudRoleHistory
+        : state.adminRoleHistory ?? [],
+    [isCloudSuperAdmin, cloudRoleHistory, state.adminRoleHistory]
   );
-
-  const roleHistory = state.adminRoleHistory ?? [];
 
   const handleTriggerRevoke = (assignment: AdminRoleAssignment) => {
     const reason = (revokeReasonByUser[assignment.userId] ?? '').trim();
@@ -213,9 +350,9 @@ export const AdminRolesPanel: React.FC<AdminRolesPanelProps> = ({
     setPendingRevoke({ assignment, reason });
   };
 
-  const handleConfirmRevoke = () => {
+  const handleConfirmRevoke = async () => {
     if (!pendingRevoke) return;
-    onRevokeProfileReviewAdmin({
+    await onRevokeProfileReviewAdmin({
       targetUserId: pendingRevoke.assignment.userId,
       reason: pendingRevoke.reason,
     });
@@ -224,6 +361,9 @@ export const AdminRolesPanel: React.FC<AdminRolesPanelProps> = ({
       [pendingRevoke.assignment.userId]: '',
     }));
     setPendingRevoke(null);
+    if (isCloudSuperAdmin) {
+      await Promise.all([refreshCloudRoles(), refreshCloudSearch(searchQuery)]);
+    }
   };
 
   return (
@@ -400,6 +540,49 @@ export const AdminRolesPanel: React.FC<AdminRolesPanelProps> = ({
               </div>
             )}
 
+            {incomingTransfer && (
+              <div
+                data-testid="incoming-founder-transfer-card"
+                className="bg-amber-50/90 border border-amber-300 rounded-lg p-4 flex flex-wrap items-center justify-between gap-3 text-xs"
+              >
+                <div className="space-y-1">
+                  <p className="font-bold text-[#14171A]">
+                    {isAr
+                      ? 'تم ترشيح حسابك لاستلام ملكية المؤسس (SUPER_ADMIN)'
+                      : 'You Have Been Nominated to Receive Founder Ownership (SUPER_ADMIN)'}
+                  </p>
+                  <p className="text-stone-700">
+                    {isAr
+                      ? `من: ${incomingTransfer.fromEmail} · ينتهي في ${formatDateTime(incomingTransfer.expiresAt, locale)}`
+                      : `From: ${incomingTransfer.fromEmail} · Expires ${formatDateTime(incomingTransfer.expiresAt, locale)}`}
+                  </p>
+                  {incomingTransfer.reason && (
+                    <p className="text-stone-600">{incomingTransfer.reason}</p>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    data-testid="btn-accept-founder-transfer"
+                    disabled={founderBusy}
+                    onClick={() => void handleAcceptIncomingTransfer(incomingTransfer.id)}
+                    className="min-h-[34px] px-3.5 py-1.5 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-50"
+                  >
+                    {isAr ? 'قبول نقل الملكية' : 'Accept Ownership'}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="btn-decline-founder-transfer"
+                    disabled={founderBusy}
+                    onClick={() => void handleDeclineIncomingTransfer(incomingTransfer.id)}
+                    className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-[#B91C1C] bg-white border border-red-200 hover:bg-red-50 rounded-lg disabled:opacity-50"
+                  >
+                    {isAr ? 'رفض' : 'Decline'}
+                  </button>
+                </div>
+              </div>
+            )}
+
             {founderNotice && (
               <p role="status" className="text-xs font-semibold text-[#15803D] bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
                 {founderNotice}
@@ -443,17 +626,35 @@ export const AdminRolesPanel: React.FC<AdminRolesPanelProps> = ({
 
       {/* Assign New Profile Review Admin */}
       <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-4">
-        <div className="space-y-1">
-          <h3 className="text-sm font-bold text-[#14171A] flex items-center gap-1.5">
-            <UserPlus className="w-4 h-4 text-[#0F766E]" />
-            <span>{isAr ? 'تعيين مشرف مراجعة ملفات جديد' : 'Assign Profile Review Admin'}</span>
-          </h3>
-          <p className="text-xs text-stone-500">
-            {isAr
-              ? 'ابحث بالبريد الإلكتروني الموثق أو معرف الحساب (User ID) لتعيين دور PROFILE_REVIEW_ADMIN.'
-              : 'Search an existing verified account by email or user ID to grant PROFILE_REVIEW_ADMIN.'}
-          </p>
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="space-y-1">
+            <h3 className="text-sm font-bold text-[#14171A] flex items-center gap-1.5">
+              <UserPlus className="w-4 h-4 text-[#0F766E]" />
+              <span>{isAr ? 'تعيين مشرف مراجعة ملفات جديد' : 'Assign Profile Review Admin'}</span>
+            </h3>
+            <p className="text-xs text-stone-500">
+              {isAr
+                ? 'ابحث بالبريد الإلكتروني الموثق أو معرف الحساب (User ID) لتعيين دور PROFILE_REVIEW_ADMIN.'
+                : 'Search an existing verified account by email or user ID to grant PROFILE_REVIEW_ADMIN.'}
+            </p>
+          </div>
+          {isCloudSuperAdmin && (
+            <button
+              type="button"
+              disabled={rolesBusy}
+              onClick={() => void Promise.all([refreshCloudRoles(), refreshCloudSearch(searchQuery)])}
+              className="min-h-[32px] px-2.5 py-1 text-xs font-semibold text-stone-700 bg-stone-50 hover:bg-stone-100 border border-stone-200 rounded-lg inline-flex items-center gap-1.5"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${rolesBusy ? 'animate-spin' : ''}`} />
+              <span>{isAr ? 'تحديث القائمة' : 'Refresh'}</span>
+            </button>
+          )}
         </div>
+        {rolesError && (
+          <p role="alert" className="text-xs font-semibold text-[#B91C1C] bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+            {rolesError}
+          </p>
+        )}
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <div className="relative">
@@ -530,11 +731,17 @@ export const AdminRolesPanel: React.FC<AdminRolesPanelProps> = ({
                     disabled={disabled}
                     data-testid={`btn-assign-role-${acc.userId}`}
                     onClick={() => {
-                      onAssignProfileReviewAdmin({
-                        targetIdentifier: acc.email,
-                        reason: assignNote.trim() || undefined,
+                      void Promise.resolve(
+                        onAssignProfileReviewAdmin({
+                          targetIdentifier: acc.email,
+                          reason: assignNote.trim() || undefined,
+                        })
+                      ).then(() => {
+                        setAssignNote('');
+                        if (isCloudSuperAdmin) {
+                          void Promise.all([refreshCloudRoles(), refreshCloudSearch(searchQuery)]);
+                        }
                       });
-                      setAssignNote('');
                     }}
                     className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap ${
                       alreadyAssigned
@@ -734,7 +941,7 @@ export const AdminRolesPanel: React.FC<AdminRolesPanelProps> = ({
         }
         confirmLabel={isAr ? 'تأكيد السحب الفوري' : 'Confirm Revocation'}
         onCancel={() => setPendingRevoke(null)}
-        onConfirm={handleConfirmRevoke}
+        onConfirm={() => void handleConfirmRevoke()}
       />
     </div>
   );

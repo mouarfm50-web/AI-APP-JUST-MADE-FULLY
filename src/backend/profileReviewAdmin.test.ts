@@ -10,8 +10,8 @@ import {
 } from './profileReviewAdmin.ts';
 import { PaymobPaymentService } from './paymob.ts';
 import {
-  executeTrustedBulkPromotionGrant,
   executeTrustedFinancialMaintenance,
+  executeTrustedFreeMatchGiftGrant,
   executeTrustedKycOrAccountTransition,
 } from './trustedOperations.ts';
 import {
@@ -461,17 +461,14 @@ test('8, 9, 10, 11, 12. PROFILE_REVIEW_ADMIN is strictly blocked from wallets, l
     assert.equal(maintDomain.ok, false);
     if (!maintDomain.ok) assert.equal(maintDomain.code, 'FORBIDDEN_MAINTENANCE_CALLER');
 
-    const promoDomain = executeTrustedBulkPromotionGrant(state, {
+    const promoDomain = executeTrustedFreeMatchGiftGrant(state, {
       actor: reviewerTrustedActor,
-      scope: 'ALL_USERS',
-      code: 'HACK_PROMO',
-      titleAr: 'اختبار',
-      titleEn: 'Test',
-      discountType: 'FIXED_EGP',
-      valueEgp: 10,
-      validDays: 7,
-      onlyActiveAccounts: true,
-      maxFinancialExposureEgp: 500,
+      targetUserId: 'cust_nour',
+      audience: 'CUSTOMER',
+      quantity: 1,
+      validFrom: BASE_NOW_ISO,
+      validTo: new Date(Date.parse(BASE_NOW_ISO) + 7 * 86_400_000).toISOString(),
+      note: 'Unauthorized grant attempt',
       nowIso: BASE_NOW_ISO,
     });
     assert.equal(promoDomain.ok, false);

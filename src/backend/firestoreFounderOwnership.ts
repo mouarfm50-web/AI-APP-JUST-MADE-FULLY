@@ -455,6 +455,67 @@ export class FirestoreFounderOwnershipService {
   }
 
   /**
+   * Returns a pending Founder ownership transfer ONLY when the signed-in,
+   * email-verified caller is the nominated recipient (`transfer.toUid === actor.uid`).
+   * Never requires admin privileges and never leaks data to non-nominees.
+   */
+  async getIncomingFounderTransferForNominee(params: {
+    actor: AdminActorIdentity | null;
+    nowIso?: string;
+  }): Promise<OwnershipResult<{ transfer: FounderTransferRecord | null }>> {
+    if (!params.actor || !params.actor.uid || !params.actor.uid.trim()) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        code: 'UNAUTHENTICATED',
+        messageEn: 'Authentication is required.',
+        messageAr: 'يجب تسجيل الدخول.',
+      };
+    }
+
+    if (!params.actor.emailVerified) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'EMAIL_NOT_VERIFIED',
+        messageEn: 'Verified email authentication is required.',
+        messageAr: 'يجب توثيق البريد الإلكتروني.',
+      };
+    }
+
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const nowMs = Date.parse(nowIso);
+    const callerUid = params.actor.uid.trim();
+    const ownershipSnap = await this.db.doc(FOUNDER_OWNERSHIP_DOC_PATH).get();
+    if (!ownershipSnap.exists || !ownershipSnap.data()) {
+      return { ok: true, httpStatus: 200, data: { transfer: null } };
+    }
+
+    const ownership = fromFirestoreOwnershipDoc(ownershipSnap.data()!, nowIso);
+    if (!ownership.pendingTransferId) {
+      return { ok: true, httpStatus: 200, data: { transfer: null } };
+    }
+
+    const trSnap = await this.db
+      .doc(`${FOUNDER_TRANSFERS_COLLECTION}/${ownership.pendingTransferId}`)
+      .get();
+    if (!trSnap.exists || !trSnap.data()) {
+      return { ok: true, httpStatus: 200, data: { transfer: null } };
+    }
+
+    const transfer = fromFirestoreTransferDoc(trSnap.id, trSnap.data()!, nowIso);
+    if (
+      transfer.toUid !== callerUid ||
+      transfer.status !== 'PENDING' ||
+      Date.parse(transfer.expiresAt) <= nowMs
+    ) {
+      return { ok: true, httpStatus: 200, data: { transfer: null } };
+    }
+
+    return { ok: true, httpStatus: 200, data: { transfer } };
+  }
+
+  /**
    * One-time Founder bootstrap.
    *
    * Permanently locks itself after creating `/platform_ownership/founder`:
@@ -501,6 +562,22 @@ export class FirestoreFounderOwnershipService {
         code: 'FOUNDER_BOOTSTRAP_DISABLED',
         messageEn: 'Founder one-time bootstrap is disabled on this server.',
         messageAr: 'آلية التهيئة لمرة واحدة للمؤسس معطلة على هذا الخادم.',
+      };
+    }
+
+    const hasUidConstraint = Boolean(policy.allowedUid && policy.allowedUid.trim().length > 0);
+    const hasEmailConstraint = Boolean(
+      policy.allowedEmail && normalizeEmail(policy.allowedEmail).length > 0
+    );
+    if (!hasUidConstraint && !hasEmailConstraint) {
+      return {
+        ok: false,
+        httpStatus: 500,
+        code: 'FOUNDER_BOOTSTRAP_MISCONFIGURED',
+        messageEn:
+          'Founder bootstrap requires FOUNDER_BOOTSTRAP_UID or FOUNDER_BOOTSTRAP_EMAIL to be explicitly configured.',
+        messageAr:
+          'تهيئة المؤسس تتطلب تحديد معرف الحساب أو البريد الإلكتروني المصرح له صراحةً في إعدادات الخادم.',
       };
     }
 

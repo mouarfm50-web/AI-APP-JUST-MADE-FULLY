@@ -30,13 +30,16 @@ async function getBearerHeaders(): Promise<Record<string, string>> {
   return headers;
 }
 
+export function isJsonContentType(contentType: string | null): boolean {
+  return typeof contentType === 'string' && contentType.toLowerCase().includes('application/json');
+}
+
 export function isPersistenceUnavailableResponse(
   status: number,
   contentType: string | null,
   code?: string
 ): boolean {
-  if (status === 404 && (!contentType || !contentType.includes('application/json'))) {
-    // Express/Vite preview fallback returned SPA HTML when /api/jobs router is not mounted
+  if (status === 404 && !isJsonContentType(contentType)) {
     return true;
   }
   if (status === 503 && code === 'PERSISTENCE_REQUIRED') {
@@ -45,12 +48,16 @@ export function isPersistenceUnavailableResponse(
   return false;
 }
 
-async function parseJsonApiResponse<T>(res: Response): Promise<ServerJobResult<T>> {
+export async function parseStrictJsonResponse<T>(res: Response): Promise<ServerJobResult<T>> {
   const contentType = res.headers.get('content-type');
+  const hasJsonHeader = isJsonContentType(contentType);
   let body: Record<string, unknown> | null = null;
-  if (contentType && contentType.includes('application/json')) {
+  if (hasJsonHeader) {
     try {
-      body = (await res.json()) as Record<string, unknown>;
+      const parsed: unknown = await res.json();
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        body = parsed as Record<string, unknown>;
+      }
     } catch {
       body = null;
     }
@@ -68,17 +75,29 @@ async function parseJsonApiResponse<T>(res: Response): Promise<ServerJobResult<T
     };
   }
 
-  if (!res.ok || body?.ok === false) {
+  // AUD-01: Fail closed if server returned non-JSON (e.g. HTML 200 SPA fallback) or malformed JSON
+  if (!hasJsonHeader || !body) {
+    return {
+      ok: false,
+      httpStatus: res.status,
+      code: 'INVALID_SERVER_RESPONSE',
+      messageEn: `Server returned an unexpected non-JSON response (${res.status}).`,
+      messageAr: `أعاد الخادم استجابة غير صالحة غير متوقعة (${res.status}).`,
+      persistenceUnavailable: false,
+    };
+  }
+
+  if (!res.ok || body.ok === false) {
     return {
       ok: false,
       httpStatus: res.status,
       code,
       messageEn:
-        typeof body?.messageEn === 'string'
+        typeof body.messageEn === 'string'
           ? body.messageEn
           : `Request failed (${res.status}).`,
       messageAr:
-        typeof body?.messageAr === 'string'
+        typeof body.messageAr === 'string'
           ? body.messageAr
           : `تعذر تنفيذ العملية على الخادم (${res.status}).`,
       persistenceUnavailable: false,
@@ -91,13 +110,73 @@ async function parseJsonApiResponse<T>(res: Response): Promise<ServerJobResult<T
   };
 }
 
-export async function publishJobViaServer(payload: {
+export async function saveDraftJobViaServer(payload: {
+  draftJobId?: string;
   craftId: string;
   activityType: JobActivityType;
   regionId: string;
   title: string;
   description: string;
   budgetText?: string;
+  addressDetails?: string;
+  lat?: number;
+  lng?: number;
+}): Promise<
+  ServerJobResult<{
+    job: Record<string, unknown> & { id: string; status: 'DRAFT' };
+  }>
+> {
+  try {
+    const headers = await getBearerHeaders();
+    const res = await fetch('/api/jobs/drafts', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    return await parseStrictJsonResponse(res);
+  } catch {
+    return {
+      ok: false,
+      httpStatus: 0,
+      code: 'NETWORK_ERROR',
+      messageEn: 'Unable to reach draft job endpoint. Please check your connection and try again.',
+      messageAr: 'تعذر الاتصال بالخادم لحفظ المسودة. يرجى المحاولة مرة أخرى.',
+      persistenceUnavailable: false,
+    };
+  }
+}
+
+export async function deleteDraftJobViaServer(
+  jobId: string
+): Promise<ServerJobResult<{ jobId: string; deleted: boolean }>> {
+  try {
+    const headers = await getBearerHeaders();
+    const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/draft`, {
+      method: 'DELETE',
+      headers,
+    });
+    return await parseStrictJsonResponse(res);
+  } catch {
+    return {
+      ok: false,
+      httpStatus: 0,
+      code: 'NETWORK_ERROR',
+      messageEn: 'Unable to reach draft deletion endpoint. Please check your connection and try again.',
+      messageAr: 'تعذر الاتصال بالخادم لحذف المسودة. يرجى المحاولة مرة أخرى.',
+      persistenceUnavailable: false,
+    };
+  }
+}
+
+export async function publishJobViaServer(payload: {
+  draftJobId?: string;
+  craftId: string;
+  activityType: JobActivityType;
+  regionId: string;
+  title: string;
+  description: string;
+  budgetText?: string;
+  addressDetails?: string;
   lat?: number;
   lng?: number;
   idempotencyKey: string;
@@ -134,7 +213,7 @@ export async function publishJobViaServer(payload: {
       headers,
       body: JSON.stringify(payload),
     });
-    return await parseJsonApiResponse(res);
+    return await parseStrictJsonResponse(res);
   } catch {
     return {
       ok: false,
@@ -160,7 +239,7 @@ export async function cancelJobViaServer(jobId: string): Promise<
       method: 'POST',
       headers,
     });
-    return await parseJsonApiResponse(res);
+    return await parseStrictJsonResponse(res);
   } catch {
     return {
       ok: false,
@@ -193,7 +272,7 @@ export async function acceptJobViaServer(jobId: string): Promise<
       method: 'POST',
       headers,
     });
-    return await parseJsonApiResponse(res);
+    return await parseStrictJsonResponse(res);
   } catch {
     return {
       ok: false,
@@ -228,7 +307,7 @@ export async function fetchMatchMessagesFromServer(
       `/api/jobs/matches/${encodeURIComponent(matchId)}/messages?limit=${encodeURIComponent(String(limit))}`,
       { headers }
     );
-    return await parseJsonApiResponse(res);
+    return await parseStrictJsonResponse(res);
   } catch {
     return {
       ok: false,
@@ -264,7 +343,7 @@ export async function sendMatchMessageViaServer(
       headers,
       body: JSON.stringify({ body }),
     });
-    return await parseJsonApiResponse(res);
+    return await parseStrictJsonResponse(res);
   } catch {
     return {
       ok: false,
@@ -285,7 +364,7 @@ export async function fetchMyJobsFromServer(limit = 25): Promise<
     const res = await fetch(`/api/jobs/mine?limit=${encodeURIComponent(String(limit))}`, {
       headers,
     });
-    return await parseJsonApiResponse(res);
+    return await parseStrictJsonResponse(res);
   } catch {
     return {
       ok: false,
@@ -315,7 +394,7 @@ export async function fetchOpenJobsFromServer(params?: {
     const res = await fetch(`/api/jobs/open${queryStr ? `?${queryStr}` : ''}`, {
       headers,
     });
-    return await parseJsonApiResponse(res);
+    return await parseStrictJsonResponse(res);
   } catch {
     return {
       ok: false,
@@ -323,6 +402,51 @@ export async function fetchOpenJobsFromServer(params?: {
       code: 'NETWORK_ERROR',
       messageEn: 'Unable to reach open jobs server. Please check your connection and try again.',
       messageAr: 'تعذر الاتصال بخدمة الطلبات المفتوحة. يرجى التحقق من الاتصال والمحاولة مرة أخرى.',
+      persistenceUnavailable: false,
+    };
+  }
+}
+
+export async function submitMatchReviewViaServer(payload: {
+  matchId: string;
+  rating: number;
+  comment: string;
+}): Promise<
+  ServerJobResult<{
+    review: {
+      id: string;
+      matchId: string;
+      jobId: string;
+      customerId: string;
+      providerId: string;
+      rating: number;
+      comment: string;
+      isHidden: boolean;
+      createdAt: string;
+    };
+  }>
+> {
+  try {
+    const headers = await getBearerHeaders();
+    const res = await fetch(
+      `/api/jobs/matches/${encodeURIComponent(payload.matchId)}/review`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          rating: payload.rating,
+          comment: payload.comment,
+        }),
+      }
+    );
+    return await parseStrictJsonResponse(res);
+  } catch {
+    return {
+      ok: false,
+      httpStatus: 0,
+      code: 'NETWORK_ERROR',
+      messageEn: 'Unable to submit review to server. Please check your connection and try again.',
+      messageAr: 'تعذر إرسال التقييم إلى الخادم. يرجى المحاولة مرة أخرى.',
       persistenceUnavailable: false,
     };
   }

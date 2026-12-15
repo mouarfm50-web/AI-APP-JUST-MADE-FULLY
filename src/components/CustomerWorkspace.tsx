@@ -191,6 +191,32 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
     });
   }, [previewSnapshot, state.promotionCredits, state.reservations, customer.id, nowIso]);
 
+  const activeCustomerGifts = useMemo(() => {
+    const earmarkedIds = getEarmarkedPromotionCreditIds(state.reservations, customer.id);
+    return state.promotionCredits
+      .filter((c) => {
+        if (c.userId !== customer.id) return false;
+        if (c.targetRole !== 'CUSTOMER') return false;
+        if (c.status !== 'ACTIVE') return false;
+        if (earmarkedIds.has(c.id)) return false;
+        if (c.earmarkedJobId) return false;
+        const startsAt = c.validFrom ? Date.parse(c.validFrom) : 0;
+        const endsAt = Date.parse(c.expiresAt);
+        return (!Number.isFinite(startsAt) || startsAt <= nowMs) && Number.isFinite(endsAt) && endsAt > nowMs;
+      })
+      .sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt));
+  }, [state.promotionCredits, state.reservations, customer.id, nowMs]);
+
+  const soonestGiftDateLabel = useMemo(() => {
+    const first = activeCustomerGifts[0];
+    if (!first) return '';
+    return new Date(first.expiresAt).toLocaleDateString(isAr ? 'ar-EG' : 'en-GB', {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+    });
+  }, [activeCustomerGifts, isAr]);
+
   const geoProviderIndex = useMemo(
     () => buildGeoSpatialProviderIndex(state.providers),
     [state.providers]
@@ -331,6 +357,30 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
         </div>
       )}
 
+      {/* Customer Free-Match Gift Banner */}
+      {!isSuspended && activeCustomerGifts.length > 0 && (
+        <div
+          role="status"
+          data-testid="customer-gift-banner"
+          className="bg-emerald-50/90 border border-emerald-200 rounded-xl px-4 py-3.5 flex flex-wrap items-center justify-between gap-3"
+        >
+          <p className="text-sm font-bold text-[#14532D]">
+            {isAr
+              ? activeCustomerGifts.length === 1
+                ? `🎁 هدية لك! لديك طلب واحد مجانًا حتى ${soonestGiftDateLabel}.`
+                : `🎁 هدية لك! لديك ${activeCustomerGifts.length} طلبات مجانًا حتى ${soonestGiftDateLabel}.`
+              : activeCustomerGifts.length === 1
+              ? `🎁 A gift for you! You have 1 free request until ${soonestGiftDateLabel}.`
+              : `🎁 A gift for you! You have ${activeCustomerGifts.length} free requests until ${soonestGiftDateLabel}.`}
+          </p>
+          <span className="text-xs font-medium text-[#15803D]">
+            {isAr
+              ? 'يُطبّق تلقائياً عند نشر الطلب دون خصم من محفظتك النقدية'
+              : 'Applied automatically at publish with 0 EGP deducted from your cash wallet'}
+          </span>
+        </div>
+      )}
+
       {/* Workspace Section Tabs */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-200 pb-3">
         <div className="flex flex-wrap items-center gap-1 p-1 bg-stone-200/70 rounded-lg max-w-full">
@@ -384,13 +434,13 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
               {formatEgp(wallet.reservedBalanceEgp, locale)}
             </strong>
           </span>
-          {wallet.activePromotionCreditsCount > 0 && (
+          {activeCustomerGifts.length > 0 && (
             <>
               <span aria-hidden="true">·</span>
               <span className="text-[#15803D] font-semibold">
                 {isAr
-                  ? `${wallet.activePromotionCreditsCount} رصيد منصي`
-                  : `${wallet.activePromotionCreditsCount} promo credit`}
+                  ? `${activeCustomerGifts.length} هدية طلب مجاني`
+                  : `${activeCustomerGifts.length} free request gift`}
               </span>
             </>
           )}
@@ -631,10 +681,10 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                   </dd>
                 </div>
                 <div className="py-2.5 flex items-center justify-between gap-2">
-                  <dt className="text-stone-600">{isAr ? 'التغطية الترويجية التلقائية' : 'Auto Promo Credit'}</dt>
+                  <dt className="text-stone-600">{isAr ? 'التغطية الترويجية التلقائية' : 'Auto Free-Match Gift'}</dt>
                   <dd className="font-mono-num font-semibold text-[#15803D]">
                     {promoPreview.coverageEgp > 0
-                      ? `-${formatEgp(promoPreview.coverageEgp, locale)} (${promoPreview.credit?.code})`
+                      ? `-${formatEgp(promoPreview.coverageEgp, locale)} (${isAr ? 'طلب مجاني' : 'Free match'})`
                       : formatEgp(0, locale)}
                   </dd>
                 </div>

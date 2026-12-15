@@ -57,10 +57,12 @@ for SECRET in paymob-sandbox-secret-key paymob-sandbox-public-key paymob-sandbox
   gcloud secrets add-iam-policy-binding "$SECRET" \
     --member="serviceAccount:sanayee-app-backend@scenic-slate-d4cnq.iam.gserviceaccount.com" \
     --role="roles/secretmanager.secretAccessor"
-  gcloud secrets add-iam-policy-binding "$SECRET" \
-    --member="serviceAccount:sanayee-paymob-webhook@scenic-slate-d4cnq.iam.gserviceaccount.com" \
-    --role="roles/secretmanager.secretAccessor"
 done
+
+# Webhook listener receives ONLY PAYMOB_HMAC_SECRET (secret minimization)
+gcloud secrets add-iam-policy-binding "paymob-sandbox-hmac-secret" \
+  --member="serviceAccount:sanayee-paymob-webhook@scenic-slate-d4cnq.iam.gserviceaccount.com" \
+  --role="roles/secretmanager.secretAccessor"
 ```
 
 ---
@@ -86,8 +88,8 @@ gcloud run deploy sanayee-paymob-webhook-staging \
   --timeout 30 \
   --min-instances 0 \
   --max-instances 5 \
-  --set-env-vars "NODE_ENV=production,WEBHOOK_ONLY_MODE=true,WEBHOOK_STRICT_PERSISTENCE=true,PAYMOB_SANDBOX_MODE=true,PAYMOB_BASE_URL=https://accept.paymob.com,PAYMOB_CARD_INTEGRATION_ID=5900404,PAYMOB_CARD_ENABLED=true,PAYMOB_WALLET_INTEGRATION_ID=6104343,PAYMOB_WALLET_ENABLED=false,ENABLE_FIRESTORE_PERSISTENCE=true,FIRESTORE_PROJECT_ID=scenic-slate-d4cnq,FIRESTORE_DATABASE_ID=ai-studio-remixsanayeecraf-80c59a5b-b59d-4fbd-8780-44e112b992d0" \
-  --set-secrets "PAYMOB_SECRET_KEY=paymob-sandbox-secret-key:latest,PAYMOB_PUBLIC_KEY=paymob-sandbox-public-key:latest,PAYMOB_HMAC_SECRET=paymob-sandbox-hmac-secret:latest"
+  --set-env-vars "NODE_ENV=production,WEBHOOK_ONLY_MODE=true,WEBHOOK_STRICT_PERSISTENCE=true,PAYMOB_SANDBOX_MODE=true,PAYMOB_CARD_INTEGRATION_ID=5900404,PAYMOB_CARD_ENABLED=true,PAYMOB_WALLET_INTEGRATION_ID=6104343,PAYMOB_WALLET_ENABLED=false,ENABLE_FIRESTORE_PERSISTENCE=true,FIRESTORE_PROJECT_ID=scenic-slate-d4cnq,FIRESTORE_DATABASE_ID=ai-studio-remixsanayeecraf-80c59a5b-b59d-4fbd-8780-44e112b992d0" \
+  --set-secrets "PAYMOB_HMAC_SECRET=paymob-sandbox-hmac-secret:latest"
 ```
 
 Verify readiness:
@@ -151,3 +153,16 @@ gcloud run services update sanayee-app-staging --region europe-west2 \
 In **Paymob Dashboard (`eg.dashboard.paymob.com`) -> Test Mode -> Developers / Payment Integrations -> `5900404`**:
 - **Transaction Processed Callback (Webhook):** `${WEBHOOK_URL}/api/payments/paymob/webhook`
 - **Transaction Response Callback (Redirect):** `${APP_URL}/api/payments/paymob/callback`
+
+---
+
+## 6. Configure Cloud Scheduler OIDC Maintenance Trigger (P1-10)
+
+Automated expiration of elapsed open jobs, reservation release, and expiration of stale Temporary Free-Match Gift Credits runs via `POST ${APP_URL}/api/internal/maintenance/run` authenticated with Google Cloud Scheduler OIDC RS256 JWTs (reference manifest: `deploy/cloudscheduler-maintenance.yaml`):
+
+1. Configure runtime env vars on the full-app Cloud Run service:
+   - `MAINTENANCE_OIDC_AUDIENCE="${APP_URL}/api/internal/maintenance/run"`
+   - `MAINTENANCE_OIDC_SERVICE_ACCOUNT_EMAIL="<SCHEDULER_SA_EMAIL>"`
+2. Configure the Cloud Scheduler HTTP job (`*/5 * * * *`) using `--oidc-service-account-email` and `--oidc-token-audience="${APP_URL}/api/internal/maintenance/run"`.
+3. If either env var is omitted, the endpoint fails closed (`503 MAINTENANCE_OIDC_MISCONFIGURED`).
+

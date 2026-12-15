@@ -1,13 +1,19 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import {
+  adminDecideCategoryChangeRequest,
   adminGrantPromotionCredit,
   adminSetAccountStatus,
+  adminToggleReviewVisibility,
+  adminUpdateCategoryConfig,
   adminUpdatePlatformSettings,
   adminUpsertFeeConfig,
+  decideReclassificationRequest,
   runFinancialMaintenance,
+  submitReclassificationRequest,
   topUpWallet,
   type EngineResult,
 } from '../domain/engine.ts';
+import { computeWalletSummary } from '../domain/eligibility.ts';
 import {
   addProfileInternalReviewNote,
   assignProfileReviewAdminRole,
@@ -25,9 +31,11 @@ import {
 import { createInitialMarketplaceState } from '../domain/seed.ts';
 import type {
   AccountStatus,
+  ActivityType,
   AdminRole,
   AdminRoleAssignment,
   AdminRoleHistoryEntry,
+  CategoryChangeRequest,
   CorrectionFieldKey,
   FeeResolverScope,
   FeeSide,
@@ -39,6 +47,10 @@ import type {
   ProfileReviewNote,
   ProfileReviewRecord,
   ProfileTargetType,
+  PromotionAudience,
+  ProviderReclassificationRequest,
+  ProviderType,
+  ServiceCategory,
 } from '../domain/types.ts';
 import {
   AdminAuthError,
@@ -49,8 +61,14 @@ import type {
   ResolvedAdminActor,
 } from './firestoreProfileReviewAdapter.ts';
 import type {
+  AdminAccountSummaryRecord,
+  AdminAuditLogRecord,
   AdminLedgerEntryType,
+  AdminOverviewSummary,
+  AdminReviewRecord,
+  AdminShortfallRecord,
   FirestoreAdminOperationsBackend,
+  PersistedFeeConfigRecord,
   PersistedPromotionRecord,
   ReconcileShortfallResult,
   ShortfallRecoverySource,
@@ -762,6 +780,10 @@ export class ProfileReviewAdminService {
     actor: AdminActorIdentity | null | undefined;
     idempotencyKey?: string;
     batchLimit?: number;
+    cursorJobId?: string;
+    cursorPromoId?: string;
+    cursorJob?: string;
+    cursorPromo?: string;
     nowIso?: string;
   }): Promise<
     AdminServiceResult<{
@@ -770,6 +792,11 @@ export class ProfileReviewAdminService {
       expiredJobsCount: number;
       releasedReservationsCount: number;
       expiredCreditsCount: number;
+      cursorJobId?: string | null;
+      cursorPromoId?: string | null;
+      nextCursorJob?: string | null;
+      nextCursorPromo?: string | null;
+      hasMore?: boolean;
     }>
   > {
     if (this.adminOps) {
@@ -786,6 +813,10 @@ export class ProfileReviewAdminService {
         actor: params.actor,
         idempotencyKey: params.idempotencyKey,
         batchLimit: params.batchLimit,
+        cursorJobId: params.cursorJobId,
+        cursorPromoId: params.cursorPromoId,
+        cursorJob: params.cursorJob,
+        cursorPromo: params.cursorPromo,
         nowIso: params.nowIso,
       });
     }
@@ -799,7 +830,18 @@ export class ProfileReviewAdminService {
     });
     if (!res.ok) return toServiceFailure(res);
     this.state = res.state;
-    return { ok: true, httpStatus: 200, data: res.data };
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: {
+        ...res.data,
+        cursorJobId: null,
+        cursorPromoId: null,
+        nextCursorJob: null,
+        nextCursorPromo: null,
+        hasMore: false,
+      },
+    };
   }
 
   async updateAccountStatus(params: {
@@ -851,16 +893,28 @@ export class ProfileReviewAdminService {
   async grantPromotion(params: {
     actor: AdminActorIdentity | null | undefined;
     targetUserId: string;
-    targetRole: 'CUSTOMER' | 'PROVIDER';
-    code: string;
-    discountType: 'FREE_MATCH' | 'FIXED_EGP';
-    valueEgp: number;
-    validDays: number;
+    audience?: PromotionAudience;
+    targetRole?: 'CUSTOMER' | 'PROVIDER';
+    quantity?: number;
+    validFrom?: string;
+    validTo?: string;
+    validDays?: number;
+    note?: string;
     titleAr?: string;
     titleEn?: string;
+    code?: unknown;
+    discountType?: unknown;
     idempotencyKey: string;
     nowIso?: string;
-  }): Promise<AdminServiceResult<{ promotion: PersistedPromotionRecord; duplicate: boolean }>> {
+  }): Promise<
+    AdminServiceResult<{
+      duplicate: boolean;
+      grantGroupId: string;
+      grantedCount: number;
+      promotions: PersistedPromotionRecord[];
+      promotion: PersistedPromotionRecord;
+    }>
+  > {
     if (this.adminOps) {
       if (!params.actor) {
         return {
@@ -874,13 +928,17 @@ export class ProfileReviewAdminService {
       return this.adminOps.grantPromotion({
         actor: params.actor,
         targetUserId: params.targetUserId,
+        audience: params.audience,
         targetRole: params.targetRole,
-        code: params.code,
-        discountType: params.discountType,
-        valueEgp: params.valueEgp,
+        quantity: params.quantity,
+        validFrom: params.validFrom,
+        validTo: params.validTo,
         validDays: params.validDays,
+        note: params.note,
         titleAr: params.titleAr,
         titleEn: params.titleEn,
+        code: params.code,
+        discountType: params.discountType,
         idempotencyKey: params.idempotencyKey,
         nowIso: params.nowIso,
       });
@@ -889,56 +947,705 @@ export class ProfileReviewAdminService {
     const authz = await this.authorize(params.actor, 'promotions:manage');
     if (!authz.ok) return authz;
 
-    if (params.targetRole !== 'CUSTOMER' && params.targetRole !== 'PROVIDER') {
+    if (typeof params.code === 'string' && params.code.trim().length > 0) {
       return {
         ok: false,
         httpStatus: 400,
-        code: 'INVALID_TARGET_ROLE',
-        messageEn: 'targetRole must be CUSTOMER or PROVIDER.',
-        messageAr: 'يجب أن يكون دور المستفيد CUSTOMER أو PROVIDER.',
+        code: 'PROMO_CODES_DISABLED',
+        messageEn: 'Coupon/promo codes are disabled. Grant Temporary Free-Match Gift Credits directly to a user.',
+        messageAr: 'أكواد الخصم غير مدعومة. يرجى منح رصيد هدية مطابقة مجانية مؤقت مباشرة لحساب المستخدم.',
       };
     }
-    if (params.discountType !== 'FREE_MATCH' && params.discountType !== 'FIXED_EGP') {
+
+    if (
+      params.discountType !== undefined &&
+      params.discountType !== null &&
+      params.discountType !== '' &&
+      params.discountType !== 'FREE_MATCH'
+    ) {
       return {
         ok: false,
         httpStatus: 400,
-        code: 'INVALID_DISCOUNT_TYPE',
-        messageEn: 'discountType must be FREE_MATCH or FIXED_EGP.',
-        messageAr: 'يجب أن يكون نوع الخصم FREE_MATCH أو FIXED_EGP.',
+        code: 'FIXED_DISCOUNT_DISABLED',
+        messageEn: 'Only Temporary Free-Match Credits (FREE_MATCH) are supported.',
+        messageAr: 'يتم دعم رصيد المطابقة المجانية المؤقت (FREE_MATCH) فقط.',
+      };
+    }
+
+    const audience = params.audience ?? params.targetRole;
+    if (audience !== 'CUSTOMER' && audience !== 'PROVIDER' && audience !== 'BOTH') {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_AUDIENCE',
+        messageEn: 'audience must be CUSTOMER, PROVIDER, or BOTH.',
+        messageAr: 'الفئة المستهدفة يجب أن تكون CUSTOMER أو PROVIDER أو BOTH.',
       };
     }
 
     const nowIso = params.nowIso ?? new Date().toISOString();
     const res = adminGrantPromotionCredit(this.state, {
       userId: params.targetUserId,
-      code: params.code,
-      titleAr: params.titleAr ?? '',
-      titleEn: params.titleEn ?? '',
-      targetRole: params.targetRole,
-      discountType: params.discountType,
-      valueEgp: params.discountType === 'FREE_MATCH' ? 0 : params.valueEgp,
+      audience,
+      quantity: params.quantity,
+      validFrom: params.validFrom,
+      validTo: params.validTo,
       validDays: params.validDays,
+      note: params.note,
+      titleAr: params.titleAr,
+      titleEn: params.titleEn,
       nowIso,
     });
     if (!res.ok) return toServiceFailure(res);
     this.state = res.state;
-    const created = res.state.promotionCredits.find((c) => c.id === res.data.creditId)!;
-    const promotion: PersistedPromotionRecord = {
-      id: created.id,
-      code: created.code,
-      targetRole: params.targetRole,
-      targetUserId: created.userId,
-      discountType: created.discountType,
-      value: created.valueEgp,
-      status: 'ACTIVE',
-      validFrom: nowIso,
-      validTo: created.expiresAt,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-      titleAr: created.titleAr,
-      titleEn: created.titleEn,
+    const createdList = res.data.creditIds
+      .map((cid) => res.state.promotionCredits.find((c) => c.id === cid))
+      .filter((c): c is NonNullable<typeof c> => Boolean(c));
+    const promotions: PersistedPromotionRecord[] = createdList.map((created) => {
+      const createdAtIso = created.createdAt ?? nowIso;
+      return {
+        id: created.id,
+        targetRole: created.targetRole,
+        targetUserId: created.userId,
+        discountType: 'FREE_MATCH',
+        titleAr: created.titleAr,
+        titleEn: created.titleEn,
+        note: created.note ?? null,
+        grantGroupId: created.grantGroupId ?? null,
+        status: created.status,
+        validFrom: created.validFrom,
+        validTo: created.expiresAt,
+        usedAt: created.usedAt ?? null,
+        usedOnMatchId: created.matchId ?? null,
+        createdAt: createdAtIso,
+        updatedAt: createdAtIso,
+      };
+    });
+    return {
+      ok: true,
+      httpStatus: 201,
+      data: {
+        duplicate: false,
+        grantGroupId: promotions[0]?.grantGroupId ?? `grp_${res.data.creditId}`,
+        grantedCount: promotions.length,
+        promotions,
+        promotion: promotions[0],
+      },
     };
-    return { ok: true, httpStatus: 201, data: { promotion, duplicate: false } };
+  }
+
+  // ---------------------------------------------------------------------------
+  // AUD-02 Authoritative Admin READ Methods (RBAC-gated)
+  // ---------------------------------------------------------------------------
+
+  async getOverview(params: {
+    actor: AdminActorIdentity | null | undefined;
+    nowIso?: string;
+  }): Promise<AdminServiceResult<AdminOverviewSummary>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.getOverview({ actor: params.actor, nowIso: params.nowIso });
+    }
+    const authz = await this.authorize(params.actor, 'settings:manage');
+    if (!authz.ok) return authz;
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const s = this.state.settings;
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: {
+        settings: {
+          jobOpenWindowMinutes: s.jobOpenWindowMinutes,
+          communicationWindowHours: s.communicationWindowHours,
+          minTopUpEgp: s.minTopUpEgp,
+          defaultCustomerFeeEgp: s.defaultCustomerFeeEgp,
+          defaultProviderFeeEgp: s.defaultProviderFeeEgp,
+          updatedAt: nowIso,
+          updatedBy: 'local_preview',
+        },
+        paymentConfig: {
+          cardEnabled: true,
+          walletEnabled: false,
+          minTopUpEgp: s.minTopUpEgp,
+          maxTopUpEgp: 50_000,
+          sandboxNoticeEn: 'Sandbox/test mode enabled.',
+          sandboxNoticeAr: 'الوضع التجريبي مفعل.',
+          updatedAt: nowIso,
+          updatedBy: 'local_preview',
+        },
+        paymentRuntimeStatus: getPublicPaymobConfigStatus(),
+        counts: {
+          accounts: this.state.customers.length + this.state.providers.length,
+          openJobs: this.state.jobs.filter((j) => j.status === 'OPEN').length,
+          activePromotions: this.state.promotionCredits.filter((p) => p.status === 'ACTIVE').length,
+          openShortfalls: 0,
+          pendingCategoryRequests: this.state.categoryRequests.filter(
+            (r) => r.status === 'PENDING_REVIEW'
+          ).length,
+          pendingReclassifications: this.state.reclassificationRequests.filter(
+            (r) => r.status === 'PENDING_REVIEW'
+          ).length,
+        },
+      },
+    };
+  }
+
+  async listAccounts(params: {
+    actor: AdminActorIdentity | null | undefined;
+    role?: string;
+    status?: string;
+    search?: string;
+    limit?: number;
+  }): Promise<AdminServiceResult<{ accounts: AdminAccountSummaryRecord[] }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.listAccounts({
+        actor: params.actor,
+        role: params.role,
+        status: params.status,
+        search: params.search,
+        limit: params.limit,
+      });
+    }
+    const authz = await this.authorize(params.actor, 'accounts:manage');
+    if (!authz.ok) return authz;
+    const nowIso = new Date().toISOString();
+    const list: AdminAccountSummaryRecord[] = [
+      ...this.state.customers.map((c) => {
+        const w = computeWalletSummary({
+          userId: c.id,
+          ledgers: this.state.ledgers,
+          reservations: this.state.reservations,
+          promotionCredits: this.state.promotionCredits,
+          nowIso,
+        });
+        return {
+          uid: c.id,
+          displayName: c.fullNameAr || c.fullNameEn,
+          email: c.email ?? '',
+          phone: c.phone,
+          role: 'CUSTOMER' as const,
+          accountStatus: c.accountStatus,
+          kycStatus: 'DRAFT',
+          profileReviewStatus: c.profileReviewStatus ?? 'APPROVED',
+          suspensionReasonVisible: c.suspensionReasonVisible ?? null,
+          wallet: {
+            bookBalance: w.bookBalanceEgp,
+            reservedBalance: w.reservedBalanceEgp,
+            availableBalance: w.availableBalanceEgp,
+          },
+          createdAt: c.createdAt,
+          updatedAt: nowIso,
+        };
+      }),
+      ...this.state.providers.map((p) => {
+        const w = computeWalletSummary({
+          userId: p.id,
+          ledgers: this.state.ledgers,
+          reservations: this.state.reservations,
+          promotionCredits: this.state.promotionCredits,
+          nowIso,
+        });
+        return {
+          uid: p.id,
+          displayName: p.fullNameAr || p.fullNameEn,
+          email: p.email ?? '',
+          phone: p.phone,
+          role: 'PROVIDER' as const,
+          accountStatus: p.accountStatus,
+          kycStatus: p.kycStatus,
+          profileReviewStatus: p.kycStatus,
+          suspensionReasonVisible: p.suspensionReasonVisible ?? null,
+          providerType: p.providerType,
+          activityType: p.activityType,
+          primaryCategoryId: p.primaryCategoryId,
+          secondaryCategoryIds: p.secondaryCategoryIds,
+          workRegionIds: p.workRegionIds,
+          isAvailable: p.isAvailable,
+          wallet: {
+            bookBalance: w.bookBalanceEgp,
+            reservedBalance: w.reservedBalanceEgp,
+            availableBalance: w.availableBalanceEgp,
+          },
+          createdAt: p.createdAt,
+          updatedAt: nowIso,
+        };
+      }),
+    ];
+    return { ok: true, httpStatus: 200, data: { accounts: list } };
+  }
+
+  async listFeeConfigs(params: {
+    actor: AdminActorIdentity | null | undefined;
+  }): Promise<AdminServiceResult<{ feeConfigs: PersistedFeeConfigRecord[] }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.listFeeConfigs({ actor: params.actor });
+    }
+    const authz = await this.authorize(params.actor, 'fees:manage');
+    if (!authz.ok) return authz;
+    const feeConfigs: PersistedFeeConfigRecord[] = this.state.feeConfigs.map((f) => ({
+      id: f.id,
+      side: f.side,
+      scope: f.scope,
+      categoryId: f.categoryId,
+      activityType: f.activityType,
+      amountEgp: f.amountEgp,
+      updatedAt: f.updatedAt,
+      updatedBy: 'local_preview',
+    }));
+    return { ok: true, httpStatus: 200, data: { feeConfigs } };
+  }
+
+  async listAuditLogs(params: {
+    actor: AdminActorIdentity | null | undefined;
+    limit?: number;
+  }): Promise<AdminServiceResult<{ auditLogs: AdminAuditLogRecord[] }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.listAuditLogs({ actor: params.actor, limit: params.limit });
+    }
+    const authz = await this.authorize(params.actor, 'accounts:manage');
+    if (!authz.ok) return authz;
+    const auditLogs: AdminAuditLogRecord[] = this.state.auditLogs.map((a) => ({
+      id: a.id,
+      actorId: a.actorId,
+      action: a.action,
+      targetType: a.targetType,
+      targetId: a.targetId,
+      summary: a.summaryEn || a.summaryAr,
+      createdAt: a.createdAt,
+    }));
+    return { ok: true, httpStatus: 200, data: { auditLogs } };
+  }
+
+  async listPromotions(params: {
+    actor: AdminActorIdentity | null | undefined;
+    targetUserId?: string;
+    status?: string;
+    limit?: number;
+  }): Promise<AdminServiceResult<{ promotions: PersistedPromotionRecord[] }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.listPromotions({
+        actor: params.actor,
+        targetUserId: params.targetUserId,
+        status: params.status,
+        limit: params.limit,
+      });
+    }
+    const authz = await this.authorize(params.actor, 'promotions:manage');
+    if (!authz.ok) return authz;
+    const nowIso = new Date().toISOString();
+    const promotions: PersistedPromotionRecord[] = this.state.promotionCredits
+      .filter((c) => (!params.targetUserId ? true : c.userId === params.targetUserId))
+      .filter((c) => (!params.status || params.status === 'ALL' ? true : c.status === params.status))
+      .map((c) => {
+        const createdAtIso = c.createdAt ?? nowIso;
+        return {
+          id: c.id,
+          targetRole: c.targetRole,
+          targetUserId: c.userId,
+          discountType: 'FREE_MATCH',
+          titleAr: c.titleAr,
+          titleEn: c.titleEn,
+          note: c.note ?? null,
+          grantGroupId: c.grantGroupId ?? null,
+          status: c.status,
+          validFrom: c.validFrom,
+          validTo: c.expiresAt,
+          usedAt: c.usedAt ?? null,
+          usedOnMatchId: c.matchId ?? null,
+          createdAt: createdAtIso,
+          updatedAt: createdAtIso,
+        };
+      });
+    return { ok: true, httpStatus: 200, data: { promotions } };
+  }
+
+  async listShortfalls(params: {
+    actor: AdminActorIdentity | null | undefined;
+    limit?: number;
+  }): Promise<AdminServiceResult<{ shortfalls: AdminShortfallRecord[] }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.listShortfalls({ actor: params.actor, limit: params.limit });
+    }
+    const authz = await this.authorize(params.actor, 'wallet:manage');
+    if (!authz.ok) return authz;
+    return { ok: true, httpStatus: 200, data: { shortfalls: [] } };
+  }
+
+  async listCategories(params: {
+    actor: AdminActorIdentity | null | undefined;
+  }): Promise<AdminServiceResult<{ categories: ServiceCategory[] }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.listCategories({ actor: params.actor });
+    }
+    const authz = await this.authorize(params.actor, 'settings:manage');
+    if (!authz.ok) return authz;
+    return { ok: true, httpStatus: 200, data: { categories: this.state.categories } };
+  }
+
+  async listCategoryRequests(params: {
+    actor: AdminActorIdentity | null | undefined;
+    limit?: number;
+  }): Promise<AdminServiceResult<{ requests: CategoryChangeRequest[] }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.listCategoryRequests({ actor: params.actor, limit: params.limit });
+    }
+    const authz = await this.authorize(params.actor, 'accounts:manage');
+    if (!authz.ok) return authz;
+    return { ok: true, httpStatus: 200, data: { requests: this.state.categoryRequests } };
+  }
+
+  async listReclassificationRequests(params: {
+    actor: AdminActorIdentity | null | undefined;
+    limit?: number;
+  }): Promise<AdminServiceResult<{ requests: ProviderReclassificationRequest[] }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.listReclassificationRequests({
+        actor: params.actor,
+        limit: params.limit,
+      });
+    }
+    const authz = await this.authorize(params.actor, 'accounts:manage');
+    if (!authz.ok) return authz;
+    return { ok: true, httpStatus: 200, data: { requests: this.state.reclassificationRequests } };
+  }
+
+  async listReviews(params: {
+    actor: AdminActorIdentity | null | undefined;
+    limit?: number;
+  }): Promise<AdminServiceResult<{ reviews: AdminReviewRecord[] }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.listReviews({ actor: params.actor, limit: params.limit });
+    }
+    const authz = await this.authorize(params.actor, 'accounts:manage');
+    if (!authz.ok) return authz;
+    const reviews: AdminReviewRecord[] = this.state.reviews.map((r) => ({
+      id: r.id,
+      matchId: r.matchId,
+      jobId: r.jobId,
+      customerId: r.customerId,
+      providerId: r.providerId,
+      rating: r.rating,
+      comment: r.comment,
+      isHidden: r.isHidden,
+      moderationNote: r.moderationNote ?? null,
+      createdAt: r.createdAt,
+    }));
+    return { ok: true, httpStatus: 200, data: { reviews } };
+  }
+
+  // ---------------------------------------------------------------------------
+  // AUD-05 Authoritative Admin Workflow Writes (Categories, Reclass, Reviews)
+  // ---------------------------------------------------------------------------
+
+  async updateCategoryConfig(params: {
+    actor: AdminActorIdentity | null | undefined;
+    categoryId: string;
+    isActive?: boolean;
+    openWindowMinutes?: number | null;
+    nowIso?: string;
+  }): Promise<AdminServiceResult<{ category: ServiceCategory }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.updateCategoryConfig({
+        actor: params.actor,
+        categoryId: params.categoryId,
+        isActive: params.isActive,
+        openWindowMinutes: params.openWindowMinutes,
+        nowIso: params.nowIso,
+      });
+    }
+    const authz = await this.authorize(params.actor, 'settings:manage');
+    if (!authz.ok) return authz;
+    const existingCat = this.state.categories.find((c) => c.id === params.categoryId);
+    const res = adminUpdateCategoryConfig(this.state, {
+      categoryId: params.categoryId,
+      activityApplicability: existingCat?.activityApplicability ?? 'SERVICES',
+      isActive: params.isActive ?? existingCat?.isActive ?? true,
+      openWindowMinutes:
+        params.openWindowMinutes !== undefined
+          ? params.openWindowMinutes
+          : existingCat?.openWindowMinutes ?? null,
+      nowIso: params.nowIso,
+    });
+    if (!res.ok) return toServiceFailure(res);
+    this.state = res.state;
+    const cat = res.state.categories.find((c) => c.id === params.categoryId)!;
+    return { ok: true, httpStatus: 200, data: { category: cat } };
+  }
+
+  async decideCategoryRequest(params: {
+    actor: AdminActorIdentity | null | undefined;
+    requestId: string;
+    approve: boolean;
+    adminNote?: string;
+    nowIso?: string;
+  }): Promise<AdminServiceResult<{ request: CategoryChangeRequest }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.decideCategoryRequest({
+        actor: params.actor,
+        requestId: params.requestId,
+        approve: params.approve,
+        adminNote: params.adminNote,
+        nowIso: params.nowIso,
+      });
+    }
+    const authz = await this.authorize(params.actor, 'accounts:manage');
+    if (!authz.ok) return authz;
+    const res = adminDecideCategoryChangeRequest(this.state, {
+      requestId: params.requestId,
+      decision: params.approve ? 'APPROVED' : 'REJECTED',
+      adminNote: params.adminNote ?? '',
+      nowIso: params.nowIso,
+    });
+    if (!res.ok) return toServiceFailure(res);
+    this.state = res.state;
+    const reqObj = res.state.categoryRequests.find((r) => r.id === params.requestId)!;
+    return { ok: true, httpStatus: 200, data: { request: reqObj } };
+  }
+
+  async initiateReclassification(params: {
+    actor: AdminActorIdentity | null | undefined;
+    providerId: string;
+    targetProviderType: ProviderType;
+    targetActivityType: ActivityType;
+    reason: string;
+    nowIso?: string;
+  }): Promise<AdminServiceResult<{ request: ProviderReclassificationRequest }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.initiateReclassification({
+        actor: params.actor,
+        providerId: params.providerId,
+        targetProviderType: params.targetProviderType,
+        targetActivityType: params.targetActivityType,
+        reason: params.reason,
+        nowIso: params.nowIso,
+      });
+    }
+    const authz = await this.authorize(params.actor, 'accounts:manage');
+    if (!authz.ok) return authz;
+    const res = submitReclassificationRequest(this.state, {
+      providerId: params.providerId,
+      initiatedBy: 'ADMIN',
+      targetProviderType: params.targetProviderType,
+      targetActivityType: params.targetActivityType,
+      reason: params.reason,
+      nowIso: params.nowIso,
+    });
+    if (!res.ok) return toServiceFailure(res);
+    this.state = res.state;
+    const reqObj = res.state.reclassificationRequests.find((r) => r.id === res.data.requestId)!;
+    return { ok: true, httpStatus: 201, data: { request: reqObj } };
+  }
+
+  async decideReclassification(params: {
+    actor: AdminActorIdentity | null | undefined;
+    requestId: string;
+    approve: boolean;
+    adminNote?: string;
+    nowIso?: string;
+  }): Promise<AdminServiceResult<{ request: ProviderReclassificationRequest }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.decideReclassification({
+        actor: params.actor,
+        requestId: params.requestId,
+        approve: params.approve,
+        adminNote: params.adminNote,
+        nowIso: params.nowIso,
+      });
+    }
+    const authz = await this.authorize(params.actor, 'accounts:manage');
+    if (!authz.ok) return authz;
+    const res = decideReclassificationRequest(this.state, {
+      requestId: params.requestId,
+      actor: 'ADMIN',
+      action: params.approve ? 'APPROVE' : 'REJECT',
+      note: params.adminNote,
+      nowIso: params.nowIso,
+    });
+    if (!res.ok) return toServiceFailure(res);
+    this.state = res.state;
+    const reqObj = res.state.reclassificationRequests.find((r) => r.id === params.requestId)!;
+    return { ok: true, httpStatus: 200, data: { request: reqObj } };
+  }
+
+  async toggleReviewVisibility(params: {
+    actor: AdminActorIdentity | null | undefined;
+    reviewId: string;
+    hide: boolean;
+    moderationNote?: string;
+    nowIso?: string;
+  }): Promise<AdminServiceResult<{ review: AdminReviewRecord }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.toggleReviewVisibility({
+        actor: params.actor,
+        reviewId: params.reviewId,
+        hide: params.hide,
+        moderationNote: params.moderationNote,
+        nowIso: params.nowIso,
+      });
+    }
+    const authz = await this.authorize(params.actor, 'accounts:manage');
+    if (!authz.ok) return authz;
+    const res = adminToggleReviewVisibility(this.state, {
+      reviewId: params.reviewId,
+      hide: params.hide,
+      note: params.moderationNote ?? '',
+      nowIso: params.nowIso,
+    });
+    if (!res.ok) return toServiceFailure(res);
+    this.state = res.state;
+    const r = res.state.reviews.find((rev) => rev.id === params.reviewId)!;
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: {
+        review: {
+          id: r.id,
+          matchId: r.matchId,
+          jobId: r.jobId,
+          customerId: r.customerId,
+          providerId: r.providerId,
+          rating: r.rating,
+          comment: r.comment,
+          isHidden: r.isHidden,
+          moderationNote: r.moderationNote ?? null,
+          createdAt: r.createdAt,
+        },
+      },
+    };
   }
 
   // ===========================================================================
@@ -974,6 +1681,36 @@ export class ProfileReviewAdminService {
       };
     }
     return this.founderOwnership.getOwnershipStatus({
+      actor: params.actor,
+      nowIso: params.nowIso,
+    });
+  }
+
+  /**
+   * AUD-04: Allows ANY authenticated email-verified user to check if they have an active
+   * incoming Founder Ownership Transfer nomination (never leaks transfers for other users).
+   */
+  async getIncomingFounderTransfer(params: {
+    actor: AdminActorIdentity | null | undefined;
+    nowIso?: string;
+  }): Promise<AdminServiceResult<{ transfer: FounderTransferRecord | null }>> {
+    if (!params.actor || !params.actor.uid) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        code: 'UNAUTHENTICATED',
+        messageEn: 'Authentication is required.',
+        messageAr: 'يجب تسجيل الدخول.',
+      };
+    }
+    if (!this.founderOwnership) {
+      return {
+        ok: true,
+        httpStatus: 200,
+        data: { transfer: null },
+      };
+    }
+    return this.founderOwnership.getIncomingFounderTransferForNominee({
       actor: params.actor,
       nowIso: params.nowIso,
     });
@@ -1633,6 +2370,10 @@ export function createAdminRouter(
           actor: req.resolvedActor,
           idempotencyKey: readIdempotencyKey(req, body),
           batchLimit: typeof body.batchLimit === 'number' ? body.batchLimit : undefined,
+          cursorJobId: typeof body.cursorJobId === 'string' ? body.cursorJobId : undefined,
+          cursorPromoId: typeof body.cursorPromoId === 'string' ? body.cursorPromoId : undefined,
+          cursorJob: typeof body.cursorJob === 'string' ? body.cursorJob : undefined,
+          cursorPromo: typeof body.cursorPromo === 'string' ? body.cursorPromo : undefined,
         })
       );
     })
@@ -1664,31 +2405,266 @@ export function createAdminRouter(
     requirePermission('promotions:manage'),
     asyncRoute(async (req, res) => {
       const body = (req.body ?? {}) as Record<string, unknown>;
-      const targetRole =
-        body.targetRole === 'PROVIDER'
-          ? 'PROVIDER'
-          : body.targetRole === 'CUSTOMER'
-            ? 'CUSTOMER'
-            : ('' as 'CUSTOMER' | 'PROVIDER');
-      const discountType =
-        body.discountType === 'FREE_MATCH'
-          ? 'FREE_MATCH'
-          : body.discountType === 'FIXED_EGP'
-            ? 'FIXED_EGP'
-            : ('' as 'FREE_MATCH' | 'FIXED_EGP');
+      const rawAudience =
+        typeof body.audience === 'string'
+          ? body.audience.trim().toUpperCase()
+          : typeof body.targetRole === 'string'
+            ? body.targetRole.trim().toUpperCase()
+            : '';
+      const audience =
+        rawAudience === 'CUSTOMER' || rawAudience === 'PROVIDER' || rawAudience === 'BOTH'
+          ? (rawAudience as PromotionAudience)
+          : undefined;
       sendResult(
         res,
         await service.grantPromotion({
           actor: req.resolvedActor,
           targetUserId: typeof body.targetUserId === 'string' ? body.targetUserId : '',
-          targetRole,
-          code: typeof body.code === 'string' ? body.code : '',
-          discountType,
-          valueEgp: Number(body.valueEgp ?? body.value ?? 0),
-          validDays: Number(body.validDays),
+          audience,
+          targetRole:
+            body.targetRole === 'CUSTOMER' || body.targetRole === 'PROVIDER'
+              ? body.targetRole
+              : undefined,
+          quantity: body.quantity !== undefined ? Number(body.quantity) : undefined,
+          validFrom: typeof body.validFrom === 'string' ? body.validFrom : undefined,
+          validTo: typeof body.validTo === 'string' ? body.validTo : undefined,
+          validDays: body.validDays !== undefined ? Number(body.validDays) : undefined,
+          note: typeof body.note === 'string' ? body.note : undefined,
           titleAr: typeof body.titleAr === 'string' ? body.titleAr : undefined,
           titleEn: typeof body.titleEn === 'string' ? body.titleEn : undefined,
+          code: body.code,
+          discountType: body.discountType,
           idempotencyKey: readIdempotencyKey(req, body) ?? '',
+        })
+      );
+    })
+  );
+
+  // ===========================================================================
+  // 3B. AUD-02 Admin READ Routes & AUD-05 Admin Operational Workflow Routes
+  // ===========================================================================
+
+  router.get(
+    '/overview',
+    requirePermission('settings:manage'),
+    asyncRoute(async (req, res) => {
+      sendResult(res, await service.getOverview({ actor: req.resolvedActor }));
+    })
+  );
+
+  router.get(
+    '/accounts',
+    requirePermission('accounts:manage'),
+    asyncRoute(async (req, res) => {
+      const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      sendResult(
+        res,
+        await service.listAccounts({
+          actor: req.resolvedActor,
+          role: typeof req.query.role === 'string' ? req.query.role : undefined,
+          status: typeof req.query.status === 'string' ? req.query.status : undefined,
+          search: typeof req.query.search === 'string' ? req.query.search : undefined,
+          limit: typeof rawLimit === 'number' && Number.isFinite(rawLimit) ? rawLimit : undefined,
+        })
+      );
+    })
+  );
+
+  router.get(
+    '/fees',
+    requirePermission('fees:manage'),
+    asyncRoute(async (req, res) => {
+      sendResult(res, await service.listFeeConfigs({ actor: req.resolvedActor }));
+    })
+  );
+
+  router.get(
+    '/audit-logs',
+    requirePermission('accounts:manage'),
+    asyncRoute(async (req, res) => {
+      const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      sendResult(
+        res,
+        await service.listAuditLogs({
+          actor: req.resolvedActor,
+          limit: typeof rawLimit === 'number' && Number.isFinite(rawLimit) ? rawLimit : undefined,
+        })
+      );
+    })
+  );
+
+  router.get(
+    '/promotions',
+    requirePermission('promotions:manage'),
+    asyncRoute(async (req, res) => {
+      const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      sendResult(
+        res,
+        await service.listPromotions({
+          actor: req.resolvedActor,
+          targetUserId: typeof req.query.targetUserId === 'string' ? req.query.targetUserId : undefined,
+          status: typeof req.query.status === 'string' ? req.query.status : undefined,
+          limit: typeof rawLimit === 'number' && Number.isFinite(rawLimit) ? rawLimit : undefined,
+        })
+      );
+    })
+  );
+
+  router.get(
+    '/shortfalls',
+    requirePermission('wallet:manage'),
+    asyncRoute(async (req, res) => {
+      const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      sendResult(
+        res,
+        await service.listShortfalls({
+          actor: req.resolvedActor,
+          limit: typeof rawLimit === 'number' && Number.isFinite(rawLimit) ? rawLimit : undefined,
+        })
+      );
+    })
+  );
+
+  router.get(
+    '/categories',
+    requirePermission('settings:manage'),
+    asyncRoute(async (req, res) => {
+      sendResult(res, await service.listCategories({ actor: req.resolvedActor }));
+    })
+  );
+
+  router.post(
+    '/categories/:categoryId',
+    requirePermission('settings:manage'),
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const openWindowMinutes =
+        body.openWindowMinutes === null
+          ? null
+          : typeof body.openWindowMinutes === 'number'
+            ? body.openWindowMinutes
+            : undefined;
+      sendResult(
+        res,
+        await service.updateCategoryConfig({
+          actor: req.resolvedActor,
+          categoryId: String(req.params.categoryId ?? '').trim(),
+          isActive: typeof body.isActive === 'boolean' ? body.isActive : undefined,
+          openWindowMinutes,
+        })
+      );
+    })
+  );
+
+  router.get(
+    '/category-requests',
+    requirePermission('accounts:manage'),
+    asyncRoute(async (req, res) => {
+      const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      sendResult(
+        res,
+        await service.listCategoryRequests({
+          actor: req.resolvedActor,
+          limit: typeof rawLimit === 'number' && Number.isFinite(rawLimit) ? rawLimit : undefined,
+        })
+      );
+    })
+  );
+
+  router.post(
+    '/category-requests/:requestId/decision',
+    requirePermission('accounts:manage'),
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      sendResult(
+        res,
+        await service.decideCategoryRequest({
+          actor: req.resolvedActor,
+          requestId: String(req.params.requestId ?? '').trim(),
+          approve: body.approve === true,
+          adminNote: typeof body.adminNote === 'string' ? body.adminNote : undefined,
+        })
+      );
+    })
+  );
+
+  router.get(
+    '/reclassifications',
+    requirePermission('accounts:manage'),
+    asyncRoute(async (req, res) => {
+      const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      sendResult(
+        res,
+        await service.listReclassificationRequests({
+          actor: req.resolvedActor,
+          limit: typeof rawLimit === 'number' && Number.isFinite(rawLimit) ? rawLimit : undefined,
+        })
+      );
+    })
+  );
+
+  router.post(
+    '/reclassifications/initiate',
+    requirePermission('accounts:manage'),
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      sendResult(
+        res,
+        await service.initiateReclassification({
+          actor: req.resolvedActor,
+          providerId: typeof body.providerId === 'string' ? body.providerId : '',
+          targetProviderType: String(body.targetProviderType ?? '') as ProviderType,
+          targetActivityType: String(body.targetActivityType ?? '') as ActivityType,
+          reason: typeof body.reason === 'string' ? body.reason : '',
+        })
+      );
+    })
+  );
+
+  router.post(
+    '/reclassifications/:requestId/decision',
+    requirePermission('accounts:manage'),
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      sendResult(
+        res,
+        await service.decideReclassification({
+          actor: req.resolvedActor,
+          requestId: String(req.params.requestId ?? '').trim(),
+          approve: body.approve === true,
+          adminNote: typeof body.adminNote === 'string' ? body.adminNote : undefined,
+        })
+      );
+    })
+  );
+
+  router.get(
+    '/reviews',
+    requirePermission('accounts:manage'),
+    asyncRoute(async (req, res) => {
+      const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      sendResult(
+        res,
+        await service.listReviews({
+          actor: req.resolvedActor,
+          limit: typeof rawLimit === 'number' && Number.isFinite(rawLimit) ? rawLimit : undefined,
+        })
+      );
+    })
+  );
+
+  router.post(
+    '/reviews/:reviewId/visibility',
+    requirePermission('accounts:manage'),
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      sendResult(
+        res,
+        await service.toggleReviewVisibility({
+          actor: req.resolvedActor,
+          reviewId: String(req.params.reviewId ?? '').trim(),
+          hide: body.hide === true,
+          moderationNote: typeof body.moderationNote === 'string' ? body.moderationNote : undefined,
         })
       );
     })
@@ -1697,6 +2673,18 @@ export function createAdminRouter(
   // ===========================================================================
   // 4. Authoritative Founder Ownership & Two-Step Transfer Routes
   // ===========================================================================
+
+  router.get(
+    '/ownership/founder/pending',
+    asyncRoute(async (req, res) => {
+      sendResult(
+        res,
+        await service.getIncomingFounderTransfer({
+          actor: req.resolvedActor,
+        })
+      );
+    })
+  );
 
   router.get(
     '/ownership/founder',

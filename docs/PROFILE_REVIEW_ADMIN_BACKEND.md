@@ -69,21 +69,21 @@ Every read and write maps directly to existing entities in `firebase-blueprint.j
    - `fieldOverrides` is omitted because the target database runs Firestore Enterprise Edition; exact-email admin resolution prioritizes `firebase-admin/auth` `getUserByEmail` before falling back to `collectionGroup('private')` while `firestore.rules` keeps `allow list: if false` for clients.
 2. **Legacy `/users/{userId}` Compatibility**:
    - Existing user documents lacking `reviewVersion` or `reviewRound` default safely to `1` and increment to `2` on their first review decision (matching `firestore.rules`).
-3. **One-Time Authoritative Founder Bootstrap & Handover (Zero Hardcoded Email)**:
+3. **One-Time Authoritative Founder Bootstrap & Handover (Zero Hardcoded Email — P1-11)**:
    - Email-based runtime privilege elevation has been completely removed from client (`src/lib/firebase.ts`), backend (`firestoreFounderOwnership.ts`, `firestoreProfileReviewAdapter.ts`, `firestoreAdminOperationsAdapter.ts`, `firebaseAdminAuth.ts`), `.env.example`, and `firestore.rules`.
-   - Initial live deployment runs a one-time locked bootstrap (`POST /api/admin/ownership/founder/bootstrap` controlled by `FOUNDER_BOOTSTRAP_ENABLED`, optional `FOUNDER_BOOTSTRAP_SECRET`, and optional `FOUNDER_BOOTSTRAP_UID`/`FOUNDER_BOOTSTRAP_EMAIL`), then immediately disables bootstrap env vars. Full runbook: `FOUNDER_OWNERSHIP_TRANSFER_AND_APPLICATION_HANDOVER.md`.
+   - Initial live deployment runs a one-time locked bootstrap (`POST /api/admin/ownership/founder/bootstrap` controlled by `FOUNDER_BOOTSTRAP_ENABLED`, optional `FOUNDER_BOOTSTRAP_SECRET`, and a **mandatory** allowlist of `FOUNDER_BOOTSTRAP_UID` and/or `FOUNDER_BOOTSTRAP_EMAIL` — fails closed with `500 FOUNDER_BOOTSTRAP_MISCONFIGURED` if neither is configured), then immediately disables bootstrap env vars. Full runbook: `FOUNDER_OWNERSHIP_TRANSFER_AND_APPLICATION_HANDOVER.md`.
 4. **Zero Static Service-Account Keys**:
    - Backend uses Application Default Credentials (ADC) exclusively via a dedicated least-privilege Cloud Run service account (`roles/datastore.user`, optionally `roles/firebaseauth.viewer`). No JSON key files are used, committed, or accepted.
-5. **Security & Financial Integrity Hardening Updates**:
+5. **Security, Operational Closure & Financial Integrity Hardening Updates**:
    - `firestore.rules` aligns with `FirestoreProfileReviewPersistenceAdapter` by allowing `PROFILE_REVIEW_ADMIN` to set `isAvailable: false` (never `true`) alongside review-scoped fields on `users/{userId}`.
    - Authoritative routes added under `/api/admin`:
-     - `GET /ownership/founder`
-     - `POST /ownership/founder/bootstrap`
-     - `POST /ownership/founder/transfer/initiate`
-     - `POST /ownership/founder/transfer/accept`
-     - `POST /ownership/founder/transfer/cancel`
-     - `POST /reversals/shortfalls/:paymentId/reconcile` (alias: `POST /payments/shortfalls/:paymentId/reconcile`)
-   - All 7 legacy full-admin operations (`adjustWallet`, `createLedgerEntry`, `updateFeeConfig`, `updatePlatformSettings`, `getPaymentConfig`/`updatePaymentConfig`, `updateAccountStatus`, `runMaintenance`) and `reconcileReversalShortfall` run transactionally via `FirestoreAdminOperationsAdapter` with strict integer piastres accounting and `releaseJobReservationStrictInTx` discrepancy detection.
+     - `GET /overview`, `GET /accounts`, `GET /fees`, `GET /audit-logs`, `GET /promotions`, `GET /shortfalls`, `GET /categories`, `GET /category-requests`, `GET /reclassifications`, `GET /reviews`, `GET /roles`, `GET /roles/search` (all RBAC-gated).
+     - `POST /promotions` — Temporary Free-Match Gift Credits ONLY (`targetUserId`, `audience: CUSTOMER|PROVIDER|BOTH`, `quantity: 1..20`, `validFrom < validTo`, optional note; zero coupon codes, zero fixed-amount discounts, zero bulk grants, zero post-grant revocation).
+     - `POST /categories/:categoryId`, `POST /category-requests/:requestId/decision`, `POST /reclassifications/initiate`, `POST /reclassifications/:requestId/decision`, `POST /reviews/:reviewId/visibility`.
+     - `GET /ownership/founder/pending` (callable by any signed-in email-verified nominee), `GET /ownership/founder`, `POST /ownership/founder/bootstrap`, `POST /ownership/founder/transfer/initiate`, `POST /ownership/founder/transfer/accept`, `POST /ownership/founder/transfer/cancel`.
+     - `POST /reversals/shortfalls/:paymentId/reconcile` (alias: `POST /payments/shortfalls/:paymentId/reconcile`).
+   - Authoritative scheduled maintenance trigger: `POST /api/internal/maintenance/run` verified via Google Cloud OIDC RS256 JWKS (`MAINTENANCE_OIDC_AUDIENCE`, `MAINTENANCE_OIDC_SERVICE_ACCOUNT_EMAIL`) with durable cursor pagination (`deploy/cloudscheduler-maintenance.yaml`).
+   - All full-admin operations (`adjustWallet`, `createLedgerEntry`, `updateFeeConfig`, `updatePlatformSettings`, `getPaymentConfig`/`updatePaymentConfig`, `updateAccountStatus`, `runMaintenance`) and `reconcileReversalShortfall` run transactionally via `FirestoreAdminOperationsAdapter` with strict integer piastres accounting and `releaseJobReservationStrictInTx` discrepancy detection.
 6. **Indexing Audit & Synthetic Stress Suite**:
    - Full query inventory, 6-category 30-index reconciliation matrix, reconciled cost model, worker-fenced stress harness, and 14-scenario synthetic stress/resilience benchmark results (`npm run stress:firestore`) are documented in `docs/FIRESTORE_INDEXING_PERFORMANCE_AND_STRESS_QUALIFICATION.md` and `docs/CRITICAL_ARCHITECTURE_CLOSURE_REPORT.md`.
 

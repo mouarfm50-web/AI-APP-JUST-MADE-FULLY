@@ -109,6 +109,40 @@ export interface PaymobChannelDescriptor {
   active: boolean;
 }
 
+export interface OperationalPaymentConfig {
+  minTopUpEgp?: number;
+  maxTopUpEgp?: number;
+  cardEnabled?: boolean;
+  walletEnabled?: boolean;
+  sandboxNoticeEn?: string;
+  sandboxNoticeAr?: string;
+}
+
+export interface WebhookPaymobConfig {
+  hmacSecret: string;
+  /** Primary active integration ID (first active entry) */
+  integrationId?: number | string;
+  /** All Paymob-eligible active integration IDs */
+  activeIntegrationIds: Array<number | string>;
+  /** All configured channels (active + configured-inactive) */
+  channels: PaymobChannelDescriptor[];
+  sandboxMode: boolean;
+}
+
+export interface WebhookPaymobConfigStatus {
+  configured: boolean;
+  sandboxMode: boolean;
+  mode: PaymobMode;
+  hmacSecretConfigured: boolean;
+  integrationIdConfigured: boolean;
+  activeMethodCount: number;
+  channels: {
+    card: { configured: boolean; active: boolean };
+    wallet: { configured: boolean; active: boolean };
+  };
+  missingVars: string[];
+}
+
 export interface PaymobConfig {
   secretKey: string;
   publicKey: string;
@@ -123,6 +157,8 @@ export interface PaymobConfig {
   baseUrl: string;
   appUrl: string;
   webhookUrl: string;
+  minTopUpEgp: number;
+  maxTopUpEgp: number;
 }
 
 export interface PublicPaymobConfigStatus {
@@ -138,6 +174,10 @@ export interface PublicPaymobConfigStatus {
     card: { configured: boolean; active: boolean };
     wallet: { configured: boolean; active: boolean };
   };
+  minTopUpEgp: number;
+  maxTopUpEgp: number;
+  sandboxNoticeEn?: string;
+  sandboxNoticeAr?: string;
   missingVars: string[];
   baseUrl: string;
   webhookUrl: string;
@@ -227,6 +267,7 @@ export interface PaymobPersistenceAdapter {
   saveTransaction(tx: PaymentTransactionRecord): Promise<void>;
   saveWalletCredit(credit: ServerWalletCreditEntry): Promise<void>;
   loadTransaction?(paymentId: string): Promise<PaymentTransactionRecord | undefined>;
+  loadOperationalPaymentConfig?(): Promise<OperationalPaymentConfig | null>;
   checkReadiness?(): Promise<PaymobReadinessCheckResult>;
   listUserPaymentTransactions?(params: {
     userId: string;
@@ -365,6 +406,7 @@ const ALLOWED_PAYMOB_HOSTS = new Set([
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 const MIN_TOPUP_EGP = 20;
 const MAX_TOPUP_EGP = 50_000;
+const MIN_HMAC_SECRET_LENGTH = 8;
 
 export function parseBoolFlag(val: unknown): boolean {
   if (typeof val === 'boolean') return val;
@@ -378,7 +420,34 @@ function parseIntegrationIdToken(raw: string): number | string | null {
   return /^\d+$/.test(cleaned) ? Number(cleaned) : cleaned;
 }
 
-function resolveConfiguredChannels(env: Record<string, string | undefined>): {
+function resolveOperationalTopUpLimits(operationalConfig?: OperationalPaymentConfig): {
+  minTopUpEgp: number;
+  maxTopUpEgp: number;
+  validBounds: boolean;
+} {
+  const rawMin = operationalConfig?.minTopUpEgp;
+  const rawMax = operationalConfig?.maxTopUpEgp;
+  const minTopUpEgp =
+    typeof rawMin === 'number' && Number.isFinite(rawMin)
+      ? Math.round(rawMin * 100) / 100
+      : MIN_TOPUP_EGP;
+  const maxTopUpEgp =
+    typeof rawMax === 'number' && Number.isFinite(rawMax)
+      ? Math.round(rawMax * 100) / 100
+      : MAX_TOPUP_EGP;
+  const validBounds =
+    Number.isFinite(minTopUpEgp) &&
+    Number.isFinite(maxTopUpEgp) &&
+    minTopUpEgp >= 1 &&
+    maxTopUpEgp <= MAX_TOPUP_EGP &&
+    minTopUpEgp <= maxTopUpEgp;
+  return { minTopUpEgp, maxTopUpEgp, validBounds };
+}
+
+function resolveConfiguredChannels(
+  env: Record<string, string | undefined>,
+  operationalConfig?: OperationalPaymentConfig
+): {
   channels: PaymobChannelDescriptor[];
   activeIntegrationIds: Array<number | string>;
   cardConfigured: boolean;
@@ -400,12 +469,20 @@ function resolveConfiguredChannels(env: Record<string, string | undefined>): {
     return true;
   };
 
-  // Explicit card integration channel (active by default when configured unless disabled)
-  const cardEnabled = (env.PAYMOB_CARD_ENABLED ?? 'true').trim().toLowerCase() !== 'false';
+  // Explicit card integration channel: Firestore operational config takes precedence over env default;
+  // channel activation still strictly requires a configured integration ID in env.
+  const cardEnabled =
+    typeof operationalConfig?.cardEnabled === 'boolean'
+      ? operationalConfig.cardEnabled
+      : (env.PAYMOB_CARD_ENABLED ?? 'true').trim().toLowerCase() !== 'false';
   const cardConfigured = pushChannel('CARD', env.PAYMOB_CARD_INTEGRATION_ID, cardEnabled);
 
-  // Explicit mobile-wallet integration channel (configured, inactive by default until Paymob confirms eligibility)
-  const walletEnabled = (env.PAYMOB_WALLET_ENABLED ?? 'false').trim().toLowerCase() === 'true';
+  // Explicit mobile-wallet integration channel: Firestore operational config takes precedence over env default;
+  // channel activation still strictly requires a configured integration ID in env.
+  const walletEnabled =
+    typeof operationalConfig?.walletEnabled === 'boolean'
+      ? operationalConfig.walletEnabled
+      : (env.PAYMOB_WALLET_ENABLED ?? 'false').trim().toLowerCase() === 'true';
   const walletConfigured = pushChannel('WALLET', env.PAYMOB_WALLET_INTEGRATION_ID, walletEnabled);
 
   // Optional comma-separated list of explicitly eligible active integration IDs
@@ -540,17 +617,88 @@ export function isLivePaymobKey(key: string): boolean {
 }
 
 /**
+ * Returns webhook-only readiness status requiring ONLY `PAYMOB_HMAC_SECRET` and
+ * active Paymob integration ID(s) — never `PAYMOB_SECRET_KEY` or `PAYMOB_PUBLIC_KEY`.
+ */
+export function getWebhookPaymobConfigStatus(
+  env: Record<string, string | undefined> = process.env,
+  operationalConfig?: OperationalPaymentConfig
+): WebhookPaymobConfigStatus {
+  const hmacSecret = (env.PAYMOB_HMAC_SECRET ?? '').trim();
+  const hmacValid = hmacSecret.length >= MIN_HMAC_SECRET_LENGTH;
+  const sandboxMode = (env.PAYMOB_SANDBOX_MODE ?? 'true').trim().toLowerCase() !== 'false';
+  const resolved = resolveConfiguredChannels(env, operationalConfig);
+
+  const missingVars: string[] = [];
+  if (!hmacValid) missingVars.push('PAYMOB_HMAC_SECRET');
+  if (resolved.activeIntegrationIds.length === 0) {
+    missingVars.push('PAYMOB_INTEGRATION_ID');
+  }
+
+  return {
+    configured: missingVars.length === 0,
+    sandboxMode,
+    mode: sandboxMode ? 'SANDBOX' : 'LIVE',
+    hmacSecretConfigured: hmacValid,
+    integrationIdConfigured: resolved.activeIntegrationIds.length > 0,
+    activeMethodCount: resolved.activeIntegrationIds.length,
+    channels: {
+      card: { configured: resolved.cardConfigured, active: resolved.cardActive },
+      wallet: { configured: resolved.walletConfigured, active: resolved.walletActive },
+    },
+    missingVars,
+  };
+}
+
+/**
+ * Loads minimal Paymob configuration for isolated webhook/callback verification ONLY.
+ * Strictly avoids requiring `PAYMOB_SECRET_KEY` or `PAYMOB_PUBLIC_KEY`.
+ */
+export function loadWebhookPaymobConfigFromEnv(
+  env: Record<string, string | undefined> = process.env,
+  operationalConfig?: OperationalPaymentConfig
+): PaymobResult<WebhookPaymobConfig> {
+  const status = getWebhookPaymobConfigStatus(env, operationalConfig);
+  if (!status.configured) {
+    return {
+      ok: false,
+      code: 'PAYMOB_NOT_CONFIGURED',
+      httpStatus: 503,
+      messageEn: `Paymob webhook verification credentials are incomplete or invalid. Missing: ${status.missingVars.join(', ')}.`,
+      messageAr: `بيانات التحقق من إشعارات Paymob غير مكتملة على الخادم. المتغيرات الناقصة: ${status.missingVars.join(', ')}.`,
+      details: { missingVars: status.missingVars },
+    };
+  }
+
+  const hmacSecret = (env.PAYMOB_HMAC_SECRET ?? '').trim();
+  const resolved = resolveConfiguredChannels(env, operationalConfig);
+
+  return {
+    ok: true,
+    data: {
+      hmacSecret,
+      integrationId: resolved.activeIntegrationIds[0],
+      activeIntegrationIds: resolved.activeIntegrationIds,
+      channels: resolved.channels,
+      sandboxMode: status.sandboxMode,
+    },
+  };
+}
+
+/**
  * Returns non-secret readiness status safe to expose via GET /api/payments/paymob/config.
  * NEVER returns secret keys, HMAC secrets, or raw credentials.
  */
 export function getPublicPaymobConfigStatus(
-  env: Record<string, string | undefined> = process.env
+  env: Record<string, string | undefined> = process.env,
+  operationalConfig?: OperationalPaymentConfig
 ): PublicPaymobConfigStatus {
   const secretKey = (env.PAYMOB_SECRET_KEY ?? '').trim();
   const publicKey = (env.PAYMOB_PUBLIC_KEY ?? '').trim();
   const hmacSecret = (env.PAYMOB_HMAC_SECRET ?? '').trim();
   const sandboxMode = (env.PAYMOB_SANDBOX_MODE ?? 'true').trim().toLowerCase() !== 'false';
-  const resolved = resolveConfiguredChannels(env);
+  const resolved = resolveConfiguredChannels(env, operationalConfig);
+  const limits = resolveOperationalTopUpLimits(operationalConfig);
 
   let baseUrl = 'https://accept.paymob.com';
   try {
@@ -564,7 +712,7 @@ export function getPublicPaymobConfigStatus(
   const missingVars: string[] = [];
   if (!secretKey) missingVars.push('PAYMOB_SECRET_KEY');
   if (!publicKey) missingVars.push('PAYMOB_PUBLIC_KEY');
-  if (!hmacSecret) missingVars.push('PAYMOB_HMAC_SECRET');
+  if (hmacSecret.length < MIN_HMAC_SECRET_LENGTH) missingVars.push('PAYMOB_HMAC_SECRET');
   if (resolved.activeIntegrationIds.length === 0) {
     missingVars.push('PAYMOB_INTEGRATION_ID');
   }
@@ -575,13 +723,21 @@ export function getPublicPaymobConfigStatus(
     mode: sandboxMode ? 'SANDBOX' : 'LIVE',
     secretKeyConfigured: Boolean(secretKey),
     publicKeyConfigured: Boolean(publicKey),
-    hmacSecretConfigured: Boolean(hmacSecret),
+    hmacSecretConfigured: hmacSecret.length >= MIN_HMAC_SECRET_LENGTH,
     integrationIdConfigured: resolved.activeIntegrationIds.length > 0,
     activeMethodCount: resolved.activeIntegrationIds.length,
     channels: {
       card: { configured: resolved.cardConfigured, active: resolved.cardActive },
       wallet: { configured: resolved.walletConfigured, active: resolved.walletActive },
     },
+    minTopUpEgp: limits.minTopUpEgp,
+    maxTopUpEgp: limits.maxTopUpEgp,
+    ...(operationalConfig?.sandboxNoticeEn
+      ? { sandboxNoticeEn: operationalConfig.sandboxNoticeEn }
+      : {}),
+    ...(operationalConfig?.sandboxNoticeAr
+      ? { sandboxNoticeAr: operationalConfig.sandboxNoticeAr }
+      : {}),
     missingVars,
     baseUrl,
     webhookUrl,
@@ -590,13 +746,14 @@ export function getPublicPaymobConfigStatus(
 }
 
 /**
- * Loads and validates full Paymob server configuration from process.env.
+ * Loads and validates full Paymob server configuration from process.env + operational config.
  * Rejects live keys when sandboxMode is enabled.
  */
 export function loadPaymobConfigFromEnv(
-  env: Record<string, string | undefined> = process.env
+  env: Record<string, string | undefined> = process.env,
+  operationalConfig?: OperationalPaymentConfig
 ): PaymobResult<PaymobConfig> {
-  const status = getPublicPaymobConfigStatus(env);
+  const status = getPublicPaymobConfigStatus(env, operationalConfig);
   if (!status.configured) {
     return {
       ok: false,
@@ -605,6 +762,17 @@ export function loadPaymobConfigFromEnv(
       messageEn: `Paymob Egypt credentials are not configured on the server. Missing: ${status.missingVars.join(', ')}.`,
       messageAr: `بيانات اعتماد Paymob غير مضبوطة على الخادم. المتغيرات الناقصة: ${status.missingVars.join(', ')}.`,
       details: { missingVars: status.missingVars },
+    };
+  }
+
+  const limits = resolveOperationalTopUpLimits(operationalConfig);
+  if (!limits.validBounds) {
+    return {
+      ok: false,
+      code: 'INVALID_INPUT',
+      httpStatus: 400,
+      messageEn: `Invalid operational top-up bounds (${limits.minTopUpEgp}..${limits.maxTopUpEgp} EGP).`,
+      messageAr: 'حدود شحن المحفظة غير صالحة.',
     };
   }
 
@@ -624,7 +792,7 @@ export function loadPaymobConfigFromEnv(
   const secretKey = env.PAYMOB_SECRET_KEY!.trim();
   const publicKey = env.PAYMOB_PUBLIC_KEY!.trim();
   const hmacSecret = env.PAYMOB_HMAC_SECRET!.trim();
-  const resolved = resolveConfiguredChannels(env);
+  const resolved = resolveConfiguredChannels(env, operationalConfig);
 
   if (status.sandboxMode && (isLivePaymobKey(secretKey) || isLivePaymobKey(publicKey))) {
     return {
@@ -649,6 +817,8 @@ export function loadPaymobConfigFromEnv(
       baseUrl,
       appUrl: validateAppUrl(env.APP_URL),
       webhookUrl: status.webhookUrl,
+      minTopUpEgp: limits.minTopUpEgp,
+      maxTopUpEgp: limits.maxTopUpEgp,
     },
   };
 }
@@ -811,6 +981,7 @@ export class PaymobPaymentService {
   private readonly persistence?: PaymobPersistenceAdapter;
   private readonly fetchImpl: typeof fetch;
   private readonly envSource: () => Record<string, string | undefined>;
+  private readonly operationalConfigSource?: () => OperationalPaymentConfig | null | undefined;
 
   private readonly fetchTimeoutMs: number;
 
@@ -818,16 +989,45 @@ export class PaymobPaymentService {
     persistence?: PaymobPersistenceAdapter;
     fetchImpl?: typeof fetch;
     envSource?: () => Record<string, string | undefined>;
+    operationalConfigSource?: () => OperationalPaymentConfig | null | undefined;
     fetchTimeoutMs?: number;
   }) {
     this.persistence = options?.persistence;
     this.fetchImpl = options?.fetchImpl ?? fetch;
     this.envSource = options?.envSource ?? (() => process.env);
+    this.operationalConfigSource = options?.operationalConfigSource;
     this.fetchTimeoutMs = Math.max(100, options?.fetchTimeoutMs ?? 15_000);
   }
 
+  private resolveOperationalConfigSync(): OperationalPaymentConfig | undefined {
+    const raw = this.operationalConfigSource?.();
+    return raw ?? undefined;
+  }
+
+  private async resolveOperationalConfigAsync(): Promise<OperationalPaymentConfig | undefined> {
+    const syncCfg = this.resolveOperationalConfigSync();
+    if (!this.persistence?.loadOperationalPaymentConfig) {
+      return syncCfg;
+    }
+    const persisted = await this.persistence.loadOperationalPaymentConfig();
+    if (!persisted && !syncCfg) return undefined;
+    return {
+      ...syncCfg,
+      ...persisted,
+    };
+  }
+
   getPublicConfigStatus(): PublicPaymobConfigStatus {
-    return getPublicPaymobConfigStatus(this.envSource());
+    return getPublicPaymobConfigStatus(this.envSource(), this.resolveOperationalConfigSync());
+  }
+
+  async getPublicConfigStatusAsync(): Promise<PublicPaymobConfigStatus> {
+    const operationalConfig = await this.resolveOperationalConfigAsync();
+    return getPublicPaymobConfigStatus(this.envSource(), operationalConfig);
+  }
+
+  getWebhookConfigStatus(): WebhookPaymobConfigStatus {
+    return getWebhookPaymobConfigStatus(this.envSource(), this.resolveOperationalConfigSync());
   }
 
   hasPersistentAdapter(): boolean {
@@ -938,7 +1138,8 @@ export class PaymobPaymentService {
       activeIntegrationIds: Array<number | string>;
     }>
   > {
-    const configRes = loadPaymobConfigFromEnv(this.envSource());
+    const operationalConfig = await this.resolveOperationalConfigAsync();
+    const configRes = loadPaymobConfigFromEnv(this.envSource(), operationalConfig);
     if (!configRes.ok) return configRes;
     const config = configRes.data;
 
@@ -953,13 +1154,13 @@ export class PaymobPaymentService {
     }
 
     const amountEgp = Math.round(Number(input.amountEgp) * 100) / 100;
-    if (!Number.isFinite(amountEgp) || amountEgp < MIN_TOPUP_EGP || amountEgp > MAX_TOPUP_EGP) {
+    if (!Number.isFinite(amountEgp) || amountEgp < config.minTopUpEgp || amountEgp > config.maxTopUpEgp) {
       return {
         ok: false,
         code: 'INVALID_INPUT',
         httpStatus: 400,
-        messageEn: `Top-up amount must be between ${MIN_TOPUP_EGP} and ${MAX_TOPUP_EGP} EGP.`,
-        messageAr: `يجب أن يكون مبلغ الشحن بين ${MIN_TOPUP_EGP} و ${MAX_TOPUP_EGP} ج.م.`,
+        messageEn: `Top-up amount must be between ${config.minTopUpEgp} and ${config.maxTopUpEgp} EGP.`,
+        messageAr: `يجب أن يكون مبلغ الشحن بين ${config.minTopUpEgp} و ${config.maxTopUpEgp} ج.م.`,
       };
     }
 
@@ -1165,7 +1366,10 @@ export class PaymobPaymentService {
     }>
   > {
     const nowIso = params.nowIso ?? new Date().toISOString();
-    const configRes = loadPaymobConfigFromEnv(this.envSource());
+    const configRes = loadWebhookPaymobConfigFromEnv(
+      this.envSource(),
+      this.resolveOperationalConfigSync()
+    );
     if (!configRes.ok) return configRes;
     const config = configRes.data;
 
@@ -1204,23 +1408,6 @@ export class PaymobPaymentService {
       };
     }
 
-    const allowedIntegrationSet = new Set(
-      config.channels.filter((c) => c.active).map((c) => String(c.id))
-    );
-    const incomingIntegration = String(obj.integration_id ?? '').trim();
-    if (
-      allowedIntegrationSet.size > 0 &&
-      (!incomingIntegration || !allowedIntegrationSet.has(incomingIntegration))
-    ) {
-      return {
-        ok: false,
-        code: 'INTEGRATION_MISMATCH',
-        httpStatus: 400,
-        messageEn: `Webhook integration_id (${incomingIntegration || 'MISSING'}) is not in active configured Paymob integrations.`,
-        messageAr: 'معرف التكامل في إشعار الدفع لا يطابق قنوات الدفع المفعّلة.',
-      };
-    }
-
     const paymobTxId = String(obj.id ?? '').trim();
     const amountCents = Math.round(Number(obj.amount_cents));
     if (!paymobTxId || !Number.isFinite(amountCents) || amountCents <= 0) {
@@ -1242,7 +1429,7 @@ export class PaymobPaymentService {
         ? refundedAmountCentsRaw
         : undefined;
 
-    // Resolve internal payment record via special_reference / merchant_order_id / extras / txId
+    // Resolve internal payment record references before checking integration fallback compatibility
     const extras = (obj.payment_key_claims?.extra ?? {}) as Record<string, unknown>;
     const merchantOrderId =
       typeof obj.order === 'object' && obj.order !== null && typeof obj.order.merchant_order_id === 'string'
@@ -1265,8 +1452,6 @@ export class PaymobPaymentService {
         ? this.transactionsById.get(this.paymentIdByPaymobTxId.get(paymobTxId)!)
         : undefined);
 
-    // Stateless multi-instance lookup: skip pre-transaction load when atomic Firestore settlement
-    // is available and we already have a valid paymentId candidate (saves 1 read per cold webhook).
     const hasAtomicSettlement = Boolean(this.persistence?.settleWebhookTransactionAtomic);
     const candidatePaymentId =
       specialRef && VALID_ID_REGEX.test(specialRef)
@@ -1274,24 +1459,6 @@ export class PaymobPaymentService {
         : extraPaymentId && VALID_ID_REGEX.test(extraPaymentId)
         ? extraPaymentId
         : '';
-
-    if (!existing && this.persistence?.loadTransaction && !(hasAtomicSettlement && candidatePaymentId)) {
-      const lookupIds = [specialRef, extraPaymentId].filter(
-        (id): id is string => Boolean(id) && VALID_ID_REGEX.test(id)
-      );
-      for (const id of lookupIds) {
-        const loaded = await this.persistence.loadTransaction(id);
-        if (loaded) {
-          existing = loaded;
-          this.transactionsById.set(loaded.id, loaded);
-          this.paymentIdBySpecialRef.set(loaded.specialReference, loaded.id);
-          if (loaded.paymobTransactionId) {
-            this.paymentIdByPaymobTxId.set(loaded.paymobTransactionId, loaded.id);
-          }
-          break;
-        }
-      }
-    }
 
     const isSuccess = parseBoolFlag(obj.success);
     const isPending = parseBoolFlag(obj.pending);
@@ -1321,6 +1488,96 @@ export class PaymobPaymentService {
       nextStatus = 'PAID';
     } else {
       nextStatus = 'FAILED';
+    }
+
+    const incomingIntegration = String(obj.integration_id ?? '').trim();
+    let allowedIntegrationSet = new Set(
+      config.channels.filter((c) => c.active).map((c) => String(c.id))
+    );
+    let knownConfiguredIntegrationSet = new Set(config.channels.map((c) => String(c.id)));
+
+    if (
+      allowedIntegrationSet.size > 0 &&
+      (!incomingIntegration || !allowedIntegrationSet.has(incomingIntegration))
+    ) {
+      // Check authoritative Firestore operational config if the channel was enabled dynamically
+      if (this.persistence?.loadOperationalPaymentConfig) {
+        const persistedOpCfg = await this.persistence.loadOperationalPaymentConfig();
+        if (persistedOpCfg) {
+          const resolvedChannels = resolveConfiguredChannels(this.envSource(), persistedOpCfg);
+          allowedIntegrationSet = new Set(
+            resolvedChannels.channels.filter((c) => c.active).map((c) => String(c.id))
+          );
+          knownConfiguredIntegrationSet = new Set(
+            resolvedChannels.channels.map((c) => String(c.id))
+          );
+        }
+      }
+
+      if (!incomingIntegration || !allowedIntegrationSet.has(incomingIntegration)) {
+        // Only load on this mismatch path so fast-path atomic settlement skips redundant pre-tx reads
+        if (!existing && this.persistence?.loadTransaction) {
+          const lookupIds = [specialRef, extraPaymentId].filter(
+            (id): id is string => Boolean(id) && VALID_ID_REGEX.test(id)
+          );
+          for (const id of lookupIds) {
+            const loaded = await this.persistence.loadTransaction(id);
+            if (loaded) {
+              existing = loaded;
+              this.transactionsById.set(loaded.id, loaded);
+              this.paymentIdBySpecialRef.set(loaded.specialReference, loaded.id);
+              if (loaded.paymobTransactionId) {
+                this.paymentIdByPaymobTxId.set(loaded.paymobTransactionId, loaded.id);
+              }
+              break;
+            }
+          }
+        }
+
+        const recordedIntegrations = existing?.integrationIdUsed
+          ? existing.integrationIdUsed
+              .split(',')
+              .map((token) => token.trim())
+              .filter(Boolean)
+          : [];
+        const matchesExistingTransactionIntegration =
+          Boolean(incomingIntegration) && recordedIntegrations.includes(incomingIntegration);
+        const isPostSettlementReversalOnKnownChannel =
+          Boolean(incomingIntegration) &&
+          existing?.status === 'PAID' &&
+          (nextStatus === 'REFUNDED' || nextStatus === 'VOIDED') &&
+          knownConfiguredIntegrationSet.has(incomingIntegration);
+
+        if (!matchesExistingTransactionIntegration && !isPostSettlementReversalOnKnownChannel) {
+          return {
+            ok: false,
+            code: 'INTEGRATION_MISMATCH',
+            httpStatus: 400,
+            messageEn: `Webhook integration_id (${incomingIntegration || 'MISSING'}) is not in active configured Paymob integrations.`,
+            messageAr: 'معرف التكامل في إشعار الدفع لا يطابق قنوات الدفع المفعّلة.',
+          };
+        }
+      }
+    }
+
+    // Stateless multi-instance lookup: skip pre-transaction load when atomic Firestore settlement
+    // is available and we already have a valid paymentId candidate (saves 1 read per cold webhook).
+    if (!existing && this.persistence?.loadTransaction && !(hasAtomicSettlement && candidatePaymentId)) {
+      const lookupIds = [specialRef, extraPaymentId].filter(
+        (id): id is string => Boolean(id) && VALID_ID_REGEX.test(id)
+      );
+      for (const id of lookupIds) {
+        const loaded = await this.persistence.loadTransaction(id);
+        if (loaded) {
+          existing = loaded;
+          this.transactionsById.set(loaded.id, loaded);
+          this.paymentIdBySpecialRef.set(loaded.specialReference, loaded.id);
+          if (loaded.paymobTransactionId) {
+            this.paymentIdByPaymobTxId.set(loaded.paymobTransactionId, loaded.id);
+          }
+          break;
+        }
+      }
     }
 
     // Pre-tx validations when in-memory record is known (atomic Firestore path also enforces inside tx!)
@@ -1647,7 +1904,10 @@ export class PaymobPaymentService {
       return Array.isArray(v) ? v[0] ?? '' : v ?? '';
     };
 
-    const configRes = loadPaymobConfigFromEnv(this.envSource());
+    const configRes = loadWebhookPaymobConfigFromEnv(
+      this.envSource(),
+      this.resolveOperationalConfigSync()
+    );
     const merchantOrderId = pick('merchant_order_id').trim();
     const paymobTxId = pick('id').trim();
     const resolvedTx =

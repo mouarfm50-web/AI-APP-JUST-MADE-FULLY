@@ -73,10 +73,10 @@ function parseStrictExpiryMs(raw: unknown): number | null {
 
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 
-const DEFAULT_CUSTOMER_FEE_EGP = 25;
-const DEFAULT_PROVIDER_FEE_EGP = 35;
-const DEFAULT_OPEN_WINDOW_MINUTES = 30;
-const DEFAULT_COMM_WINDOW_HOURS = 24;
+const DEFAULT_CUSTOMER_FEE_EGP = 20;
+const DEFAULT_PROVIDER_FEE_EGP = 20;
+const DEFAULT_OPEN_WINDOW_MINUTES = 15;
+const DEFAULT_COMM_WINDOW_HOURS = 48;
 const MIN_MATCH_RADIUS_METERS = 300;
 const MAX_MATCH_RADIUS_METERS = 5000;
 
@@ -88,7 +88,6 @@ interface CandidatePromotionSnapshot {
 
 interface SelectedPromotionInPiastres {
   promoId: string | null;
-  promoCode: string | null;
   promoRef: ReturnType<ProfileReviewFirestoreClient['doc']> | null;
   promoData: Record<string, unknown> | null;
   coverageCents: number;
@@ -130,7 +129,6 @@ function selectBestPromotionInPiastres(params: {
   if (!Number.isInteger(grossFeeCents) || grossFeeCents <= 0) {
     return {
       promoId: null,
-      promoCode: null,
       promoRef: null,
       promoData: null,
       coverageCents: 0,
@@ -148,6 +146,8 @@ function selectBestPromotionInPiastres(params: {
     if (excludePromoIds?.has(candidate.id)) continue;
     const d = candidate.data;
     if (d.status !== 'ACTIVE') continue;
+    // Strictly Temporary Free-Match Credits only (no coupon codes, no FIXED_EGP)
+    if (d.discountType !== 'FREE_MATCH') continue;
     const earmarkedFor =
       typeof d.earmarkedJobId === 'string' && d.earmarkedJobId.trim()
         ? d.earmarkedJobId.trim()
@@ -161,25 +161,13 @@ function selectBestPromotionInPiastres(params: {
     if (validFromMs === null || validToMs === null) continue;
     if (validFromMs > nowMs || validToMs <= nowMs) continue;
 
-    let coverageCents = 0;
-    if (d.discountType === 'FREE_MATCH') {
-      coverageCents = grossFeeCents;
-    } else if (d.discountType === 'FIXED_EGP') {
-      const valueCents = toPiastresStrict(d.value);
-      if (valueCents === null || valueCents <= 0) continue;
-      coverageCents = Math.min(grossFeeCents, valueCents);
-    } else {
-      continue;
-    }
-
-    if (coverageCents <= 0) continue;
+    const coverageCents = grossFeeCents;
     eligible.push({ candidate, coverageCents, validToMs });
   }
 
   if (eligible.length === 0) {
     return {
       promoId: null,
-      promoCode: null,
       promoRef: null,
       promoData: null,
       coverageCents: 0,
@@ -188,20 +176,14 @@ function selectBestPromotionInPiastres(params: {
   }
 
   eligible.sort((a, b) => {
-    if (b.coverageCents !== a.coverageCents) return b.coverageCents - a.coverageCents;
     if (a.validToMs !== b.validToMs) return a.validToMs - b.validToMs;
     return a.candidate.id.localeCompare(b.candidate.id);
   });
 
   const best = eligible[0];
-  const promoCode =
-    typeof best.candidate.data.code === 'string' && best.candidate.data.code.trim()
-      ? best.candidate.data.code.trim()
-      : best.candidate.id;
 
   return {
     promoId: best.candidate.id,
-    promoCode,
     promoRef: best.candidate.ref,
     promoData: best.candidate.data,
     coverageCents: best.coverageCents,
@@ -227,15 +209,32 @@ export type JobServiceResult<T> =
 
 export interface PublishJobInput {
   actor: JobActorIdentity | null | undefined;
+  draftJobId?: string;
   craftId: string;
   activityType: JobActivityType;
   regionId: string;
   title: string;
   description: string;
+  addressDetails?: string;
   budgetText?: string;
   lat?: number;
   lng?: number;
   idempotencyKey: string;
+  nowIso?: string;
+}
+
+export interface SaveDraftJobInput {
+  actor: JobActorIdentity | null | undefined;
+  draftJobId?: string;
+  craftId: string;
+  activityType: JobActivityType;
+  regionId: string;
+  title: string;
+  description: string;
+  addressDetails?: string;
+  budgetText?: string;
+  lat?: number;
+  lng?: number;
   nowIso?: string;
 }
 
@@ -247,18 +246,32 @@ export interface PublishedJobSummary {
   regionId: string;
   title: string;
   description: string;
+  addressDetails?: string;
   budgetText?: string;
   lat?: number;
   lng?: number;
   geohash5?: string;
   geohash6?: string;
-  status: 'OPEN' | 'MATCHED' | 'EXPIRED';
+  status: 'DRAFT' | 'OPEN' | 'MATCHED' | 'EXPIRED';
   customerGrossFee: number;
   providerGrossFee: number;
   openWindowMinutes: number;
   expiresAt: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface MatchReviewRecord {
+  id: string;
+  matchId: string;
+  jobId: string;
+  customerId: string;
+  providerId: string;
+  rating: number;
+  comment: string;
+  isHidden: boolean;
+  moderationNote: string | null;
+  createdAt: string;
 }
 
 export interface JobReservationRecord {
@@ -580,10 +593,24 @@ export class FirestoreJobService {
       geohash6 = encodeGeohash(lat, lng, 6);
     }
 
+    const draftJobIdRaw = clampString(input.draftJobId, 128);
+    if (draftJobIdRaw && !VALID_ID_REGEX.test(draftJobIdRaw)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_JOB_ID',
+        messageEn: 'Invalid draftJobId.',
+        messageAr: 'معرف المسودة غير صالح.',
+      };
+    }
+
+    const addressDetails = clampString(input.addressDetails, 240) || undefined;
+
     // Canonical payload digest so duplicate key with altered payload returns 409
     const payloadHash = shortSha256(
       JSON.stringify({
         customerId,
+        draftJobId: draftJobIdRaw || null,
         craftId,
         activityType: input.activityType,
         regionId,
@@ -612,7 +639,7 @@ export class FirestoreJobService {
     const provActFeeRef = this.db.doc(`fee_configs/fee_provider_activity_default_all_${actKey}`);
     const provGenFeeRef = this.db.doc('fee_configs/fee_provider_general_default_all_all');
 
-    const newJobId = generateId('job');
+    const newJobId = draftJobIdRaw || generateId('job');
     const newJobRef = this.db.doc(`jobs/${newJobId}`);
     const newReservationRef = this.db.doc(`job_reservations/${newJobId}`);
     const auditRef = this.db.doc(`audit_logs/aud_jobpub_${newJobId}`);
@@ -653,6 +680,7 @@ export class FirestoreJobService {
               provCatFeeSnap,
               provActFeeSnap,
               provGenFeeSnap,
+              existingTargetJobSnap,
               ...promoAndResvSnaps
             ] = await Promise.all([
               tx.get(idemRef),
@@ -667,6 +695,7 @@ export class FirestoreJobService {
               tx.get(provCatFeeRef),
               tx.get(provActFeeRef),
               tx.get(provGenFeeRef),
+              draftJobIdRaw ? tx.get(newJobRef) : Promise.resolve(null),
               ...customerPromoRefs.map((entry) => tx.get(entry.ref)),
               ...activeResvRefs.map((entry) => tx.get(entry.ref)),
             ]);
@@ -746,6 +775,37 @@ export class FirestoreJobService {
                   },
                 },
               };
+            }
+
+            if (draftJobIdRaw) {
+              if (!existingTargetJobSnap || !existingTargetJobSnap.exists || !existingTargetJobSnap.data()) {
+                return {
+                  ok: false as const,
+                  httpStatus: 404,
+                  code: 'JOB_NOT_FOUND',
+                  messageEn: `Draft job "${draftJobIdRaw}" was not found.`,
+                  messageAr: 'مسودة الطلب غير موجودة.',
+                };
+              }
+              const draftData = existingTargetJobSnap.data()!;
+              if (String(draftData.customerId ?? '') !== customerId) {
+                return {
+                  ok: false as const,
+                  httpStatus: 403,
+                  code: 'FORBIDDEN_JOB_ACCESS',
+                  messageEn: 'You can only publish your own draft jobs.',
+                  messageAr: 'لا يمكنك نشر مسودة طلب تخص مستخدماً آخر.',
+                };
+              }
+              if (draftData.status !== 'DRAFT') {
+                return {
+                  ok: false as const,
+                  httpStatus: 409,
+                  code: 'JOB_NOT_DRAFT',
+                  messageEn: `Job "${draftJobIdRaw}" is already ${String(draftData.status)} and cannot be republished as a draft.`,
+                  messageAr: 'هذا الطلب لم يعد في حالة مسودة.',
+                };
+              }
             }
 
             // Resolve authoritative server-side fees & open window (NEVER trust client)
@@ -920,9 +980,13 @@ export class FirestoreJobService {
               providerGrossFee,
               openWindowMinutes,
               expiresAt: this.toTimestamp(expiresAtIso),
-              createdAt: this.toTimestamp(nowIso),
+              createdAt:
+                existingTargetJobSnap?.exists && existingTargetJobSnap.data()?.createdAt
+                  ? existingTargetJobSnap.data()!.createdAt
+                  : this.toTimestamp(nowIso),
               updatedAt: this.toTimestamp(nowIso),
             };
+            if (addressDetails) jobDoc.addressDetails = addressDetails;
             if (budgetText) jobDoc.budgetText = budgetText;
             if (lat !== undefined && lng !== undefined) {
               jobDoc.lat = lat;
@@ -1000,6 +1064,7 @@ export class FirestoreJobService {
               regionId,
               title,
               description,
+              addressDetails,
               budgetText,
               lat,
               lng,
@@ -1010,7 +1075,10 @@ export class FirestoreJobService {
               providerGrossFee,
               openWindowMinutes,
               expiresAt: expiresAtIso,
-              createdAt: nowIso,
+              createdAt:
+                existingTargetJobSnap?.exists && existingTargetJobSnap.data()?.createdAt
+                  ? toIsoString(existingTargetJobSnap.data()!.createdAt, nowIso)
+                  : nowIso,
               updatedAt: nowIso,
             };
 
@@ -2182,7 +2250,7 @@ export class FirestoreJobService {
               amount: fromPiastresStrict(customerCoverageCents),
               idempotencyKey: `promo_c_${jobId}`,
               promotionId: customerPromo.promoId,
-              note: `Promotion credit coverage (${customerPromo.promoCode ?? customerPromo.promoId}) for job ${jobId}`,
+              note: `Temporary free-match gift credit (${customerPromo.promoId}) applied for job ${jobId}`,
               createdAt: this.toTimestamp(nowIso),
             });
           }
@@ -2207,7 +2275,7 @@ export class FirestoreJobService {
               amount: fromPiastresStrict(providerCoverageCents),
               idempotencyKey: `promo_p_${jobId}`,
               promotionId: providerPromo.promoId,
-              note: `Promotion credit coverage (${providerPromo.promoCode ?? providerPromo.promoId}) for job ${jobId}`,
+              note: `Temporary free-match gift credit (${providerPromo.promoId}) applied for job ${jobId}`,
               createdAt: this.toTimestamp(nowIso),
             });
           }
@@ -2616,6 +2684,446 @@ export class FirestoreJobService {
   }
 
   /**
+   * Saves a customer job draft (`status: 'DRAFT'`) in Firestore without reserving wallet funds.
+   */
+  async saveDraftJob(
+    input: SaveDraftJobInput
+  ): Promise<JobServiceResult<{ job: PublishedJobSummary }>> {
+    const nowIso = input.nowIso ?? new Date().toISOString();
+    if (!input.actor || !input.actor.uid || !VALID_ID_REGEX.test(input.actor.uid)) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        code: 'UNAUTHENTICATED',
+        messageEn: 'Authentication is required to save a draft job.',
+        messageAr: 'يجب تسجيل الدخول لحفظ مسودة الطلب.',
+      };
+    }
+    if (!input.actor.emailVerified) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'EMAIL_NOT_VERIFIED',
+        messageEn: 'A verified email address is required to save a draft job.',
+        messageAr: 'يتطلب حفظ مسودة الطلب توثيق البريد الإلكتروني.',
+      };
+    }
+
+    const customerId = input.actor.uid;
+    const draftJobId = clampString(input.draftJobId, 128) || generateId('job');
+    if (!VALID_ID_REGEX.test(draftJobId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_JOB_ID',
+        messageEn: 'Invalid draftJobId.',
+        messageAr: 'معرف المسودة غير صالح.',
+      };
+    }
+    const craftId = clampString(input.craftId, 128);
+    const regionId = clampString(input.regionId, 128);
+    const title = clampString(input.title, 140);
+    const description = clampString(input.description, 1500);
+    const addressDetails = clampString(input.addressDetails, 240) || undefined;
+    const budgetText = clampString(input.budgetText, 80) || undefined;
+
+    if (!craftId || !VALID_ID_REGEX.test(craftId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_CRAFT_ID',
+        messageEn: 'A valid craftId is required.',
+        messageAr: 'معرف الحرفة غير صالح.',
+      };
+    }
+    if (input.activityType !== 'SERVICES' && input.activityType !== 'PRODUCTS_AND_GOODS') {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_ACTIVITY_TYPE',
+        messageEn: 'activityType must be SERVICES or PRODUCTS_AND_GOODS.',
+        messageAr: 'نوع النشاط غير صالح.',
+      };
+    }
+    if (!regionId || !VALID_ID_REGEX.test(regionId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_REGION_ID',
+        messageEn: 'A valid regionId is required.',
+        messageAr: 'معرف المنطقة غير صالح.',
+      };
+    }
+    if (title.length < 3 || description.length < 5) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_JOB_CONTENT',
+        messageEn: 'Job title (min 3 chars) and description (min 5 chars) are required.',
+        messageAr: 'عنوان الطلب (3 أحرف على الأقل) والوصف (5 أحرف على الأقل) مطلوبان.',
+      };
+    }
+
+    let lat: number | undefined;
+    let lng: number | undefined;
+    let geohash5: string | undefined;
+    let geohash6: string | undefined;
+    if (input.lat !== undefined || input.lng !== undefined) {
+      if (
+        typeof input.lat !== 'number' ||
+        typeof input.lng !== 'number' ||
+        !isValidCoordinate({ lat: input.lat, lng: input.lng })
+      ) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: 'INVALID_COORDINATES',
+          messageEn: 'Invalid geographic coordinates.',
+          messageAr: 'إحداثيات الموقع غير صالحة.',
+        };
+      }
+      lat = input.lat;
+      lng = input.lng;
+      geohash5 = encodeGeohash(lat, lng, 5);
+      geohash6 = encodeGeohash(lat, lng, 6);
+    }
+
+    const userRef = this.db.doc(`users/${customerId}`);
+    const privateRef = this.db.doc(`users/${customerId}/private/info`);
+    const jobRef = this.db.doc(`jobs/${draftJobId}`);
+
+    const retryRes = await runWithContentionRetry(() =>
+      this.db.runTransaction(async (tx) => {
+        const [userSnap, privateSnap, existingSnap] = await Promise.all([
+          tx.get(userRef),
+          tx.get(privateRef),
+          tx.get(jobRef),
+        ]);
+        if (!userSnap.exists || !userSnap.data()) {
+          return {
+            ok: false as const,
+            httpStatus: 404,
+            code: 'USER_NOT_FOUND',
+            messageEn: 'Customer account not found.',
+            messageAr: 'حساب العميل غير موجود.',
+          };
+        }
+        const ud = userSnap.data()!;
+        const pd = privateSnap.exists ? privateSnap.data() ?? {} : {};
+        const canDraft =
+          ud.role === 'CUSTOMER' || (ud.role === 'PROVIDER' && pd.customerEnabled === true);
+        if (!canDraft) {
+          return {
+            ok: false as const,
+            httpStatus: 403,
+            code: 'ROLE_MISMATCH',
+            messageEn: 'Only CUSTOMER accounts may save job drafts.',
+            messageAr: 'حفظ مسودات الطلبات متاح لحسابات العملاء فقط.',
+          };
+        }
+        if (ud.accountStatus !== 'ACTIVE') {
+          return {
+            ok: false as const,
+            httpStatus: 403,
+            code: 'ACCOUNT_SUSPENDED',
+            messageEn: 'Suspended accounts cannot save drafts.',
+            messageAr: 'لا يمكن للحسابات الموقوفة حفظ مسودات.',
+          };
+        }
+        if (existingSnap.exists && existingSnap.data()) {
+          const ex = existingSnap.data()!;
+          if (String(ex.customerId ?? '') !== customerId) {
+            return {
+              ok: false as const,
+              httpStatus: 403,
+              code: 'FORBIDDEN_JOB_ACCESS',
+              messageEn: 'You do not own this draft job.',
+              messageAr: 'لا تملك صلاحية تعديل هذه المسودة.',
+            };
+          }
+          if (ex.status !== 'DRAFT') {
+            return {
+              ok: false as const,
+              httpStatus: 409,
+              code: 'JOB_NOT_DRAFT',
+              messageEn: 'Only DRAFT jobs can be modified as drafts.',
+              messageAr: 'يمكن تعديل الطلبات في حالة المسودة فقط.',
+            };
+          }
+        }
+
+        const nowTs = this.toTimestamp(nowIso);
+        const createdAtTs =
+          existingSnap.exists && existingSnap.data()?.createdAt
+            ? existingSnap.data()!.createdAt
+            : nowTs;
+        const jobDoc: Record<string, unknown> = {
+          id: draftJobId,
+          customerId,
+          craftId,
+          activityType: input.activityType,
+          regionId,
+          title,
+          description,
+          status: 'DRAFT',
+          customerGrossFee: 0,
+          providerGrossFee: 0,
+          openWindowMinutes: DEFAULT_OPEN_WINDOW_MINUTES,
+          createdAt: createdAtTs,
+          updatedAt: nowTs,
+        };
+        if (addressDetails) jobDoc.addressDetails = addressDetails;
+        if (budgetText) jobDoc.budgetText = budgetText;
+        if (lat !== undefined && lng !== undefined) {
+          jobDoc.lat = lat;
+          jobDoc.lng = lng;
+          if (geohash5) jobDoc.geohash5 = geohash5;
+          if (geohash6) jobDoc.geohash6 = geohash6;
+        }
+        tx.set(jobRef, jobDoc);
+
+        return {
+          ok: true as const,
+          httpStatus: existingSnap.exists ? 200 : 201,
+          data: {
+            job: this.deserializeJob(draftJobId, jobDoc, nowIso),
+          },
+        };
+      })
+    );
+    return retryRes.value;
+  }
+
+  /**
+   * Deletes an unpublished customer DRAFT job. Refuses OPEN, MATCHED, or EXPIRED jobs.
+   */
+  async deleteDraftJob(params: {
+    actor: JobActorIdentity | null | undefined;
+    jobId: string;
+    nowIso?: string;
+  }): Promise<JobServiceResult<{ jobId: string; deleted: boolean }>> {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    if (!params.actor || !params.actor.uid || !VALID_ID_REGEX.test(params.actor.uid)) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        code: 'UNAUTHENTICATED',
+        messageEn: 'Authentication is required to delete a draft job.',
+        messageAr: 'يجب تسجيل الدخول لحذف مسودة الطلب.',
+      };
+    }
+    const jobId = clampString(params.jobId, 128);
+    if (!jobId || !VALID_ID_REGEX.test(jobId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_JOB_ID',
+        messageEn: 'Invalid jobId.',
+        messageAr: 'معرف الطلب غير صالح.',
+      };
+    }
+
+    const customerId = params.actor.uid;
+    const jobRef = this.db.doc(`jobs/${jobId}`);
+    const retryRes = await runWithContentionRetry(() =>
+      this.db.runTransaction(async (tx) => {
+        const snap = await tx.get(jobRef);
+        if (!snap.exists || !snap.data()) {
+          return {
+            ok: false as const,
+            httpStatus: 404,
+            code: 'JOB_NOT_FOUND',
+            messageEn: `Draft job "${jobId}" was not found.`,
+            messageAr: 'مسودة الطلب غير موجودة.',
+          };
+        }
+        const jd = snap.data()!;
+        if (String(jd.customerId ?? '') !== customerId) {
+          return {
+            ok: false as const,
+            httpStatus: 403,
+            code: 'FORBIDDEN_JOB_ACCESS',
+            messageEn: 'Only the draft owner can delete this draft job.',
+            messageAr: 'لا تملك صلاحية حذف هذه المسودة.',
+          };
+        }
+        if (jd.status !== 'DRAFT') {
+          return {
+            ok: false as const,
+            httpStatus: 409,
+            code: 'JOB_NOT_DRAFT',
+            messageEn: 'Only DRAFT jobs can be deleted. Cancel OPEN jobs instead.',
+            messageAr: 'يمكن حذف المسودات فقط. يرجى إلغاء الطلبات المفتوحة بدلاً من الحذف.',
+          };
+        }
+        if (typeof tx.delete === 'function') {
+          tx.delete(jobRef);
+        } else {
+          tx.set(jobRef, { ...jd, status: 'DELETED', updatedAt: this.toTimestamp(nowIso) });
+        }
+        return {
+          ok: true as const,
+          httpStatus: 200,
+          data: { jobId, deleted: true },
+        };
+      })
+    );
+    return retryRes.value;
+  }
+
+  /**
+   * Submits a verified post-match customer review (`reviews/{matchId}`).
+   * Enforces customer participant ownership, rating 1..5 integer, and one review per match.
+   */
+  async submitMatchReview(params: {
+    actor: JobActorIdentity | null | undefined;
+    matchId: string;
+    rating: number;
+    comment: string;
+    nowIso?: string;
+  }): Promise<JobServiceResult<{ review: MatchReviewRecord }>> {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    if (!params.actor || !params.actor.uid || !VALID_ID_REGEX.test(params.actor.uid)) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        code: 'UNAUTHENTICATED',
+        messageEn: 'Authentication is required to submit a review.',
+        messageAr: 'يجب تسجيل الدخول لإرسال التقييم.',
+      };
+    }
+    if (!params.actor.emailVerified) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'EMAIL_NOT_VERIFIED',
+        messageEn: 'A verified email address is required to submit a review.',
+        messageAr: 'يتطلب إرسال التقييم توثيق البريد الإلكتروني.',
+      };
+    }
+    const matchId = clampString(params.matchId, 128);
+    if (!matchId || !VALID_ID_REGEX.test(matchId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_MATCH_ID',
+        messageEn: 'Invalid matchId.',
+        messageAr: 'معرف المطابقة غير صالح.',
+      };
+    }
+    const rating = Math.round(Number(params.rating));
+    if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_RATING',
+        messageEn: 'Rating must be an integer between 1 and 5.',
+        messageAr: 'التقييم يجب أن يكون رقماً صحيحاً بين 1 و5.',
+      };
+    }
+    const comment = clampString(params.comment, 600);
+    const customerId = params.actor.uid;
+
+    const matchRef = this.db.doc(`matches/${matchId}`);
+    const reviewRef = this.db.doc(`reviews/${matchId}`);
+    const userRef = this.db.doc(`users/${customerId}`);
+
+    const retryRes = await runWithContentionRetry(() =>
+      this.db.runTransaction(async (tx) => {
+        const [matchSnap, reviewSnap, userSnap] = await Promise.all([
+          tx.get(matchRef),
+          tx.get(reviewRef),
+          tx.get(userRef),
+        ]);
+        if (!matchSnap.exists || !matchSnap.data()) {
+          return {
+            ok: false as const,
+            httpStatus: 404,
+            code: 'MATCH_NOT_FOUND',
+            messageEn: `Match "${matchId}" was not found.`,
+            messageAr: 'المطابقة غير موجودة.',
+          };
+        }
+        const md = matchSnap.data()!;
+        if (String(md.customerId ?? '') !== customerId) {
+          return {
+            ok: false as const,
+            httpStatus: 403,
+            code: 'FORBIDDEN_REVIEW_ACCESS',
+            messageEn: 'Only the matched customer may review this provider.',
+            messageAr: 'يحق للعميل صاحب المطابقة فقط إرسال التقييم.',
+          };
+        }
+        if (userSnap.exists && userSnap.data()?.accountStatus === 'SUSPENDED') {
+          return {
+            ok: false as const,
+            httpStatus: 403,
+            code: 'ACCOUNT_SUSPENDED',
+            messageEn: 'Suspended accounts cannot submit reviews.',
+            messageAr: 'لا يمكن للحسابات الموقوفة إرسال تقييمات.',
+          };
+        }
+        if (reviewSnap.exists && reviewSnap.data()) {
+          return {
+            ok: false as const,
+            httpStatus: 409,
+            code: 'REVIEW_ALREADY_SUBMITTED',
+            messageEn: 'A review has already been submitted for this match.',
+            messageAr: 'تم إرسال تقييم لهذه المطابقة مسبقاً.',
+          };
+        }
+
+        const providerId = String(md.providerId ?? '');
+        const jobId = String(md.jobId ?? matchId);
+        const nowTs = this.toTimestamp(nowIso);
+        tx.set(reviewRef, {
+          id: matchId,
+          matchId,
+          jobId,
+          customerId,
+          providerId,
+          rating,
+          comment,
+          isHidden: false,
+          moderationNote: null,
+          createdAt: nowTs,
+        });
+
+        const auditId = `aud_rev_${shortSha256(`${matchId}:${customerId}`, 24)}`;
+        tx.set(this.db.doc(`audit_logs/${auditId}`), {
+          id: auditId,
+          actorId: customerId,
+          action: 'MATCH_REVIEW_SUBMITTED',
+          targetType: 'REVIEW',
+          targetId: matchId,
+          summary: `Customer ${customerId} rated provider ${providerId} (${rating}/5) for match ${matchId}.`,
+          createdAt: nowTs,
+        });
+
+        return {
+          ok: true as const,
+          httpStatus: 201,
+          data: {
+            review: {
+              id: matchId,
+              matchId,
+              jobId,
+              customerId,
+              providerId,
+              rating,
+              comment,
+              isHidden: false,
+              moderationNote: null,
+              createdAt: nowIso,
+            },
+          },
+        };
+      })
+    );
+    return retryRes.value;
+  }
+
+  /**
    * Lists jobs owned by the authenticated caller using composite index #1
    * (`customerId ASC, createdAt DESC, __name__ DESC`), strictly bounded <= 50.
    */
@@ -2647,9 +3155,11 @@ export class FirestoreJobService {
       ok: true,
       httpStatus: 200,
       data: {
-        jobs: snap.docs.map((d) =>
-          this.deserializeJob(d.id, (d.data() ?? {}) as Record<string, unknown>, fallbackIso)
-        ),
+        jobs: snap.docs
+          .filter((d) => (d.data() ?? {}).status !== 'DELETED')
+          .map((d) =>
+            this.deserializeJob(d.id, (d.data() ?? {}) as Record<string, unknown>, fallbackIso)
+          ),
       },
     };
   }
@@ -2847,16 +3357,24 @@ export class FirestoreJobService {
       regionId: String(d.regionId ?? ''),
       title: String(d.title ?? ''),
       description: String(d.description ?? ''),
+      addressDetails: typeof d.addressDetails === 'string' ? d.addressDetails : undefined,
       budgetText: typeof d.budgetText === 'string' ? d.budgetText : undefined,
       lat: typeof d.lat === 'number' ? d.lat : undefined,
       lng: typeof d.lng === 'number' ? d.lng : undefined,
       geohash5: typeof d.geohash5 === 'string' ? d.geohash5 : undefined,
       geohash6: typeof d.geohash6 === 'string' ? d.geohash6 : undefined,
-      status: d.status === 'MATCHED' ? 'MATCHED' : d.status === 'EXPIRED' ? 'EXPIRED' : 'OPEN',
+      status:
+        d.status === 'DRAFT'
+          ? 'DRAFT'
+          : d.status === 'MATCHED'
+            ? 'MATCHED'
+            : d.status === 'EXPIRED'
+              ? 'EXPIRED'
+              : 'OPEN',
       customerGrossFee: Number(d.customerGrossFee ?? 0),
       providerGrossFee: Number(d.providerGrossFee ?? 0),
       openWindowMinutes: Number(d.openWindowMinutes ?? DEFAULT_OPEN_WINDOW_MINUTES),
-      expiresAt: toIsoString(d.expiresAt, fallbackIso),
+      expiresAt: d.expiresAt ? toIsoString(d.expiresAt, fallbackIso) : '',
       createdAt: toIsoString(d.createdAt, fallbackIso),
       updatedAt: toIsoString(d.updatedAt, fallbackIso),
     };
@@ -2954,6 +3472,49 @@ export function createJobsRouter(
   );
 
   router.post(
+    '/drafts',
+    asyncRoute(async (req, res) => {
+      const actor = await options.resolveActor(req);
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const result = await service.saveDraftJob({
+        actor,
+        draftJobId: typeof body.draftJobId === 'string' ? body.draftJobId : undefined,
+        craftId: typeof body.craftId === 'string' ? body.craftId : '',
+        activityType:
+          body.activityType === 'PRODUCTS_AND_GOODS' ? 'PRODUCTS_AND_GOODS' : 'SERVICES',
+        regionId: typeof body.regionId === 'string' ? body.regionId : '',
+        title: typeof body.title === 'string' ? body.title : '',
+        description: typeof body.description === 'string' ? body.description : '',
+        addressDetails: typeof body.addressDetails === 'string' ? body.addressDetails : undefined,
+        budgetText: typeof body.budgetText === 'string' ? body.budgetText : undefined,
+        lat: body.lat !== undefined ? (body.lat as number) : undefined,
+        lng: body.lng !== undefined ? (body.lng as number) : undefined,
+      });
+      if (!result.ok) {
+        res.status(result.httpStatus).json(result);
+        return;
+      }
+      res.status(result.httpStatus).json({ ok: true, ...result.data });
+    })
+  );
+
+  router.delete(
+    '/:jobId/draft',
+    asyncRoute(async (req, res) => {
+      const actor = await options.resolveActor(req);
+      const result = await service.deleteDraftJob({
+        actor,
+        jobId: String(req.params.jobId ?? ''),
+      });
+      if (!result.ok) {
+        res.status(result.httpStatus).json(result);
+        return;
+      }
+      res.status(result.httpStatus).json({ ok: true, ...result.data });
+    })
+  );
+
+  router.post(
     '/publish',
     asyncRoute(async (req, res) => {
       const actor = await options.resolveActor(req);
@@ -2967,12 +3528,14 @@ export function createJobsRouter(
 
       const result = await service.publishJob({
         actor,
+        draftJobId: typeof body.draftJobId === 'string' ? body.draftJobId : undefined,
         craftId: typeof body.craftId === 'string' ? body.craftId : '',
         activityType:
           body.activityType === 'PRODUCTS_AND_GOODS' ? 'PRODUCTS_AND_GOODS' : 'SERVICES',
         regionId: typeof body.regionId === 'string' ? body.regionId : '',
         title: typeof body.title === 'string' ? body.title : '',
         description: typeof body.description === 'string' ? body.description : '',
+        addressDetails: typeof body.addressDetails === 'string' ? body.addressDetails : undefined,
         budgetText: typeof body.budgetText === 'string' ? body.budgetText : undefined,
         lat: body.lat !== undefined ? (body.lat as number) : undefined,
         lng: body.lng !== undefined ? (body.lng as number) : undefined,
@@ -3049,6 +3612,26 @@ export function createJobsRouter(
         actor,
         matchId: String(req.params.matchId ?? ''),
         body: typeof bodyObj.body === 'string' ? bodyObj.body : '',
+      });
+
+      if (!result.ok) {
+        res.status(result.httpStatus).json(result);
+        return;
+      }
+      res.status(result.httpStatus).json({ ok: true, ...result.data });
+    })
+  );
+
+  router.post(
+    '/matches/:matchId/review',
+    asyncRoute(async (req, res) => {
+      const actor = await options.resolveActor(req);
+      const bodyObj = (req.body ?? {}) as Record<string, unknown>;
+      const result = await service.submitMatchReview({
+        actor,
+        matchId: String(req.params.matchId ?? ''),
+        rating: Number(bodyObj.rating),
+        comment: typeof bodyObj.comment === 'string' ? bodyObj.comment : '',
       });
 
       if (!result.ok) {

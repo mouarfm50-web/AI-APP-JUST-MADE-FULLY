@@ -55,7 +55,7 @@ FOUNDER_BOOTSTRAP_UID="<INITIAL_FOUNDER_FIREBASE_AUTH_UID>"
 FOUNDER_BOOTSTRAP_EMAIL="<INITIAL_FOUNDER_VERIFIED_EMAIL>"
 ```
 
-*(Never commit `FOUNDER_BOOTSTRAP_SECRET` or store it in frontend code; supply it via Cloud Run Secret Manager or temporary runtime env.)*
+*(Never commit `FOUNDER_BOOTSTRAP_SECRET` or store it in frontend code; supply it via Cloud Run Secret Manager or temporary runtime env. **Fail-Closed Allowlist (P1-11):** at least one of `FOUNDER_BOOTSTRAP_UID` or `FOUNDER_BOOTSTRAP_EMAIL` is mandatory whenever `FOUNDER_BOOTSTRAP_ENABLED="true"`; otherwise bootstrap fails closed with `HTTP 500 FOUNDER_BOOTSTRAP_MISCONFIGURED`.)*
 
 ### Step 3.2 — Execute One-Time Bootstrap Call
 
@@ -100,14 +100,14 @@ Ownership transfer requires explicit initiation by the **current active Founder*
 3. `targetUid !== currentFounderUid`.
 4. No competing unexpired `PENDING` transfer exists in `/platform_ownership/founder.pendingTransferId`.
 
-### Step 4.1 — Inspect Current Ownership Status
+### Step 4.1 — Inspect Current Ownership Status & Nominee Pending Visibility
 
 ```bash
 curl -sS "${APP_BASE_URL}/api/admin/ownership/founder" \
   -H "Authorization: Bearer ${CURRENT_FOUNDER_ID_TOKEN}"
 ```
 
-*(Readable by active `SUPER_ADMIN` or `ADMIN`; denied `403` to `PROFILE_REVIEW_ADMIN` and revoked admins.)*
+*(Readable by active `SUPER_ADMIN` or `ADMIN`; denied `403` to `PROFILE_REVIEW_ADMIN` and revoked admins. Any signed-in email-verified nominee — even a non-admin customer or provider — automatically receives their incoming pending transfer via `GET /api/me/state` (`incomingFounderTransfer`) and `GET /api/admin/ownership/founder/pending`, and sees a global Accept/Decline banner in the app header.)*
 
 ### Step 4.2 — Current Founder Initiates Transfer
 

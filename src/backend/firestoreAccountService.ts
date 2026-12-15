@@ -22,11 +22,20 @@ import {
 } from '../domain/kycMedia.ts';
 import type {
   ActivityType,
+  AdminRegion,
   AdminRole,
+  CategoryChangeRequest,
+  CategoryRequestType,
   KycStatus,
   LedgerEntryType,
+  MatchFeeConfig,
+  PlatformSettings,
+  ProviderReclassificationRequest,
+  ProviderServiceListing,
   ProviderType,
+  ServiceCategory,
 } from '../domain/types.ts';
+import { createInitialMarketplaceState } from '../domain/seed.ts';
 import { runWithContentionRetry } from '../lib/shardedCounters.ts';
 import type { AdminActorIdentity } from '../domain/profileReview.ts';
 import { AdminAuthError } from './firebaseAdminAuth.ts';
@@ -37,6 +46,7 @@ export type MeActorResolver = (
 import {
   FOUNDER_OWNERSHIP_DOC_PATH,
   resolveAuthoritativeAdminRoleFromSnapshots,
+  type FounderTransferRecord,
 } from './firestoreFounderOwnership.ts';
 import {
   classifyFirestoreError,
@@ -127,6 +137,13 @@ export interface CloudAccountLedgerItem {
   createdAt: string;
 }
 
+export interface PublicMarketplaceConfigSnapshot {
+  settings: PlatformSettings;
+  feeConfigs: MatchFeeConfig[];
+  categories: ServiceCategory[];
+  regions: AdminRegion[];
+}
+
 export interface CloudAccountStateSnapshot {
   account: CloudAccountProfileSnapshot;
   ledgers: CloudAccountLedgerItem[];
@@ -135,6 +152,12 @@ export interface CloudAccountStateSnapshot {
   matches: Array<Record<string, unknown> & { id: string }>;
   chatMessages: Array<Record<string, unknown> & { id: string }>;
   promotions: Array<Record<string, unknown> & { id: string }>;
+  incomingFounderTransfer: FounderTransferRecord | null;
+  marketplaceConfig: PublicMarketplaceConfigSnapshot;
+  categoryRequests: CategoryChangeRequest[];
+  reclassificationRequests: ProviderReclassificationRequest[];
+  providerServices: ProviderServiceListing[];
+  reviews: Array<Record<string, unknown> & { id: string }>;
 }
 
 export interface ActivateProviderInput {
@@ -481,9 +504,26 @@ export class FirestoreAccountService {
           tx.set(userRef, userData);
         } else {
           userData = { ...userSnap.data()! };
+          const userBackfill: Record<string, unknown> = {};
           if (!userData.displayName && fallbackName) {
             userData.displayName = fallbackName;
-            tx.set(userRef, { displayName: fallbackName, updatedAt: nowTs }, { merge: true });
+            userBackfill.displayName = fallbackName;
+          }
+          if (!userData.profileReviewStatus) {
+            userData.profileReviewStatus = 'APPROVED';
+            userBackfill.profileReviewStatus = 'APPROVED';
+          }
+          if (typeof userData.reviewRound !== 'number' || !Number.isFinite(userData.reviewRound)) {
+            userData.reviewRound = 1;
+            userBackfill.reviewRound = 1;
+          }
+          if (typeof userData.reviewVersion !== 'number' || !Number.isFinite(userData.reviewVersion)) {
+            userData.reviewVersion = 1;
+            userBackfill.reviewVersion = 1;
+          }
+          if (Object.keys(userBackfill).length > 0) {
+            userBackfill.updatedAt = nowTs;
+            tx.set(userRef, userBackfill, { merge: true });
           }
         }
 
@@ -562,8 +602,176 @@ export class FirestoreAccountService {
   }
 
   /**
+   * AUD-06: Reads authoritative public marketplace configuration (`platform_settings/global`,
+   * `fee_configs`, `categories`, `regions`) merged with domain defaults (`20 / 20 / 15m / 48h`).
+   */
+  async getPublicMarketplaceConfig(nowIso?: string): Promise<PublicMarketplaceConfigSnapshot> {
+    const refNow = nowIso ?? new Date().toISOString();
+    const defaults = createInitialMarketplaceState();
+
+    const [settingsSnap, feesSnap, categoriesSnap, regionsSnap] = await Promise.all([
+      this.db.doc('platform_settings/global').get(),
+      this.db.collection('fee_configs').limit(100).get(),
+      this.db.collection('categories').limit(100).get(),
+      this.db.collection('regions').limit(100).get(),
+    ]);
+
+    const rawSettings = settingsSnap.exists ? settingsSnap.data() ?? {} : {};
+    const settings: PlatformSettings = {
+      ...defaults.settings,
+      jobOpenWindowMinutes:
+        typeof rawSettings.jobOpenWindowMinutes === 'number' &&
+        Number.isFinite(rawSettings.jobOpenWindowMinutes) &&
+        rawSettings.jobOpenWindowMinutes >= 1
+          ? Math.round(rawSettings.jobOpenWindowMinutes)
+          : defaults.settings.jobOpenWindowMinutes,
+      communicationWindowHours:
+        typeof rawSettings.communicationWindowHours === 'number' &&
+        Number.isFinite(rawSettings.communicationWindowHours) &&
+        rawSettings.communicationWindowHours >= 1
+          ? Math.round(rawSettings.communicationWindowHours)
+          : defaults.settings.communicationWindowHours,
+      minTopUpEgp:
+        typeof rawSettings.minTopUpEgp === 'number' &&
+        Number.isFinite(rawSettings.minTopUpEgp) &&
+        rawSettings.minTopUpEgp >= 1
+          ? Number(rawSettings.minTopUpEgp)
+          : defaults.settings.minTopUpEgp,
+      defaultCustomerFeeEgp:
+        typeof rawSettings.defaultCustomerFeeEgp === 'number' &&
+        Number.isFinite(rawSettings.defaultCustomerFeeEgp) &&
+        rawSettings.defaultCustomerFeeEgp >= 0
+          ? Number(rawSettings.defaultCustomerFeeEgp)
+          : defaults.settings.defaultCustomerFeeEgp,
+      defaultProviderFeeEgp:
+        typeof rawSettings.defaultProviderFeeEgp === 'number' &&
+        Number.isFinite(rawSettings.defaultProviderFeeEgp) &&
+        rawSettings.defaultProviderFeeEgp >= 0
+          ? Number(rawSettings.defaultProviderFeeEgp)
+          : defaults.settings.defaultProviderFeeEgp,
+    };
+
+    const feeConfigs: MatchFeeConfig[] =
+      feesSnap.docs.length > 0
+        ? feesSnap.docs
+            .filter((d) => Boolean(d.data()))
+            .map((d) => {
+              const fd = d.data()!;
+              return {
+                id: d.id,
+                side: fd.side === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER',
+                scope:
+                  fd.scope === 'CATEGORY_OVERRIDE' ||
+                  fd.scope === 'PARENT_OVERRIDE' ||
+                  fd.scope === 'ACTIVITY_DEFAULT'
+                    ? fd.scope
+                    : 'GENERAL_DEFAULT',
+                categoryId: typeof fd.categoryId === 'string' ? fd.categoryId : null,
+                activityType:
+                  fd.activityType === 'SERVICES' || fd.activityType === 'PRODUCTS_AND_GOODS'
+                    ? fd.activityType
+                    : null,
+                amountEgp: Number(fd.amountEgp ?? 20),
+                updatedAt: toIsoString(fd.updatedAt, refNow),
+              };
+            })
+        : defaults.feeConfigs;
+
+    const categoryMap = new Map<string, ServiceCategory>();
+    for (const defCat of defaults.categories) {
+      categoryMap.set(defCat.id, { ...defCat });
+    }
+    for (const doc of categoriesSnap.docs) {
+      const cd = doc.data();
+      if (!cd) continue;
+      const base = categoryMap.get(doc.id);
+      const rawApplicability = cd.activityApplicability ?? cd.activityType;
+      categoryMap.set(doc.id, {
+        id: doc.id,
+        slug: typeof cd.slug === 'string' && cd.slug ? cd.slug : base?.slug ?? doc.id,
+        parentId:
+          typeof cd.parentId === 'string'
+            ? cd.parentId
+            : cd.parentId === null
+              ? null
+              : base?.parentId ?? null,
+        nameAr: typeof cd.nameAr === 'string' && cd.nameAr ? cd.nameAr : base?.nameAr ?? doc.id,
+        nameEn: typeof cd.nameEn === 'string' && cd.nameEn ? cd.nameEn : base?.nameEn ?? doc.id,
+        activityApplicability:
+          rawApplicability === 'SERVICES' ||
+          rawApplicability === 'PRODUCTS_AND_GOODS' ||
+          rawApplicability === 'BOTH'
+            ? rawApplicability
+            : base?.activityApplicability ?? 'SERVICES',
+        isActive: typeof cd.isActive === 'boolean' ? cd.isActive : base?.isActive ?? true,
+        openWindowMinutes:
+          typeof cd.openWindowMinutes === 'number' && Number.isFinite(cd.openWindowMinutes)
+            ? Math.round(cd.openWindowMinutes)
+            : cd.openWindowMinutes === null
+              ? null
+              : base?.openWindowMinutes ?? null,
+      });
+    }
+
+    const regionMap = new Map<string, AdminRegion>();
+    for (const defReg of defaults.regions) {
+      regionMap.set(defReg.id, { ...defReg });
+    }
+    for (const doc of regionsSnap.docs) {
+      const rd = doc.data();
+      if (!rd) continue;
+      const base = regionMap.get(doc.id);
+      const centerObj =
+        rd.center && typeof rd.center === 'object'
+          ? (rd.center as Record<string, unknown>)
+          : null;
+      const lat =
+        typeof centerObj?.lat === 'number'
+          ? centerObj.lat
+          : typeof rd.centerLat === 'number'
+            ? rd.centerLat
+            : base?.center.lat ?? 30.0444;
+      const lng =
+        typeof centerObj?.lng === 'number'
+          ? centerObj.lng
+          : typeof rd.centerLng === 'number'
+            ? rd.centerLng
+            : base?.center.lng ?? 31.2357;
+      regionMap.set(doc.id, {
+        id: doc.id,
+        nameAr:
+          typeof rd.nameAr === 'string'
+            ? rd.nameAr
+            : typeof rd.districtAr === 'string'
+              ? rd.districtAr
+              : base?.nameAr ?? doc.id,
+        nameEn:
+          typeof rd.nameEn === 'string'
+            ? rd.nameEn
+            : typeof rd.districtEn === 'string'
+              ? rd.districtEn
+              : base?.nameEn ?? doc.id,
+        governorateAr:
+          typeof rd.governorateAr === 'string' ? rd.governorateAr : base?.governorateAr ?? 'القاهرة',
+        governorateEn:
+          typeof rd.governorateEn === 'string' ? rd.governorateEn : base?.governorateEn ?? 'Cairo',
+        center: { lat, lng },
+        isActive: typeof rd.isActive === 'boolean' ? rd.isActive : base?.isActive ?? true,
+      });
+    }
+
+    return {
+      settings,
+      feeConfigs,
+      categories: Array.from(categoryMap.values()),
+      regions: Array.from(regionMap.values()),
+    };
+  }
+
+  /**
    * Returns complete server-authoritative state for the signed-in user:
-   * account + provider profile + wallet balance + recent ledgers + reservations + jobs + matches + promos.
+   * account + provider profile + wallet balance + recent ledgers + reservations + jobs + matches + promos
+   * + incomingFounderTransfer + marketplaceConfig + provider workflows + reviews.
    */
   async getAccountState(params: {
     actor: AccountActorIdentity | null | undefined;
@@ -577,6 +785,7 @@ export class FirestoreAccountService {
 
     const uid = bootRes.data.uid;
     const nowIso = params.nowIso ?? new Date().toISOString();
+    const nowMs = Date.parse(nowIso);
 
     const [
       ledgersSnap,
@@ -585,6 +794,13 @@ export class FirestoreAccountService {
       customerMatchesSnap,
       providerMatchesSnap,
       promotionsSnap,
+      founderSnap,
+      marketplaceConfig,
+      catReqsSnap,
+      reclassReqsSnap,
+      servicesSnap,
+      customerReviewsSnap,
+      providerReviewsSnap,
     ] = await Promise.all([
       this.db
         .collection(`wallets/${uid}/ledgers`)
@@ -613,16 +829,60 @@ export class FirestoreAccountService {
         .orderBy('__name__', 'desc')
         .limit(40)
         .get(),
+      // Single-field equality query returns ACTIVE, USED, and EXPIRED history without extra composite index
       this.db
         .collection('promotions')
         .where('targetUserId', '==', uid)
-        .where('status', '==', 'ACTIVE')
-        .where('validTo', '>', this.toTimestamp(nowIso))
-        .orderBy('validTo', 'asc')
-        .orderBy('__name__', 'asc')
-        .limit(30)
+        .limit(50)
         .get(),
+      this.db.doc(FOUNDER_OWNERSHIP_DOC_PATH).get(),
+      this.getPublicMarketplaceConfig(nowIso),
+      this.db.collection('category_requests').where('providerId', '==', uid).limit(30).get(),
+      this.db.collection('reclassification_requests').where('providerId', '==', uid).limit(30).get(),
+      this.db.collection('provider_services').where('providerId', '==', uid).limit(30).get(),
+      this.db.collection('reviews').where('customerId', '==', uid).limit(30).get(),
+      this.db.collection('reviews').where('providerId', '==', uid).limit(30).get(),
     ]);
+
+    let incomingFounderTransfer: FounderTransferRecord | null = null;
+    if (founderSnap.exists && founderSnap.data()) {
+      const pendingId =
+        typeof founderSnap.data()!.pendingTransferId === 'string'
+          ? String(founderSnap.data()!.pendingTransferId).trim()
+          : '';
+      if (pendingId && VALID_ID_REGEX.test(pendingId)) {
+        const transferSnap = await this.db.doc(`founder_transfers/${pendingId}`).get();
+        if (transferSnap.exists && transferSnap.data()) {
+          const td = transferSnap.data()!;
+          const expiresAtIso = toIsoString(td.expiresAt, '');
+          const expiresMs = Date.parse(expiresAtIso);
+          if (
+            td.toUid === uid &&
+            td.status === 'PENDING' &&
+            Number.isFinite(expiresMs) &&
+            expiresMs > nowMs
+          ) {
+            incomingFounderTransfer = {
+              id: transferSnap.id,
+              fromUid: String(td.fromUid ?? ''),
+              fromEmail: String(td.fromEmail ?? ''),
+              toUid: String(td.toUid ?? ''),
+              toEmail: String(td.toEmail ?? ''),
+              status: 'PENDING',
+              reason: typeof td.reason === 'string' ? td.reason : '',
+              idempotencyKey: typeof td.idempotencyKey === 'string' ? td.idempotencyKey : '',
+              expiresAt: expiresAtIso,
+              createdAt: toIsoString(td.createdAt ?? td.initiatedAt, nowIso),
+              updatedAt: toIsoString(td.updatedAt ?? td.createdAt ?? td.initiatedAt, nowIso),
+              completedAt: null,
+              cancelledAt: null,
+              cancelledBy: null,
+              cancelReason: null,
+            };
+          }
+        }
+      }
+    }
 
     const ledgers: CloudAccountLedgerItem[] = ledgersSnap.docs
       .filter((d) => Boolean(d.data()))
@@ -664,7 +924,7 @@ export class FirestoreAccountService {
     const jobsById = new Map<string, Record<string, unknown> & { id: string }>();
     for (const d of jobsSnap.docs) {
       const data = d.data();
-      if (!data) continue;
+      if (!data || data.status === 'DELETED') continue;
       jobsById.set(d.id, {
         ...data,
         id: d.id,
@@ -684,7 +944,7 @@ export class FirestoreAccountService {
         const commHours =
           Number.isFinite(hoursRaw) && hoursRaw >= 1 && hoursRaw <= 720
             ? Math.round(hoursRaw)
-            : 24;
+            : marketplaceConfig.settings.communicationWindowHours;
         const explicitExpires = data.communicationExpiresAt
           ? toIsoString(data.communicationExpiresAt, '')
           : '';
@@ -857,17 +1117,140 @@ export class FirestoreAccountService {
     }
 
     const promotions = promotionsSnap.docs
-      .filter((d) => Boolean(d.data()))
+      .filter((d) => {
+        const data = d.data();
+        return Boolean(data) && (data!.discountType === 'FREE_MATCH' || !data!.discountType);
+      })
       .map((d) => {
         const data = d.data()!;
+        const validToIso = toIsoString(data.validTo, nowIso);
+        const rawStatus = String(data.status ?? 'ACTIVE');
+        const effectiveStatus =
+          rawStatus === 'ACTIVE' && Date.parse(validToIso) <= nowMs
+            ? 'EXPIRED'
+            : rawStatus === 'USED' || rawStatus === 'EXPIRED'
+              ? rawStatus
+              : 'ACTIVE';
         return {
-          ...data,
           id: d.id,
+          targetUserId: uid,
+          targetRole: data.targetRole === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER',
+          discountType: 'FREE_MATCH',
+          status: effectiveStatus,
+          titleAr:
+            typeof data.titleAr === 'string' && data.titleAr
+              ? data.titleAr
+              : 'هدية مطابقة مجانية مؤقتة',
+          titleEn:
+            typeof data.titleEn === 'string' && data.titleEn
+              ? data.titleEn
+              : 'Temporary Free-Match Gift Credit',
+          note: typeof data.note === 'string' ? data.note : null,
+          grantGroupId: typeof data.grantGroupId === 'string' ? data.grantGroupId : null,
           validFrom: toIsoString(data.validFrom, nowIso),
-          validTo: toIsoString(data.validTo, nowIso),
+          validTo: validToIso,
+          usedAt: data.usedAt ? toIsoString(data.usedAt, nowIso) : null,
+          usedOnMatchId: typeof data.usedOnMatchId === 'string' ? data.usedOnMatchId : null,
+          earmarkedJobId: typeof data.earmarkedJobId === 'string' ? data.earmarkedJobId : null,
           createdAt: toIsoString(data.createdAt, nowIso),
         };
+      })
+      .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+
+    const categoryRequests: CategoryChangeRequest[] = catReqsSnap.docs
+      .filter((d) => Boolean(d.data()))
+      .map((d) => {
+        const r = d.data()!;
+        const rawReqType = String(r.requestType ?? '');
+        const requestType: CategoryRequestType =
+          rawReqType === 'CHANGE_PRIMARY' || rawReqType === 'CHANGE_PRIMARY_CATEGORY'
+            ? 'CHANGE_PRIMARY'
+            : rawReqType === 'REMOVE_SECONDARY' || rawReqType === 'REMOVE_SECONDARY_CATEGORY'
+              ? 'REMOVE_SECONDARY'
+              : 'ADD_SECONDARY';
+        const status: CategoryChangeRequest['status'] =
+          r.status === 'APPROVED' || r.status === 'REJECTED' || r.status === 'DECLINED'
+            ? r.status
+            : 'PENDING_REVIEW';
+        return {
+          id: d.id,
+          providerId: uid,
+          requestType,
+          targetCategoryId: String(r.targetCategoryId ?? ''),
+          retainOldPrimaryAsSecondary: Boolean(r.retainOldPrimaryAsSecondary),
+          reconciliationPlan: Array.isArray(r.reconciliationPlan)
+            ? (r.reconciliationPlan as CategoryChangeRequest['reconciliationPlan'])
+            : [],
+          reason: String(r.reason ?? ''),
+          status,
+          adminNote: typeof r.adminNote === 'string' ? r.adminNote : null,
+          createdAt: toIsoString(r.createdAt, nowIso),
+          decidedAt: r.decidedAt ? toIsoString(r.decidedAt, nowIso) : null,
+        };
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    const reclassificationRequests: ProviderReclassificationRequest[] = reclassReqsSnap.docs
+      .filter((d) => Boolean(d.data()))
+      .map((d) => {
+        const r = d.data()!;
+        const status: ProviderReclassificationRequest['status'] =
+          r.status === 'AWAITING_PROVIDER_CONFIRMATION' || r.status === 'AWAITING_PROVIDER_CONSENT'
+            ? 'AWAITING_PROVIDER_CONFIRMATION'
+            : r.status === 'APPROVED' || r.status === 'REJECTED' || r.status === 'DECLINED'
+              ? r.status
+              : 'PENDING_REVIEW';
+        return {
+          id: d.id,
+          providerId: uid,
+          initiatedBy: (r.initiatedBy === 'ADMIN' ? 'ADMIN' : 'PROVIDER') as 'ADMIN' | 'PROVIDER',
+          targetProviderType: parseProviderType(r.targetProviderType),
+          targetActivityType: parseActivityType(r.targetActivityType),
+          storefrontPhotoUrl:
+            typeof r.storefrontPhotoUrl === 'string' ? r.storefrontPhotoUrl : null,
+          status,
+          reason: String(r.reason ?? ''),
+          adminNote: typeof r.adminNote === 'string' ? r.adminNote : null,
+          createdAt: toIsoString(r.createdAt, nowIso),
+          decidedAt: r.decidedAt ? toIsoString(r.decidedAt, nowIso) : null,
+        };
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    const providerServices: ProviderServiceListing[] = servicesSnap.docs
+      .filter((d) => Boolean(d.data()))
+      .map((d) => {
+        const s = d.data()!;
+        return {
+          id: d.id,
+          providerId: uid,
+          categoryId: String(s.categoryId ?? bootRes.data.providerProfile?.primaryCategoryId ?? 'cat_plumbing'),
+          titleAr: String(s.titleAr ?? s.title ?? ''),
+          titleEn: String(s.titleEn ?? s.title ?? ''),
+          activityType: s.activityType === 'PRODUCTS_AND_GOODS' ? 'PRODUCTS_AND_GOODS' : 'SERVICES',
+          isActive: s.isActive !== false,
+        };
       });
+
+    const reviewMap = new Map<string, Record<string, unknown> & { id: string }>();
+    for (const snap of [customerReviewsSnap, providerReviewsSnap]) {
+      for (const d of snap.docs) {
+        const r = d.data();
+        if (!r) continue;
+        reviewMap.set(d.id, {
+          ...r,
+          id: d.id,
+          matchId: String(r.matchId ?? d.id),
+          jobId: String(r.jobId ?? r.matchId ?? d.id),
+          customerId: String(r.customerId ?? ''),
+          providerId: String(r.providerId ?? ''),
+          rating: Number(r.rating ?? 5),
+          comment: String(r.comment ?? ''),
+          isHidden: Boolean(r.isHidden),
+          createdAt: toIsoString(r.createdAt, nowIso),
+        });
+      }
+    }
 
     return {
       ok: true,
@@ -880,6 +1263,12 @@ export class FirestoreAccountService {
         matches: enrichedMatches,
         chatMessages,
         promotions,
+        incomingFounderTransfer,
+        marketplaceConfig,
+        categoryRequests,
+        reclassificationRequests,
+        providerServices,
+        reviews: Array.from(reviewMap.values()),
       },
     };
   }
@@ -1418,6 +1807,475 @@ export class FirestoreAccountService {
     );
     return retryRes.value;
   }
+
+  // ---------------------------------------------------------------------------
+  // AUD-05: Authoritative Provider Workflow Endpoints
+  // (Category Change Requests, Service Listings, Reclassification Requests)
+  // ---------------------------------------------------------------------------
+
+  async submitCategoryRequest(params: {
+    actor: AccountActorIdentity | null | undefined;
+    requestType: CategoryRequestType;
+    targetCategoryId: string;
+    retainOldPrimaryAsSecondary?: boolean;
+    reconciliationPlan?: CategoryChangeRequest['reconciliationPlan'];
+    reason: string;
+    nowIso?: string;
+  }): Promise<AccountServiceResult<{ request: CategoryChangeRequest }>> {
+    const actorRes = this.validateActor(params.actor);
+    if (!actorRes.ok) return actorRes;
+    const actor = actorRes.data;
+
+    const targetCategoryId = (params.targetCategoryId ?? '').trim().slice(0, 80);
+    const reason = (params.reason ?? '').trim().slice(0, 400);
+    if (!targetCategoryId || !VALID_ID_REGEX.test(targetCategoryId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_CATEGORY_ID',
+        messageEn: 'A valid targetCategoryId is required.',
+        messageAr: 'معرف الفئة المستهدفة غير صالح.',
+      };
+    }
+    if (reason.length < 3) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'REASON_REQUIRED',
+        messageEn: 'Please provide a reason for your category change request (at least 3 characters).',
+        messageAr: 'يرجى كتابة سبب طلب تعديل التخصص (3 أحرف على الأقل).',
+      };
+    }
+
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const nowTs = this.toTimestamp(nowIso);
+    const requestId = `catreq_${actor.uid}_${crypto.randomBytes(6).toString('hex')}`;
+    const userRef = this.db.doc(`users/${actor.uid}`);
+    const privateRef = this.db.doc(`users/${actor.uid}/private/info`);
+    const reqRef = this.db.doc(`category_requests/${requestId}`);
+
+    const retryRes = await runWithContentionRetry(() =>
+      this.db.runTransaction<AccountServiceResult<{ request: CategoryChangeRequest }>>(async (tx) => {
+        const [userSnap, privSnap] = await Promise.all([tx.get(userRef), tx.get(privateRef)]);
+        const u = userSnap.exists ? userSnap.data() ?? {} : {};
+        const p = privSnap.exists ? privSnap.data() ?? {} : {};
+        if (u.role !== 'PROVIDER' && p.providerEnabled !== true) {
+          return {
+            ok: false,
+            httpStatus: 403,
+            code: 'PROVIDER_REQUIRED',
+            messageEn: 'Only activated providers can submit category change requests.',
+            messageAr: 'هذه الخدمة متاحة لمقدمي الخدمة المفعلين فقط.',
+          };
+        }
+        if (u.accountStatus === 'SUSPENDED') {
+          return {
+            ok: false,
+            httpStatus: 403,
+            code: 'ACCOUNT_SUSPENDED',
+            messageEn: 'Suspended accounts cannot submit category requests.',
+            messageAr: 'لا يمكن للحسابات الموقوفة إرسال طلبات تعديل التخصص.',
+          };
+        }
+
+        const record: CategoryChangeRequest = {
+          id: requestId,
+          providerId: actor.uid,
+          requestType: params.requestType,
+          targetCategoryId,
+          retainOldPrimaryAsSecondary: Boolean(params.retainOldPrimaryAsSecondary),
+          reconciliationPlan: Array.isArray(params.reconciliationPlan) ? params.reconciliationPlan : [],
+          reason,
+          status: 'PENDING_REVIEW',
+          adminNote: null,
+          createdAt: nowIso,
+          decidedAt: null,
+        };
+        tx.set(reqRef, {
+          ...record,
+          createdAt: nowTs,
+          updatedAt: nowTs,
+        });
+        return { ok: true, httpStatus: 201, data: { request: record } };
+      })
+    );
+    return retryRes.value;
+  }
+
+  async toggleServiceListing(params: {
+    actor: AccountActorIdentity | null | undefined;
+    serviceId: string;
+    isActive: boolean;
+    titleAr?: string;
+    titleEn?: string;
+    categoryId?: string;
+    activityType?: 'SERVICES' | 'PRODUCTS_AND_GOODS';
+    nowIso?: string;
+  }): Promise<AccountServiceResult<{ service: ProviderServiceListing }>> {
+    const actorRes = this.validateActor(params.actor);
+    if (!actorRes.ok) return actorRes;
+    const actor = actorRes.data;
+
+    const serviceId = (params.serviceId ?? '').trim().slice(0, 128);
+    if (!serviceId || !VALID_ID_REGEX.test(serviceId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_SERVICE_ID',
+        messageEn: 'Invalid serviceId.',
+        messageAr: 'معرف الخدمة غير صالح.',
+      };
+    }
+
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const nowTs = this.toTimestamp(nowIso);
+    const userRef = this.db.doc(`users/${actor.uid}`);
+    const privRef = this.db.doc(`users/${actor.uid}/private/info`);
+    const serviceRef = this.db.doc(`provider_services/${serviceId}`);
+
+    const retryRes = await runWithContentionRetry(() =>
+      this.db.runTransaction<AccountServiceResult<{ service: ProviderServiceListing }>>(async (tx) => {
+        const [userSnap, privSnap, svcSnap] = await Promise.all([
+          tx.get(userRef),
+          tx.get(privRef),
+          tx.get(serviceRef),
+        ]);
+        const u = userSnap.exists ? userSnap.data() ?? {} : {};
+        const p = privSnap.exists ? privSnap.data() ?? {} : {};
+        if (u.role !== 'PROVIDER' && p.providerEnabled !== true) {
+          return {
+            ok: false,
+            httpStatus: 403,
+            code: 'PROVIDER_REQUIRED',
+            messageEn: 'Provider profile required.',
+            messageAr: 'يجب تفعيل ملف مقدم الخدمة أولاً.',
+          };
+        }
+        if (svcSnap.exists && svcSnap.data()?.providerId && svcSnap.data()!.providerId !== actor.uid) {
+          return {
+            ok: false,
+            httpStatus: 403,
+            code: 'FORBIDDEN_SERVICE_ACCESS',
+            messageEn: 'You can only modify your own service listings.',
+            messageAr: 'يمكنك تعديل خدماتك الخاصة فقط.',
+          };
+        }
+
+        const existing = svcSnap.exists ? svcSnap.data() ?? {} : {};
+        const listing: ProviderServiceListing = {
+          id: serviceId,
+          providerId: actor.uid,
+          categoryId:
+            (params.categoryId && params.categoryId.trim()) ||
+            (typeof existing.categoryId === 'string' && existing.categoryId) ||
+            (typeof p.primaryCategoryId === 'string' ? p.primaryCategoryId : 'cat_plumbing'),
+          titleAr:
+            (params.titleAr && params.titleAr.trim()) ||
+            (typeof existing.titleAr === 'string' && existing.titleAr) ||
+            'خدمة فنية',
+          titleEn:
+            (params.titleEn && params.titleEn.trim()) ||
+            (typeof existing.titleEn === 'string' && existing.titleEn) ||
+            'Service Listing',
+          activityType:
+            params.activityType === 'PRODUCTS_AND_GOODS' ||
+            existing.activityType === 'PRODUCTS_AND_GOODS'
+              ? 'PRODUCTS_AND_GOODS'
+              : 'SERVICES',
+          isActive: Boolean(params.isActive),
+        };
+        tx.set(
+          serviceRef,
+          {
+            ...listing,
+            createdAt: existing.createdAt ?? nowTs,
+            updatedAt: nowTs,
+          },
+          { merge: true }
+        );
+        return { ok: true, httpStatus: 200, data: { service: listing } };
+      })
+    );
+    return retryRes.value;
+  }
+
+  async submitReclassification(params: {
+    actor: AccountActorIdentity | null | undefined;
+    targetProviderType: ProviderType;
+    targetActivityType: ActivityType;
+    reason: string;
+    storefrontPhotoUrl?: string;
+    nowIso?: string;
+  }): Promise<AccountServiceResult<{ request: ProviderReclassificationRequest }>> {
+    const actorRes = this.validateActor(params.actor);
+    if (!actorRes.ok) return actorRes;
+    const actor = actorRes.data;
+
+    const reason = (params.reason ?? '').trim().slice(0, 400);
+    if (reason.length < 3) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'REASON_REQUIRED',
+        messageEn: 'Reason must be at least 3 characters.',
+        messageAr: 'يرجى كتابة سبب طلب إعادة التصنيف (3 أحرف على الأقل).',
+      };
+    }
+
+    const targetProviderType = parseProviderType(params.targetProviderType);
+    const targetActivityType = parseActivityType(params.targetActivityType);
+    const requiresStorefront =
+      targetProviderType === 'SHOP_STORE' ||
+      targetProviderType === 'TRADER_MERCHANT' ||
+      targetProviderType === 'HYBRID';
+    let storefrontObjectPath: string | null = null;
+    if (params.storefrontPhotoUrl && params.storefrontPhotoUrl.trim()) {
+      const check = validateSubmittedKycObjectPath({
+        rawValue: params.storefrontPhotoUrl,
+        ownerUid: actor.uid,
+        docKey: 'storefront_photo_url',
+      });
+      if (!check.ok) {
+        return {
+          ok: false,
+          httpStatus: check.code === 'FORBIDDEN_KYC_OBJECT_OWNER' ? 403 : 400,
+          code: check.code,
+          messageEn: check.messageEn,
+          messageAr: check.messageAr,
+        };
+      }
+      storefrontObjectPath = check.objectPath;
+    }
+
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const nowTs = this.toTimestamp(nowIso);
+    const requestId = `reclass_${actor.uid}_${crypto.randomBytes(6).toString('hex')}`;
+    const userRef = this.db.doc(`users/${actor.uid}`);
+    const privRef = this.db.doc(`users/${actor.uid}/private/info`);
+    const reqRef = this.db.doc(`reclassification_requests/${requestId}`);
+
+    const retryRes = await runWithContentionRetry(() =>
+      this.db.runTransaction<AccountServiceResult<{ request: ProviderReclassificationRequest }>>(
+        async (tx) => {
+          const [userSnap, privSnap] = await Promise.all([tx.get(userRef), tx.get(privRef)]);
+          const u = userSnap.exists ? userSnap.data() ?? {} : {};
+          const p = privSnap.exists ? privSnap.data() ?? {} : {};
+          if (u.role !== 'PROVIDER' && p.providerEnabled !== true) {
+            return {
+              ok: false,
+              httpStatus: 403,
+              code: 'PROVIDER_REQUIRED',
+              messageEn: 'Only activated providers can submit reclassification requests.',
+              messageAr: 'هذه الخدمة متاحة لمقدمي الخدمة فقط.',
+            };
+          }
+          const existingStorefront =
+            typeof p.storefrontPhotoUrl === 'string' && p.storefrontPhotoUrl.trim()
+              ? p.storefrontPhotoUrl.trim()
+              : null;
+          const finalStorefront = storefrontObjectPath ?? existingStorefront;
+          if (requiresStorefront && !finalStorefront) {
+            return {
+              ok: false,
+              httpStatus: 400,
+              code: 'STOREFRONT_PHOTO_REQUIRED',
+              messageEn: 'Storefront photo is required for shop, trader, or hybrid classification.',
+              messageAr: 'صورة واجهة المحل مطلوبة لإعادة التصنيف إلى محل أو تاجر أو هجين.',
+            };
+          }
+
+          const record: ProviderReclassificationRequest = {
+            id: requestId,
+            providerId: actor.uid,
+            initiatedBy: 'PROVIDER',
+            targetProviderType,
+            targetActivityType,
+            storefrontPhotoUrl: finalStorefront,
+            status: 'PENDING_REVIEW',
+            reason,
+            adminNote: null,
+            createdAt: nowIso,
+            decidedAt: null,
+          };
+          tx.set(reqRef, {
+            ...record,
+            createdAt: nowTs,
+            updatedAt: nowTs,
+          });
+          return { ok: true, httpStatus: 201, data: { request: record } };
+        }
+      )
+    );
+    return retryRes.value;
+  }
+
+  async respondReclassification(params: {
+    actor: AccountActorIdentity | null | undefined;
+    requestId: string;
+    accept: boolean;
+    storefrontPhotoUrl?: string;
+    nowIso?: string;
+  }): Promise<AccountServiceResult<{ request: ProviderReclassificationRequest }>> {
+    const actorRes = this.validateActor(params.actor);
+    if (!actorRes.ok) return actorRes;
+    const actor = actorRes.data;
+
+    const requestId = (params.requestId ?? '').trim().slice(0, 128);
+    if (!requestId || !VALID_ID_REGEX.test(requestId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_REQUEST_ID',
+        messageEn: 'Invalid reclassification request ID.',
+        messageAr: 'معرف طلب إعادة التصنيف غير صالح.',
+      };
+    }
+
+    let storefrontObjectPath: string | null = null;
+    if (params.storefrontPhotoUrl && params.storefrontPhotoUrl.trim()) {
+      const check = validateSubmittedKycObjectPath({
+        rawValue: params.storefrontPhotoUrl,
+        ownerUid: actor.uid,
+        docKey: 'storefront_photo_url',
+      });
+      if (!check.ok) {
+        return {
+          ok: false,
+          httpStatus: check.code === 'FORBIDDEN_KYC_OBJECT_OWNER' ? 403 : 400,
+          code: check.code,
+          messageEn: check.messageEn,
+          messageAr: check.messageAr,
+        };
+      }
+      storefrontObjectPath = check.objectPath;
+    }
+
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const nowTs = this.toTimestamp(nowIso);
+    const reqRef = this.db.doc(`reclassification_requests/${requestId}`);
+    const userRef = this.db.doc(`users/${actor.uid}`);
+    const privRef = this.db.doc(`users/${actor.uid}/private/info`);
+
+    const retryRes = await runWithContentionRetry(() =>
+      this.db.runTransaction<AccountServiceResult<{ request: ProviderReclassificationRequest }>>(
+        async (tx) => {
+          const [reqSnap, userSnap, privSnap] = await Promise.all([
+            tx.get(reqRef),
+            tx.get(userRef),
+            tx.get(privRef),
+          ]);
+          if (!reqSnap.exists || !reqSnap.data()) {
+            return {
+              ok: false,
+              httpStatus: 404,
+              code: 'REQUEST_NOT_FOUND',
+              messageEn: 'Reclassification request not found.',
+              messageAr: 'طلب إعادة التصنيف غير موجود.',
+            };
+          }
+          const rd = reqSnap.data()!;
+          if (rd.providerId !== actor.uid) {
+            return {
+              ok: false,
+              httpStatus: 403,
+              code: 'FORBIDDEN_REQUEST_ACCESS',
+              messageEn: 'You are not authorized to respond to this reclassification request.',
+              messageAr: 'غير مصرح لك بالرد على هذا الطلب.',
+            };
+          }
+          if (
+            rd.status !== 'AWAITING_PROVIDER_CONFIRMATION' &&
+            rd.status !== 'AWAITING_PROVIDER_CONSENT'
+          ) {
+            return {
+              ok: false,
+              httpStatus: 409,
+              code: 'REQUEST_NOT_AWAITING_CONSENT',
+              messageEn: 'This request is not awaiting provider confirmation.',
+              messageAr: 'هذا الطلب لا ينتظر موافقة مقدم الخدمة.',
+            };
+          }
+
+          const targetProviderType = parseProviderType(rd.targetProviderType);
+          const targetActivityType = parseActivityType(rd.targetActivityType);
+          const p = privSnap.exists ? privSnap.data() ?? {} : {};
+          const finalStorefront =
+            storefrontObjectPath ??
+            (typeof rd.storefrontPhotoUrl === 'string' && rd.storefrontPhotoUrl
+              ? rd.storefrontPhotoUrl
+              : typeof p.storefrontPhotoUrl === 'string' && p.storefrontPhotoUrl
+                ? p.storefrontPhotoUrl
+                : null);
+          const requiresStorefront =
+            targetProviderType === 'SHOP_STORE' ||
+            targetProviderType === 'TRADER_MERCHANT' ||
+            targetProviderType === 'HYBRID';
+
+          if (params.accept && requiresStorefront && !finalStorefront) {
+            return {
+              ok: false,
+              httpStatus: 400,
+              code: 'STOREFRONT_PHOTO_REQUIRED',
+              messageEn: 'Storefront photo is required before accepting this reclassification.',
+              messageAr: 'يرجى رفع صورة واجهة المحل قبل قبول إعادة التصنيف.',
+            };
+          }
+
+          const nextStatus: 'APPROVED' | 'DECLINED' = params.accept ? 'APPROVED' : 'DECLINED';
+          if (params.accept && userSnap.exists) {
+            tx.set(
+              userRef,
+              {
+                providerType: targetProviderType,
+                activityType: targetActivityType,
+                updatedAt: nowTs,
+              },
+              { merge: true }
+            );
+            if (storefrontObjectPath) {
+              tx.set(
+                privRef,
+                { storefrontPhotoUrl: storefrontObjectPath, updatedAt: nowTs },
+                { merge: true }
+              );
+            }
+          }
+
+          tx.set(
+            reqRef,
+            {
+              status: nextStatus,
+              storefrontPhotoUrl: finalStorefront,
+              decidedAt: nowTs,
+              updatedAt: nowTs,
+            },
+            { merge: true }
+          );
+
+          return {
+            ok: true,
+            httpStatus: 200,
+            data: {
+              request: {
+                id: requestId,
+                providerId: actor.uid,
+                initiatedBy: (rd.initiatedBy === 'ADMIN' ? 'ADMIN' : 'PROVIDER') as 'ADMIN' | 'PROVIDER',
+                targetProviderType,
+                targetActivityType,
+                storefrontPhotoUrl: finalStorefront,
+                status: nextStatus,
+                reason: String(rd.reason ?? ''),
+                adminNote: typeof rd.adminNote === 'string' ? rd.adminNote : null,
+                createdAt: toIsoString(rd.createdAt, nowIso),
+                decidedAt: nowIso,
+              },
+            },
+          };
+        }
+      )
+    );
+    return retryRes.value;
+  }
 }
 
 interface AuthenticatedAccountRequest extends Request {
@@ -1618,6 +2476,81 @@ export function createMeRouter(
       const result = await options.kycMediaService.issueOwnerSignedUrl({
         actor: req.resolvedActor,
         docKey,
+      });
+      sendResult(res, result);
+    })
+  );
+
+  router.post(
+    '/category-requests',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const rawType = String(body.requestType ?? '');
+      const requestType: CategoryRequestType =
+        rawType === 'CHANGE_PRIMARY' || rawType === 'CHANGE_PRIMARY_CATEGORY'
+          ? 'CHANGE_PRIMARY'
+          : rawType === 'REMOVE_SECONDARY' || rawType === 'REMOVE_SECONDARY_CATEGORY'
+            ? 'REMOVE_SECONDARY'
+            : 'ADD_SECONDARY';
+      const result = await service.submitCategoryRequest({
+        actor: req.resolvedActor,
+        requestType,
+        targetCategoryId:
+          typeof body.targetCategoryId === 'string' ? body.targetCategoryId : '',
+        retainOldPrimaryAsSecondary: body.retainOldPrimaryAsSecondary === true,
+        reconciliationPlan: Array.isArray(body.reconciliationPlan)
+          ? (body.reconciliationPlan as CategoryChangeRequest['reconciliationPlan'])
+          : undefined,
+        reason: typeof body.reason === 'string' ? body.reason : '',
+      });
+      sendResult(res, result);
+    })
+  );
+
+  const handleServiceToggle = asyncRoute(async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const result = await service.toggleServiceListing({
+      actor: req.resolvedActor,
+      serviceId: String(req.params.serviceId ?? '').trim(),
+      isActive: body.isActive === true,
+      titleAr: typeof body.titleAr === 'string' ? body.titleAr : undefined,
+      titleEn: typeof body.titleEn === 'string' ? body.titleEn : undefined,
+      categoryId: typeof body.categoryId === 'string' ? body.categoryId : undefined,
+      activityType:
+        body.activityType === 'PRODUCTS_AND_GOODS' ? 'PRODUCTS_AND_GOODS' : 'SERVICES',
+    });
+    sendResult(res, result);
+  });
+
+  router.patch('/services/:serviceId', handleServiceToggle);
+  router.post('/services/:serviceId', handleServiceToggle);
+
+  router.post(
+    '/reclassifications',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const result = await service.submitReclassification({
+        actor: req.resolvedActor,
+        targetProviderType: parseProviderType(body.targetProviderType),
+        targetActivityType: parseActivityType(body.targetActivityType),
+        reason: typeof body.reason === 'string' ? body.reason : '',
+        storefrontPhotoUrl:
+          typeof body.storefrontPhotoUrl === 'string' ? body.storefrontPhotoUrl : undefined,
+      });
+      sendResult(res, result);
+    })
+  );
+
+  router.post(
+    '/reclassifications/:requestId/respond',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const result = await service.respondReclassification({
+        actor: req.resolvedActor,
+        requestId: String(req.params.requestId ?? '').trim(),
+        accept: body.accept === true,
+        storefrontPhotoUrl:
+          typeof body.storefrontPhotoUrl === 'string' ? body.storefrontPhotoUrl : undefined,
       });
       sendResult(res, result);
     })

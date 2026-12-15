@@ -30,7 +30,6 @@ import {
   decideReclassificationRequest,
   adminSetAccountStatus,
   adminUpsertFeeConfig,
-  adminGrantBulkPromotionCredit,
   adminGrantPromotionCredit,
   adminUpdatePlatformSettings,
   customerCancelOpenJob,
@@ -210,8 +209,8 @@ test('First-Valid-Accept atomically creates match, applies promo credits, and bl
   state = accept1.state;
 
   assert.equal(accept1.data.match.customerGrossFeeEgp, 20);
-  assert.equal(accept1.data.match.customerPromotionCoverageEgp, 10);
-  assert.equal(accept1.data.match.customerNetPaidEgp, 10);
+  assert.equal(accept1.data.match.customerPromotionCoverageEgp, 20);
+  assert.equal(accept1.data.match.customerNetPaidEgp, 0);
   assert.equal(accept1.data.match.providerGrossFeeEgp, 20);
   assert.equal(accept1.data.match.providerPromotionCoverageEgp, 20);
   assert.equal(accept1.data.match.providerNetPaidEgp, 0);
@@ -501,151 +500,129 @@ test('Bulk platform credit grants issue credits to all customers, all providers,
   if (!susp.ok) return;
   state = susp.state;
 
-  // 1. Grant ALL_CUSTOMERS with onlyActiveAccounts = true -> only Nour gets credit
-  const bulkActiveCust = adminGrantBulkPromotionCredit(state, {
-    scope: 'ALL_CUSTOMERS',
-    code: 'EID25',
-    titleAr: 'هدية العيد للعملاء',
-    titleEn: 'Eid Customer Credit',
-    discountType: 'FIXED_EGP',
-    valueEgp: 25,
-    validDays: 14,
-    onlyActiveAccounts: true,
+  const validTo14 = new Date(Date.parse(BASE_NOW_ISO) + 14 * 86_400_000).toISOString();
+
+  // 1. Grant CUSTOMER temporary free-match gift credit (quantity=2)
+  const grantCust = adminGrantPromotionCredit(state, {
+    userId: 'cust_nour',
+    audience: 'CUSTOMER',
+    quantity: 2,
+    validFrom: BASE_NOW_ISO,
+    validTo: validTo14,
+    note: 'Eid gift for Nour',
     nowIso: BASE_NOW_ISO,
   });
-  assert.equal(bulkActiveCust.ok, true);
-  if (!bulkActiveCust.ok) return;
-  assert.equal(bulkActiveCust.data.grantedCount, 1);
-  assert.deepEqual(bulkActiveCust.data.recipientIds, ['cust_nour']);
-  const grantedCustCredit = bulkActiveCust.state.promotionCredits.find(
-    (c) => c.id === bulkActiveCust.data.creditIds[0]
+  assert.equal(grantCust.ok, true);
+  if (!grantCust.ok) return;
+  assert.equal(grantCust.data.grantedCount, 2);
+  const grantedCustCredit = grantCust.state.promotionCredits.find(
+    (c) => c.id === grantCust.data.creditIds[0]
   )!;
   assert.equal(grantedCustCredit.userId, 'cust_nour');
   assert.equal(grantedCustCredit.targetRole, 'CUSTOMER');
-  state = bulkActiveCust.state;
+  assert.equal(grantedCustCredit.discountType, 'FREE_MATCH');
+  assert.equal(grantedCustCredit.validFrom, BASE_NOW_ISO);
+  assert.equal(grantedCustCredit.expiresAt, validTo14);
+  state = grantCust.state;
 
   // Verify audit log and notification created
-  assert.equal(state.auditLogs[0].action, 'PROMOTION_BULK_GRANTED');
+  assert.equal(state.auditLogs[0].action, 'PROMOTION_GRANTED');
   assert.ok(
     state.notifications.some(
-      (n) => n.userId === 'cust_nour' && n.type === 'PROMOTION_GRANTED' && n.titleEn.includes('EID25')
+      (n) => n.userId === 'cust_nour' && n.type === 'PROMOTION_GRANTED'
     )
   );
 
-  // 2. Grant ALL_CUSTOMERS with onlyActiveAccounts = false -> both Nour and Salma get credit
-  const bulkAllCust = adminGrantBulkPromotionCredit(state, {
-    scope: 'ALL_CUSTOMERS',
-    code: 'WELCOME_ALL',
-    titleAr: 'رصيد ترحيبي لجميع العملاء',
-    titleEn: 'Welcome Credit for All Customers',
-    discountType: 'FREE_MATCH',
-    valueEgp: 0,
-    validDays: 30,
-    onlyActiveAccounts: false,
+  // 2. Grant PROVIDER temporary free-match gift credit
+  const grantProv = adminGrantPromotionCredit(state, {
+    userId: 'prov_hassan',
+    audience: 'PROVIDER',
+    quantity: 1,
+    validFrom: BASE_NOW_ISO,
+    validTo: validTo14,
+    note: 'Provider welcome gift',
     nowIso: BASE_NOW_ISO,
   });
-  assert.equal(bulkAllCust.ok, true);
-  if (!bulkAllCust.ok) return;
-  assert.equal(bulkAllCust.data.grantedCount, 2);
-  state = bulkAllCust.state;
+  assert.equal(grantProv.ok, true);
+  if (!grantProv.ok) return;
+  assert.equal(grantProv.data.grantedCount, 1);
+  const provCredit = grantProv.state.promotionCredits.find(
+    (c) => c.id === grantProv.data.creditId
+  )!;
+  assert.equal(provCredit.targetRole, 'PROVIDER');
+  assert.equal(provCredit.discountType, 'FREE_MATCH');
+  state = grantProv.state;
 
-  // 3. Grant ALL_PROVIDERS -> all 3 providers receive provider-targeted credits
-  const bulkProv = adminGrantBulkPromotionCredit(state, {
-    scope: 'ALL_PROVIDERS',
-    code: 'PRO_BOOST20',
-    titleAr: 'دعم مقدمي الخدمة',
-    titleEn: 'Provider Boost Credit',
-    discountType: 'FIXED_EGP',
-    valueEgp: 20,
-    validDays: 7,
-    onlyActiveAccounts: true,
+  // 3. Grant BOTH audience -> creates matching CUSTOMER + PROVIDER credits in one group
+  const grantBoth = adminGrantPromotionCredit(state, {
+    userId: 'prov_hassan',
+    audience: 'BOTH',
+    quantity: 2,
+    validFrom: BASE_NOW_ISO,
+    validTo: validTo14,
+    note: 'Dual-role gift',
     nowIso: BASE_NOW_ISO,
   });
-  assert.equal(bulkProv.ok, true);
-  if (!bulkProv.ok) return;
-  assert.equal(bulkProv.data.grantedCount, 3);
-  const provCreditSet = new Set(bulkProv.data.creditIds);
-  assert.ok(
-    bulkProv.state.promotionCredits
-      .filter((c) => provCreditSet.has(c.id))
-      .every((c) => c.targetRole === 'PROVIDER')
+  assert.equal(grantBoth.ok, true);
+  if (!grantBoth.ok) return;
+  assert.equal(grantBoth.data.grantedCount, 4);
+  const bothCreated = grantBoth.state.promotionCredits.filter((c) =>
+    grantBoth.data.creditIds.includes(c.id)
   );
-  state = bulkProv.state;
+  assert.equal(bothCreated.filter((c) => c.targetRole === 'CUSTOMER').length, 2);
+  assert.equal(bothCreated.filter((c) => c.targetRole === 'PROVIDER').length, 2);
 
-  // 4. Grant ALL_USERS (active only -> 1 active customer + 3 active providers = 4)
-  const bulkEveryone = adminGrantBulkPromotionCredit(state, {
-    scope: 'ALL_USERS',
-    code: 'PLATFORM10',
-    titleAr: 'رصيد للجميع',
-    titleEn: 'Platform Credit',
-    discountType: 'FIXED_EGP',
-    valueEgp: 10,
-    validDays: 10,
-    onlyActiveAccounts: true,
+  // 4. Validation rejections: invalid quantity, invalid window (validFrom >= validTo), unknown user
+  const badQty = adminGrantPromotionCredit(state, {
+    userId: 'cust_nour',
+    audience: 'CUSTOMER',
+    quantity: 0,
+    validFrom: BASE_NOW_ISO,
+    validTo: validTo14,
     nowIso: BASE_NOW_ISO,
   });
-  assert.equal(bulkEveryone.ok, true);
-  if (!bulkEveryone.ok) return;
-  assert.equal(bulkEveryone.data.grantedCount, 4);
+  assert.equal(badQty.ok, false);
 
-  // 5. Validation rejections
-  const badCode = adminGrantBulkPromotionCredit(state, {
-    scope: 'ALL_CUSTOMERS',
-    code: '!',
-    titleAr: 'x',
-    titleEn: 'x',
-    discountType: 'FIXED_EGP',
-    valueEgp: 10,
-    validDays: 10,
+  const badWindow = adminGrantPromotionCredit(state, {
+    userId: 'cust_nour',
+    audience: 'CUSTOMER',
+    quantity: 1,
+    validFrom: validTo14,
+    validTo: BASE_NOW_ISO,
     nowIso: BASE_NOW_ISO,
   });
-  assert.equal(badCode.ok, false);
-
-  const badVal = adminGrantBulkPromotionCredit(state, {
-    scope: 'ALL_PROVIDERS',
-    code: 'VALID10',
-    titleAr: 'x',
-    titleEn: 'x',
-    discountType: 'FIXED_EGP',
-    valueEgp: 0,
-    validDays: 10,
-    nowIso: BASE_NOW_ISO,
-  });
-  assert.equal(badVal.ok, false);
+  assert.equal(badWindow.ok, false);
 
   const badSingleUser = adminGrantPromotionCredit(state, {
     userId: 'non_existent_user',
-    code: 'BONUS15',
-    titleAr: 'x',
-    titleEn: 'x',
-    targetRole: 'CUSTOMER',
-    discountType: 'FIXED_EGP',
-    valueEgp: 15,
-    validDays: 14,
+    audience: 'CUSTOMER',
+    quantity: 1,
+    validFrom: BASE_NOW_ISO,
+    validTo: validTo14,
     nowIso: BASE_NOW_ISO,
   });
   assert.equal(badSingleUser.ok, false);
 });
 
-test('Bulk-granted platform credit automatically covers match fees for customers and providers', () => {
+test('Temporary Free-Match credit automatically covers 100% of customer match fee without touching cash wallet', () => {
   let state = createInitialMarketplaceState(BASE_NOW_ISO);
+  const validTo = new Date(Date.parse(BASE_NOW_ISO) + 14 * 86_400_000).toISOString();
 
-  // Issue a 50 EGP bulk credit to all customers (covers 100% of Salma's 20 EGP plumbing fee!)
-  const bulkCust = adminGrantBulkPromotionCredit(state, {
-    scope: 'ALL_CUSTOMERS',
-    code: 'GIFT50',
-    titleAr: 'رصيد منصي 50 ج.م',
-    titleEn: '50 EGP Platform Gift',
-    discountType: 'FIXED_EGP',
-    valueEgp: 50,
-    validDays: 14,
+  // Issue 1 temporary FREE_MATCH credit to Salma
+  const grantCust = adminGrantPromotionCredit(state, {
+    userId: 'cust_salma',
+    audience: 'CUSTOMER',
+    quantity: 1,
+    validFrom: BASE_NOW_ISO,
+    validTo,
+    note: 'Goodwill free request',
     nowIso: BASE_NOW_ISO,
   });
-  assert.equal(bulkCust.ok, true);
-  if (!bulkCust.ok) return;
-  state = bulkCust.state;
+  assert.equal(grantCust.ok, true);
+  if (!grantCust.ok) return;
+  state = grantCust.state;
 
-  // Customer Salma (originally 50 EGP balance, no prior promos) publishes a plumbing job -> 0 EGP reserved!
+  // Customer Salma publishes a plumbing job -> 0 EGP cash reserved, 20 EGP covered by FREE_MATCH!
   const pub = createAndOptionallyPublishJob(state, {
     customerId: 'cust_salma',
     craftId: 'cat_plumbing',
@@ -665,6 +642,7 @@ test('Bulk-granted platform credit automatically covers match fees for customers
   const resv = pub.state.reservations.find((r) => r.jobId === pub.data.job.id)!;
   assert.equal(resv.reservedAmountEgp, 0);
   assert.equal(resv.promotionCoverageEgp, 20);
+  assert.equal(resv.promotionCreditId, grantCust.data.creditId);
 });
 
 test('Customer can cancel an OPEN job to release reservation and delete a DRAFT job', () => {
@@ -839,8 +817,8 @@ test('Independent Financial Invariant: bookBalance === reservedBalance + availab
   assertWalletInvariant('seed cust_nour', 'cust_nour');
   assertWalletInvariant('seed prov_hassan', 'prov_hassan');
 
-  // 1. Nour has WELCOME10 (10 EGP) and 1 seeded open job (reserved 20 EGP, no promo earmarked).
-  // Publish Job A -> earmarked WELCOME10 (coverage 10, reserved 10).
+  // 1. Nour has 1 seeded temporary FREE_MATCH gift credit and 1 seeded open job (reserved 20 EGP, no promo earmarked).
+  // Publish Job A -> earmarked FREE_MATCH gift credit (coverage 20, reserved 0).
   const pubA = createAndOptionallyPublishJob(state, {
     customerId: 'cust_nour',
     craftId: 'cat_plumbing',
@@ -857,8 +835,8 @@ test('Independent Financial Invariant: bookBalance === reservedBalance + availab
   if (!pubA.ok) return;
   state = pubA.state;
   const resvA = state.reservations.find((r) => r.jobId === pubA.data.job.id)!;
-  assert.equal(resvA.promotionCoverageEgp, 10);
-  assert.equal(resvA.reservedAmountEgp, 10);
+  assert.equal(resvA.promotionCoverageEgp, 20);
+  assert.equal(resvA.reservedAmountEgp, 0);
   assertWalletInvariant('after pubA', 'cust_nour');
 
   // 2. Publish Job B concurrently while Job A is STILL OPEN -> MUST NOT double-earmark WELCOME10!
@@ -910,7 +888,7 @@ test('Independent Financial Invariant: bookBalance === reservedBalance + availab
 test('Independent Financial Safety: Mid-window promo expiry blocks negative overdraft on acceptJobMatch', () => {
   let state = createInitialMarketplaceState(BASE_NOW_ISO);
 
-  // Give Salma a short-lived 20 EGP promo credit, drain Salma's book balance to 0 EGP via synthetic test state
+  // Give Salma a short-lived FREE_MATCH gift credit, drain Salma's book balance to 0 EGP via synthetic test state
   state = {
     ...state,
     ledgers: state.ledgers.filter((l) => l.userId !== 'cust_salma'),
@@ -919,21 +897,21 @@ test('Independent Financial Safety: Mid-window promo expiry blocks negative over
       {
         id: 'promo_short_salma',
         userId: 'cust_salma',
-        code: 'FLASH20',
-        titleAr: 'خصم سريع',
-        titleEn: 'Flash 20',
+        titleAr: 'هدية مطابقة مجانية مؤقتة',
+        titleEn: 'Temporary Free-Match Gift Credit',
         targetRole: 'CUSTOMER',
-        discountType: 'FIXED_EGP',
-        valueEgp: 20,
+        discountType: 'FREE_MATCH',
         status: 'ACTIVE',
+        validFrom: BASE_NOW_ISO,
         expiresAt: new Date(Date.parse(BASE_NOW_ISO) + 2 * 60_000).toISOString(),
         usedAt: null,
         matchId: null,
+        note: 'Short-lived test gift',
       },
     ],
   };
 
-  // Salma publishes plumbing job (20 EGP gross covered by FLASH20 -> 0 EGP cash reserved)
+  // Salma publishes plumbing job (20 EGP gross covered by FREE_MATCH -> 0 EGP cash reserved)
   const pub = createAndOptionallyPublishJob(state, {
     customerId: 'cust_salma',
     craftId: 'cat_plumbing',
@@ -950,7 +928,7 @@ test('Independent Financial Safety: Mid-window promo expiry blocks negative over
   if (!pub.ok) return;
   state = pub.state;
 
-  // 3 minutes later: FLASH20 expired, job window (15 min) is still open, Salma has 0 EGP cash!
+  // 3 minutes later: FREE_MATCH expired, job window (15 min) is still open, Salma has 0 EGP cash!
   const laterIso = new Date(Date.parse(BASE_NOW_ISO) + 3 * 60_000).toISOString();
   const acceptAttempt = acceptJobMatch(state, {
     jobId: pub.data.job.id,
@@ -974,91 +952,92 @@ test('Independent Financial Safety: Mid-window promo expiry blocks negative over
   assert.equal(salmaAfter.availableBalanceEgp, 0);
 });
 
-test('Independent Promo Duplicate Prevention & Exposure Calculation (Bulk + Single)', () => {
+test('Temporary Free-Match Credit Window Enforcement: future validFrom not usable early, expired validTo not usable, earliest validTo consumed first', () => {
   let state = createInitialMarketplaceState(BASE_NOW_ISO);
+  // Clear Salma's existing promos
+  state = {
+    ...state,
+    promotionCredits: state.promotionCredits.filter((c) => c.userId !== 'cust_salma'),
+  };
 
-  // 1. Grant BONUS20 to cust_nour individually
-  const single1 = adminGrantPromotionCredit(state, {
-    userId: 'cust_nour',
-    code: 'BONUS20',
-    titleAr: 'بونص 20',
-    titleEn: 'Bonus 20',
-    targetRole: 'CUSTOMER',
-    discountType: 'FIXED_EGP',
-    valueEgp: 20,
-    validDays: 14,
+  const futureStart = new Date(Date.parse(BASE_NOW_ISO) + 2 * 86_400_000).toISOString();
+  const futureEnd = new Date(Date.parse(BASE_NOW_ISO) + 10 * 86_400_000).toISOString();
+  const nearEnd = new Date(Date.parse(BASE_NOW_ISO) + 3 * 86_400_000).toISOString();
+  const farEnd = new Date(Date.parse(BASE_NOW_ISO) + 14 * 86_400_000).toISOString();
+
+  // 1. Grant a future-starting credit -> should NOT be usable at BASE_NOW_ISO
+  const gFuture = adminGrantPromotionCredit(state, {
+    userId: 'cust_salma',
+    audience: 'CUSTOMER',
+    quantity: 1,
+    validFrom: futureStart,
+    validTo: futureEnd,
     nowIso: BASE_NOW_ISO,
   });
-  assert.equal(single1.ok, true);
-  if (!single1.ok) return;
-  state = single1.state;
+  assert.equal(gFuture.ok, true);
+  if (!gFuture.ok) return;
+  state = gFuture.state;
 
-  // 2. Duplicate single grant with same code -> rejected with DUPLICATE_ACTIVE_PROMO
-  const singleDup = adminGrantPromotionCredit(state, {
-    userId: 'cust_nour',
-    code: 'bonus20',
-    titleAr: 'بونص مكرر',
-    titleEn: 'Dup Bonus',
-    targetRole: 'CUSTOMER',
-    discountType: 'FIXED_EGP',
-    valueEgp: 20,
-    validDays: 14,
+  const pubBeforeStart = createAndOptionallyPublishJob(state, {
+    customerId: 'cust_salma',
+    craftId: 'cat_plumbing',
+    activityType: 'SERVICES',
+    regionId: 'reg_maadi',
+    location: { lat: 29.961, lng: 31.258 },
+    addressDetails: 'Maadi St 9, Bldg 5',
+    title: 'إصلاح حنفية',
+    description: 'تغيير جلدة الحنفية وفحص الضغط.',
+    publishImmediately: true,
     nowIso: BASE_NOW_ISO,
   });
-  assert.equal(singleDup.ok, false);
-  if (!singleDup.ok) assert.equal(singleDup.code, 'DUPLICATE_ACTIVE_PROMO');
+  assert.equal(pubBeforeStart.ok, true);
+  if (!pubBeforeStart.ok) return;
+  const rBefore = pubBeforeStart.state.reservations.find((r) => r.jobId === pubBeforeStart.data.job.id)!;
+  assert.equal(rBefore.promotionCreditId, null);
+  assert.equal(rBefore.reservedAmountEgp, 20);
 
-  // 3. Bulk grant BONUS20 to ALL_CUSTOMERS -> skips cust_nour, grants only cust_salma (exposure = 20 EGP)
-  const bulkPartial = adminGrantBulkPromotionCredit(state, {
-    scope: 'ALL_CUSTOMERS',
-    code: 'BONUS20',
-    titleAr: 'بونص للعملاء',
-    titleEn: 'Customer Bonus',
-    discountType: 'FIXED_EGP',
-    valueEgp: 20,
-    validDays: 14,
-    onlyActiveAccounts: true,
+  // 2. Grant far-expiring and near-expiring active credits -> earliest validTo must be selected first
+  const gFar = adminGrantPromotionCredit(state, {
+    userId: 'cust_salma',
+    audience: 'CUSTOMER',
+    quantity: 1,
+    validFrom: BASE_NOW_ISO,
+    validTo: farEnd,
     nowIso: BASE_NOW_ISO,
   });
-  assert.equal(bulkPartial.ok, true);
-  if (!bulkPartial.ok) return;
-  assert.equal(bulkPartial.data.grantedCount, 1);
-  assert.equal(bulkPartial.data.skippedDuplicateCount, 1);
-  assert.equal(bulkPartial.data.maxExposureEgp, 20);
-  assert.deepEqual(bulkPartial.data.recipientIds, ['cust_salma']);
-  state = bulkPartial.state;
+  assert.equal(gFar.ok, true);
+  if (!gFar.ok) return;
+  state = gFar.state;
 
-  // 4. Repeat same bulk grant BONUS20 to ALL_CUSTOMERS -> 0 fresh recipients -> rejected!
-  const bulkRepeat = adminGrantBulkPromotionCredit(state, {
-    scope: 'ALL_CUSTOMERS',
-    code: 'BONUS20',
-    titleAr: 'بونص مكرر',
-    titleEn: 'Repeat Customer Bonus',
-    discountType: 'FIXED_EGP',
-    valueEgp: 20,
-    validDays: 14,
-    onlyActiveAccounts: true,
+  const gNear = adminGrantPromotionCredit(state, {
+    userId: 'cust_salma',
+    audience: 'CUSTOMER',
+    quantity: 1,
+    validFrom: BASE_NOW_ISO,
+    validTo: nearEnd,
     nowIso: BASE_NOW_ISO,
   });
-  assert.equal(bulkRepeat.ok, false);
-  if (!bulkRepeat.ok) assert.equal(bulkRepeat.code, 'ALL_RECIPIENTS_ALREADY_HAVE_CODE');
+  assert.equal(gNear.ok, true);
+  if (!gNear.ok) return;
+  state = gNear.state;
 
-  // 5. Bulk FREE_MATCH exposure uses max configured provider fee (30 EGP * 3 providers = 90 EGP)
-  const bulkFreeProv = adminGrantBulkPromotionCredit(state, {
-    scope: 'ALL_PROVIDERS',
-    code: 'FREE_PRO_WEEK',
-    titleAr: 'مطابقة مجانية',
-    titleEn: 'Free Match Week',
-    discountType: 'FREE_MATCH',
-    valueEgp: 0,
-    validDays: 7,
-    onlyActiveAccounts: true,
+  const pubWithActive = createAndOptionallyPublishJob(state, {
+    customerId: 'cust_salma',
+    craftId: 'cat_plumbing',
+    activityType: 'SERVICES',
+    regionId: 'reg_maadi',
+    location: { lat: 29.961, lng: 31.258 },
+    addressDetails: 'Maadi St 9, Bldg 5',
+    title: 'تغيير سيفون',
+    description: 'إصلاح تسريب السيفون بالكامل.',
+    publishImmediately: true,
     nowIso: BASE_NOW_ISO,
   });
-  assert.equal(bulkFreeProv.ok, true);
-  if (!bulkFreeProv.ok) return;
-  assert.equal(bulkFreeProv.data.grantedCount, 3);
-  assert.equal(bulkFreeProv.data.maxExposureEgp, 90);
+  assert.equal(pubWithActive.ok, true);
+  if (!pubWithActive.ok) return;
+  const rActive = pubWithActive.state.reservations.find((r) => r.jobId === pubWithActive.data.job.id)!;
+  assert.equal(rActive.promotionCreditId, gNear.data.creditId);
+  assert.equal(rActive.reservedAmountEgp, 0);
 });
 
 test('Independent Security Validations: Suspended review blocked, top-up upper cap & idempotency key enforced', () => {

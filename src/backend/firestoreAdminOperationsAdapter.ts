@@ -20,11 +20,18 @@ import {
 } from '../domain/profileReview.ts';
 import type {
   AccountStatus,
+  ActivityType,
   AdminRole,
+  CategoryChangeRequest,
   FeeResolverScope,
   FeeSide,
   JobActivityType,
+  PromotionAudience,
+  ProviderReclassificationRequest,
+  ProviderType,
+  ServiceCategory,
 } from '../domain/types.ts';
+import { createInitialMarketplaceState } from '../domain/seed.ts';
 import { runWithContentionRetry } from '../lib/shardedCounters.ts';
 import {
   getPublicPaymobConfigStatus,
@@ -108,6 +115,11 @@ export interface AdminMaintenanceRunResult {
   reconciliationFlaggedCount: number;
   reconciliationJobIds: string[];
   expiredCreditsCount: number;
+  cursorJobId?: string | null;
+  cursorPromoId?: string | null;
+  nextCursorJob?: string | null;
+  nextCursorPromo?: string | null;
+  hasMore?: boolean;
 }
 
 export type ShortfallRecoverySource = 'WALLET_DEBIT' | 'EXTERNAL_SETTLEMENT';
@@ -136,18 +148,95 @@ export interface ReconcileShortfallResult {
 
 export interface PersistedPromotionRecord {
   id: string;
-  code: string;
   targetRole: 'CUSTOMER' | 'PROVIDER';
   targetUserId: string;
-  discountType: 'FIXED_EGP' | 'FREE_MATCH';
-  value: number;
+  discountType: 'FREE_MATCH';
   titleAr: string;
   titleEn: string;
-  status: 'ACTIVE' | 'USED' | 'EXPIRED' | 'REVOKED';
+  note: string | null;
+  grantGroupId: string | null;
+  status: 'ACTIVE' | 'USED' | 'EXPIRED';
   validFrom: string;
   validTo: string;
+  usedAt: string | null;
+  usedOnMatchId: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface AdminAccountSummaryRecord {
+  uid: string;
+  displayName: string;
+  email: string;
+  phone: string;
+  role: 'CUSTOMER' | 'PROVIDER' | 'ADMIN';
+  accountStatus: AccountStatus;
+  kycStatus: string;
+  profileReviewStatus: string;
+  suspensionReasonVisible: string | null;
+  providerType?: ProviderType;
+  activityType?: ActivityType;
+  primaryCategoryId?: string;
+  secondaryCategoryIds?: string[];
+  workRegionIds?: string[];
+  isAvailable?: boolean;
+  wallet: {
+    bookBalance: number;
+    reservedBalance: number;
+    availableBalance: number;
+  };
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdminOverviewSummary {
+  settings: PersistedPlatformSettingsRecord;
+  paymentConfig: PersistedPaymentGatewayConfig;
+  paymentRuntimeStatus: PublicPaymobConfigStatus;
+  counts: {
+    accounts: number;
+    openJobs: number;
+    activePromotions: number;
+    openShortfalls: number;
+    pendingCategoryRequests: number;
+    pendingReclassifications: number;
+  };
+}
+
+export interface AdminAuditLogRecord {
+  id: string;
+  actorId: string;
+  action: string;
+  targetType: string;
+  targetId: string;
+  summary: string;
+  createdAt: string;
+}
+
+export interface AdminShortfallRecord {
+  paymentId: string;
+  userId: string;
+  status: ReversalShortfallStatus;
+  originalAmountEgp: number;
+  reversedAmountEgp: number;
+  recoveredAmountEgp: number;
+  outstandingAmountEgp: number;
+  createdAt: string;
+  updatedAt: string;
+  closedAt: string | null;
+}
+
+export interface AdminReviewRecord {
+  id: string;
+  matchId: string;
+  jobId: string;
+  customerId: string;
+  providerId: string;
+  rating: number;
+  comment: string;
+  isHidden: boolean;
+  moderationNote: string | null;
+  createdAt: string;
 }
 
 export interface FirestoreAdminOperationsBackend {
@@ -232,6 +321,22 @@ export interface FirestoreAdminOperationsBackend {
     actor: AdminActorIdentity;
     idempotencyKey?: string;
     batchLimit?: number;
+    cursorJobId?: string;
+    cursorPromoId?: string;
+    cursorJob?: string;
+    cursorPromo?: string;
+    nowIso?: string;
+  }): Promise<AdminOpResult<AdminMaintenanceRunResult>>;
+
+  runScheduledMaintenance(params: {
+    schedulerEmail: string;
+    schedulerSub?: string;
+    idempotencyKey?: string;
+    batchLimit?: number;
+    cursorJobId?: string;
+    cursorPromoId?: string;
+    cursorJob?: string;
+    cursorPromo?: string;
     nowIso?: string;
   }): Promise<AdminOpResult<AdminMaintenanceRunResult>>;
 
@@ -258,16 +363,122 @@ export interface FirestoreAdminOperationsBackend {
   grantPromotion(params: {
     actor: AdminActorIdentity;
     targetUserId: string;
-    targetRole: 'CUSTOMER' | 'PROVIDER';
-    code: string;
-    discountType: 'FREE_MATCH' | 'FIXED_EGP';
-    valueEgp: number;
-    validDays: number;
+    audience?: PromotionAudience;
+    targetRole?: 'CUSTOMER' | 'PROVIDER';
+    quantity?: number;
+    validFrom?: string;
+    validTo?: string;
+    validDays?: number;
+    note?: string;
     titleAr?: string;
     titleEn?: string;
+    code?: unknown;
+    discountType?: unknown;
     idempotencyKey: string;
     nowIso?: string;
-  }): Promise<AdminOpResult<{ duplicate: boolean; promotion: PersistedPromotionRecord }>>;
+  }): Promise<
+    AdminOpResult<{
+      duplicate: boolean;
+      grantGroupId: string;
+      grantedCount: number;
+      promotions: PersistedPromotionRecord[];
+      promotion: PersistedPromotionRecord;
+    }>
+  >;
+
+  getOverview(params: {
+    actor: AdminActorIdentity;
+    nowIso?: string;
+  }): Promise<AdminOpResult<AdminOverviewSummary>>;
+
+  listAccounts(params: {
+    actor: AdminActorIdentity;
+    role?: string;
+    status?: string;
+    search?: string;
+    limit?: number;
+  }): Promise<AdminOpResult<{ accounts: AdminAccountSummaryRecord[] }>>;
+
+  listFeeConfigs(params: {
+    actor: AdminActorIdentity;
+  }): Promise<AdminOpResult<{ feeConfigs: PersistedFeeConfigRecord[] }>>;
+
+  listAuditLogs(params: {
+    actor: AdminActorIdentity;
+    limit?: number;
+  }): Promise<AdminOpResult<{ auditLogs: AdminAuditLogRecord[] }>>;
+
+  listPromotions(params: {
+    actor: AdminActorIdentity;
+    targetUserId?: string;
+    status?: string;
+    limit?: number;
+  }): Promise<AdminOpResult<{ promotions: PersistedPromotionRecord[] }>>;
+
+  listShortfalls(params: {
+    actor: AdminActorIdentity;
+    limit?: number;
+  }): Promise<AdminOpResult<{ shortfalls: AdminShortfallRecord[] }>>;
+
+  listCategories(params: {
+    actor: AdminActorIdentity;
+  }): Promise<AdminOpResult<{ categories: ServiceCategory[] }>>;
+
+  listCategoryRequests(params: {
+    actor: AdminActorIdentity;
+    limit?: number;
+  }): Promise<AdminOpResult<{ requests: CategoryChangeRequest[] }>>;
+
+  listReclassificationRequests(params: {
+    actor: AdminActorIdentity;
+    limit?: number;
+  }): Promise<AdminOpResult<{ requests: ProviderReclassificationRequest[] }>>;
+
+  listReviews(params: {
+    actor: AdminActorIdentity;
+    limit?: number;
+  }): Promise<AdminOpResult<{ reviews: AdminReviewRecord[] }>>;
+
+  updateCategoryConfig(params: {
+    actor: AdminActorIdentity;
+    categoryId: string;
+    isActive?: boolean;
+    openWindowMinutes?: number | null;
+    nowIso?: string;
+  }): Promise<AdminOpResult<{ category: ServiceCategory }>>;
+
+  decideCategoryRequest(params: {
+    actor: AdminActorIdentity;
+    requestId: string;
+    approve: boolean;
+    adminNote?: string;
+    nowIso?: string;
+  }): Promise<AdminOpResult<{ request: CategoryChangeRequest }>>;
+
+  initiateReclassification(params: {
+    actor: AdminActorIdentity;
+    providerId: string;
+    targetProviderType: ProviderType;
+    targetActivityType: ActivityType;
+    reason: string;
+    nowIso?: string;
+  }): Promise<AdminOpResult<{ request: ProviderReclassificationRequest }>>;
+
+  decideReclassification(params: {
+    actor: AdminActorIdentity;
+    requestId: string;
+    approve: boolean;
+    adminNote?: string;
+    nowIso?: string;
+  }): Promise<AdminOpResult<{ request: ProviderReclassificationRequest }>>;
+
+  toggleReviewVisibility(params: {
+    actor: AdminActorIdentity;
+    reviewId: string;
+    hide: boolean;
+    moderationNote?: string;
+    nowIso?: string;
+  }): Promise<AdminOpResult<{ review: AdminReviewRecord }>>;
 }
 
 function normalizeEmail(email: string | undefined | null): string {
@@ -330,12 +541,15 @@ function buildFeeConfigDocId(params: {
   return raw.slice(0, 120);
 }
 
+const DEFAULT_MIN_TOPUP_EGP = 20;
+const DEFAULT_MAX_TOPUP_EGP = 50_000;
+
 const DEFAULT_PLATFORM_SETTINGS: Omit<PersistedPlatformSettingsRecord, 'updatedAt' | 'updatedBy'> = {
-  jobOpenWindowMinutes: 30,
-  communicationWindowHours: 24,
-  minTopUpEgp: 50,
-  defaultCustomerFeeEgp: 25,
-  defaultProviderFeeEgp: 35,
+  jobOpenWindowMinutes: 15,
+  communicationWindowHours: 48,
+  minTopUpEgp: DEFAULT_MIN_TOPUP_EGP,
+  defaultCustomerFeeEgp: 20,
+  defaultProviderFeeEgp: 20,
 };
 
 const DEFAULT_PAYMENT_GATEWAY_CONFIG: Omit<
@@ -344,8 +558,8 @@ const DEFAULT_PAYMENT_GATEWAY_CONFIG: Omit<
 > = {
   cardEnabled: true,
   walletEnabled: false,
-  minTopUpEgp: 10,
-  maxTopUpEgp: 50_000,
+  minTopUpEgp: DEFAULT_MIN_TOPUP_EGP,
+  maxTopUpEgp: DEFAULT_MAX_TOPUP_EGP,
   sandboxNoticeEn: 'Online card top-ups are processed via Paymob Egypt.',
   sandboxNoticeAr: 'تتم معالجة شحن المحفظة بالبطاقات عبر Paymob مصر.',
 };
@@ -946,6 +1160,7 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     }
 
     const settingsRef = this.db.doc('platform_settings/global');
+    const paymentConfigRef = this.db.doc('platform_settings/payment_config');
     const auditId = `aud_set_${shortSha256(`${nowIso}:${JSON.stringify(params)}`, 24)}`;
     const auditRef = this.db.doc(`audit_logs/${auditId}`);
 
@@ -955,8 +1170,31 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
           const authz = await this.verifyActorInTx(tx, params.actor, 'settings:manage');
           if (!authz.ok) return authz;
 
-          const snap = await tx.get(settingsRef);
+          const [snap, paymentConfigSnap] = await Promise.all([
+            tx.get(settingsRef),
+            tx.get(paymentConfigRef),
+          ]);
           const current = snap.exists ? snap.data() ?? {} : {};
+          const paymentCurrent = paymentConfigSnap.exists ? paymentConfigSnap.data() ?? {} : {};
+          const currentMaxTopUp = Number.isFinite(Number(paymentCurrent.maxTopUpEgp))
+            ? fromCents(toCents(Number(paymentCurrent.maxTopUpEgp)))
+            : DEFAULT_MAX_TOPUP_EGP;
+
+          const nextMinTopUp = fromCents(
+            toCents(
+              params.minTopUpEgp ??
+                Number(current.minTopUpEgp ?? DEFAULT_PLATFORM_SETTINGS.minTopUpEgp)
+            )
+          );
+          if (nextMinTopUp > currentMaxTopUp) {
+            return {
+              ok: false as const,
+              httpStatus: 400,
+              code: 'INVALID_PLATFORM_SETTING',
+              messageEn: `minTopUpEgp (${nextMinTopUp}) cannot exceed configured maxTopUpEgp (${currentMaxTopUp}).`,
+              messageAr: 'الحد الأدنى للشحن لا يمكن أن يتجاوز الحد الأقصى للشحن.',
+            };
+          }
 
           const merged: PersistedPlatformSettingsRecord = {
             jobOpenWindowMinutes: Math.round(
@@ -970,12 +1208,7 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
                     DEFAULT_PLATFORM_SETTINGS.communicationWindowHours
                 )
             ),
-            minTopUpEgp: fromCents(
-              toCents(
-                params.minTopUpEgp ??
-                  Number(current.minTopUpEgp ?? DEFAULT_PLATFORM_SETTINGS.minTopUpEgp)
-              )
-            ),
+            minTopUpEgp: nextMinTopUp,
             defaultCustomerFeeEgp: fromCents(
               toCents(
                 params.defaultCustomerFeeEgp ??
@@ -1036,30 +1269,38 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     }>
   > {
     const configRef = this.db.doc('platform_settings/payment_config');
+    const globalRef = this.db.doc('platform_settings/global');
     const retryRes = await runWithContentionRetry(
       () =>
         this.db.runTransaction(async (tx) => {
           const authz = await this.verifyActorInTx(tx, params.actor, 'payments:manage');
           if (!authz.ok) return authz;
 
-          const snap = await tx.get(configRef);
+          const [snap, globalSnap] = await Promise.all([tx.get(configRef), tx.get(globalRef)]);
           const raw = snap.exists ? snap.data() ?? {} : {};
+          const globalData = globalSnap.exists ? globalSnap.data() ?? {} : {};
+          const envNow = this.envSource();
+          const envCardDefault = (envNow.PAYMOB_CARD_ENABLED ?? 'true').trim().toLowerCase() !== 'false';
+          const envWalletDefault = (envNow.PAYMOB_WALLET_ENABLED ?? 'false').trim().toLowerCase() === 'true';
           const nowIso = new Date().toISOString();
+
+          // platform_settings/global is the authoritative owner of minTopUpEgp;
+          // fall back to payment_config only if legacy doc has not been migrated yet.
+          const resolvedMin = Number.isFinite(Number(globalData.minTopUpEgp))
+            ? fromCents(toCents(Number(globalData.minTopUpEgp)))
+            : Number.isFinite(Number(raw.minTopUpEgp))
+            ? fromCents(toCents(Number(raw.minTopUpEgp)))
+            : DEFAULT_MIN_TOPUP_EGP;
+
           const config: PersistedPaymentGatewayConfig = {
             cardEnabled:
-              typeof raw.cardEnabled === 'boolean'
-                ? raw.cardEnabled
-                : DEFAULT_PAYMENT_GATEWAY_CONFIG.cardEnabled,
+              typeof raw.cardEnabled === 'boolean' ? raw.cardEnabled : envCardDefault,
             walletEnabled:
-              typeof raw.walletEnabled === 'boolean'
-                ? raw.walletEnabled
-                : DEFAULT_PAYMENT_GATEWAY_CONFIG.walletEnabled,
-            minTopUpEgp: Number.isFinite(Number(raw.minTopUpEgp))
-              ? fromCents(toCents(Number(raw.minTopUpEgp)))
-              : DEFAULT_PAYMENT_GATEWAY_CONFIG.minTopUpEgp,
+              typeof raw.walletEnabled === 'boolean' ? raw.walletEnabled : envWalletDefault,
+            minTopUpEgp: resolvedMin,
             maxTopUpEgp: Number.isFinite(Number(raw.maxTopUpEgp))
               ? fromCents(toCents(Number(raw.maxTopUpEgp)))
-              : DEFAULT_PAYMENT_GATEWAY_CONFIG.maxTopUpEgp,
+              : DEFAULT_MAX_TOPUP_EGP,
             sandboxNoticeEn:
               typeof raw.sandboxNoticeEn === 'string' && raw.sandboxNoticeEn.trim()
                 ? raw.sandboxNoticeEn
@@ -1077,7 +1318,14 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             httpStatus: 200,
             data: {
               config,
-              runtimeStatus: getPublicPaymobConfigStatus(this.envSource()),
+              runtimeStatus: getPublicPaymobConfigStatus(envNow, {
+                minTopUpEgp: config.minTopUpEgp,
+                maxTopUpEgp: config.maxTopUpEgp,
+                cardEnabled: config.cardEnabled,
+                walletEnabled: config.walletEnabled,
+                sandboxNoticeEn: config.sandboxNoticeEn,
+                sandboxNoticeAr: config.sandboxNoticeAr,
+              }),
             },
           };
         }),
@@ -1113,7 +1361,28 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
       }
     }
 
+    if (patch.cardEnabled !== undefined && typeof patch.cardEnabled !== 'boolean') {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_PAYMENT_CONFIG',
+        messageEn: 'cardEnabled must be a boolean value.',
+        messageAr: 'قيمة تفعيل الدفع بالبطاقات غير صالحة.',
+      };
+    }
+
+    if (patch.walletEnabled !== undefined && typeof patch.walletEnabled !== 'boolean') {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_PAYMENT_CONFIG',
+        messageEn: 'walletEnabled must be a boolean value.',
+        messageAr: 'قيمة تفعيل المحافظ الإلكترونية غير صالحة.',
+      };
+    }
+
     const configRef = this.db.doc('platform_settings/payment_config');
+    const globalRef = this.db.doc('platform_settings/global');
     const auditId = `aud_paycfg_${shortSha256(`${nowIso}:${JSON.stringify(patch)}`, 24)}`;
     const auditRef = this.db.doc(`audit_logs/${auditId}`);
 
@@ -1123,23 +1392,31 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
           const authz = await this.verifyActorInTx(tx, params.actor, 'payments:manage');
           if (!authz.ok) return authz;
 
-          const snap = await tx.get(configRef);
+          const [snap, globalSnap] = await Promise.all([tx.get(configRef), tx.get(globalRef)]);
           const current = snap.exists ? snap.data() ?? {} : {};
+          const globalCurrent = globalSnap.exists ? globalSnap.data() ?? {} : {};
+          const envNow = this.envSource();
+          const envCardDefault = (envNow.PAYMOB_CARD_ENABLED ?? 'true').trim().toLowerCase() !== 'false';
+          const envWalletDefault = (envNow.PAYMOB_WALLET_ENABLED ?? 'false').trim().toLowerCase() === 'true';
+
+          const existingMin = Number.isFinite(Number(globalCurrent.minTopUpEgp))
+            ? Number(globalCurrent.minTopUpEgp)
+            : Number.isFinite(Number(current.minTopUpEgp))
+            ? Number(current.minTopUpEgp)
+            : DEFAULT_MIN_TOPUP_EGP;
 
           const nextMin =
-            patch.minTopUpEgp !== undefined
-              ? Number(patch.minTopUpEgp)
-              : Number(current.minTopUpEgp ?? DEFAULT_PAYMENT_GATEWAY_CONFIG.minTopUpEgp);
+            patch.minTopUpEgp !== undefined ? Number(patch.minTopUpEgp) : existingMin;
           const nextMax =
             patch.maxTopUpEgp !== undefined
               ? Number(patch.maxTopUpEgp)
-              : Number(current.maxTopUpEgp ?? DEFAULT_PAYMENT_GATEWAY_CONFIG.maxTopUpEgp);
+              : Number(current.maxTopUpEgp ?? DEFAULT_MAX_TOPUP_EGP);
 
           if (
             !Number.isFinite(nextMin) ||
             !Number.isFinite(nextMax) ||
             nextMin < 1 ||
-            nextMax > 50_000 ||
+            nextMax > DEFAULT_MAX_TOPUP_EGP ||
             nextMin > nextMax
           ) {
             return {
@@ -1157,13 +1434,13 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
                 ? patch.cardEnabled
                 : typeof current.cardEnabled === 'boolean'
                 ? current.cardEnabled
-                : DEFAULT_PAYMENT_GATEWAY_CONFIG.cardEnabled,
+                : envCardDefault,
             walletEnabled:
               typeof patch.walletEnabled === 'boolean'
                 ? patch.walletEnabled
                 : typeof current.walletEnabled === 'boolean'
                 ? current.walletEnabled
-                : DEFAULT_PAYMENT_GATEWAY_CONFIG.walletEnabled,
+                : envWalletDefault,
             minTopUpEgp: fromCents(toCents(nextMin)),
             maxTopUpEgp: fromCents(toCents(nextMax)),
             sandboxNoticeEn:
@@ -1191,9 +1468,56 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             patch.sandboxNoticeAr !== undefined;
 
           if (hasMutablePatch) {
+            // Single-source-of-truth: store minTopUpEgp ONLY in platform_settings/global
+            if (patch.minTopUpEgp !== undefined) {
+              const globalMerged: PersistedPlatformSettingsRecord = {
+                jobOpenWindowMinutes: Math.round(
+                  Number(
+                    globalCurrent.jobOpenWindowMinutes ??
+                      DEFAULT_PLATFORM_SETTINGS.jobOpenWindowMinutes
+                  )
+                ),
+                communicationWindowHours: Math.round(
+                  Number(
+                    globalCurrent.communicationWindowHours ??
+                      DEFAULT_PLATFORM_SETTINGS.communicationWindowHours
+                  )
+                ),
+                minTopUpEgp: merged.minTopUpEgp,
+                defaultCustomerFeeEgp: fromCents(
+                  toCents(
+                    Number(
+                      globalCurrent.defaultCustomerFeeEgp ??
+                        DEFAULT_PLATFORM_SETTINGS.defaultCustomerFeeEgp
+                    )
+                  )
+                ),
+                defaultProviderFeeEgp: fromCents(
+                  toCents(
+                    Number(
+                      globalCurrent.defaultProviderFeeEgp ??
+                        DEFAULT_PLATFORM_SETTINGS.defaultProviderFeeEgp
+                    )
+                  )
+                ),
+                updatedAt: nowIso,
+                updatedBy: authz.actorId,
+              };
+              tx.set(globalRef, {
+                ...globalMerged,
+                updatedAt: this.toTimestamp(nowIso),
+              });
+            }
+
+            // Store gateway operational config in platform_settings/payment_config WITHOUT duplicate minTopUpEgp
             tx.set(configRef, {
-              ...merged,
+              cardEnabled: merged.cardEnabled,
+              walletEnabled: merged.walletEnabled,
+              maxTopUpEgp: merged.maxTopUpEgp,
+              sandboxNoticeEn: merged.sandboxNoticeEn,
+              sandboxNoticeAr: merged.sandboxNoticeAr,
               updatedAt: this.toTimestamp(nowIso),
+              updatedBy: merged.updatedBy,
             });
 
             tx.set(auditRef, {
@@ -1213,7 +1537,14 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             data: {
               allowed: true,
               config: merged,
-              runtimeStatus: getPublicPaymobConfigStatus(this.envSource()),
+              runtimeStatus: getPublicPaymobConfigStatus(envNow, {
+                minTopUpEgp: merged.minTopUpEgp,
+                maxTopUpEgp: merged.maxTopUpEgp,
+                cardEnabled: merged.cardEnabled,
+                walletEnabled: merged.walletEnabled,
+                sandboxNoticeEn: merged.sandboxNoticeEn,
+                sandboxNoticeAr: merged.sandboxNoticeAr,
+              }),
             },
           };
         }),
@@ -1377,12 +1708,115 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
   //    - promotions(status ASC, validTo ASC, __name__ ASC) [Index #13]
   // ---------------------------------------------------------------------------
 
+  private encodeMaintenanceCursor(tsIso: string, id: string): string {
+    return Buffer.from(JSON.stringify({ ts: tsIso, id }), 'utf8').toString('base64url');
+  }
+
+  private decodeMaintenanceCursor(raw: string | undefined): { ts: string; id: string } | null {
+    if (!raw || typeof raw !== 'string') return null;
+    try {
+      const parsed = JSON.parse(Buffer.from(raw.trim(), 'base64url').toString('utf8')) as {
+        ts?: unknown;
+        id?: unknown;
+      };
+      if (
+        typeof parsed.ts === 'string' &&
+        Number.isFinite(Date.parse(parsed.ts)) &&
+        typeof parsed.id === 'string' &&
+        VALID_ID_REGEX.test(parsed.id)
+      ) {
+        return { ts: parsed.ts, id: parsed.id };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
   async runMaintenance(params: {
     actor: AdminActorIdentity;
     idempotencyKey?: string;
     batchLimit?: number;
+    cursorJobId?: string;
+    cursorPromoId?: string;
+    cursorJob?: string;
+    cursorPromo?: string;
     nowIso?: string;
   }): Promise<AdminOpResult<AdminMaintenanceRunResult>> {
+    return this.executeMaintenanceSweep({
+      mode: 'ADMIN',
+      actor: params.actor,
+      idempotencyKey: params.idempotencyKey,
+      batchLimit: params.batchLimit,
+      cursorJobId: params.cursorJobId,
+      cursorPromoId: params.cursorPromoId,
+      cursorJob: params.cursorJob,
+      cursorPromo: params.cursorPromo,
+      nowIso: params.nowIso,
+    });
+  }
+
+  async runScheduledMaintenance(params: {
+    schedulerEmail: string;
+    schedulerSub?: string;
+    idempotencyKey?: string;
+    batchLimit?: number;
+    cursorJobId?: string;
+    cursorPromoId?: string;
+    cursorJob?: string;
+    cursorPromo?: string;
+    nowIso?: string;
+  }): Promise<AdminOpResult<AdminMaintenanceRunResult>> {
+    const cleanEmail = normalizeEmail(params.schedulerEmail);
+    if (!cleanEmail) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'FORBIDDEN_OIDC_CALLER',
+        messageEn: 'Verified scheduler service account email is required.',
+        messageAr: 'يلزم وجود بريد حساب الخدمة الموثق لتشغيل الصيانة المجدولة.',
+      };
+    }
+    return this.executeMaintenanceSweep({
+      mode: 'SCHEDULER',
+      schedulerActorId: `scheduler_${shortSha256(cleanEmail, 16)}`,
+      schedulerEmail: cleanEmail,
+      idempotencyKey: params.idempotencyKey,
+      batchLimit: params.batchLimit,
+      cursorJobId: params.cursorJobId,
+      cursorPromoId: params.cursorPromoId,
+      cursorJob: params.cursorJob,
+      cursorPromo: params.cursorPromo,
+      nowIso: params.nowIso,
+    });
+  }
+
+  private async executeMaintenanceSweep(
+    params:
+      | {
+          mode: 'ADMIN';
+          actor: AdminActorIdentity;
+          idempotencyKey?: string;
+          batchLimit?: number;
+          cursorJobId?: string;
+          cursorPromoId?: string;
+          cursorJob?: string;
+          cursorPromo?: string;
+          nowIso?: string;
+        }
+      | {
+          mode: 'SCHEDULER';
+          schedulerActorId: string;
+          schedulerEmail: string;
+          idempotencyKey?: string;
+          batchLimit?: number;
+          cursorJobId?: string;
+          cursorPromoId?: string;
+          cursorJob?: string;
+          cursorPromo?: string;
+          nowIso?: string;
+        }
+  ): Promise<AdminOpResult<AdminMaintenanceRunResult>> {
     const nowIso = params.nowIso ?? new Date().toISOString();
     const nowMs = Date.parse(nowIso);
     if (!Number.isFinite(nowMs)) {
@@ -1397,15 +1831,24 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
 
     const batchLimit = Math.max(1, Math.min(50, Math.round(params.batchLimit ?? 25)));
     const idemKey = clampString(params.idempotencyKey, 128);
+    const defaultActorId =
+      params.mode === 'ADMIN' ? params.actor.uid : params.schedulerActorId;
     const runId = idemKey
       ? `maint_${shortSha256(idemKey, 24)}`
-      : `maint_${shortSha256(`${params.actor.uid}:${nowIso}`, 24)}`;
+      : `maint_${shortSha256(`${defaultActorId}:${nowIso}`, 24)}`;
     const runRef = this.db.doc(`maintenance_runs/${runId}`);
 
     // Pre-check authorization & idempotent replay (resumable if prior run did not reach COMPLETED)
     const authAndReplay = await this.db.runTransaction(async (tx) => {
-      const authz = await this.verifyActorInTx(tx, params.actor, 'maintenance:run');
-      if (!authz.ok) return authz;
+      let actorId: string;
+      if (params.mode === 'ADMIN') {
+        const authz = await this.verifyActorInTx(tx, params.actor, 'maintenance:run');
+        if (!authz.ok) return authz;
+        actorId = authz.actorId;
+      } else {
+        actorId = params.schedulerActorId;
+      }
+
       const runSnap = await tx.get(runRef);
       if (idemKey && runSnap.exists) {
         const d = runSnap.data() ?? {};
@@ -1415,7 +1858,7 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             ok: true as const,
             replay: true as const,
             resumed: false,
-            actorId: authz.actorId,
+            actorId,
             result: {
               runId,
               duplicate: true,
@@ -1426,6 +1869,11 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
                 ? d.reconciliationJobIds.filter((x): x is string => typeof x === 'string')
                 : [],
               expiredCreditsCount: Number(d.expiredCreditsCount ?? 0),
+              cursorJobId: typeof d.cursorJobId === 'string' ? d.cursorJobId : null,
+              cursorPromoId: typeof d.cursorPromoId === 'string' ? d.cursorPromoId : null,
+              nextCursorJob: typeof d.nextCursorJob === 'string' ? d.nextCursorJob : null,
+              nextCursorPromo: typeof d.nextCursorPromo === 'string' ? d.nextCursorPromo : null,
+              hasMore: Boolean(d.hasMore),
             },
           };
         }
@@ -1433,7 +1881,7 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
           ok: true as const,
           replay: false as const,
           resumed: true,
-          actorId: authz.actorId,
+          actorId,
           priorExpiredJobs: Number(d.expiredJobsCount ?? 0),
           priorReleasedReservations: Number(d.releasedReservationsCount ?? 0),
           priorReconciliationFlagged: Number(d.reconciliationFlaggedCount ?? 0),
@@ -1444,10 +1892,10 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
         };
       }
 
-      // Mark run IN_PROGRESS so mid-batch interruption can be cleanly resumed on retry
       tx.set(runRef, {
         id: runId,
-        actorId: authz.actorId,
+        actorId,
+        triggerSource: params.mode,
         idempotencyKey: idemKey || runId,
         status: 'IN_PROGRESS',
         expiredJobsCount: 0,
@@ -1463,7 +1911,7 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
         ok: true as const,
         replay: false as const,
         resumed: false,
-        actorId: authz.actorId,
+        actorId,
         priorExpiredJobs: 0,
         priorReleasedReservations: 0,
         priorReconciliationFlagged: 0,
@@ -1483,16 +1931,51 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     const reconciliationJobIds = new Set<string>(authAndReplay.priorReconciliationJobIds);
     let expiredCreditsCount = authAndReplay.priorExpiredCredits;
 
-    // 7A. Expire stale OPEN jobs & atomically release active customer Match Fee reservations
-    //     STRICT INTEGRITY: Never mark a reservation RELEASED unless full wallet release succeeds!
-    const openJobsSnap = await this.db
+    // Resolve durable pagination cursors (supporting opaque base64url cursors or raw doc IDs)
+    let jobStartAfter: [unknown, string] | null = null;
+    const decodedJobCursor = this.decodeMaintenanceCursor(params.cursorJob);
+    if (decodedJobCursor) {
+      jobStartAfter = [this.toTimestamp(decodedJobCursor.ts), decodedJobCursor.id];
+    } else if (params.cursorJobId && VALID_ID_REGEX.test(params.cursorJobId.trim())) {
+      const cSnap = await this.db.doc(`jobs/${params.cursorJobId.trim()}`).get();
+      if (cSnap.exists && cSnap.data()?.updatedAt !== undefined) {
+        jobStartAfter = [cSnap.data()!.updatedAt, cSnap.id];
+      }
+    }
+
+    let promoStartAfter: [unknown, string] | null = null;
+    const decodedPromoCursor = this.decodeMaintenanceCursor(params.cursorPromo);
+    if (decodedPromoCursor) {
+      promoStartAfter = [this.toTimestamp(decodedPromoCursor.ts), decodedPromoCursor.id];
+    } else if (params.cursorPromoId && VALID_ID_REGEX.test(params.cursorPromoId.trim())) {
+      const pSnap = await this.db.doc(`promotions/${params.cursorPromoId.trim()}`).get();
+      if (pSnap.exists && pSnap.data()?.validTo !== undefined) {
+        promoStartAfter = [pSnap.data()!.validTo, pSnap.id];
+      }
+    }
+
+    // 7A. Expire stale OPEN jobs using verified composite index #9 (status ASC, updatedAt ASC, __name__ ASC)
+    let jobsQuery = this.db
       .collection('jobs')
       .where('status', '==', 'OPEN')
       .orderBy('updatedAt', 'asc')
-      .limit(batchLimit)
-      .get();
+      .orderBy('__name__', 'asc');
+    if (jobStartAfter && typeof jobsQuery.startAfter === 'function') {
+      jobsQuery = jobsQuery.startAfter(jobStartAfter[0], jobStartAfter[1]);
+    }
+    const openJobsSnap = await jobsQuery.limit(batchLimit + 1).get();
+    const hasMoreJobs = openJobsSnap.docs.length > batchLimit;
+    const jobPageDocs = hasMoreJobs ? openJobsSnap.docs.slice(0, batchLimit) : openJobsSnap.docs;
+    const lastJobDoc = hasMoreJobs ? jobPageDocs[jobPageDocs.length - 1] : null;
+    const nextCursorJobId = lastJobDoc ? lastJobDoc.id : null;
+    const nextCursorJob = lastJobDoc
+      ? this.encodeMaintenanceCursor(
+          toIsoString((lastJobDoc.data() ?? {}).updatedAt, nowIso),
+          lastJobDoc.id
+        )
+      : null;
 
-    for (const jobDoc of openJobsSnap.docs) {
+    for (const jobDoc of jobPageDocs) {
       const jd = jobDoc.data() ?? {};
       const expiresAtIso =
         typeof jd.expiresAt === 'string' ||
@@ -1501,7 +1984,9 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
           ? toIsoString(jd.expiresAt, '')
           : '';
       const createdAtIso = toIsoString(jd.createdAt, nowIso);
-      const openWindowMins = Number(jd.openWindowMinutes ?? 30);
+      const openWindowMins = Number(
+        jd.openWindowMinutes ?? DEFAULT_PLATFORM_SETTINGS.jobOpenWindowMinutes
+      );
       const effectiveExpiryMs = expiresAtIso
         ? Date.parse(expiresAtIso)
         : Date.parse(createdAtIso) + Math.max(1, openWindowMins) * 60_000;
@@ -1519,10 +2004,13 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
       const txOutcome = await runWithContentionRetry(
         () =>
           this.db.runTransaction(async (tx) => {
-            // Re-verify inside transaction that actor still holds active maintenance permission
-            const reAuth = await this.verifyActorInTx(tx, params.actor, 'maintenance:run');
-            if (!reAuth.ok) {
-              return { expired: false, released: false, flagged: false, authError: reAuth };
+            let txActorId = authAndReplay.actorId;
+            if (params.mode === 'ADMIN') {
+              const reAuth = await this.verifyActorInTx(tx, params.actor, 'maintenance:run');
+              if (!reAuth.ok) {
+                return { expired: false, released: false, flagged: false, authError: reAuth };
+              }
+              txActorId = reAuth.actorId;
             }
 
             const freshJobSnap = await tx.get(jobRef);
@@ -1534,7 +2022,6 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
               return { expired: false, released: false, flagged: false, authError: null };
             }
 
-            // Re-check expiration timestamp against fresh transactional document
             const freshExpIso =
               typeof freshJob.expiresAt === 'string' ||
               freshJob.expiresAt instanceof Date ||
@@ -1542,7 +2029,9 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
                 ? toIsoString(freshJob.expiresAt, '')
                 : '';
             const freshCreatedIso = toIsoString(freshJob.createdAt, nowIso);
-            const freshWindowMins = Number(freshJob.openWindowMinutes ?? 30);
+            const freshWindowMins = Number(
+              freshJob.openWindowMinutes ?? DEFAULT_PLATFORM_SETTINGS.jobOpenWindowMinutes
+            );
             const freshEffExpMs = freshExpIso
               ? Date.parse(freshExpIso)
               : Date.parse(freshCreatedIso) + Math.max(1, freshWindowMins) * 60_000;
@@ -1567,7 +2056,9 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
               VALID_ID_REGEX.test(String(resvSnap.data()!.promotionCreditId).trim())
                 ? String(resvSnap.data()!.promotionCreditId).trim()
                 : null;
-            const promoRef = earmarkedPromoId ? this.db.doc(`promotions/${earmarkedPromoId}`) : undefined;
+            const promoRef = earmarkedPromoId
+              ? this.db.doc(`promotions/${earmarkedPromoId}`)
+              : undefined;
             const promoSnap = promoRef ? await tx.get(promoRef) : undefined;
 
             const expectedFeeEgp =
@@ -1591,13 +2082,10 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
               promoSnap,
               triggerSource: 'MAINTENANCE_EXPIRE',
               releaseReason: 'JOB_EXPIRED_MAINTENANCE',
-              actorId: reAuth.actorId,
+              actorId: txActorId,
               nowDate: new Date(nowIso),
             });
 
-            // Always transition expired OPEN job to EXPIRED so providers can never accept an expired job.
-            // If reservation release hit a discrepancy, reservation stays RECONCILIATION_REQUIRED (NOT RELEASED)
-            // and the job carries `reservationReconciliationRequired: true` for finance ops.
             const nextJobDoc: Record<string, unknown> = {
               ...freshJob,
               status: 'EXPIRED',
@@ -1630,15 +2118,30 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     }
 
     // 7B. Expire stale ACTIVE promotions using verified composite index #13
-    const expiredPromosSnap = await this.db
+    let promosQuery = this.db
       .collection('promotions')
       .where('status', '==', 'ACTIVE')
       .where('validTo', '<=', this.toTimestamp(nowIso))
       .orderBy('validTo', 'asc')
-      .limit(batchLimit)
-      .get();
+      .orderBy('__name__', 'asc');
+    if (promoStartAfter && typeof promosQuery.startAfter === 'function') {
+      promosQuery = promosQuery.startAfter(promoStartAfter[0], promoStartAfter[1]);
+    }
+    const expiredPromosSnap = await promosQuery.limit(batchLimit + 1).get();
+    const hasMorePromos = expiredPromosSnap.docs.length > batchLimit;
+    const promoPageDocs = hasMorePromos
+      ? expiredPromosSnap.docs.slice(0, batchLimit)
+      : expiredPromosSnap.docs;
+    const lastPromoDoc = hasMorePromos ? promoPageDocs[promoPageDocs.length - 1] : null;
+    const nextCursorPromoId = lastPromoDoc ? lastPromoDoc.id : null;
+    const nextCursorPromo = lastPromoDoc
+      ? this.encodeMaintenanceCursor(
+          toIsoString((lastPromoDoc.data() ?? {}).validTo, nowIso),
+          lastPromoDoc.id
+        )
+      : null;
 
-    for (const promoDoc of expiredPromosSnap.docs) {
+    for (const promoDoc of promoPageDocs) {
       const promoRef = this.db.doc(`promotions/${promoDoc.id}`);
       const promoOutcome = await runWithContentionRetry(
         () =>
@@ -1650,6 +2153,7 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             tx.set(promoRef, {
               ...pd,
               status: 'EXPIRED',
+              earmarkedJobId: null,
               updatedAt: this.toTimestamp(nowIso),
             });
             return true;
@@ -1659,6 +2163,8 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
       if (promoOutcome.value) expiredCreditsCount += 1;
     }
 
+    const hasMore = hasMoreJobs || hasMorePromos;
+
     // 7C. Record durable COMPLETED maintenance run + immutable audit log
     const auditId = `aud_maint_${shortSha256(`${runId}:${nowIso}`, 24)}`;
     const auditRef = this.db.doc(`audit_logs/${auditId}`);
@@ -1667,6 +2173,7 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
       tx.set(runRef, {
         id: runId,
         actorId: authAndReplay.actorId,
+        triggerSource: params.mode,
         idempotencyKey: idemKey || runId,
         status: 'COMPLETED',
         expiredJobsCount,
@@ -1674,16 +2181,22 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
         reconciliationFlaggedCount,
         reconciliationJobIds: reconciliationIdsList,
         expiredCreditsCount,
+        cursorJobId: nextCursorJobId,
+        cursorPromoId: nextCursorPromoId,
+        nextCursorJob,
+        nextCursorPromo,
+        hasMore,
         executedAt: this.toTimestamp(nowIso),
         completedAt: this.toTimestamp(nowIso),
       });
       tx.set(auditRef, {
         id: auditId,
         actorId: authAndReplay.actorId,
-        action: 'ADMIN_MAINTENANCE_RUN',
+        action:
+          params.mode === 'SCHEDULER' ? 'SCHEDULED_MAINTENANCE_RUN' : 'ADMIN_MAINTENANCE_RUN',
         targetType: 'SYSTEM',
         targetId: runId,
-        summary: `Maintenance run ${runId}: expiredJobs=${expiredJobsCount}, releasedReservations=${releasedReservationsCount}, reconciliationFlagged=${reconciliationFlaggedCount}, expiredPromotions=${expiredCreditsCount}.`,
+        summary: `Maintenance run ${runId} (${params.mode}): expiredJobs=${expiredJobsCount}, releasedReservations=${releasedReservationsCount}, reconciliationFlagged=${reconciliationFlaggedCount}, expiredPromotions=${expiredCreditsCount}, hasMore=${hasMore}.`,
         createdAt: this.toTimestamp(nowIso),
       });
     });
@@ -1700,6 +2213,11 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
         reconciliationFlaggedCount,
         reconciliationJobIds: reconciliationIdsList,
         expiredCreditsCount,
+        cursorJobId: nextCursorJobId,
+        cursorPromoId: nextCursorPromoId,
+        nextCursorJob,
+        nextCursorPromo,
+        hasMore,
       },
     };
   }
@@ -2076,29 +2594,67 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
   }
 
   /**
-   * Trusted backend Admin SDK write path for `/promotions/{promoId}` following the established
-   * `adminGrantPromotionCredit` domain contract (`promotions:manage` RBAC for ADMIN/SUPER_ADMIN,
-   * `firebase-blueprint.json` `targetRole: 'CUSTOMER' | 'PROVIDER'`, integer piastres, composite
-   * index #14 duplicate active-code prevention, SHA-256 idempotency, and immutable audit log).
+   * Trusted backend Admin SDK write path for `/promotions/{promoId}` — Temporary Free-Match Credits ONLY.
+   * Zero coupon codes, zero FIXED_EGP discounts, zero bulk grants, zero post-grant revocation.
+   * Supports granting 1..20 FREE_MATCH gift credits to CUSTOMER, PROVIDER, or BOTH roles for a
+   * single user with explicit start/end validity window (`validFrom < validTo`), atomic
+   * idempotency (`grantGroupId`), and immutable audit logging.
    */
   async grantPromotion(params: {
     actor: AdminActorIdentity;
     targetUserId: string;
-    targetRole: 'CUSTOMER' | 'PROVIDER';
-    code: string;
-    discountType: 'FREE_MATCH' | 'FIXED_EGP';
-    valueEgp: number;
-    validDays: number;
+    audience?: PromotionAudience;
+    targetRole?: 'CUSTOMER' | 'PROVIDER';
+    quantity?: number;
+    validFrom?: string;
+    validTo?: string;
+    validDays?: number;
+    note?: string;
     titleAr?: string;
     titleEn?: string;
+    code?: unknown;
+    discountType?: unknown;
     idempotencyKey: string;
     nowIso?: string;
-  }): Promise<AdminOpResult<{ duplicate: boolean; promotion: PersistedPromotionRecord }>> {
+  }): Promise<
+    AdminOpResult<{
+      duplicate: boolean;
+      grantGroupId: string;
+      grantedCount: number;
+      promotions: PersistedPromotionRecord[];
+      promotion: PersistedPromotionRecord;
+    }>
+  > {
     const nowIso = params.nowIso ?? new Date().toISOString();
     const nowMs = Date.parse(nowIso);
     const targetUserId = clampString(params.targetUserId, 128);
-    const cleanCode = clampString(params.code, 32).toUpperCase();
     const idemKey = clampString(params.idempotencyKey, 128);
+
+    // Explicitly reject legacy coupon codes & FIXED_EGP discounts
+    if (typeof params.code === 'string' && params.code.trim().length > 0) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'PROMO_CODES_DISABLED',
+        messageEn: 'Coupon/promo codes are disabled. Grant Temporary Free-Match Gift Credits directly to a user.',
+        messageAr: 'أكواد الخصم غير مدعومة. يرجى منح رصيد هدية مطابقة مجانية مؤقت مباشرة لحساب المستخدم.',
+      };
+    }
+
+    if (
+      params.discountType !== undefined &&
+      params.discountType !== null &&
+      params.discountType !== '' &&
+      params.discountType !== 'FREE_MATCH'
+    ) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'FIXED_DISCOUNT_DISABLED',
+        messageEn: 'Only Temporary Free-Match Credits (FREE_MATCH) are supported.',
+        messageAr: 'يتم دعم رصيد المطابقة المجانية المؤقت (FREE_MATCH) فقط.',
+      };
+    }
 
     if (!targetUserId || !VALID_ID_REGEX.test(targetUserId)) {
       return {
@@ -2110,60 +2666,79 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
       };
     }
 
-    if (params.targetRole !== 'CUSTOMER' && params.targetRole !== 'PROVIDER') {
+    const audienceRaw = params.audience ?? params.targetRole;
+    if (
+      audienceRaw !== 'CUSTOMER' &&
+      audienceRaw !== 'PROVIDER' &&
+      audienceRaw !== 'BOTH'
+    ) {
       return {
         ok: false,
         httpStatus: 400,
-        code: 'INVALID_TARGET_ROLE',
-        messageEn: 'targetRole must be CUSTOMER or PROVIDER.',
-        messageAr: 'دور المستفيد يجب أن يكون عميل أو مقدم خدمة.',
+        code: 'INVALID_AUDIENCE',
+        messageEn: 'audience must be CUSTOMER, PROVIDER, or BOTH.',
+        messageAr: 'الفئة المستهدفة يجب أن تكون CUSTOMER أو PROVIDER أو BOTH.',
       };
     }
 
-    if (!/^[A-Z0-9_-]{3,32}$/.test(cleanCode)) {
+    const quantity = Math.round(Number(params.quantity ?? 1));
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 20) {
       return {
         ok: false,
         httpStatus: 400,
-        code: 'INVALID_PROMO_CODE',
-        messageEn: 'Promotion code must be 3–32 characters (A–Z, 0–9, _, -).',
-        messageAr: 'كود الرصيد يجب أن يتكون من 3 إلى 32 حرفاً (A–Z, 0–9, _, -).',
+        code: 'INVALID_QUANTITY',
+        messageEn: 'quantity must be an integer between 1 and 20.',
+        messageAr: 'عدد الطلبات المجانية يجب أن يكون رقماً صحيحاً بين 1 و20.',
       };
     }
 
-    if (params.discountType !== 'FREE_MATCH' && params.discountType !== 'FIXED_EGP') {
-      return {
-        ok: false,
-        httpStatus: 400,
-        code: 'INVALID_DISCOUNT_TYPE',
-        messageEn: 'discountType must be FREE_MATCH or FIXED_EGP.',
-        messageAr: 'نوع الخصم يجب أن يكون FREE_MATCH أو FIXED_EGP.',
-      };
-    }
-
-    let valueCents = 0;
-    if (params.discountType === 'FIXED_EGP') {
-      const parsedCents = toPiastresStrict(params.valueEgp);
-      if (parsedCents === null || parsedCents <= 0 || parsedCents > MAX_FEE_AMOUNT_EGP * 100) {
+    let validFromIso: string;
+    let validToIso: string;
+    if (params.validFrom || params.validTo) {
+      const fromMs = params.validFrom ? Date.parse(params.validFrom) : nowMs;
+      const toMs = params.validTo ? Date.parse(params.validTo) : NaN;
+      if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || fromMs >= toMs) {
         return {
           ok: false,
           httpStatus: 400,
-          code: 'INVALID_PROMO_VALUE',
-          messageEn: `Fixed credit value must be between 0.01 and ${MAX_FEE_AMOUNT_EGP} EGP.`,
-          messageAr: `قيمة الرصيد الثابت يجب أن تكون بين 0.01 و${MAX_FEE_AMOUNT_EGP} ج.م.`,
+          code: 'INVALID_VALIDITY',
+          messageEn: 'validFrom must be strictly earlier than validTo.',
+          messageAr: 'تاريخ البداية يجب أن يسبق تاريخ الانتهاء.',
         };
       }
-      valueCents = parsedCents;
-    }
-
-    const validDays = Math.round(Number(params.validDays));
-    if (!Number.isFinite(validDays) || validDays < 1 || validDays > 365) {
-      return {
-        ok: false,
-        httpStatus: 400,
-        code: 'INVALID_VALIDITY',
-        messageEn: 'Validity duration must be between 1 and 365 days.',
-        messageAr: 'مدة الصلاحية يجب أن تكون بين يوم واحد و365 يوماً.',
-      };
+      if (toMs <= nowMs) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: 'INVALID_VALIDITY',
+          messageEn: 'validTo must be in the future.',
+          messageAr: 'تاريخ الانتهاء يجب أن يكون في المستقبل.',
+        };
+      }
+      if (toMs - fromMs > 366 * 86_400_000) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: 'INVALID_VALIDITY',
+          messageEn: 'Validity window cannot exceed 365 days.',
+          messageAr: 'مدة الصلاحية لا يمكن أن تتجاوز 365 يوماً.',
+        };
+      }
+      validFromIso = new Date(fromMs).toISOString();
+      validToIso = new Date(toMs).toISOString();
+    } else {
+      const validDays = Math.round(Number(params.validDays ?? 0));
+      if (!Number.isFinite(validDays) || validDays < 1 || validDays > 365) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: 'INVALID_VALIDITY',
+          messageEn: 'Provide validFrom/validTo dates or validDays between 1 and 365.',
+          messageAr: 'يرجى تحديد تاريخي البداية والانتهاء أو مدة صلاحية بين 1 و365 يوماً.',
+        };
+      }
+      validFromIso = nowIso;
+      validToIso = new Date(nowMs + validDays * 86_400_000).toISOString();
     }
 
     if (idemKey.length < 3) {
@@ -2171,107 +2746,78 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
         ok: false,
         httpStatus: 400,
         code: 'MISSING_IDEMPOTENCY_KEY',
-        messageEn: 'An idempotencyKey (min 3 characters) is mandatory when granting promotions.',
-        messageAr: 'مفتاح عدم التكرار مطلوب عند منح الرصيد الترويجي.',
+        messageEn: 'An idempotencyKey (min 3 characters) is mandatory when granting free-match credits.',
+        messageAr: 'مفتاح عدم التكرار مطلوب عند منح رصيد المطابقة المجانية.',
       };
     }
 
-    const valueEgpNormalized = fromPiastresStrict(valueCents);
-    const titleAr =
-      clampString(params.titleAr, 140) ||
-      (params.discountType === 'FREE_MATCH'
-        ? 'رصيد منصي — مطابقة مجانية'
-        : `رصيد منصي ${valueEgpNormalized} ج.م`);
-    const titleEn =
-      clampString(params.titleEn, 140) ||
-      (params.discountType === 'FREE_MATCH'
-        ? 'Platform Credit — Free Match'
-        : `${valueEgpNormalized} EGP Platform Credit`);
-
+    const note = clampString(params.note, 240) || null;
+    const targetRoles: Array<'CUSTOMER' | 'PROVIDER'> =
+      audienceRaw === 'BOTH' ? ['CUSTOMER', 'PROVIDER'] : [audienceRaw];
+    const grantGroupId = `pgrp_${shortSha256(`${targetUserId}:${idemKey}`, 24)}`;
     const payloadHash = shortSha256(
       JSON.stringify({
         targetUserId,
-        targetRole: params.targetRole,
-        code: cleanCode,
-        discountType: params.discountType,
-        valueCents,
-        validDays,
+        audience: audienceRaw,
+        quantity,
+        validFromIso,
+        validToIso,
+        note,
       }),
       32
     );
 
-    const promoId = `promo_${shortSha256(`${targetUserId}:${cleanCode}:${idemKey}`, 24)}`;
-    const promoRef = this.db.doc(`promotions/${promoId}`);
+    const plannedItems: Array<{ promoId: string; role: 'CUSTOMER' | 'PROVIDER'; index: number }> = [];
+    for (const role of targetRoles) {
+      for (let i = 0; i < quantity; i += 1) {
+        const promoId = `promo_${shortSha256(`${grantGroupId}:${role}:${i}`, 24)}`;
+        plannedItems.push({ promoId, role, index: i });
+      }
+    }
+
     const userRef = this.db.doc(`users/${targetUserId}`);
-    const auditRef = this.db.doc(`audit_logs/aud_${promoId}`);
+    const auditRef = this.db.doc(`audit_logs/aud_${grantGroupId}`);
 
     const retryRes = await runWithContentionRetry(
-      async () => {
-        // Pre-tx duplicate active-code lookup using verified composite index #14
-        // promotions(code ASC, status ASC, targetUserId ASC, __name__ ASC)
-        const dupSnap = await this.db
-          .collection('promotions')
-          .where('code', '==', cleanCode)
-          .where('status', '==', 'ACTIVE')
-          .where('targetUserId', '==', targetUserId)
-          .limit(10)
-          .get();
-        const dupRefs = dupSnap.docs
-          .filter((d) => d.id !== promoId && VALID_ID_REGEX.test(d.id))
-          .map((d) => ({ id: d.id, ref: this.db.doc(`promotions/${d.id}`) }));
-
-        return this.db.runTransaction(async (tx) => {
+      () =>
+        this.db.runTransaction(async (tx) => {
           const authz = await this.verifyActorInTx(tx, params.actor, 'promotions:manage');
           if (!authz.ok) return authz;
 
-          const [existingPromoSnap, userSnap, ...dupTxSnaps] = await Promise.all([
-            tx.get(promoRef),
+          const [userSnap, ...existingPromoSnaps] = await Promise.all([
             tx.get(userRef),
-            ...dupRefs.map((entry) => tx.get(entry.ref)),
+            ...plannedItems.map((item) => tx.get(this.db.doc(`promotions/${item.promoId}`))),
           ]);
 
-          if (existingPromoSnap.exists && existingPromoSnap.data()) {
-            const existing = existingPromoSnap.data()!;
-            if (existing.payloadHash && existing.payloadHash !== payloadHash) {
+          const firstExistingSnap = existingPromoSnaps[0];
+          if (firstExistingSnap?.exists && firstExistingSnap.data()) {
+            const firstExisting = firstExistingSnap.data()!;
+            if (firstExisting.payloadHash && firstExisting.payloadHash !== payloadHash) {
               return {
                 ok: false as const,
                 httpStatus: 409,
                 code: 'IDEMPOTENCY_KEY_CONFLICT',
-                messageEn: `Idempotency key "${idemKey}" was already used with different promotion parameters.`,
-                messageAr: 'مفتاح عدم التكرار مستخدم مسبقاً ببيانات عرض ترويجي مختلفة.',
+                messageEn: `Idempotency key "${idemKey}" was already used with different grant parameters.`,
+                messageAr: 'مفتاح عدم التكرار مستخدم مسبقاً ببيانات هدية مختلفة.',
               };
             }
-            const existingTargetRole: 'CUSTOMER' | 'PROVIDER' =
-              existing.targetRole === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER';
-            const existingDiscountType: 'FIXED_EGP' | 'FREE_MATCH' =
-              existing.discountType === 'FREE_MATCH' ? 'FREE_MATCH' : 'FIXED_EGP';
-            const existingStatus: 'ACTIVE' | 'USED' | 'EXPIRED' | 'REVOKED' =
-              existing.status === 'USED' ||
-              existing.status === 'EXPIRED' ||
-              existing.status === 'REVOKED'
-                ? existing.status
-                : 'ACTIVE';
-            const replayPromo: PersistedPromotionRecord = {
-              id: promoId,
-              code: String(existing.code ?? cleanCode),
-              targetRole: existingTargetRole,
-              targetUserId: String(existing.targetUserId ?? targetUserId),
-              discountType: existingDiscountType,
-              value: Number(existing.value ?? 0),
-              titleAr: String(existing.titleAr ?? titleAr),
-              titleEn: String(existing.titleEn ?? titleEn),
-              status: existingStatus,
-              validFrom: toIsoString(existing.validFrom, nowIso),
-              validTo: toIsoString(existing.validTo, nowIso),
-              createdAt: toIsoString(existing.createdAt, nowIso),
-              updatedAt: toIsoString(existing.updatedAt, nowIso),
-            };
+            const replayedPromos: PersistedPromotionRecord[] = [];
+            for (let i = 0; i < existingPromoSnaps.length; i += 1) {
+              const snap = existingPromoSnaps[i];
+              if (!snap?.exists || !snap.data()) continue;
+              replayedPromos.push(
+                this.deserializePromotion(plannedItems[i].promoId, snap.data()!, nowIso)
+              );
+            }
             return {
               ok: true as const,
               httpStatus: 200,
               data: {
                 duplicate: true,
-                promotion: replayPromo,
+                grantGroupId,
+                grantedCount: replayedPromos.length,
+                promotions: replayedPromos,
+                promotion: replayedPromos[0],
               },
             };
           }
@@ -2286,53 +2832,68 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             };
           }
 
-          // Re-verify duplicate active unexpired promotion with identical code inside tx
-          for (const snap of dupTxSnaps) {
-            if (!snap.exists || !snap.data()) continue;
-            const d = snap.data()!;
-            if (d.status !== 'ACTIVE') continue;
-            const vTo = toIsoString(d.validTo, '');
-            if (vTo && Date.parse(vTo) > nowMs) {
-              return {
-                ok: false as const,
-                httpStatus: 409,
-                code: 'DUPLICATE_ACTIVE_PROMO',
-                messageEn: `User "${targetUserId}" already holds an active credit with code ${cleanCode}.`,
-                messageAr: `هذا المستخدم لديه بالفعل رصيد نشط بنفس الكود (${cleanCode}).`,
-              };
-            }
+          const nowTs = this.toTimestamp(nowIso);
+          const validFromTs = this.toTimestamp(validFromIso);
+          const validToTs = this.toTimestamp(validToIso);
+          const createdPromotions: PersistedPromotionRecord[] = [];
+
+          for (const item of plannedItems) {
+            const defaultTitleAr =
+              item.role === 'CUSTOMER'
+                ? 'هدية مطابقة مجانية — طلب مجاني للعميل'
+                : 'هدية مطابقة مجانية — استقبال طلب مجاني للصنايعي';
+            const defaultTitleEn =
+              item.role === 'CUSTOMER'
+                ? 'Free-Match Gift Credit (Customer)'
+                : 'Free-Match Gift Credit (Provider)';
+            const titleAr = clampString(params.titleAr, 140) || defaultTitleAr;
+            const titleEn = clampString(params.titleEn, 140) || defaultTitleEn;
+
+            tx.set(this.db.doc(`promotions/${item.promoId}`), {
+              id: item.promoId,
+              targetRole: item.role,
+              targetUserId,
+              discountType: 'FREE_MATCH',
+              titleAr,
+              titleEn,
+              ...(note ? { note } : {}),
+              grantGroupId,
+              status: 'ACTIVE',
+              validFrom: validFromTs,
+              validTo: validToTs,
+              idempotencyKey: idemKey,
+              payloadHash,
+              grantedBy: authz.actorId,
+              createdAt: nowTs,
+              updatedAt: nowTs,
+            });
+
+            createdPromotions.push({
+              id: item.promoId,
+              targetRole: item.role,
+              targetUserId,
+              discountType: 'FREE_MATCH',
+              titleAr,
+              titleEn,
+              note,
+              grantGroupId,
+              status: 'ACTIVE',
+              validFrom: validFromIso,
+              validTo: validToIso,
+              usedAt: null,
+              usedOnMatchId: null,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            });
           }
 
-          const validToIso = new Date(nowMs + validDays * 86_400_000).toISOString();
-          const nowTs = this.toTimestamp(nowIso);
-          const validToTs = this.toTimestamp(validToIso);
-
-          tx.set(promoRef, {
-            id: promoId,
-            code: cleanCode,
-            targetRole: params.targetRole,
-            targetUserId,
-            discountType: params.discountType,
-            value: valueEgpNormalized,
-            titleAr,
-            titleEn,
-            status: 'ACTIVE',
-            validFrom: nowTs,
-            validTo: validToTs,
-            idempotencyKey: idemKey,
-            payloadHash,
-            grantedBy: authz.actorId,
-            createdAt: nowTs,
-            updatedAt: nowTs,
-          });
-
           tx.set(auditRef, {
-            id: `aud_${promoId}`,
+            id: `aud_${grantGroupId}`,
             actorId: authz.actorId,
             action: 'PROMOTION_GRANTED',
             targetType: 'PROMOTION',
-            targetId: promoId,
-            summary: `Admin ${authz.actorId} granted ${params.discountType} (${valueEgpNormalized} EGP, code=${cleanCode}, role=${params.targetRole}) to ${targetUserId} for ${validDays}d.`,
+            targetId: grantGroupId,
+            summary: `Admin ${authz.actorId} granted ${createdPromotions.length} temporary FREE_MATCH gift credit(s) (audience=${audienceRaw}, qty=${quantity}) to ${targetUserId} valid ${validFromIso}..${validToIso}.`,
             createdAt: nowTs,
           });
 
@@ -2341,28 +2902,1135 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             httpStatus: 201,
             data: {
               duplicate: false,
-              promotion: {
-                id: promoId,
-                code: cleanCode,
-                targetRole: params.targetRole,
-                targetUserId,
-                discountType: params.discountType,
-                value: valueEgpNormalized,
-                titleAr,
-                titleEn,
-                status: 'ACTIVE' as const,
-                validFrom: nowIso,
-                validTo: validToIso,
-                createdAt: nowIso,
-                updatedAt: nowIso,
-              },
+              grantGroupId,
+              grantedCount: createdPromotions.length,
+              promotions: createdPromotions,
+              promotion: createdPromotions[0],
             },
           };
-        });
-      },
+        }),
       { maxAttempts: 5, baseDelayMs: 25, maxDelayMs: 600 }
     );
 
+    return retryRes.value;
+  }
+
+  private deserializePromotion(
+    id: string,
+    d: Record<string, unknown>,
+    fallbackIso: string
+  ): PersistedPromotionRecord {
+    const targetRole: 'CUSTOMER' | 'PROVIDER' =
+      d.targetRole === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER';
+    const status: 'ACTIVE' | 'USED' | 'EXPIRED' =
+      d.status === 'USED' || d.status === 'EXPIRED' ? d.status : 'ACTIVE';
+    return {
+      id,
+      targetRole,
+      targetUserId: String(d.targetUserId ?? ''),
+      discountType: 'FREE_MATCH',
+      titleAr:
+        typeof d.titleAr === 'string' && d.titleAr.trim()
+          ? d.titleAr.trim()
+          : targetRole === 'CUSTOMER'
+            ? 'هدية مطابقة مجانية — طلب مجاني للعميل'
+            : 'هدية مطابقة مجانية — استقبال طلب مجاني للصنايعي',
+      titleEn:
+        typeof d.titleEn === 'string' && d.titleEn.trim()
+          ? d.titleEn.trim()
+          : targetRole === 'CUSTOMER'
+            ? 'Free-Match Gift Credit (Customer)'
+            : 'Free-Match Gift Credit (Provider)',
+      note: typeof d.note === 'string' && d.note.trim() ? d.note.trim() : null,
+      grantGroupId:
+        typeof d.grantGroupId === 'string' && d.grantGroupId.trim() ? d.grantGroupId.trim() : null,
+      status,
+      validFrom: toIsoString(d.validFrom, fallbackIso),
+      validTo: toIsoString(d.validTo, fallbackIso),
+      usedAt: d.usedAt ? toIsoString(d.usedAt, fallbackIso) : null,
+      usedOnMatchId:
+        typeof d.usedOnMatchId === 'string' && d.usedOnMatchId.trim()
+          ? d.usedOnMatchId.trim()
+          : null,
+      createdAt: toIsoString(d.createdAt, fallbackIso),
+      updatedAt: toIsoString(d.updatedAt, fallbackIso),
+    };
+  }
+
+  private async verifyActorForRead(
+    actor: AdminActorIdentity,
+    requiredPermission: AdminPermission
+  ): Promise<
+    | { ok: true; actorId: string; role: AdminRole }
+    | { ok: false; httpStatus: number; code: string; messageEn: string; messageAr: string }
+  > {
+    if (!actor || !actor.uid || !VALID_ID_REGEX.test(actor.uid)) {
+      return {
+        ok: false,
+        httpStatus: 401,
+        code: 'UNAUTHENTICATED',
+        messageEn: 'Authentication is required.',
+        messageAr: 'يجب تسجيل الدخول.',
+      };
+    }
+    const [ownershipSnap, adminSnap, userSnap] = await Promise.all([
+      this.db.doc(FOUNDER_OWNERSHIP_DOC_PATH).get(),
+      this.db.doc(`admins/${actor.uid}`).get(),
+      this.db.doc(`users/${actor.uid}`).get(),
+    ]);
+    const authz = resolveAuthoritativeAdminRoleFromSnapshots({
+      actor,
+      ownershipSnap,
+      actorAdminSnap: adminSnap,
+      actorUserSnap: userSnap,
+      requiredPermission,
+    });
+    if (!authz.ok) return authz;
+    return { ok: true, actorId: actor.uid, role: authz.data.role };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 9. Authoritative Admin READ Endpoints (AUD-02)
+  // ---------------------------------------------------------------------------
+
+  async getOverview(params: {
+    actor: AdminActorIdentity;
+    nowIso?: string;
+  }): Promise<AdminOpResult<AdminOverviewSummary>> {
+    const authz = await this.verifyActorForRead(params.actor, 'audit:read');
+    if (!authz.ok) return authz;
+    const nowIso = params.nowIso ?? new Date().toISOString();
+
+    const [
+      settingsSnap,
+      payCfgSnap,
+      usersSnap,
+      openJobsSnap,
+      promosSnap,
+      shortfallsSnap,
+      catReqsSnap,
+      reclassSnap,
+    ] = await Promise.all([
+      this.db.doc('platform_settings/global').get(),
+      this.db.doc('payment_gateway_config/paymob').get(),
+      this.db.collection('users').limit(50).get(),
+      this.db.collection('jobs').where('status', '==', 'OPEN').limit(50).get(),
+      this.db.collection('promotions').where('status', '==', 'ACTIVE').limit(50).get(),
+      this.db.collection('payment_reversal_shortfalls').limit(50).get(),
+      this.db.collection('category_requests').limit(50).get(),
+      this.db.collection('reclassification_requests').limit(50).get(),
+    ]);
+
+    const sd = settingsSnap.exists ? settingsSnap.data() ?? {} : {};
+    const settings: PersistedPlatformSettingsRecord = {
+      jobOpenWindowMinutes: Number(
+        sd.jobOpenWindowMinutes ?? DEFAULT_PLATFORM_SETTINGS.jobOpenWindowMinutes
+      ),
+      communicationWindowHours: Number(
+        sd.communicationWindowHours ?? DEFAULT_PLATFORM_SETTINGS.communicationWindowHours
+      ),
+      minTopUpEgp: Number(sd.minTopUpEgp ?? DEFAULT_PLATFORM_SETTINGS.minTopUpEgp),
+      defaultCustomerFeeEgp: Number(
+        sd.defaultCustomerFeeEgp ?? DEFAULT_PLATFORM_SETTINGS.defaultCustomerFeeEgp
+      ),
+      defaultProviderFeeEgp: Number(
+        sd.defaultProviderFeeEgp ?? DEFAULT_PLATFORM_SETTINGS.defaultProviderFeeEgp
+      ),
+      updatedAt: toIsoString(sd.updatedAt, nowIso),
+      updatedBy: typeof sd.updatedBy === 'string' ? sd.updatedBy : 'system',
+    };
+
+    const pd = payCfgSnap.exists ? payCfgSnap.data() ?? {} : {};
+    const paymentConfig: PersistedPaymentGatewayConfig = {
+      cardEnabled:
+        typeof pd.cardEnabled === 'boolean'
+          ? pd.cardEnabled
+          : DEFAULT_PAYMENT_GATEWAY_CONFIG.cardEnabled,
+      walletEnabled:
+        typeof pd.walletEnabled === 'boolean'
+          ? pd.walletEnabled
+          : DEFAULT_PAYMENT_GATEWAY_CONFIG.walletEnabled,
+      minTopUpEgp: Number(pd.minTopUpEgp ?? settings.minTopUpEgp ?? DEFAULT_MIN_TOPUP_EGP),
+      maxTopUpEgp: Number(pd.maxTopUpEgp ?? DEFAULT_MAX_TOPUP_EGP),
+      sandboxNoticeEn:
+        typeof pd.sandboxNoticeEn === 'string' && pd.sandboxNoticeEn.trim()
+          ? pd.sandboxNoticeEn.trim()
+          : DEFAULT_PAYMENT_GATEWAY_CONFIG.sandboxNoticeEn,
+      sandboxNoticeAr:
+        typeof pd.sandboxNoticeAr === 'string' && pd.sandboxNoticeAr.trim()
+          ? pd.sandboxNoticeAr.trim()
+          : DEFAULT_PAYMENT_GATEWAY_CONFIG.sandboxNoticeAr,
+      updatedAt: toIsoString(pd.updatedAt, nowIso),
+      updatedBy: typeof pd.updatedBy === 'string' ? pd.updatedBy : 'system',
+    };
+
+    const openShortfalls = shortfallsSnap.docs.filter((d) => {
+      const st = d.data()?.status;
+      return st === 'OPEN_SHORTFALL' || st === 'PARTIALLY_RECOVERED';
+    }).length;
+    const pendingCategoryRequests = catReqsSnap.docs.filter(
+      (d) => d.data()?.status === 'PENDING_REVIEW'
+    ).length;
+    const pendingReclassifications = reclassSnap.docs.filter((d) => {
+      const st = d.data()?.status;
+      return st === 'PENDING_REVIEW' || st === 'AWAITING_PROVIDER_CONFIRMATION';
+    }).length;
+
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: {
+        settings,
+        paymentConfig,
+        paymentRuntimeStatus: getPublicPaymobConfigStatus(this.envSource()),
+        counts: {
+          accounts: usersSnap.docs.length,
+          openJobs: openJobsSnap.docs.length,
+          activePromotions: promosSnap.docs.filter((d) => d.data()?.discountType === 'FREE_MATCH')
+            .length,
+          openShortfalls,
+          pendingCategoryRequests,
+          pendingReclassifications,
+        },
+      },
+    };
+  }
+
+  async listAccounts(params: {
+    actor: AdminActorIdentity;
+    role?: string;
+    status?: string;
+    search?: string;
+    limit?: number;
+  }): Promise<AdminOpResult<{ accounts: AdminAccountSummaryRecord[] }>> {
+    const authz = await this.verifyActorForRead(params.actor, 'accounts:manage');
+    if (!authz.ok) return authz;
+    const fallbackIso = new Date().toISOString();
+    const safeLimit = Math.min(50, Math.max(1, Math.floor(Number(params.limit ?? 50) || 50)));
+    const usersSnap = await this.db.collection('users').limit(safeLimit).get();
+    const userDocs = usersSnap.docs.filter((d) => Boolean(d.data()));
+
+    const [privSnaps, walletSnaps] = await Promise.all([
+      Promise.all(userDocs.map((d) => this.db.doc(`users/${d.id}/private/info`).get())),
+      Promise.all(userDocs.map((d) => this.db.doc(`wallets/${d.id}`).get())),
+    ]);
+
+    const searchQ = (params.search ?? '').trim().toLowerCase();
+    const roleFilter = (params.role ?? '').trim().toUpperCase();
+    const statusFilter = (params.status ?? '').trim().toUpperCase();
+
+    const accounts: AdminAccountSummaryRecord[] = [];
+    userDocs.forEach((doc, idx) => {
+      const ud = doc.data()!;
+      const pd = privSnaps[idx]?.exists ? privSnaps[idx].data() ?? {} : {};
+      const wd = walletSnaps[idx]?.exists ? walletSnaps[idx].data() ?? {} : {};
+      const role: 'CUSTOMER' | 'PROVIDER' | 'ADMIN' =
+        ud.role === 'PROVIDER' ? 'PROVIDER' : ud.role === 'ADMIN' ? 'ADMIN' : 'CUSTOMER';
+      const accountStatus: AccountStatus = ud.accountStatus === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE';
+      const wCheck = extractValidWalletCents(wd);
+      const item: AdminAccountSummaryRecord = {
+        uid: doc.id,
+        displayName: String(ud.displayName ?? doc.id),
+        email: typeof pd.email === 'string' ? pd.email : '',
+        phone: typeof pd.phone === 'string' ? pd.phone : '',
+        role,
+        accountStatus,
+        kycStatus: typeof ud.kycStatus === 'string' ? ud.kycStatus : 'DRAFT',
+        profileReviewStatus:
+          typeof ud.profileReviewStatus === 'string' ? ud.profileReviewStatus : 'APPROVED',
+        suspensionReasonVisible:
+          typeof pd.suspensionReasonVisible === 'string' ? pd.suspensionReasonVisible : null,
+        providerType:
+          typeof ud.providerType === 'string' ? (ud.providerType as ProviderType) : undefined,
+        activityType:
+          typeof ud.activityType === 'string' ? (ud.activityType as ActivityType) : undefined,
+        primaryCategoryId:
+          typeof pd.primaryCategoryId === 'string' ? pd.primaryCategoryId : undefined,
+        secondaryCategoryIds: Array.isArray(pd.secondaryCategoryIds)
+          ? pd.secondaryCategoryIds.filter((x): x is string => typeof x === 'string')
+          : undefined,
+        workRegionIds: Array.isArray(pd.workRegionIds)
+          ? pd.workRegionIds.filter((x): x is string => typeof x === 'string')
+          : undefined,
+        isAvailable: typeof ud.isAvailable === 'boolean' ? ud.isAvailable : undefined,
+        wallet: wCheck.ok
+          ? wCheck.snapshot
+          : { bookBalance: 0, reservedBalance: 0, availableBalance: 0 },
+        createdAt: toIsoString(ud.createdAt, fallbackIso),
+        updatedAt: toIsoString(ud.updatedAt, fallbackIso),
+      };
+
+      if (roleFilter && roleFilter !== 'ALL' && item.role !== roleFilter) return;
+      if (statusFilter && statusFilter !== 'ALL' && item.accountStatus !== statusFilter) return;
+      if (
+        searchQ &&
+        !item.uid.toLowerCase().includes(searchQ) &&
+        !item.displayName.toLowerCase().includes(searchQ) &&
+        !item.email.toLowerCase().includes(searchQ) &&
+        !item.phone.toLowerCase().includes(searchQ)
+      ) {
+        return;
+      }
+      accounts.push(item);
+    });
+
+    return { ok: true, httpStatus: 200, data: { accounts } };
+  }
+
+  async listFeeConfigs(params: {
+    actor: AdminActorIdentity;
+  }): Promise<AdminOpResult<{ feeConfigs: PersistedFeeConfigRecord[] }>> {
+    const authz = await this.verifyActorForRead(params.actor, 'fees:manage');
+    if (!authz.ok) return authz;
+    const fallbackIso = new Date().toISOString();
+    const snap = await this.db.collection('fee_configs').limit(50).get();
+    const map = new Map<string, PersistedFeeConfigRecord>();
+    const seed = createInitialMarketplaceState();
+    for (const fc of seed.feeConfigs) {
+      const docId = buildFeeConfigDocId({
+        side: fc.side,
+        scope: fc.scope,
+        categoryId: fc.categoryId,
+        activityType: fc.activityType,
+      });
+      map.set(docId, {
+        id: docId,
+        side: fc.side,
+        scope: fc.scope,
+        categoryId: fc.categoryId,
+        activityType: fc.activityType,
+        amountEgp: fc.amountEgp,
+        updatedAt: fc.updatedAt,
+        updatedBy: 'seed',
+      });
+    }
+    for (const d of snap.docs) {
+      const data = d.data();
+      if (!data) continue;
+      map.set(d.id, {
+        id: d.id,
+        side: data.side === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER',
+        scope:
+          data.scope === 'CATEGORY_OVERRIDE' ||
+          data.scope === 'PARENT_OVERRIDE' ||
+          data.scope === 'ACTIVITY_DEFAULT'
+            ? data.scope
+            : 'GENERAL_DEFAULT',
+        categoryId: typeof data.categoryId === 'string' ? data.categoryId : null,
+        activityType:
+          data.activityType === 'SERVICES' || data.activityType === 'PRODUCTS_AND_GOODS'
+            ? data.activityType
+            : null,
+        amountEgp: Number(data.amountEgp ?? 20),
+        updatedAt: toIsoString(data.updatedAt, fallbackIso),
+        updatedBy: typeof data.updatedBy === 'string' ? data.updatedBy : 'admin',
+      });
+    }
+    return { ok: true, httpStatus: 200, data: { feeConfigs: Array.from(map.values()) } };
+  }
+
+  async listAuditLogs(params: {
+    actor: AdminActorIdentity;
+    limit?: number;
+  }): Promise<AdminOpResult<{ auditLogs: AdminAuditLogRecord[] }>> {
+    const authz = await this.verifyActorForRead(params.actor, 'audit:read');
+    if (!authz.ok) return authz;
+    const fallbackIso = new Date().toISOString();
+    const safeLimit = Math.min(50, Math.max(1, Math.floor(Number(params.limit ?? 50) || 50)));
+    const snap = await this.db
+      .collection('audit_logs')
+      .orderBy('createdAt', 'desc')
+      .limit(safeLimit)
+      .get();
+    const auditLogs: AdminAuditLogRecord[] = snap.docs
+      .filter((d) => Boolean(d.data()))
+      .map((d) => {
+        const data = d.data()!;
+        return {
+          id: typeof data.id === 'string' ? data.id : d.id,
+          actorId: String(data.actorId ?? ''),
+          action: String(data.action ?? ''),
+          targetType: String(data.targetType ?? ''),
+          targetId: String(data.targetId ?? ''),
+          summary: String(data.summary ?? ''),
+          createdAt: toIsoString(data.createdAt, fallbackIso),
+        };
+      });
+    return { ok: true, httpStatus: 200, data: { auditLogs } };
+  }
+
+  async listPromotions(params: {
+    actor: AdminActorIdentity;
+    targetUserId?: string;
+    status?: string;
+    limit?: number;
+  }): Promise<AdminOpResult<{ promotions: PersistedPromotionRecord[] }>> {
+    const authz = await this.verifyActorForRead(params.actor, 'promotions:manage');
+    if (!authz.ok) return authz;
+    const fallbackIso = new Date().toISOString();
+    const safeLimit = Math.min(50, Math.max(1, Math.floor(Number(params.limit ?? 50) || 50)));
+    const cleanTargetUid = clampString(params.targetUserId, 128);
+    const snap = cleanTargetUid
+      ? await this.db
+          .collection('promotions')
+          .where('targetUserId', '==', cleanTargetUid)
+          .limit(safeLimit)
+          .get()
+      : await this.db.collection('promotions').orderBy('createdAt', 'desc').limit(safeLimit).get();
+    const statusFilter = (params.status ?? '').trim().toUpperCase();
+
+    const promotions = snap.docs
+      .filter((d) => {
+        const data = d.data();
+        if (!data || data.discountType !== 'FREE_MATCH') return false;
+        if (statusFilter && statusFilter !== 'ALL' && String(data.status ?? '') !== statusFilter) {
+          return false;
+        }
+        return true;
+      })
+      .map((d) => this.deserializePromotion(d.id, d.data()!, fallbackIso))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    return { ok: true, httpStatus: 200, data: { promotions } };
+  }
+
+  async listShortfalls(params: {
+    actor: AdminActorIdentity;
+    limit?: number;
+  }): Promise<AdminOpResult<{ shortfalls: AdminShortfallRecord[] }>> {
+    const authz = await this.verifyActorForRead(params.actor, 'wallet:manage');
+    if (!authz.ok) return authz;
+    const fallbackIso = new Date().toISOString();
+    const safeLimit = Math.min(50, Math.max(1, Math.floor(Number(params.limit ?? 50) || 50)));
+    const snap = await this.db.collection('payment_reversal_shortfalls').limit(safeLimit).get();
+    const shortfalls: AdminShortfallRecord[] = snap.docs
+      .filter((d) => Boolean(d.data()))
+      .map((d) => {
+        const data = d.data()!;
+        const status: ReversalShortfallStatus =
+          data.status === 'RECOVERED'
+            ? 'RECOVERED'
+            : data.status === 'PARTIALLY_RECOVERED'
+              ? 'PARTIALLY_RECOVERED'
+              : 'OPEN_SHORTFALL';
+        return {
+          paymentId: typeof data.paymentId === 'string' ? data.paymentId : d.id,
+          userId: String(data.userId ?? ''),
+          status,
+          originalAmountEgp: Number(data.originalAmountEgp ?? 0),
+          reversedAmountEgp: Number(data.reversedAmountEgp ?? 0),
+          recoveredAmountEgp: Number(data.recoveredAmountEgp ?? 0),
+          outstandingAmountEgp: Number(data.outstandingAmountEgp ?? 0),
+          createdAt: toIsoString(data.createdAt, fallbackIso),
+          updatedAt: toIsoString(data.updatedAt, fallbackIso),
+          closedAt: data.closedAt ? toIsoString(data.closedAt, fallbackIso) : null,
+        };
+      })
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return { ok: true, httpStatus: 200, data: { shortfalls } };
+  }
+
+  async listCategories(params: {
+    actor: AdminActorIdentity;
+  }): Promise<AdminOpResult<{ categories: ServiceCategory[] }>> {
+    const authz = await this.verifyActorForRead(params.actor, 'settings:manage');
+    if (!authz.ok) return authz;
+    const seed = createInitialMarketplaceState();
+    const map = new Map<string, ServiceCategory>();
+    for (const c of seed.categories) map.set(c.id, { ...c });
+    const snap = await this.db.collection('categories').limit(100).get();
+    for (const d of snap.docs) {
+      const data = d.data();
+      if (!data) continue;
+      const base = map.get(d.id);
+      map.set(d.id, {
+        id: d.id,
+        slug: typeof data.slug === 'string' ? data.slug : base?.slug ?? d.id,
+        nameAr: typeof data.nameAr === 'string' ? data.nameAr : base?.nameAr ?? d.id,
+        nameEn: typeof data.nameEn === 'string' ? data.nameEn : base?.nameEn ?? d.id,
+        parentId: typeof data.parentId === 'string' ? data.parentId : base?.parentId ?? null,
+        activityApplicability:
+          data.activityApplicability === 'SERVICES' ||
+          data.activityApplicability === 'PRODUCTS_AND_GOODS' ||
+          data.activityApplicability === 'BOTH'
+            ? data.activityApplicability
+            : base?.activityApplicability ?? 'SERVICES',
+        isActive: typeof data.isActive === 'boolean' ? data.isActive : base?.isActive ?? true,
+        openWindowMinutes:
+          typeof data.openWindowMinutes === 'number'
+            ? data.openWindowMinutes
+            : data.openWindowMinutes === null
+              ? null
+              : base?.openWindowMinutes ?? null,
+      });
+    }
+    return { ok: true, httpStatus: 200, data: { categories: Array.from(map.values()) } };
+  }
+
+  async listCategoryRequests(params: {
+    actor: AdminActorIdentity;
+    limit?: number;
+  }): Promise<AdminOpResult<{ requests: CategoryChangeRequest[] }>> {
+    const authz = await this.verifyActorForRead(params.actor, 'accounts:manage');
+    if (!authz.ok) return authz;
+    const fallbackIso = new Date().toISOString();
+    const safeLimit = Math.min(50, Math.max(1, Math.floor(Number(params.limit ?? 50) || 50)));
+    const snap = await this.db
+      .collection('category_requests')
+      .orderBy('createdAt', 'desc')
+      .limit(safeLimit)
+      .get();
+    const requests: CategoryChangeRequest[] = snap.docs
+      .filter((d) => Boolean(d.data()))
+      .map((d) => {
+        const data = d.data()!;
+        return {
+          id: typeof data.id === 'string' ? data.id : d.id,
+          providerId: String(data.providerId ?? ''),
+          requestType:
+            data.requestType === 'REMOVE_SECONDARY' || data.requestType === 'CHANGE_PRIMARY'
+              ? data.requestType
+              : 'ADD_SECONDARY',
+          targetCategoryId: String(data.targetCategoryId ?? ''),
+          retainOldPrimaryAsSecondary: Boolean(data.retainOldPrimaryAsSecondary),
+          reconciliationPlan: Array.isArray(data.reconciliationPlan)
+            ? (data.reconciliationPlan as CategoryChangeRequest['reconciliationPlan'])
+            : [],
+          status:
+            data.status === 'APPROVED' ||
+            data.status === 'REJECTED' ||
+            data.status === 'DECLINED' ||
+            data.status === 'AWAITING_PROVIDER_CONFIRMATION'
+              ? data.status
+              : 'PENDING_REVIEW',
+          reason: String(data.reason ?? ''),
+          adminNote: typeof data.adminNote === 'string' ? data.adminNote : null,
+          createdAt: toIsoString(data.createdAt, fallbackIso),
+          decidedAt: data.decidedAt ? toIsoString(data.decidedAt, fallbackIso) : null,
+        };
+      });
+    return { ok: true, httpStatus: 200, data: { requests } };
+  }
+
+  async listReclassificationRequests(params: {
+    actor: AdminActorIdentity;
+    limit?: number;
+  }): Promise<AdminOpResult<{ requests: ProviderReclassificationRequest[] }>> {
+    const authz = await this.verifyActorForRead(params.actor, 'accounts:manage');
+    if (!authz.ok) return authz;
+    const fallbackIso = new Date().toISOString();
+    const safeLimit = Math.min(50, Math.max(1, Math.floor(Number(params.limit ?? 50) || 50)));
+    const snap = await this.db
+      .collection('reclassification_requests')
+      .orderBy('createdAt', 'desc')
+      .limit(safeLimit)
+      .get();
+    const requests: ProviderReclassificationRequest[] = snap.docs
+      .filter((d) => Boolean(d.data()))
+      .map((d) => {
+        const data = d.data()!;
+        return {
+          id: typeof data.id === 'string' ? data.id : d.id,
+          providerId: String(data.providerId ?? ''),
+          initiatedBy: data.initiatedBy === 'ADMIN' ? 'ADMIN' : 'PROVIDER',
+          targetProviderType: (typeof data.targetProviderType === 'string'
+            ? data.targetProviderType
+            : 'CRAFTSMAN') as ProviderType,
+          targetActivityType: (typeof data.targetActivityType === 'string'
+            ? data.targetActivityType
+            : 'SERVICES') as ActivityType,
+          storefrontPhotoUrl:
+            typeof data.storefrontPhotoUrl === 'string' ? data.storefrontPhotoUrl : null,
+          status:
+            data.status === 'APPROVED' ||
+            data.status === 'REJECTED' ||
+            data.status === 'DECLINED' ||
+            data.status === 'AWAITING_PROVIDER_CONFIRMATION'
+              ? data.status
+              : 'PENDING_REVIEW',
+          reason: String(data.reason ?? ''),
+          adminNote: typeof data.adminNote === 'string' ? data.adminNote : null,
+          createdAt: toIsoString(data.createdAt, fallbackIso),
+          decidedAt: data.decidedAt ? toIsoString(data.decidedAt, fallbackIso) : null,
+        };
+      });
+    return { ok: true, httpStatus: 200, data: { requests } };
+  }
+
+  async listReviews(params: {
+    actor: AdminActorIdentity;
+    limit?: number;
+  }): Promise<AdminOpResult<{ reviews: AdminReviewRecord[] }>> {
+    const authz = await this.verifyActorForRead(params.actor, 'accounts:manage');
+    if (!authz.ok) return authz;
+    const fallbackIso = new Date().toISOString();
+    const safeLimit = Math.min(50, Math.max(1, Math.floor(Number(params.limit ?? 50) || 50)));
+    const snap = await this.db
+      .collection('reviews')
+      .orderBy('createdAt', 'desc')
+      .limit(safeLimit)
+      .get();
+    const reviews: AdminReviewRecord[] = snap.docs
+      .filter((d) => Boolean(d.data()))
+      .map((d) => {
+        const data = d.data()!;
+        return {
+          id: typeof data.id === 'string' ? data.id : d.id,
+          matchId: String(data.matchId ?? d.id),
+          jobId: String(data.jobId ?? data.matchId ?? d.id),
+          customerId: String(data.customerId ?? ''),
+          providerId: String(data.providerId ?? ''),
+          rating: Number(data.rating ?? 5),
+          comment: String(data.comment ?? ''),
+          isHidden: Boolean(data.isHidden),
+          moderationNote: typeof data.moderationNote === 'string' ? data.moderationNote : null,
+          createdAt: toIsoString(data.createdAt, fallbackIso),
+        };
+      });
+    return { ok: true, httpStatus: 200, data: { reviews } };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 10. Authoritative Admin Workflow Writes (AUD-05)
+  // ---------------------------------------------------------------------------
+
+  async updateCategoryConfig(params: {
+    actor: AdminActorIdentity;
+    categoryId: string;
+    isActive?: boolean;
+    openWindowMinutes?: number | null;
+    nowIso?: string;
+  }): Promise<AdminOpResult<{ category: ServiceCategory }>> {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const categoryId = clampString(params.categoryId, 128);
+    if (!categoryId || !VALID_ID_REGEX.test(categoryId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_CATEGORY_ID',
+        messageEn: 'Invalid categoryId.',
+        messageAr: 'معرف الفئة غير صالح.',
+      };
+    }
+
+    if (
+      params.openWindowMinutes !== undefined &&
+      params.openWindowMinutes !== null &&
+      (!Number.isFinite(params.openWindowMinutes) ||
+        params.openWindowMinutes < 1 ||
+        params.openWindowMinutes > 1440)
+    ) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_WINDOW',
+        messageEn: 'openWindowMinutes must be null or between 1 and 1440.',
+        messageAr: 'نافذة الطلب المفتوح يجب أن تكون بين دقيقة و1440 دقيقة.',
+      };
+    }
+
+    const seedBase = createInitialMarketplaceState().categories.find((c) => c.id === categoryId);
+    const catRef = this.db.doc(`categories/${categoryId}`);
+    const auditId = `aud_cat_${shortSha256(`${categoryId}:${nowIso}`, 24)}`;
+    const auditRef = this.db.doc(`audit_logs/${auditId}`);
+
+    const retryRes = await runWithContentionRetry(() =>
+      this.db.runTransaction(async (tx) => {
+        const authz = await this.verifyActorInTx(tx, params.actor, 'settings:manage');
+        if (!authz.ok) return authz;
+        const snap = await tx.get(catRef);
+        const existing = snap.exists ? snap.data() ?? {} : {};
+        if (!snap.exists && !seedBase) {
+          return {
+            ok: false as const,
+            httpStatus: 404,
+            code: 'CATEGORY_NOT_FOUND',
+            messageEn: `Category "${categoryId}" was not found.`,
+            messageAr: 'الفئة المطلوبة غير موجودة.',
+          };
+        }
+
+        const nextCategory: ServiceCategory = {
+          id: categoryId,
+          slug: typeof existing.slug === 'string' ? existing.slug : seedBase?.slug ?? categoryId,
+          nameAr:
+            typeof existing.nameAr === 'string' ? existing.nameAr : seedBase?.nameAr ?? categoryId,
+          nameEn:
+            typeof existing.nameEn === 'string' ? existing.nameEn : seedBase?.nameEn ?? categoryId,
+          parentId:
+            typeof existing.parentId === 'string'
+              ? existing.parentId
+              : seedBase?.parentId ?? null,
+          activityApplicability:
+            existing.activityApplicability === 'SERVICES' ||
+            existing.activityApplicability === 'PRODUCTS_AND_GOODS' ||
+            existing.activityApplicability === 'BOTH'
+              ? existing.activityApplicability
+              : seedBase?.activityApplicability ?? 'SERVICES',
+          isActive:
+            typeof params.isActive === 'boolean'
+              ? params.isActive
+              : typeof existing.isActive === 'boolean'
+                ? existing.isActive
+                : seedBase?.isActive ?? true,
+          openWindowMinutes:
+            params.openWindowMinutes !== undefined
+              ? params.openWindowMinutes === null
+                ? null
+                : Math.round(params.openWindowMinutes)
+              : typeof existing.openWindowMinutes === 'number'
+                ? existing.openWindowMinutes
+                : seedBase?.openWindowMinutes ?? null,
+        };
+
+        const nowTs = this.toTimestamp(nowIso);
+        tx.set(catRef, {
+          ...nextCategory,
+          updatedBy: authz.actorId,
+          updatedAt: nowTs,
+        });
+        tx.set(auditRef, {
+          id: auditId,
+          actorId: authz.actorId,
+          action: 'CATEGORY_CONFIG_UPDATED',
+          targetType: 'CATEGORY',
+          targetId: categoryId,
+          summary: `Updated category ${categoryId} (isActive=${nextCategory.isActive}, openWindowMinutes=${String(nextCategory.openWindowMinutes)}).`,
+          createdAt: nowTs,
+        });
+
+        return { ok: true as const, httpStatus: 200, data: { category: nextCategory } };
+      })
+    );
+    return retryRes.value;
+  }
+
+  async decideCategoryRequest(params: {
+    actor: AdminActorIdentity;
+    requestId: string;
+    approve: boolean;
+    adminNote?: string;
+    nowIso?: string;
+  }): Promise<AdminOpResult<{ request: CategoryChangeRequest }>> {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const requestId = clampString(params.requestId, 128);
+    if (!requestId || !VALID_ID_REGEX.test(requestId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_REQUEST_ID',
+        messageEn: 'Invalid category request ID.',
+        messageAr: 'معرف طلب الفئة غير صالح.',
+      };
+    }
+
+    const reqRef = this.db.doc(`category_requests/${requestId}`);
+    const adminNote = clampString(params.adminNote, 400) || null;
+    const auditId = `aud_catreq_${shortSha256(`${requestId}:${params.approve}:${nowIso}`, 24)}`;
+    const auditRef = this.db.doc(`audit_logs/${auditId}`);
+
+    const retryRes = await runWithContentionRetry(() =>
+      this.db.runTransaction(async (tx) => {
+        const authz = await this.verifyActorInTx(tx, params.actor, 'accounts:manage');
+        if (!authz.ok) return authz;
+        const reqSnap = await tx.get(reqRef);
+        if (!reqSnap.exists || !reqSnap.data()) {
+          return {
+            ok: false as const,
+            httpStatus: 404,
+            code: 'REQUEST_NOT_FOUND',
+            messageEn: 'Category change request not found.',
+            messageAr: 'طلب تغيير الفئة غير موجود.',
+          };
+        }
+        const rd = reqSnap.data()!;
+        if (rd.status !== 'PENDING_REVIEW') {
+          return {
+            ok: false as const,
+            httpStatus: 409,
+            code: 'REQUEST_ALREADY_DECIDED',
+            messageEn: 'This category request has already been decided.',
+            messageAr: 'تم البت في طلب تغيير الفئة هذا مسبقاً.',
+          };
+        }
+
+        const providerId = String(rd.providerId ?? '');
+        const privRef = this.db.doc(`users/${providerId}/private/info`);
+        const privSnap = await tx.get(privRef);
+        const nowTs = this.toTimestamp(nowIso);
+        const nextStatus: 'APPROVED' | 'REJECTED' = params.approve ? 'APPROVED' : 'REJECTED';
+
+        if (params.approve && privSnap.exists && privSnap.data()) {
+          const pd = { ...privSnap.data()! };
+          let primary = typeof pd.primaryCategoryId === 'string' ? pd.primaryCategoryId : '';
+          let secondaries = Array.isArray(pd.secondaryCategoryIds)
+            ? pd.secondaryCategoryIds.filter((x): x is string => typeof x === 'string')
+            : [];
+          const targetCat = String(rd.targetCategoryId ?? '');
+          if (rd.requestType === 'ADD_SECONDARY' && targetCat && targetCat !== primary) {
+            if (!secondaries.includes(targetCat)) secondaries = [...secondaries, targetCat];
+          } else if (rd.requestType === 'REMOVE_SECONDARY') {
+            secondaries = secondaries.filter((id) => id !== targetCat);
+          } else if (rd.requestType === 'CHANGE_PRIMARY' && targetCat) {
+            const oldPrimary = primary;
+            primary = targetCat;
+            secondaries = secondaries.filter((id) => id !== targetCat);
+            if (rd.retainOldPrimaryAsSecondary && oldPrimary && oldPrimary !== targetCat) {
+              secondaries = [...secondaries, oldPrimary];
+            }
+          }
+          tx.set(
+            privRef,
+            {
+              primaryCategoryId: primary,
+              secondaryCategoryIds: secondaries,
+              updatedAt: nowTs,
+            },
+            { merge: true }
+          );
+        }
+
+        tx.set(
+          reqRef,
+          {
+            status: nextStatus,
+            adminNote,
+            decidedAt: nowTs,
+            decidedBy: authz.actorId,
+            updatedAt: nowTs,
+          },
+          { merge: true }
+        );
+        tx.set(auditRef, {
+          id: auditId,
+          actorId: authz.actorId,
+          action: params.approve ? 'CATEGORY_REQUEST_APPROVED' : 'CATEGORY_REQUEST_REJECTED',
+          targetType: 'CATEGORY_REQUEST',
+          targetId: requestId,
+          summary: `${nextStatus} category request ${requestId} for provider ${providerId}.`,
+          createdAt: nowTs,
+        });
+
+        return {
+          ok: true as const,
+          httpStatus: 200,
+          data: {
+            request: {
+              id: requestId,
+              providerId,
+              requestType: (rd.requestType ?? 'ADD_SECONDARY') as CategoryChangeRequest['requestType'],
+              targetCategoryId: String(rd.targetCategoryId ?? ''),
+              retainOldPrimaryAsSecondary: Boolean(rd.retainOldPrimaryAsSecondary),
+              reconciliationPlan: Array.isArray(rd.reconciliationPlan)
+                ? (rd.reconciliationPlan as CategoryChangeRequest['reconciliationPlan'])
+                : [],
+              status: nextStatus,
+              reason: String(rd.reason ?? ''),
+              adminNote,
+              createdAt: toIsoString(rd.createdAt, nowIso),
+              decidedAt: nowIso,
+            },
+          },
+        };
+      })
+    );
+    return retryRes.value;
+  }
+
+  async initiateReclassification(params: {
+    actor: AdminActorIdentity;
+    providerId: string;
+    targetProviderType: ProviderType;
+    targetActivityType: ActivityType;
+    reason: string;
+    nowIso?: string;
+  }): Promise<AdminOpResult<{ request: ProviderReclassificationRequest }>> {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const providerId = clampString(params.providerId, 128);
+    const reason = clampString(params.reason, 400);
+    if (!providerId || !VALID_ID_REGEX.test(providerId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_USER_ID',
+        messageEn: 'Invalid providerId.',
+        messageAr: 'معرف مقدم الخدمة غير صالح.',
+      };
+    }
+    if (reason.length < 3) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'REASON_REQUIRED',
+        messageEn: 'A reason (min 3 characters) is required to initiate reclassification.',
+        messageAr: 'يجب إدخال سبب واضح لطلب إعادة التصنيف.',
+      };
+    }
+
+    const reqId = `reclass_${shortSha256(`${providerId}:${nowIso}:${params.targetProviderType}`, 20)}`;
+    const reqRef = this.db.doc(`reclassification_requests/${reqId}`);
+    const providerRef = this.db.doc(`users/${providerId}`);
+    const auditId = `aud_${reqId}`;
+    const auditRef = this.db.doc(`audit_logs/${auditId}`);
+
+    const retryRes = await runWithContentionRetry(() =>
+      this.db.runTransaction(async (tx) => {
+        const authz = await this.verifyActorInTx(tx, params.actor, 'accounts:manage');
+        if (!authz.ok) return authz;
+        const provSnap = await tx.get(providerRef);
+        if (!provSnap.exists || !provSnap.data()) {
+          return {
+            ok: false as const,
+            httpStatus: 404,
+            code: 'USER_NOT_FOUND',
+            messageEn: 'Target provider was not found.',
+            messageAr: 'مقدم الخدمة المستهدف غير موجود.',
+          };
+        }
+
+        const nowTs = this.toTimestamp(nowIso);
+        const docData = {
+          id: reqId,
+          providerId,
+          initiatedBy: 'ADMIN' as const,
+          targetProviderType: params.targetProviderType,
+          targetActivityType: params.targetActivityType,
+          storefrontPhotoUrl: null,
+          status: 'AWAITING_PROVIDER_CONFIRMATION' as const,
+          reason,
+          adminNote: reason,
+          initiatedByAdminId: authz.actorId,
+          createdAt: nowTs,
+          updatedAt: nowTs,
+          decidedAt: null,
+        };
+        tx.set(reqRef, docData);
+        tx.set(auditRef, {
+          id: auditId,
+          actorId: authz.actorId,
+          action: 'RECLASSIFICATION_INITIATED',
+          targetType: 'RECLASSIFICATION_REQUEST',
+          targetId: reqId,
+          summary: `Admin initiated reclassification for ${providerId} to ${params.targetProviderType}/${params.targetActivityType}.`,
+          createdAt: nowTs,
+        });
+
+        return {
+          ok: true as const,
+          httpStatus: 201,
+          data: {
+            request: {
+              id: reqId,
+              providerId,
+              initiatedBy: 'ADMIN' as const,
+              targetProviderType: params.targetProviderType,
+              targetActivityType: params.targetActivityType,
+              storefrontPhotoUrl: null,
+              status: 'AWAITING_PROVIDER_CONFIRMATION' as const,
+              reason,
+              adminNote: reason,
+              createdAt: nowIso,
+              decidedAt: null,
+            },
+          },
+        };
+      })
+    );
+    return retryRes.value;
+  }
+
+  async decideReclassification(params: {
+    actor: AdminActorIdentity;
+    requestId: string;
+    approve: boolean;
+    adminNote?: string;
+    nowIso?: string;
+  }): Promise<AdminOpResult<{ request: ProviderReclassificationRequest }>> {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const requestId = clampString(params.requestId, 128);
+    if (!requestId || !VALID_ID_REGEX.test(requestId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_REQUEST_ID',
+        messageEn: 'Invalid reclassification request ID.',
+        messageAr: 'معرف طلب إعادة التصنيف غير صالح.',
+      };
+    }
+
+    const reqRef = this.db.doc(`reclassification_requests/${requestId}`);
+    const adminNote = clampString(params.adminNote, 400) || null;
+    const auditId = `aud_recldec_${shortSha256(`${requestId}:${params.approve}:${nowIso}`, 24)}`;
+    const auditRef = this.db.doc(`audit_logs/${auditId}`);
+
+    const retryRes = await runWithContentionRetry(() =>
+      this.db.runTransaction(async (tx) => {
+        const authz = await this.verifyActorInTx(tx, params.actor, 'accounts:manage');
+        if (!authz.ok) return authz;
+        const reqSnap = await tx.get(reqRef);
+        if (!reqSnap.exists || !reqSnap.data()) {
+          return {
+            ok: false as const,
+            httpStatus: 404,
+            code: 'REQUEST_NOT_FOUND',
+            messageEn: 'Reclassification request not found.',
+            messageAr: 'طلب إعادة التصنيف غير موجود.',
+          };
+        }
+        const rd = reqSnap.data()!;
+        if (rd.status !== 'PENDING_REVIEW') {
+          return {
+            ok: false as const,
+            httpStatus: 409,
+            code: 'REQUEST_ALREADY_DECIDED',
+            messageEn: 'This reclassification request is not awaiting admin review.',
+            messageAr: 'هذا الطلب ليس في حالة انتظار مراجعة الإدارة.',
+          };
+        }
+
+        const providerId = String(rd.providerId ?? '');
+        const userRef = this.db.doc(`users/${providerId}`);
+        const userSnap = await tx.get(userRef);
+        const nowTs = this.toTimestamp(nowIso);
+        const nextStatus: 'APPROVED' | 'REJECTED' = params.approve ? 'APPROVED' : 'REJECTED';
+
+        if (params.approve && userSnap.exists) {
+          tx.set(
+            userRef,
+            {
+              providerType: rd.targetProviderType,
+              activityType: rd.targetActivityType,
+              updatedAt: nowTs,
+            },
+            { merge: true }
+          );
+        }
+
+        tx.set(
+          reqRef,
+          {
+            status: nextStatus,
+            adminNote,
+            decidedAt: nowTs,
+            decidedBy: authz.actorId,
+            updatedAt: nowTs,
+          },
+          { merge: true }
+        );
+        tx.set(auditRef, {
+          id: auditId,
+          actorId: authz.actorId,
+          action: params.approve ? 'RECLASSIFICATION_APPROVED' : 'RECLASSIFICATION_REJECTED',
+          targetType: 'RECLASSIFICATION_REQUEST',
+          targetId: requestId,
+          summary: `${nextStatus} reclassification request ${requestId} for provider ${providerId}.`,
+          createdAt: nowTs,
+        });
+
+        return {
+          ok: true as const,
+          httpStatus: 200,
+          data: {
+            request: {
+              id: requestId,
+              providerId,
+              initiatedBy: (rd.initiatedBy === 'ADMIN' ? 'ADMIN' : 'PROVIDER') as 'ADMIN' | 'PROVIDER',
+              targetProviderType: rd.targetProviderType as ProviderType,
+              targetActivityType: rd.targetActivityType as ActivityType,
+              storefrontPhotoUrl:
+                typeof rd.storefrontPhotoUrl === 'string' ? rd.storefrontPhotoUrl : null,
+              status: nextStatus,
+              reason: String(rd.reason ?? ''),
+              adminNote,
+              createdAt: toIsoString(rd.createdAt, nowIso),
+              decidedAt: nowIso,
+            },
+          },
+        };
+      })
+    );
+    return retryRes.value;
+  }
+
+  async toggleReviewVisibility(params: {
+    actor: AdminActorIdentity;
+    reviewId: string;
+    hide: boolean;
+    moderationNote?: string;
+    nowIso?: string;
+  }): Promise<AdminOpResult<{ review: AdminReviewRecord }>> {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const reviewId = clampString(params.reviewId, 128);
+    if (!reviewId || !VALID_ID_REGEX.test(reviewId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_REVIEW_ID',
+        messageEn: 'Invalid reviewId.',
+        messageAr: 'معرف التقييم غير صالح.',
+      };
+    }
+
+    const reviewRef = this.db.doc(`reviews/${reviewId}`);
+    const moderationNote = clampString(params.moderationNote, 300) || null;
+    const auditId = `aud_revmod_${shortSha256(`${reviewId}:${params.hide}:${nowIso}`, 24)}`;
+    const auditRef = this.db.doc(`audit_logs/${auditId}`);
+
+    const retryRes = await runWithContentionRetry(() =>
+      this.db.runTransaction(async (tx) => {
+        const authz = await this.verifyActorInTx(tx, params.actor, 'accounts:manage');
+        if (!authz.ok) return authz;
+        const snap = await tx.get(reviewRef);
+        if (!snap.exists || !snap.data()) {
+          return {
+            ok: false as const,
+            httpStatus: 404,
+            code: 'REVIEW_NOT_FOUND',
+            messageEn: 'Review not found.',
+            messageAr: 'التقييم غير موجود.',
+          };
+        }
+        const rd = snap.data()!;
+        const nowTs = this.toTimestamp(nowIso);
+        tx.set(
+          reviewRef,
+          {
+            isHidden: Boolean(params.hide),
+            moderationNote,
+            updatedAt: nowTs,
+          },
+          { merge: true }
+        );
+        tx.set(auditRef, {
+          id: auditId,
+          actorId: authz.actorId,
+          action: params.hide ? 'REVIEW_HIDDEN' : 'REVIEW_RESTORED',
+          targetType: 'REVIEW',
+          targetId: reviewId,
+          summary: `${params.hide ? 'Hid' : 'Restored'} review ${reviewId}.`,
+          createdAt: nowTs,
+        });
+
+        return {
+          ok: true as const,
+          httpStatus: 200,
+          data: {
+            review: {
+              id: reviewId,
+              matchId: String(rd.matchId ?? reviewId),
+              jobId: String(rd.jobId ?? rd.matchId ?? reviewId),
+              customerId: String(rd.customerId ?? ''),
+              providerId: String(rd.providerId ?? ''),
+              rating: Number(rd.rating ?? 5),
+              comment: String(rd.comment ?? ''),
+              isHidden: Boolean(params.hide),
+              moderationNote,
+              createdAt: toIsoString(rd.createdAt, nowIso),
+            },
+          },
+        };
+      })
+    );
     return retryRes.value;
   }
 }

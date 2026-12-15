@@ -2,7 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { computeWalletSummary } from '../domain/eligibility.ts';
 import {
   acceptJobMatch,
-  adminGrantBulkPromotionCredit,
+  adminGrantPromotionCredit,
   adminReviewKyc,
   adminSetAccountStatus,
   runFinancialMaintenance,
@@ -12,10 +12,10 @@ import {
 import type {
   AccountStatus,
   AdminKycAction,
-  BulkPromoScope,
   CorrectionFieldKey,
   MarketplaceState,
   MatchRecord,
+  PromotionAudience,
 } from '../domain/types.ts';
 import {
   applyCounterShardDelta,
@@ -108,11 +108,11 @@ export const TRUSTED_BACKEND_BOUNDARY_MATRIX: TrustedBackendBoundaryEntry[] = [
     deploymentStatus: 'IMPLEMENTED BUT NOT DEPLOYED',
   },
   {
-    operation: 'Bulk Promotion Credit Campaigns',
+    operation: 'Temporary Free-Match Gift Credits (Single Target)',
     trustZone: 'TRUSTED_BACKEND_ONLY',
-    firestoreRuleEnforced: '/promotions/{promoId}: allow create/update if isFullAdmin()',
-    idempotencyMechanism: 'Duplicate recipient+code exclusion per campaign',
-    containmentControl: 'Chunked <=400 writes/batch + maxFinancialExposureEgp cap + audit log',
+    firestoreRuleEnforced: '/promotions/{promoId}: allow create/update/delete if false (Admin SDK only)',
+    idempotencyMechanism: 'Client idempotencyKey + SHA-256 payload conflict check',
+    containmentControl: 'Quantity capped (1..20) per role + validFrom < validTo enforcement + audit log',
     deploymentStatus: 'IMPLEMENTED BUT NOT DEPLOYED',
   },
   {
@@ -487,31 +487,25 @@ export function executeTrustedFinancialMaintenance(
 }
 
 /**
- * Trusted Bulk Promotion Campaign Executor:
- * - Enforces verified ADMIN RBAC
- * - Enforces strict `maxFinancialExposureEgp` budget cap BEFORE writing
- * - Returns exact Firestore WriteBatch chunk count (`<= 400` ops per batch)
+ * Trusted Temporary Free-Match Gift Credit Grant Executor:
+ * - Enforces verified ADMIN/SUPER_ADMIN RBAC
+ * - Grants temporary FREE_MATCH credits only (no coupon codes, no bulk grants, no cash wallet credit)
  */
-export function executeTrustedBulkPromotionGrant(
+export function executeTrustedFreeMatchGiftGrant(
   state: MarketplaceState,
   params: {
     actor: TrustedActorContext;
-    scope: BulkPromoScope;
-    code: string;
-    titleAr: string;
-    titleEn: string;
-    discountType: 'FREE_MATCH' | 'FIXED_EGP';
-    valueEgp: number;
-    validDays: number;
-    onlyActiveAccounts: boolean;
-    maxFinancialExposureEgp: number;
+    targetUserId: string;
+    audience: PromotionAudience;
+    quantity: number;
+    validFrom: string;
+    validTo: string;
+    note?: string;
     nowIso?: string;
   }
 ): EngineResult<{
   grantedCount: number;
-  skippedCount: number;
-  estimatedExposureEgp: number;
-  writeBatchChunks: number;
+  creditIds: string[];
 }> {
   if (
     (params.actor.role !== 'SUPER_ADMIN' && params.actor.role !== 'ADMIN') ||
@@ -520,60 +514,28 @@ export function executeTrustedBulkPromotionGrant(
     return {
       ok: false,
       code: 'ADMIN_REQUIRED',
-      messageAr: 'منح الأرصدة الجماعية متاح فقط للمسؤول المعتمد.',
-      messageEn: 'Bulk promotion credit campaigns require a verified ADMIN or SUPER_ADMIN actor.',
+      messageAr: 'منح هدايا المطابقة المجانية متاح فقط للمسؤول المعتمد.',
+      messageEn: 'Granting temporary free-match credits requires a verified ADMIN or SUPER_ADMIN actor.',
     };
   }
 
-  if (!Number.isFinite(params.maxFinancialExposureEgp) || params.maxFinancialExposureEgp <= 0) {
-    return {
-      ok: false,
-      code: 'INVALID_EXPOSURE_CAP',
-      messageAr: 'يجب تحديد سقف مالي موجب للحملة.',
-      messageEn: 'A positive maxFinancialExposureEgp ceiling is required.',
-    };
-  }
-
-  const res = adminGrantBulkPromotionCredit(state, {
-    scope: params.scope,
-    code: params.code,
-    titleAr: params.titleAr,
-    titleEn: params.titleEn,
-    discountType: params.discountType,
-    valueEgp: params.valueEgp,
-    validDays: params.validDays,
-    onlyActiveAccounts: params.onlyActiveAccounts,
+  const res = adminGrantPromotionCredit(state, {
+    userId: params.targetUserId,
+    audience: params.audience,
+    quantity: params.quantity,
+    validFrom: params.validFrom,
+    validTo: params.validTo,
+    note: params.note,
     nowIso: params.nowIso,
   });
   if (!res.ok) return res;
-
-  const perUserExposure =
-    params.discountType === 'FREE_MATCH'
-      ? Math.max(state.settings.defaultCustomerFeeEgp, state.settings.defaultProviderFeeEgp)
-      : params.valueEgp;
-  const estimatedExposureEgp =
-    Math.round(res.data.grantedCount * perUserExposure * 100) / 100;
-
-  if (estimatedExposureEgp > params.maxFinancialExposureEgp) {
-    return {
-      ok: false,
-      code: 'EXPOSURE_CAP_EXCEEDED',
-      messageAr: `التكلفة التقديرية (${estimatedExposureEgp} ج.م) تتجاوز السقف المسموح (${params.maxFinancialExposureEgp} ج.م).`,
-      messageEn: `Estimated exposure (${estimatedExposureEgp} EGP) exceeds configured ceiling (${params.maxFinancialExposureEgp} EGP).`,
-    };
-  }
-
-  const CHUNK_SIZE = 400;
-  const writeBatchChunks = Math.max(1, Math.ceil(res.data.grantedCount / CHUNK_SIZE));
 
   return {
     ok: true,
     state: res.state,
     data: {
       grantedCount: res.data.grantedCount,
-      skippedCount: res.data.skippedDuplicateCount,
-      estimatedExposureEgp,
-      writeBatchChunks,
+      creditIds: res.data.creditIds,
     },
   };
 }

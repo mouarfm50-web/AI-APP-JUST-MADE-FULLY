@@ -1,7 +1,6 @@
 import type {
   AccountStatus,
   ActivityType,
-  BulkPromoScope,
   CategoryRequestType,
   CorrectionFieldKey,
   FeeResolverScope,
@@ -139,7 +138,6 @@ export function labelPromoStatus(status: PromotionCreditStatus, locale: Locale):
     ACTIVE: { ar: 'نشط', en: 'Active' },
     USED: { ar: 'مستخدم', en: 'Used' },
     EXPIRED: { ar: 'منتهي الصلاحية', en: 'Expired' },
-    REVOKED: { ar: 'ملغى', en: 'Revoked' },
   };
   return map[status][locale];
 }
@@ -171,15 +169,6 @@ export function labelCategoryRequestType(type: CategoryRequestType, locale: Loca
     CHANGE_PRIMARY: { ar: 'تغيير الفئة الرئيسية', en: 'Change Primary' },
   };
   return map[type][locale];
-}
-
-export function labelBulkPromoScope(scope: BulkPromoScope, locale: Locale): string {
-  const map: Record<BulkPromoScope, { ar: string; en: string }> = {
-    ALL_CUSTOMERS: { ar: 'جميع العملاء', en: 'All Customers' },
-    ALL_PROVIDERS: { ar: 'جميع مقدمي الخدمة', en: 'All Providers' },
-    ALL_USERS: { ar: 'جميع المستخدمين', en: 'All Users' },
-  };
-  return map[scope][locale];
 }
 
 export function labelCorrectionField(field: CorrectionFieldKey, locale: Locale): string {

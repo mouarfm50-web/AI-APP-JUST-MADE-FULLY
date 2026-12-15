@@ -766,5 +766,45 @@ service cloud.firestore {
         allow create, update, delete: if false;
       }
     }
+
+    // Platform Regions — signed-in read, strictly trusted backend Admin SDK writes only
+    match /regions/{regionId} {
+      allow get: if isValidId(regionId) && isSignedIn();
+      allow list: if isSignedIn();
+      allow create, update, delete: if false;
+    }
+
+    // Provider Service Listings — signed-in read, strictly trusted backend Admin SDK writes only
+    match /provider_services/{serviceId} {
+      allow get: if isValidId(serviceId) && isSignedIn();
+      allow list: if isSignedIn();
+      allow create, update, delete: if false;
+    }
+
+    // Provider Category Change Requests — owner or full-admin read, strictly trusted backend writes only
+    match /category_requests/{requestId} {
+      allow get: if isValidId(requestId) && isSignedIn() && (
+        resource.data.providerId == request.auth.uid ||
+        isFullAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.providerId == request.auth.uid ||
+        isFullAdmin()
+      );
+      allow create, update, delete: if false;
+    }
+
+    // Provider Reclassification Requests — owner or full-admin read, strictly trusted backend writes only
+    match /reclassification_requests/{requestId} {
+      allow get: if isValidId(requestId) && isSignedIn() && (
+        resource.data.providerId == request.auth.uid ||
+        isFullAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.providerId == request.auth.uid ||
+        isFullAdmin()
+      );
+      allow create, update, delete: if false;
+    }
   }
 }

@@ -44,18 +44,17 @@ gcloud projects add-iam-policy-binding scenic-slate-d4cnq \
 
 ## Step 3 — Store Paymob Sandbox Secrets in Google Secret Manager
 
-Store the three **Sandbox/Test** credentials in Secret Manager and scope access to the dedicated service account only:
+Store the three **Sandbox/Test** credentials in Secret Manager and grant the isolated webhook service account access **strictly** to the HMAC secret only (least-privilege P1-09 minimization; `PAYMOB_SECRET_KEY` and `PAYMOB_PUBLIC_KEY` belong only to the full API backend):
 
 ```bash
 printf '%s' '<YOUR_PAYMOB_SANDBOX_SECRET_KEY>' | gcloud secrets create paymob-sandbox-secret-key --data-file=-
 printf '%s' '<YOUR_PAYMOB_SANDBOX_PUBLIC_KEY>' | gcloud secrets create paymob-sandbox-public-key --data-file=-
 printf '%s' '<YOUR_PAYMOB_SANDBOX_HMAC_SECRET>' | gcloud secrets create paymob-sandbox-hmac-secret --data-file=-
 
-for SECRET in paymob-sandbox-secret-key paymob-sandbox-public-key paymob-sandbox-hmac-secret; do
-  gcloud secrets add-iam-policy-binding "$SECRET" \
-    --member="serviceAccount:sanayee-paymob-webhook@scenic-slate-d4cnq.iam.gserviceaccount.com" \
-    --role="roles/secretmanager.secretAccessor"
-done
+# Webhook listener receives ONLY PAYMOB_HMAC_SECRET (never secret/public API keys)
+gcloud secrets add-iam-policy-binding "paymob-sandbox-hmac-secret" \
+  --member="serviceAccount:sanayee-paymob-webhook@scenic-slate-d4cnq.iam.gserviceaccount.com" \
+  --role="roles/secretmanager.secretAccessor"
 ```
 
 ---
@@ -99,8 +98,8 @@ gcloud run deploy sanayee-paymob-webhook-staging \
   --timeout 30 \
   --min-instances 0 \
   --max-instances 5 \
-  --set-env-vars "NODE_ENV=production,WEBHOOK_ONLY_MODE=true,WEBHOOK_STRICT_PERSISTENCE=true,PAYMOB_SANDBOX_MODE=true,PAYMOB_BASE_URL=https://accept.paymob.com,PAYMOB_CARD_INTEGRATION_ID=5900404,PAYMOB_CARD_ENABLED=true,PAYMOB_WALLET_INTEGRATION_ID=6104343,PAYMOB_WALLET_ENABLED=false,ENABLE_FIRESTORE_PERSISTENCE=true,FIRESTORE_PROJECT_ID=scenic-slate-d4cnq,FIRESTORE_DATABASE_ID=ai-studio-remixsanayeecraf-80c59a5b-b59d-4fbd-8780-44e112b992d0" \
-  --set-secrets "PAYMOB_SECRET_KEY=paymob-sandbox-secret-key:latest,PAYMOB_PUBLIC_KEY=paymob-sandbox-public-key:latest,PAYMOB_HMAC_SECRET=paymob-sandbox-hmac-secret:latest"
+  --set-env-vars "NODE_ENV=production,WEBHOOK_ONLY_MODE=true,WEBHOOK_STRICT_PERSISTENCE=true,PAYMOB_SANDBOX_MODE=true,PAYMOB_CARD_INTEGRATION_ID=5900404,PAYMOB_CARD_ENABLED=true,PAYMOB_WALLET_INTEGRATION_ID=6104343,PAYMOB_WALLET_ENABLED=false,ENABLE_FIRESTORE_PERSISTENCE=true,FIRESTORE_PROJECT_ID=scenic-slate-d4cnq,FIRESTORE_DATABASE_ID=ai-studio-remixsanayeecraf-80c59a5b-b59d-4fbd-8780-44e112b992d0" \
+  --set-secrets "PAYMOB_HMAC_SECRET=paymob-sandbox-hmac-secret:latest"
 ```
 
 > `--allow-unauthenticated` is required **only** on this isolated webhook service so Paymob's servers can deliver HTTPS POST callbacks without Google login cookies. Every POST request still requires a valid Paymob HMAC-SHA512 signature, and every other route returns `HTTP 404`.

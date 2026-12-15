@@ -586,21 +586,44 @@ test('P1-01/02/03 structural guards: App.tsx enforces unified sign-out cleanup, 
     'AdminWorkspace.tsx must not default promoUserId to synthetic Demo persona cust_nour'
   );
 
-  // P1-01B: All 15 remaining local-only mutation handlers (including bulk promo) + handleResetDemo invoke guardCloudOnlyLocalMutation,
-  // while single-promo grant (onGrantPromo) is wired to POST /api/admin/promotions via grantAdminPromotion.
+  // AUD-05 + P1-01B: Real workflows in App.tsx are wired to authoritative Cloud APIs;
+  // only strictly Demo-only handlers (handleResetDemo, handleTopUp, legacy onReviewKyc) invoke guardCloudOnlyLocalMutation.
   const localGuardCalls = appSource.match(/guardCloudOnlyLocalMutation\(/g) ?? [];
   assert.ok(
-    localGuardCalls.length >= 16,
-    `Expected at least 16 guardCloudOnlyLocalMutation calls in App.tsx (15 local handlers + reset), found ${localGuardCalls.length}`
+    localGuardCalls.length >= 3,
+    `Expected at least 3 guardCloudOnlyLocalMutation calls in App.tsx (demo-only handlers), found ${localGuardCalls.length}`
   );
-  assert.ok(appSource.includes('grantAdminPromotion'));
-  assert.ok(appSource.includes('executeCloudSinglePromoGrant'));
-  const roleSelectStart = adminWorkspaceSource.indexOf('id="single-promo-target-role"');
-  assert.ok(roleSelectStart >= 0, 'Expected single-promo-target-role select in AdminWorkspace.tsx');
-  const roleSelectEnd = adminWorkspaceSource.indexOf('</select>', roleSelectStart);
-  const roleSelectSnippet = adminWorkspaceSource.slice(roleSelectStart, roleSelectEnd);
-  assert.equal(roleSelectSnippet.includes('BOTH'), false);
-  assert.ok(roleSelectSnippet.includes('CUSTOMER') && roleSelectSnippet.includes('PROVIDER'));
+  for (const cloudFn of [
+    'saveDraftJobViaServer',
+    'deleteDraftJobViaServer',
+    'submitMatchReviewViaServer',
+    'submitCategoryRequestViaServer',
+    'toggleServiceListingViaServer',
+    'submitReclassificationViaServer',
+    'respondReclassificationViaServer',
+    'updateCategoryConfigViaServer',
+    'decideCategoryRequestViaServer',
+    'initiateReclassificationViaServer',
+    'decideReclassificationViaServer',
+    'toggleReviewVisibilityViaServer',
+    'grantAdminPromotion',
+    'executeCloudSinglePromoGrant',
+  ]) {
+    assert.ok(appSource.includes(cloudFn), `Expected AUD-05 Cloud API helper ${cloudFn} in App.tsx`);
+  }
+  const audienceSelectStart = adminWorkspaceSource.indexOf('id="single-promo-audience"');
+  assert.ok(audienceSelectStart >= 0, 'Expected single-promo-audience select in AdminWorkspace.tsx');
+  const audienceSelectEnd = adminWorkspaceSource.indexOf('</select>', audienceSelectStart);
+  const audienceSelectSnippet = adminWorkspaceSource.slice(audienceSelectStart, audienceSelectEnd);
+  assert.ok(
+    audienceSelectSnippet.includes('CUSTOMER') &&
+      audienceSelectSnippet.includes('PROVIDER') &&
+      audienceSelectSnippet.includes('BOTH'),
+    'Temporary Free-Match Credits audience selector must support CUSTOMER, PROVIDER, and BOTH'
+  );
+  // Verify ZERO coupon codes, ZERO FIXED_EGP, and ZERO bulk grant UI remain in AdminWorkspace
+  assert.equal(adminWorkspaceSource.includes('FIXED_EGP'), false);
+  assert.equal(adminWorkspaceSource.includes('onGrantBulkPromo'), false);
 
   // P1-02: Demo localStorage persistence effect waits for authResolved && !firebaseUser
   assert.ok(
@@ -895,10 +918,28 @@ test('P1-03B: pending async operations from Session A cannot modify state after 
 // Phase 3 Functional Closure: Single-Promo Admin Client & App Flow Regression
 // =============================================================================
 
-test('Phase 3 Closure: grantAdminPromotion sends X-Idempotency-Key, handles success, and returns persistenceUnavailable: false on HTTP/network errors', async () => {
+test('Phase 3 Closure: grantAdminPromotion sends Temporary Free-Match Credits payload with X-Idempotency-Key and handles errors fail-closed', async () => {
   let capturedUrl = '';
   let capturedHeaders: Record<string, string> = {};
   let capturedBody: Record<string, unknown> = {};
+
+  const samplePromo = {
+    id: 'promo_srv_1',
+    targetRole: 'CUSTOMER' as const,
+    targetUserId: 'uid_cust_101',
+    discountType: 'FREE_MATCH' as const,
+    titleAr: 'هدية مطابقة مجانية مؤقتة',
+    titleEn: 'Temporary Free-Match Gift Credit',
+    note: 'VIP welcome',
+    grantGroupId: 'grp_promo_srv_1',
+    status: 'ACTIVE' as const,
+    validFrom: '2026-06-15T12:00:00.000Z',
+    validTo: '2026-06-29T12:00:00.000Z',
+    usedAt: null,
+    usedOnMatchId: null,
+    createdAt: '2026-06-15T12:00:00.000Z',
+    updatedAt: '2026-06-15T12:00:00.000Z',
+  };
 
   const successFetch: typeof globalThis.fetch = async (input, init) => {
     capturedUrl = String(input);
@@ -908,21 +949,10 @@ test('Phase 3 Closure: grantAdminPromotion sends X-Idempotency-Key, handles succ
       JSON.stringify({
         ok: true,
         duplicate: false,
-        promotion: {
-          id: 'promo_srv_1',
-          code: 'WELCOME50',
-          targetRole: 'CUSTOMER',
-          targetUserId: 'uid_cust_101',
-          discountType: 'FIXED_EGP',
-          value: 50,
-          titleAr: 'رصيد ترحيبي',
-          titleEn: 'Welcome Credit',
-          status: 'ACTIVE',
-          validFrom: '2026-06-15T12:00:00.000Z',
-          validTo: '2026-06-29T12:00:00.000Z',
-          createdAt: '2026-06-15T12:00:00.000Z',
-          updatedAt: '2026-06-15T12:00:00.000Z',
-        },
+        grantGroupId: 'grp_promo_srv_1',
+        grantedCount: 1,
+        promotions: [samplePromo],
+        promotion: samplePromo,
       }),
       { status: 201, headers: { 'content-type': 'application/json' } }
     );
@@ -932,13 +962,11 @@ test('Phase 3 Closure: grantAdminPromotion sends X-Idempotency-Key, handles succ
     const res = await grantAdminPromotion(
       {
         targetUserId: 'uid_cust_101',
-        targetRole: 'CUSTOMER',
-        code: 'WELCOME50',
-        discountType: 'FIXED_EGP',
-        valueEgp: 50,
-        validDays: 14,
-        titleAr: 'رصيد ترحيبي',
-        titleEn: 'Welcome Credit',
+        audience: 'CUSTOMER',
+        quantity: 1,
+        validFrom: '2026-06-15T12:00:00.000Z',
+        validTo: '2026-06-29T12:00:00.000Z',
+        note: 'VIP welcome',
         idempotencyKey: 'idem_promo_ui_1',
       },
       {
@@ -951,22 +979,24 @@ test('Phase 3 Closure: grantAdminPromotion sends X-Idempotency-Key, handles succ
     assert.equal(capturedUrl, '/api/admin/promotions');
     assert.equal(capturedHeaders['x-idempotency-key'], 'idem_promo_ui_1');
     assert.equal(capturedBody.targetUserId, 'uid_cust_101');
-    assert.equal(capturedBody.targetRole, 'CUSTOMER');
-    assert.equal(capturedBody.code, 'WELCOME50');
+    assert.equal(capturedBody.audience, 'CUSTOMER');
+    assert.equal(capturedBody.quantity, 1);
+    assert.equal('code' in capturedBody, false);
     assert.equal(res.ok, true);
     if (res.ok) {
       assert.equal(res.promotion.id, 'promo_srv_1');
+      assert.equal(res.grantedCount, 1);
       assert.equal(res.duplicate, false);
     }
   });
 
-  // HTTP 409 / 403 / 404 server rejection & network errors return persistenceUnavailable: false
-  for (const status of [403, 404, 409] as const) {
+  // HTTP 400 / 403 / 404 server rejection & network errors return persistenceUnavailable: false
+  for (const status of [400, 403, 404] as const) {
     const rejectFetch: typeof globalThis.fetch = async () =>
       new Response(
         JSON.stringify({
           ok: false,
-          code: status === 409 ? 'DUPLICATE_ACTIVE_PROMO' : status === 404 ? 'USER_NOT_FOUND' : 'FORBIDDEN',
+          code: status === 400 ? 'INVALID_VALIDITY_WINDOW' : status === 404 ? 'USER_NOT_FOUND' : 'FORBIDDEN',
           messageEn: `Server rejected (${status})`,
           messageAr: `رفض الخادم (${status})`,
         }),
@@ -975,11 +1005,10 @@ test('Phase 3 Closure: grantAdminPromotion sends X-Idempotency-Key, handles succ
     await withMockedFetch(rejectFetch, async () => {
       const errRes = await grantAdminPromotion({
         targetUserId: 'uid_cust_101',
-        targetRole: 'CUSTOMER',
-        code: 'WELCOME50',
-        discountType: 'FIXED_EGP',
-        valueEgp: 50,
-        validDays: 14,
+        audience: 'CUSTOMER',
+        quantity: 1,
+        validFrom: '2026-06-15T12:00:00.000Z',
+        validTo: '2026-06-29T12:00:00.000Z',
       });
       assert.equal(errRes.ok, false);
       if (!errRes.ok) {
@@ -995,11 +1024,10 @@ test('Phase 3 Closure: grantAdminPromotion sends X-Idempotency-Key, handles succ
   await withMockedFetch(netFailFetch, async () => {
     const netRes = await grantAdminPromotion({
       targetUserId: 'uid_cust_101',
-      targetRole: 'PROVIDER',
-      code: 'PROV25',
-      discountType: 'FIXED_EGP',
-      valueEgp: 25,
-      validDays: 7,
+      audience: 'PROVIDER',
+      quantity: 2,
+      validFrom: '2026-06-15T12:00:00.000Z',
+      validTo: '2026-06-22T12:00:00.000Z',
     });
     assert.equal(netRes.ok, false);
     if (!netRes.ok) {
@@ -1019,13 +1047,29 @@ test('Phase 3 Closure: executeCloudSinglePromoGrant updates only on server ok, s
 
   const payload = {
     userId: 'uid_target_cust_1',
-    code: 'PROMO30',
-    titleAr: 'رصيد',
-    titleEn: 'Credit',
+    audience: 'CUSTOMER' as const,
+    quantity: 1,
+    validFrom: '2026-06-15T12:00:00.000Z',
+    validTo: '2026-06-25T12:00:00.000Z',
+    note: 'Goodwill gift',
+  };
+
+  const createdPromo = {
+    id: 'promo_ok_1',
     targetRole: 'CUSTOMER' as const,
-    discountType: 'FIXED_EGP' as const,
-    valueEgp: 30,
-    validDays: 10,
+    targetUserId: 'uid_target_cust_1',
+    discountType: 'FREE_MATCH' as const,
+    titleAr: 'هدية مطابقة مجانية مؤقتة',
+    titleEn: 'Temporary Free-Match Gift Credit',
+    note: 'Goodwill gift',
+    grantGroupId: 'grp_ok_1',
+    status: 'ACTIVE' as const,
+    validFrom: '2026-06-15T12:00:00.000Z',
+    validTo: '2026-06-25T12:00:00.000Z',
+    usedAt: null,
+    usedOnMatchId: null,
+    createdAt: '2026-06-15T12:00:00.000Z',
+    updatedAt: '2026-06-15T12:00:00.000Z',
   };
 
   // 1. Success path while session is active
@@ -1040,21 +1084,10 @@ test('Phase 3 Closure: executeCloudSinglePromoGrant updates only on server ok, s
     grantFn: async () => ({
       ok: true,
       duplicate: false,
-      promotion: {
-        id: 'promo_ok_1',
-        code: 'PROMO30',
-        targetRole: 'CUSTOMER',
-        targetUserId: 'uid_target_cust_1',
-        discountType: 'FIXED_EGP',
-        value: 30,
-        titleAr: 'رصيد',
-        titleEn: 'Credit',
-        status: 'ACTIVE',
-        validFrom: '2026-06-15T12:00:00.000Z',
-        validTo: '2026-06-25T12:00:00.000Z',
-        createdAt: '2026-06-15T12:00:00.000Z',
-        updatedAt: '2026-06-15T12:00:00.000Z',
-      },
+      grantGroupId: 'grp_ok_1',
+      grantedCount: 1,
+      promotions: [createdPromo],
+      promotion: createdPromo,
     }),
     onSuccess: () => {
       successCount += 1;
@@ -1067,7 +1100,7 @@ test('Phase 3 Closure: executeCloudSinglePromoGrant updates only on server ok, s
   assert.equal(successCount, 1);
   assert.equal(errorCount, 0);
 
-  // 2. Server rejection (409) surfaces error and NEVER invokes onSuccess
+  // 2. Server rejection (400) surfaces error and NEVER invokes onSuccess
   let lastErr = '';
   const errOutcome = await executeCloudSinglePromoGrant({
     payload,
@@ -1077,10 +1110,10 @@ test('Phase 3 Closure: executeCloudSinglePromoGrant updates only on server ok, s
     reqUid: 'uid_cloud_admin_1',
     grantFn: async () => ({
       ok: false,
-      httpStatus: 409,
-      code: 'DUPLICATE_ACTIVE_PROMO',
-      messageEn: 'Duplicate active promotion code.',
-      messageAr: 'كود نشط مكرر.',
+      httpStatus: 400,
+      code: 'PROMO_CODES_DISABLED',
+      messageEn: 'Coupon codes are not supported.',
+      messageAr: 'أكواد الخصم غير مدعومة.',
       persistenceUnavailable: false,
     }),
     onSuccess: () => {
@@ -1094,7 +1127,7 @@ test('Phase 3 Closure: executeCloudSinglePromoGrant updates only on server ok, s
   assert.equal(errOutcome, false);
   assert.equal(successCount, 1);
   assert.equal(errorCount, 1);
-  assert.equal(lastErr, 'Duplicate active promotion code.');
+  assert.equal(lastErr, 'Coupon codes are not supported.');
 
   // 3. Stale session (admin signs out / switches while request is in-flight) blocks callbacks
   let staleSuccess = 0;
@@ -1106,26 +1139,14 @@ test('Phase 3 Closure: executeCloudSinglePromoGrant updates only on server ok, s
     reqSessionGen: sessionGen,
     reqUid: 'uid_cloud_admin_1',
     grantFn: async () => {
-      // Simulate account switch before response resolves
       beginAuthenticatedSession(sessionRefs, 'uid_other_user_2');
       return {
         ok: true,
         duplicate: false,
-        promotion: {
-          id: 'promo_stale_1',
-          code: 'PROMO30',
-          targetRole: 'CUSTOMER',
-          targetUserId: 'uid_target_cust_1',
-          discountType: 'FIXED_EGP',
-          value: 30,
-          titleAr: 'رصيد',
-          titleEn: 'Credit',
-          status: 'ACTIVE',
-          validFrom: '2026-06-15T12:00:00.000Z',
-          validTo: '2026-06-25T12:00:00.000Z',
-          createdAt: '2026-06-15T12:00:00.000Z',
-          updatedAt: '2026-06-15T12:00:00.000Z',
-        },
+        grantGroupId: 'grp_stale_1',
+        grantedCount: 1,
+        promotions: [{ ...createdPromo, id: 'promo_stale_1' }],
+        promotion: { ...createdPromo, id: 'promo_stale_1' },
       };
     },
     onSuccess: () => {
@@ -1140,4 +1161,24 @@ test('Phase 3 Closure: executeCloudSinglePromoGrant updates only on server ok, s
   assert.equal(staleError, 0);
 });
 
+test('AdminWorkspace Paymob gateway config renders clear bilingual Min/Max Top-up labels and syncs with global minTopUpEgp (default 20)', () => {
+  const adminWorkspacePath = path.resolve(process.cwd(), 'src/components/AdminWorkspace.tsx');
+  const source = fs.readFileSync(adminWorkspacePath, 'utf8');
 
+  // 1. Explicit bilingual labels bound to the two numeric inputs
+  assert.ok(source.includes('htmlFor="paymob-min-topup-input"'));
+  assert.ok(source.includes("الحد الأدنى للشحن (ج.م)"));
+  assert.ok(source.includes("Min Top-up (EGP)"));
+  assert.ok(source.includes('htmlFor="paymob-max-topup-input"'));
+  assert.ok(source.includes("الحد الأقصى للشحن (ج.م)"));
+  assert.ok(source.includes("Max Top-up (EGP)"));
+
+  // 2. No hardcoded 50 default/fallback on payCfgMinTopUp; uses authoritative global minTopUpEgp ?? 20
+  assert.equal(source.includes("setPayCfgMinTopUp] = useState('50')"), false);
+  assert.equal(source.includes('payCfgRes.config.minTopUpEgp ?? 50'), false);
+  assert.ok(
+    source.includes('cloudOverview?.settings?.minTopUpEgp ?? state.settings.minTopUpEgp ?? 20')
+  );
+  assert.ok(source.includes('setPayCfgMinTopUp(String(authoritativeMinTopUpEgp))'));
+  assert.ok(source.includes('...(minChanged ? { minTopUpEgp: parsedMin } : {})'));
+});

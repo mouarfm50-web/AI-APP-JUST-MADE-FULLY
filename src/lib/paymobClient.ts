@@ -75,6 +75,21 @@ async function buildPaymobAuthHeaders(extra?: Record<string, string>): Promise<R
   return headers;
 }
 
+async function parsePaymobJsonObject(res: Response): Promise<Record<string, unknown> | null> {
+  const contentType = res.headers.get('content-type') ?? '';
+  if (!contentType.toLowerCase().includes('application/json')) {
+    return null;
+  }
+  try {
+    const raw: unknown = await res.json();
+    return raw && typeof raw === 'object' && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchPaymobConfigStatus(): Promise<ClientPaymobConfig | null> {
   try {
     const res = await fetch('/api/payments/paymob/config', {
@@ -82,7 +97,8 @@ export async function fetchPaymobConfigStatus(): Promise<ClientPaymobConfig | nu
       headers: { Accept: 'application/json' },
     });
     if (!res.ok) return null;
-    return (await res.json()) as ClientPaymobConfig;
+    const data = await parsePaymobJsonObject(res);
+    return data ? (data as unknown as ClientPaymobConfig) : null;
   } catch {
     return null;
   }
@@ -118,8 +134,25 @@ export async function createPaymobTopUpIntention(params: {
         },
       }),
     });
-    const data = (await res.json()) as CreateIntentionResponse | PaymobApiError;
-    return data;
+    const data = await parsePaymobJsonObject(res);
+    if (!data) {
+      return {
+        ok: false,
+        code: 'INVALID_SERVER_RESPONSE',
+        messageEn: `Payment server returned an unexpected non-JSON response (${res.status}).`,
+        messageAr: `أعاد خادم الدفع استجابة غير صالحة (${res.status}).`,
+      };
+    }
+    if (!res.ok && data.ok !== false) {
+      return {
+        ok: false,
+        code: typeof data.code === 'string' ? data.code : `HTTP_${res.status}`,
+        messageEn:
+          typeof data.messageEn === 'string' ? data.messageEn : `Payment request failed (${res.status}).`,
+        messageAr: typeof data.messageAr === 'string' ? data.messageAr : undefined,
+      };
+    }
+    return data as unknown as CreateIntentionResponse | PaymobApiError;
   } catch {
     return {
       ok: false,
@@ -141,15 +174,16 @@ export async function fetchPaymobPaymentStatus(paymentId: string): Promise<{
       method: 'GET',
       headers,
     });
-    const data = (await res.json()) as {
-      ok: boolean;
-      transaction?: ClientPaymobTransaction;
-      messageEn?: string;
-    };
-    if (!res.ok || !data.ok || !data.transaction) {
-      return { ok: false, error: data.messageEn ?? 'Payment not found' };
+    const data = await parsePaymobJsonObject(res);
+    if (!res.ok || !data || data.ok !== true || !data.transaction) {
+      return {
+        ok: false,
+        error:
+          (data && typeof data.messageEn === 'string' ? data.messageEn : null) ??
+          'Payment status unavailable',
+      };
     }
-    return { ok: true, transaction: data.transaction };
+    return { ok: true, transaction: data.transaction as ClientPaymobTransaction };
   } catch {
     return { ok: false, error: 'Network error while verifying payment status' };
   }
@@ -165,11 +199,10 @@ export async function fetchUserPaymobTransactions(
       headers,
     });
     if (!res.ok) return [];
-    const data = (await res.json()) as {
-      ok: boolean;
-      transactions?: ClientPaymobTransaction[];
-    };
-    return data.ok && Array.isArray(data.transactions) ? data.transactions : [];
+    const data = await parsePaymobJsonObject(res);
+    return data && data.ok === true && Array.isArray(data.transactions)
+      ? (data.transactions as ClientPaymobTransaction[])
+      : [];
   } catch {
     return [];
   }

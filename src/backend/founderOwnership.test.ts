@@ -175,10 +175,24 @@ test('Phase 1.2: One-time Founder bootstrap enforces policy checks and permanent
   assert.equal(unverified.ok, false);
   if (!unverified.ok) assert.equal(unverified.code, 'EMAIL_NOT_VERIFIED');
 
-  // Suspended check on unrestricted enabled policy
-  const suspOwnership = new FirestoreFounderOwnershipService({
+  // P1-11: Unrestricted enabled policy (no allowedUid and no allowedEmail) MUST fail closed with 500
+  const misconfiguredOwnership = new FirestoreFounderOwnershipService({
     db,
     bootstrapPolicy: { enabled: true },
+  });
+  const misconfRes = await misconfiguredOwnership.bootstrapFounder({
+    actor: founderActor,
+  });
+  assert.equal(misconfRes.ok, false);
+  if (!misconfRes.ok) {
+    assert.equal(misconfRes.httpStatus, 500);
+    assert.equal(misconfRes.code, 'FOUNDER_BOOTSTRAP_MISCONFIGURED');
+  }
+
+  // Suspended check on allowlisted enabled policy
+  const suspOwnership = new FirestoreFounderOwnershipService({
+    db,
+    bootstrapPolicy: { enabled: true, allowedUid: 'uid_suspended' },
   });
   const suspRes = await suspOwnership.bootstrapFounder({
     actor: { uid: 'uid_suspended', email: 'susp@sanayee.eg', emailVerified: true },
@@ -241,7 +255,7 @@ test('Phase 1.3: Complete two-step Founder ownership transfer lifecycle, concurr
 
   const adapter = new FirestoreProfileReviewPersistenceAdapter({
     db,
-    bootstrapPolicy: { enabled: true },
+    bootstrapPolicy: { enabled: true, allowedUid: 'uid_f1', allowedEmail: 'coolmou245@gmail.com' },
   });
   const service = new ProfileReviewAdminService({ persistence: adapter });
 

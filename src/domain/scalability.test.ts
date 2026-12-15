@@ -36,9 +36,9 @@ import {
 } from '../lib/realtimeStore';
 import {
   computePaymobHmac,
-  executeTrustedBulkPromotionGrant,
   executeTrustedFinancialMaintenance,
   executeTrustedFirstValidAccept,
+  executeTrustedFreeMatchGiftGrant,
   executeTrustedKycOrAccountTransition,
   executeTrustedPaymobWebhookTopUp,
   verifyPaymobHmac,
@@ -589,42 +589,37 @@ test('Trusted backend executors enforce RBAC, exposure caps, and contention retr
     false
   );
 
-  // Admin bulk promo exceeding exposure ceiling is rejected before commit
+  // Admin temporary free-match credit exceeding quantity cap (>20) is rejected before commit
   const adminActor = { uid: 'admin_ops', role: 'ADMIN' as const, emailVerified: true };
-  const overCap = executeTrustedBulkPromotionGrant(state, {
+  const validToIso = new Date(Date.parse(BASE_NOW_ISO) + 7 * 86_400_000).toISOString();
+  const overCap = executeTrustedFreeMatchGiftGrant(state, {
     actor: adminActor,
-    scope: 'ALL_USERS',
-    code: 'OVERCAP_TEST',
-    titleAr: 'اختبار سقف',
-    titleEn: 'Cap Test',
-    discountType: 'FIXED_EGP',
-    valueEgp: 50,
-    validDays: 7,
-    onlyActiveAccounts: true,
-    maxFinancialExposureEgp: 100, // 5 users * 50 = 250 > 100
+    targetUserId: 'cust_nour',
+    audience: 'CUSTOMER',
+    quantity: 25,
+    validFrom: BASE_NOW_ISO,
+    validTo: validToIso,
+    note: 'Excessive quantity test',
     nowIso: BASE_NOW_ISO,
   });
   assert.equal(overCap.ok, false);
-  if (!overCap.ok) assert.equal(overCap.code, 'EXPOSURE_CAP_EXCEEDED');
+  if (!overCap.ok) assert.equal(overCap.code, 'INVALID_QUANTITY');
 
-  // Admin bulk promo within exposure ceiling succeeds with chunk plan
-  const withinCap = executeTrustedBulkPromotionGrant(state, {
+  // Admin temporary free-match credit within cap succeeds cleanly (BOTH grants customer + provider credits)
+  const withinCap = executeTrustedFreeMatchGiftGrant(state, {
     actor: adminActor,
-    scope: 'ALL_USERS',
-    code: 'WITHIN_CAP_TEST',
-    titleAr: 'حملة معتمدة',
-    titleEn: 'Approved Campaign',
-    discountType: 'FIXED_EGP',
-    valueEgp: 10,
-    validDays: 7,
-    onlyActiveAccounts: true,
-    maxFinancialExposureEgp: 500,
+    targetUserId: 'cust_nour',
+    audience: 'BOTH',
+    quantity: 2,
+    validFrom: BASE_NOW_ISO,
+    validTo: validToIso,
+    note: 'Approved goodwill gift',
     nowIso: BASE_NOW_ISO,
   });
   assert.equal(withinCap.ok, true);
   if (withinCap.ok) {
-    assert.equal(withinCap.data.writeBatchChunks, 1);
-    assert.ok(withinCap.data.estimatedExposureEgp <= 500);
+    assert.equal(withinCap.data.grantedCount, 4);
+    assert.equal(withinCap.data.creditIds.length, 4);
   }
 });
 

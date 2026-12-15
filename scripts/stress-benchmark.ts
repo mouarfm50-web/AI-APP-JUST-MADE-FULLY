@@ -11,7 +11,7 @@ import {
 import { selectBestPromotionCredit } from '../src/domain/fees';
 import {
   acceptJobMatch,
-  adminGrantBulkPromotionCredit,
+  adminGrantPromotionCredit,
   createAndOptionallyPublishJob,
   customerCancelOpenJob,
   runFinancialMaintenance,
@@ -266,13 +266,12 @@ function buildSyntheticState(opts: {
     promotionCredits.push({
       id: `bpromo_${i}`,
       userId,
-      code: `PROMO_${i % 25}`,
-      titleAr: 'عرض',
-      titleEn: 'Promo',
+      titleAr: 'هدية مطابقة مجانية مؤقتة',
+      titleEn: 'Temporary Free-Match Gift Credit',
       targetRole: isProv ? 'PROVIDER' : 'CUSTOMER',
-      discountType: 'FIXED_EGP',
-      valueEgp: 10,
+      discountType: 'FREE_MATCH',
       status: 'ACTIVE',
+      validFrom: BASE_NOW_ISO,
       expiresAt: new Date(Date.parse(BASE_NOW_ISO) + 7 * 86_400_000).toISOString(),
       usedAt: null,
       matchId: null,
@@ -442,17 +441,15 @@ async function runSuiteB() {
     const walletTotalMs = performance.now() - tW;
     const walletOpsPerSec = Math.round((walletSamples.length / Math.max(0.001, walletTotalMs)) * 1000);
 
-    // Bulk promo grant at scale N (single batch write test)
+    // Single-user temporary free-match gift grant benchmark at scale N
     const tBulk = performance.now();
-    const bulkRes = adminGrantBulkPromotionCredit(state, {
-      scope: 'ALL_USERS',
-      code: `SCALE_${n}`,
-      titleAr: 'اختبار',
-      titleEn: 'Scale test',
-      discountType: 'FIXED_EGP',
-      valueEgp: 10,
-      validDays: 7,
-      onlyActiveAccounts: true,
+    const bulkRes = adminGrantPromotionCredit(state, {
+      userId: 'bench_cust_0',
+      audience: 'BOTH',
+      quantity: 2,
+      validFrom: BASE_NOW_ISO,
+      validTo: new Date(Date.parse(BASE_NOW_ISO) + 7 * 86_400_000).toISOString(),
+      note: `Scale test ${n}`,
       nowIso: BASE_NOW_ISO,
     });
     const bulkMs = performance.now() - tBulk;

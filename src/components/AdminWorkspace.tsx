@@ -1,19 +1,19 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Briefcase,
   Gift,
   RefreshCw,
   Search,
   ShieldCheck,
   ShieldOff,
-  Users,
+  Wallet,
 } from 'lucide-react';
 import type {
   AccountStatus,
   ActivityType,
   AdminKycAction,
   AdminRole,
-  BulkPromoScope,
+  AuditLogEntry,
+  CategoryChangeRequest,
   CorrectionFieldKey,
   FeeResolverScope,
   FeeSide,
@@ -21,11 +21,16 @@ import type {
   KycStatus,
   Locale,
   MarketplaceState,
+  MatchFeeConfig,
+  MatchReview,
   PlatformSettings,
   ProfileReviewDecisionType,
   ProfileTargetType,
-  PromotionTargetRole,
+  PromotionAudience,
+  PromotionCredit,
+  ProviderReclassificationRequest,
   ProviderType,
+  ServiceCategory,
 } from '../domain/types';
 import type { AdminActorIdentity } from '../domain/profileReview';
 import {
@@ -33,11 +38,11 @@ import {
   formatEgp,
   labelAccountStatus,
   labelActivityType,
-  labelBulkPromoScope,
   labelCategoryRequestType,
   labelCorrectionField,
   labelFeeScope,
   labelKycStatus,
+  labelPromoStatus,
   labelProviderType,
   labelUserRole,
   labelWorkflowStatus,
@@ -47,8 +52,37 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { ProfileReviewPanel } from './ProfileReviewPanel';
 import { AdminRolesPanel } from './AdminRolesPanel';
 import { isSyntheticDemoAccountId } from '../lib/clientSessionGuard';
+import {
+  adjustWalletViaServer,
+  createLedgerEntryViaServer,
+  fetchAdminAccountsFromServer,
+  fetchAdminAuditLogsFromServer,
+  fetchAdminCategoriesFromServer,
+  fetchAdminCategoryRequestsFromServer,
+  fetchAdminFeeConfigsFromServer,
+  fetchAdminOverviewFromServer,
+  fetchAdminPaymentConfigFromServer,
+  fetchAdminPromotionsFromServer,
+  fetchAdminReclassificationsFromServer,
+  fetchAdminReviewsFromServer,
+  fetchAdminShortfallsFromServer,
+  reconcileReversalShortfallViaServer,
+  updateAdminPaymentConfigViaServer,
+  type ClientAdminAccountSummary,
+  type ClientAdminOverview,
+  type ClientAdminPaymentGatewayConfig,
+  type ClientAdminShortfall,
+  type ClientPersistedPromotion,
+} from '../lib/adminClient';
 
 export type AdminTab = 'profile_review' | 'roles' | 'kyc' | 'accounts' | 'fees' | 'ops' | 'audit';
+
+function toLocalDateTimeInputValue(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
+    date.getHours()
+  )}:${pad(date.getMinutes())}`;
+}
 
 interface AdminWorkspaceProps {
   state: MarketplaceState;
@@ -133,26 +167,16 @@ interface AdminWorkspaceProps {
   }) => void;
   onGrantPromo: (payload: {
     userId: string;
-    code: string;
-    titleAr: string;
-    titleEn: string;
-    targetRole: PromotionTargetRole;
-    discountType: 'FREE_MATCH' | 'FIXED_EGP';
-    valueEgp: number;
-    validDays: number;
-  }) => Promise<void> | void;
-  onGrantBulkPromo: (payload: {
-    scope: BulkPromoScope;
-    code: string;
-    titleAr: string;
-    titleEn: string;
-    discountType: 'FREE_MATCH' | 'FIXED_EGP';
-    valueEgp: number;
-    validDays: number;
-    onlyActiveAccounts: boolean;
-  }) => void;
-  onToggleReviewVisibility: (reviewId: string, hide: boolean, note: string) => void;
-  onRunMaintenance: () => void;
+    audience: PromotionAudience;
+    quantity: number;
+    validFrom: string;
+    validTo: string;
+    note?: string;
+    titleAr?: string;
+    titleEn?: string;
+  }) => Promise<boolean | void> | void;
+  onToggleReviewVisibility: (reviewId: string, hide: boolean, note: string) => Promise<void> | void;
+  onRunMaintenance: () => Promise<void> | void;
 }
 
 const CORRECTION_FIELDS: CorrectionFieldKey[] = [
@@ -177,20 +201,6 @@ type PendingConfirm =
       name: string;
       visibleReason: string;
       internalNote: string;
-    }
-  | {
-      kind: 'BULK_PROMO';
-      scope: BulkPromoScope;
-      recipientCount: number;
-      skippedDuplicateCount: number;
-      maxExposureEgp: number;
-      code: string;
-      discountType: 'FREE_MATCH' | 'FIXED_EGP';
-      valueEgp: number;
-      validDays: number;
-      titleAr: string;
-      titleEn: string;
-      onlyActiveAccounts: boolean;
     };
 
 export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
@@ -217,7 +227,6 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   onDecideReclassification,
   onAdminInitiateReclassification,
   onGrantPromo,
-  onGrantBulkPromo,
   onToggleReviewVisibility,
   onRunMaintenance,
 }) => {
@@ -225,11 +234,17 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   const isProfileReviewOnly = activeAdminRole === 'PROFILE_REVIEW_ADMIN';
   const isSuperAdmin = activeAdminRole === 'SUPER_ADMIN';
   const cloudAdminEnabled = Boolean(cloudAccount?.emailVerified && cloudAccount?.adminRole);
+  const isFullCloudAdmin = Boolean(
+    cloudAccount?.emailVerified &&
+      (cloudAccount.adminRole === 'SUPER_ADMIN' || cloudAccount.adminRole === 'ADMIN')
+  );
   const [cloudPendingCount, setCloudPendingCount] = useState<number | null>(null);
 
   const effectiveTab: AdminTab = isProfileReviewOnly
     ? 'profile_review'
     : !isSuperAdmin && activeTab === 'roles'
+    ? 'profile_review'
+    : cloudAdminEnabled && activeTab === 'kyc'
     ? 'profile_review'
     : activeTab;
 
@@ -296,31 +311,166 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   const [feeActivityType, setFeeActivityType] = useState<JobActivityType>('SERVICES');
   const [feeAmount, setFeeAmount] = useState<string>('35');
 
-  // Platform Settings state (re-synced when state.settings changes e.g. Reset Demo)
+  // Platform Settings state (re-synced with authoritative global settings)
   const [openWinInput, setOpenWinInput] = useState(String(state.settings.jobOpenWindowMinutes));
   const [maxWinInput, setMaxWinInput] = useState(String(state.settings.maxOpenWindowMinutes));
   const [commWinInput, setCommWinInput] = useState(String(state.settings.communicationWindowHours));
-  const [minTopUpInput, setMinTopUpInput] = useState(String(state.settings.minTopUpEgp));
+  const [minTopUpInput, setMinTopUpInput] = useState(String(state.settings.minTopUpEgp ?? 20));
+
+  // AUD-02 & AUD-08: Server-authoritative Cloud Admin state
+  const [cloudOverview, setCloudOverview] = useState<ClientAdminOverview | null>(null);
+  const [cloudAccounts, setCloudAccounts] = useState<ClientAdminAccountSummary[] | null>(null);
+  const [cloudFeeConfigs, setCloudFeeConfigs] = useState<MatchFeeConfig[] | null>(null);
+  const [cloudCategories, setCloudCategories] = useState<ServiceCategory[] | null>(null);
+  const [cloudAuditLogs, setCloudAuditLogs] = useState<AuditLogEntry[] | null>(null);
+  const [cloudPromotions, setCloudPromotions] = useState<ClientPersistedPromotion[] | null>(null);
+  const [cloudCategoryRequests, setCloudCategoryRequests] = useState<CategoryChangeRequest[] | null>(null);
+  const [cloudReclassifications, setCloudReclassifications] = useState<ProviderReclassificationRequest[] | null>(null);
+  const [cloudReviews, setCloudReviews] = useState<MatchReview[] | null>(null);
+  const [cloudShortfalls, setCloudShortfalls] = useState<ClientAdminShortfall[] | null>(null);
+  const [cloudPaymentConfig, setCloudPaymentConfig] = useState<ClientAdminPaymentGatewayConfig | null>(null);
+  const [cloudTabLoading, setCloudTabLoading] = useState(false);
+
+  // AUD-08 Finance Controls state
+  const [walletAdjUserId, setWalletAdjUserId] = useState('');
+  const [walletAdjAmount, setWalletAdjAmount] = useState('50');
+  const [walletAdjReason, setWalletAdjReason] = useState('');
+  const [walletAdjBusy, setWalletAdjBusy] = useState(false);
+
+  const [ledgerUserId, setLedgerUserId] = useState('');
+  const [ledgerEntryType, setLedgerEntryType] = useState<'TOP_UP' | 'TECHNICAL_REFUND' | 'ADMIN_ADJUSTMENT'>('TECHNICAL_REFUND');
+  const [ledgerAmount, setLedgerAmount] = useState('20');
+  const [ledgerNote, setLedgerNote] = useState('');
+  const [ledgerBusy, setLedgerBusy] = useState(false);
+
+  const authoritativeMinTopUpEgp =
+    cloudOverview?.settings?.minTopUpEgp ?? state.settings.minTopUpEgp ?? 20;
+
+  const [payCfgCardEnabled, setPayCfgCardEnabled] = useState(true);
+  const [payCfgWalletEnabled, setPayCfgWalletEnabled] = useState(true);
+  const [payCfgMinTopUp, setPayCfgMinTopUp] = useState(() =>
+    String(state.settings.minTopUpEgp ?? 20)
+  );
+  const [payCfgMaxTopUp, setPayCfgMaxTopUp] = useState('50000');
+  const [payCfgBusy, setPayCfgBusy] = useState(false);
 
   useEffect(() => {
-    setOpenWinInput(String(state.settings.jobOpenWindowMinutes));
+    setOpenWinInput(
+      String(cloudOverview?.settings?.jobOpenWindowMinutes ?? state.settings.jobOpenWindowMinutes)
+    );
     setMaxWinInput(String(state.settings.maxOpenWindowMinutes));
-    setCommWinInput(String(state.settings.communicationWindowHours));
-    setMinTopUpInput(String(state.settings.minTopUpEgp));
-  }, [state.settings]);
+    setCommWinInput(
+      String(cloudOverview?.settings?.communicationWindowHours ?? state.settings.communicationWindowHours)
+    );
+    setMinTopUpInput(String(authoritativeMinTopUpEgp));
+    setPayCfgMinTopUp(String(authoritativeMinTopUpEgp));
+  }, [state.settings, cloudOverview?.settings, authoritativeMinTopUpEgp]);
 
-  // Platform Credit (Single + Bulk) state
+  const [reconcileNoteByPayment, setReconcileNoteByPayment] = useState<Record<string, string>>({});
+  const [reconcilingPaymentId, setReconcilingPaymentId] = useState<string | null>(null);
+
+  const refreshCloudAdminData = useCallback(async (tab: AdminTab) => {
+    if (!isFullCloudAdmin) return;
+    setCloudTabLoading(true);
+    try {
+      const overviewRes = await fetchAdminOverviewFromServer();
+      if (overviewRes.ok) {
+        setCloudOverview(overviewRes);
+      }
+
+      if (tab === 'accounts' || tab === 'ops') {
+        const accRes = await fetchAdminAccountsFromServer({ limit: 100 });
+        if (accRes.ok) setCloudAccounts(accRes.accounts);
+      }
+      if (tab === 'fees') {
+        const [feeRes, catRes] = await Promise.all([
+          fetchAdminFeeConfigsFromServer(),
+          fetchAdminCategoriesFromServer(),
+        ]);
+        if (feeRes.ok) setCloudFeeConfigs(feeRes.feeConfigs);
+        if (catRes.ok) setCloudCategories(catRes.categories);
+      }
+      if (tab === 'ops') {
+        const [promoRes, catReqRes, reclassRes, revRes, sfRes, payCfgRes] = await Promise.all([
+          fetchAdminPromotionsFromServer({ limit: 50 }),
+          fetchAdminCategoryRequestsFromServer(50),
+          fetchAdminReclassificationsFromServer(50),
+          fetchAdminReviewsFromServer(50),
+          fetchAdminShortfallsFromServer(50),
+          fetchAdminPaymentConfigFromServer(),
+        ]);
+        if (promoRes.ok) setCloudPromotions(promoRes.promotions);
+        if (catReqRes.ok) setCloudCategoryRequests(catReqRes.requests);
+        if (reclassRes.ok) setCloudReclassifications(reclassRes.requests);
+        if (revRes.ok) setCloudReviews(revRes.reviews);
+        if (sfRes.ok) setCloudShortfalls(sfRes.shortfalls);
+        if (payCfgRes.ok) {
+          setCloudPaymentConfig(payCfgRes.config);
+          setPayCfgCardEnabled(payCfgRes.config.cardEnabled);
+          setPayCfgWalletEnabled(payCfgRes.config.walletEnabled);
+          const syncedMinTopUp =
+            overviewRes.ok && Number.isFinite(overviewRes.settings?.minTopUpEgp)
+              ? overviewRes.settings.minTopUpEgp
+              : payCfgRes.config.minTopUpEgp ?? state.settings.minTopUpEgp ?? 20;
+          setPayCfgMinTopUp(String(syncedMinTopUp));
+          setPayCfgMaxTopUp(String(payCfgRes.config.maxTopUpEgp ?? 50000));
+        }
+      }
+      if (tab === 'audit') {
+        const auditRes = await fetchAdminAuditLogsFromServer(100);
+        if (auditRes.ok) {
+          setCloudAuditLogs(
+            auditRes.auditLogs.map((l) => ({
+              id: l.id,
+              actorId: l.actorId,
+              actorName: l.actorId,
+              action: l.action,
+              targetType: l.targetType,
+              targetId: l.targetId,
+              summaryAr: l.summary,
+              summaryEn: l.summary,
+              createdAt: l.createdAt,
+            }))
+          );
+        }
+      }
+    } finally {
+      setCloudTabLoading(false);
+    }
+  }, [isFullCloudAdmin]);
+
+  useEffect(() => {
+    if (isFullCloudAdmin) {
+      void refreshCloudAdminData(effectiveTab);
+    } else {
+      setCloudOverview(null);
+      setCloudAccounts(null);
+      setCloudFeeConfigs(null);
+      setCloudCategories(null);
+      setCloudAuditLogs(null);
+      setCloudPromotions(null);
+      setCloudCategoryRequests(null);
+      setCloudReclassifications(null);
+      setCloudReviews(null);
+      setCloudShortfalls(null);
+      setCloudPaymentConfig(null);
+    }
+  }, [isFullCloudAdmin, effectiveTab, cloudProfileRefreshNonce, refreshCloudAdminData]);
+
+  // Temporary Free-Match Credits (Single User ONLY — zero coupon codes, zero fixed discounts, zero bulk)
   const [promoUserId, setPromoUserId] = useState<string>(() =>
     cloudAdminEnabled ? '' : state.customers[0]?.id ?? state.providers[0]?.id ?? ''
   );
-  const [promoTargetRole, setPromoTargetRole] = useState<PromotionTargetRole>('CUSTOMER');
+  const [promoAudience, setPromoAudience] = useState<PromotionAudience>('CUSTOMER');
+  const [promoQuantity, setPromoQuantity] = useState<string>('1');
+  const [promoValidFrom, setPromoValidFrom] = useState<string>(() =>
+    toLocalDateTimeInputValue(new Date())
+  );
+  const [promoValidTo, setPromoValidTo] = useState<string>(() =>
+    toLocalDateTimeInputValue(new Date(Date.now() + 14 * 24 * 60 * 60 * 1000))
+  );
+  const [promoNote, setPromoNote] = useState('');
   const [isGrantingSinglePromo, setIsGrantingSinglePromo] = useState(false);
-  const [promoCode, setPromoCode] = useState('BONUS20');
-  const [promoDiscountType, setPromoDiscountType] = useState<'FIXED_EGP' | 'FREE_MATCH'>('FIXED_EGP');
-  const [promoValue, setPromoValue] = useState('20');
-  const [promoValidDays, setPromoValidDays] = useState('14');
-  const [promoCustomTitle, setPromoCustomTitle] = useState('');
-  const [promoOnlyActive, setPromoOnlyActive] = useState(true);
   const [promoError, setPromoError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -355,6 +505,54 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   // Unified confirmation modal
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
 
+  const activeCategoriesList = isFullCloudAdmin && cloudCategories ? cloudCategories : state.categories;
+  const activeFeeConfigsList = isFullCloudAdmin && cloudFeeConfigs ? cloudFeeConfigs : state.feeConfigs;
+  const activeCategoryRequestsList =
+    isFullCloudAdmin && cloudCategoryRequests ? cloudCategoryRequests : state.categoryRequests;
+  const activeReclassificationsList =
+    isFullCloudAdmin && cloudReclassifications ? cloudReclassifications : state.reclassificationRequests;
+  const activeReviewsList = isFullCloudAdmin && cloudReviews ? cloudReviews : state.reviews;
+  const activeAuditLogsList = isFullCloudAdmin && cloudAuditLogs ? cloudAuditLogs : state.auditLogs;
+
+  const activePromotionsHistory = useMemo<
+    Array<{
+      id: string;
+      userId: string;
+      targetRole: 'CUSTOMER' | 'PROVIDER';
+      titleAr: string;
+      titleEn: string;
+      status: 'ACTIVE' | 'USED' | 'EXPIRED';
+      validFrom?: string;
+      expiresAt: string;
+      note?: string;
+    }>
+  >(() => {
+    if (isFullCloudAdmin && cloudPromotions) {
+      return cloudPromotions.map((p) => ({
+        id: p.id,
+        userId: p.targetUserId,
+        targetRole: p.targetRole,
+        titleAr: p.titleAr,
+        titleEn: p.titleEn,
+        status: p.status === 'USED' || p.status === 'EXPIRED' ? p.status : 'ACTIVE',
+        validFrom: p.validFrom,
+        expiresAt: p.validTo,
+        note: p.note ?? undefined,
+      }));
+    }
+    return state.promotionCredits.map((c: PromotionCredit) => ({
+      id: c.id,
+      userId: c.userId,
+      targetRole: c.targetRole,
+      titleAr: c.titleAr,
+      titleEn: c.titleEn,
+      status: c.status,
+      validFrom: c.validFrom,
+      expiresAt: c.expiresAt,
+      note: c.note ?? undefined,
+    }));
+  }, [isFullCloudAdmin, cloudPromotions, state.promotionCredits]);
+
   const providerMap = useMemo(
     () => new Map(state.providers.map((p) => [p.id, p])),
     [state.providers]
@@ -364,8 +562,8 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
     [state.customers]
   );
   const categoryMap = useMemo(
-    () => new Map(state.categories.map((c) => [c.id, c])),
-    [state.categories]
+    () => new Map(activeCategoriesList.map((c) => [c.id, c])),
+    [activeCategoriesList]
   );
   const openKycTaskByProviderId = useMemo(() => {
     const map = new Map<string, (typeof state.kycTasks)[number]>();
@@ -402,8 +600,18 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
     [filteredProviders, kycPageSize]
   );
 
-  const allAccounts = useMemo(
-    () => [
+  const allAccounts = useMemo(() => {
+    if (isFullCloudAdmin && cloudAccounts) {
+      return cloudAccounts.map((acc) => ({
+        id: acc.uid,
+        role: (acc.role === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER') as 'CUSTOMER' | 'PROVIDER',
+        name: acc.displayName,
+        email: acc.email || acc.uid,
+        status: acc.accountStatus,
+        reason: acc.suspensionReasonVisible || '',
+      }));
+    }
+    return [
       ...state.customers.map((c) => ({
         id: c.id,
         role: 'CUSTOMER' as const,
@@ -420,8 +628,12 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
         status: p.accountStatus,
         reason: p.suspensionReasonVisible,
       })),
-    ],
-    [state.customers, state.providers, isAr]
+    ];
+  }, [isFullCloudAdmin, cloudAccounts, state.customers, state.providers, isAr]);
+
+  const accountNameById = useMemo(
+    () => new Map(allAccounts.map((a) => [a.id, a.name])),
+    [allAccounts]
   );
 
   const filteredAccounts = useMemo(() => {
@@ -431,7 +643,11 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
       .filter((a) => (acpStatusFilter === 'ALL' ? true : a.status === acpStatusFilter))
       .filter((a) => {
         if (!q) return true;
-        return a.name.toLowerCase().includes(q) || a.email.toLowerCase().includes(q);
+        return (
+          a.name.toLowerCase().includes(q) ||
+          a.email.toLowerCase().includes(q) ||
+          a.id.toLowerCase().includes(q)
+        );
       });
   }, [allAccounts, acpSearch, acpRoleFilter, acpStatusFilter]);
 
@@ -440,92 +656,18 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
     [filteredAccounts, acpPageSize]
   );
 
-  const bulkPreview = useMemo(() => {
-    const normalizedCode = promoCode.trim().toUpperCase();
-    const nowMsVal = Date.now();
-    const activeCodeHolderIds = new Set<string>();
-    if (normalizedCode.length >= 2) {
-      for (const c of state.promotionCredits) {
-        if (
-          c.status === 'ACTIVE' &&
-          c.code.trim().toUpperCase() === normalizedCode &&
-          Date.parse(c.expiresAt) > nowMsVal
-        ) {
-          activeCodeHolderIds.add(c.userId);
-        }
-      }
-    }
-
-    let custTotal = 0;
-    let custEligible = 0;
-    for (const c of state.customers) {
-      if (promoOnlyActive && c.accountStatus !== 'ACTIVE') continue;
-      custTotal++;
-      if (!activeCodeHolderIds.has(c.id)) custEligible++;
-    }
-
-    let provTotal = 0;
-    let provEligible = 0;
-    for (const p of state.providers) {
-      if (promoOnlyActive && p.accountStatus !== 'ACTIVE') continue;
-      provTotal++;
-      if (!activeCodeHolderIds.has(p.id)) provEligible++;
-    }
-
-    let maxCustomerFee = 0;
-    let maxProviderFee = 0;
-    for (const f of state.feeConfigs) {
-      if (f.side === 'CUSTOMER' && f.amountEgp > maxCustomerFee) maxCustomerFee = f.amountEgp;
-      if (f.side === 'PROVIDER' && f.amountEgp > maxProviderFee) maxProviderFee = f.amountEgp;
-    }
-
-    const parsedVal = Number(promoValue);
-    const unitVal = Number.isFinite(parsedVal) && parsedVal > 0 ? parsedVal : 0;
-
-    const custExposure =
-      promoDiscountType === 'FREE_MATCH'
-        ? custEligible * maxCustomerFee
-        : custEligible * unitVal;
-    const provExposure =
-      promoDiscountType === 'FREE_MATCH'
-        ? provEligible * maxProviderFee
-        : provEligible * unitVal;
-
-    const custSkipped = custTotal - custEligible;
-    const provSkipped = provTotal - provEligible;
-
-    return {
-      ALL_CUSTOMERS: {
-        eligible: custEligible,
-        skipped: custSkipped,
-        total: custTotal,
-        maxExposureEgp: Math.round(custExposure * 100) / 100,
-      },
-      ALL_PROVIDERS: {
-        eligible: provEligible,
-        skipped: provSkipped,
-        total: provTotal,
-        maxExposureEgp: Math.round(provExposure * 100) / 100,
-      },
-      ALL_USERS: {
-        eligible: custEligible + provEligible,
-        skipped: custSkipped + provSkipped,
-        total: custTotal + provTotal,
-        maxExposureEgp: Math.round((custExposure + provExposure) * 100) / 100,
-      },
-    };
-  }, [
-    state.customers,
-    state.providers,
-    state.promotionCredits,
-    state.feeConfigs,
-    promoOnlyActive,
-    promoCode,
-    promoDiscountType,
-    promoValue,
-  ]);
-
   const kpis = useMemo(() => {
+    if (isFullCloudAdmin && cloudOverview) {
+      const suspendedCount = cloudAccounts
+        ? cloudAccounts.filter((a) => a.accountStatus === 'SUSPENDED').length
+        : 0;
+      return {
+        openJobs: cloudOverview.counts.openJobs,
+        matchedJobs: cloudOverview.counts.accounts,
+        pendingKyc: cloudPendingCount ?? 0,
+        suspendedAccounts: suspendedCount,
+      };
+    }
     const openJobs = state.jobs.filter((j) => j.status === 'OPEN').length;
     const matchedJobs = state.matches.length;
     const pendingKyc = state.providers.filter((p) => p.kycStatus === 'PENDING_REVIEW').length;
@@ -533,19 +675,28 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
       state.customers.filter((c) => c.accountStatus === 'SUSPENDED').length +
       state.providers.filter((p) => p.accountStatus === 'SUSPENDED').length;
     return { openJobs, matchedJobs, pendingKyc, suspendedAccounts };
-  }, [state.jobs, state.matches, state.providers, state.customers]);
+  }, [
+    isFullCloudAdmin,
+    cloudOverview,
+    cloudAccounts,
+    cloudPendingCount,
+    state.jobs,
+    state.matches,
+    state.providers,
+    state.customers,
+  ]);
 
   const filteredAudit = useMemo(() => {
     const q = auditQuery.trim().toLowerCase();
-    if (!q) return state.auditLogs;
-    return state.auditLogs.filter(
+    if (!q) return activeAuditLogsList;
+    return activeAuditLogsList.filter(
       (log) =>
         log.action.toLowerCase().includes(q) ||
         log.summaryEn.toLowerCase().includes(q) ||
         log.summaryAr.toLowerCase().includes(q) ||
         log.targetId.toLowerCase().includes(q)
     );
-  }, [state.auditLogs, auditQuery]);
+  }, [activeAuditLogsList, auditQuery]);
 
   const visibleAudit = useMemo(
     () => filteredAudit.slice(0, auditPageSize),
@@ -618,88 +769,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
     });
   };
 
-  const validatePromoInputs = () => {
-    const cleanCode = promoCode.trim().toUpperCase();
-    const minCodeLen = cloudAdminEnabled ? 3 : 2;
-    if (cleanCode.length < minCodeLen || cleanCode.length > 32 || !/^[A-Z0-9_-]+$/.test(cleanCode)) {
-      setPromoError(
-        isAr
-          ? `كود الرصيد يجب أن يتكون من ${minCodeLen} إلى 32 حرفاً إنجليزياً أو أرقاماً (مثل BONUS20).`
-          : `Promo code must be ${minCodeLen}–32 uppercase letters, digits, _ or - (e.g. BONUS20).`
-      );
-      return null;
-    }
-    const parsedValue = Number(promoValue);
-    if (promoDiscountType === 'FIXED_EGP' && (!Number.isFinite(parsedValue) || parsedValue <= 0 || parsedValue > 10000)) {
-      setPromoError(
-        isAr
-          ? 'قيمة الرصيد يجب أن تكون بين 1 و 10,000 ج.م.'
-          : 'Credit amount must be between 1 and 10,000 EGP.'
-      );
-      return null;
-    }
-    const parsedDays = Math.round(Number(promoValidDays));
-    if (!Number.isFinite(parsedDays) || parsedDays < 1 || parsedDays > 365) {
-      setPromoError(
-        isAr ? 'مدة الصلاحية يجب أن تكون بين 1 و 365 يوماً.' : 'Validity must be between 1 and 365 days.'
-      );
-      return null;
-    }
-    setPromoError(null);
-    const val = promoDiscountType === 'FREE_MATCH' ? 0 : parsedValue;
-    const custom = promoCustomTitle.trim();
-    const titleAr =
-      custom ||
-      (promoDiscountType === 'FREE_MATCH'
-        ? 'رصيد منصي — مطابقة مجانية كاملة'
-        : `رصيد منصي بقيمة ${val} ج.م`);
-    const titleEn =
-      custom ||
-      (promoDiscountType === 'FREE_MATCH'
-        ? 'Platform Credit — Free Match'
-        : `Platform Credit (${val} EGP)`);
-    return { cleanCode, valueEgp: val, validDays: parsedDays, titleAr, titleEn };
-  };
-
-  const triggerBulkPromo = (scope: BulkPromoScope) => {
-    const validated = validatePromoInputs();
-    if (!validated) return;
-    const preview = bulkPreview[scope];
-    if (preview.total === 0) {
-      setPromoError(
-        isAr
-          ? 'لا توجد حسابات مؤهلة في الفئة المختارة حالياً.'
-          : 'No eligible accounts found in the selected group.'
-      );
-      return;
-    }
-    if (preview.eligible === 0) {
-      setPromoError(
-        isAr
-          ? `جميع الحسابات المؤهلة (${preview.skipped}) تمتلك بالفعل رصيداً نشطاً بالكود ${validated.cleanCode}. استخدم كود حملة جديداً لمنع التكرار.`
-          : `All eligible accounts (${preview.skipped}) already hold an active credit with code ${validated.cleanCode}. Use a new code to prevent duplicates.`
-      );
-      return;
-    }
-    setPendingConfirm({
-      kind: 'BULK_PROMO',
-      scope,
-      recipientCount: preview.eligible,
-      skippedDuplicateCount: preview.skipped,
-      maxExposureEgp: preview.maxExposureEgp,
-      code: validated.cleanCode,
-      discountType: promoDiscountType,
-      valueEgp: validated.valueEgp,
-      validDays: validated.validDays,
-      titleAr: validated.titleAr,
-      titleEn: validated.titleEn,
-      onlyActiveAccounts: promoOnlyActive,
-    });
-  };
-
   const handleSinglePromoGrant = async () => {
-    const validated = validatePromoInputs();
-    if (!validated) return;
     const cleanUserId = promoUserId.trim();
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(cleanUserId)) {
       setPromoError(
@@ -712,28 +782,236 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
     if (cloudAdminEnabled && isSyntheticDemoAccountId(cleanUserId)) {
       setPromoError(
         isAr
-          ? 'لا يمكن منح أرصدة لحسابات العرض التجريبية في الوضع السحابي.'
-          : 'Synthetic Demo accounts cannot receive server promotion grants.'
+          ? 'لا يمكن منح هدايا لحسابات العرض التجريبية في الوضع السحابي.'
+          : 'Synthetic Demo accounts cannot receive server free-match grants.'
       );
       return;
     }
-    const resolvedTargetRole: PromotionTargetRole =
-      promoTargetRole === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER';
+    const qty = Math.round(Number(promoQuantity));
+    if (!Number.isInteger(qty) || qty < 1 || qty > 20) {
+      setPromoError(
+        isAr
+          ? 'عدد الطلبات المجانية يجب أن يكون عدداً صحيحاً بين 1 و 20.'
+          : 'Quantity must be a whole number between 1 and 20.'
+      );
+      return;
+    }
+    const fromMs = Date.parse(promoValidFrom);
+    const toMs = Date.parse(promoValidTo);
+    if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || fromMs >= toMs) {
+      setPromoError(
+        isAr
+          ? 'تاريخ الانتهاء يجب أن يكون بعد تاريخ البدء.'
+          : 'End date must be strictly after start date.'
+      );
+      return;
+    }
+
     setPromoError(null);
     setIsGrantingSinglePromo(true);
     try {
       await onGrantPromo({
         userId: cleanUserId,
-        code: validated.cleanCode,
-        titleAr: validated.titleAr,
-        titleEn: validated.titleEn,
-        targetRole: resolvedTargetRole,
-        discountType: promoDiscountType,
-        valueEgp: validated.valueEgp,
-        validDays: validated.validDays,
+        audience: promoAudience,
+        quantity: qty,
+        validFrom: new Date(fromMs).toISOString(),
+        validTo: new Date(toMs).toISOString(),
+        note: promoNote.trim() || undefined,
       });
+      setPromoNote('');
+      if (isFullCloudAdmin) {
+        await refreshCloudAdminData('ops');
+      }
     } finally {
       setIsGrantingSinglePromo(false);
+    }
+  };
+
+  // AUD-08 Handlers
+  const handleWalletAdjustSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const uid = walletAdjUserId.trim();
+    const amountEgp = Number(walletAdjAmount);
+    const reason = walletAdjReason.trim();
+    if (!uid || !Number.isFinite(amountEgp) || amountEgp === 0 || reason.length < 3) {
+      onNotify?.(
+        'error',
+        isAr
+          ? 'أدخل معرف المستخدم ومبلغاً غير صفري وسبباً واضحاً (3 أحرف على الأقل).'
+          : 'Enter a user UID, non-zero amount, and clear reason (3+ chars).'
+      );
+      return;
+    }
+    setWalletAdjBusy(true);
+    try {
+      const idempotencyKey = `wadj_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const res = await adjustWalletViaServer({
+        userId: uid,
+        amountEgp,
+        reason,
+        idempotencyKey,
+      });
+      if (!res.ok) {
+        onNotify?.('error', isAr ? res.messageAr : res.messageEn);
+        return;
+      }
+      setWalletAdjReason('');
+      const avail = Number(res.balance?.availableBalance ?? 0);
+      onNotify?.(
+        'success',
+        isAr
+          ? `تم تعديل محفظة المستخدم (${uid}) بنجاح. الرصيد المتاح: ${avail} ج.م.`
+          : `Wallet adjusted for ${uid}. Available balance: ${avail} EGP.`
+      );
+      await refreshCloudAdminData('ops');
+    } finally {
+      setWalletAdjBusy(false);
+    }
+  };
+
+  const handleLedgerEntrySubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const uid = ledgerUserId.trim();
+    const amountEgp = Number(ledgerAmount);
+    const note = ledgerNote.trim();
+    if (!uid || !Number.isFinite(amountEgp) || amountEgp === 0 || note.length < 3) {
+      onNotify?.(
+        'error',
+        isAr
+          ? 'أدخل معرف المستخدم والمبلغ وملاحظة القيد المالي (3 أحرف على الأقل).'
+          : 'Enter a user UID, non-zero amount, and ledger note (3+ chars).'
+      );
+      return;
+    }
+    setLedgerBusy(true);
+    try {
+      const idempotencyKey = `ledg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const res = await createLedgerEntryViaServer({
+        userId: uid,
+        entryType: ledgerEntryType,
+        amountEgp,
+        note,
+        idempotencyKey,
+      });
+      if (!res.ok) {
+        onNotify?.('error', isAr ? res.messageAr : res.messageEn);
+        return;
+      }
+      setLedgerNote('');
+      onNotify?.(
+        'success',
+        isAr
+          ? `تم تسجيل القيد المالي (${ledgerEntryType}) بنجاح.`
+          : `Ledger entry (${ledgerEntryType}) recorded successfully.`
+      );
+      await refreshCloudAdminData('ops');
+    } finally {
+      setLedgerBusy(false);
+    }
+  };
+
+  const handleSavePaymentConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsedMin = Number(payCfgMinTopUp);
+    const parsedMax = Number(payCfgMaxTopUp);
+    if (
+      !Number.isFinite(parsedMin) ||
+      !Number.isFinite(parsedMax) ||
+      parsedMin < 1 ||
+      parsedMax < 1 ||
+      parsedMin > parsedMax
+    ) {
+      onNotify?.(
+        'error',
+        isAr
+          ? 'تأكد من صحة الحد الأدنى والأقصى للشحن (يجب أن يكون الأدنى أقل من أو يساوي الأقصى).'
+          : 'Enter valid top-up limits (Min Top-up must be >= 1 and <= Max Top-up).'
+      );
+      return;
+    }
+
+    const minChanged =
+      Math.round(parsedMin * 100) !== Math.round(authoritativeMinTopUpEgp * 100);
+
+    setPayCfgBusy(true);
+    try {
+      // Backend writes minTopUpEgp strictly to platform_settings/global and strips it from payment_config;
+      // omit minTopUpEgp from the patch when unchanged to avoid unnecessary writes to global settings.
+      const res = await updateAdminPaymentConfigViaServer({
+        cardEnabled: payCfgCardEnabled,
+        walletEnabled: payCfgWalletEnabled,
+        maxTopUpEgp: parsedMax,
+        ...(minChanged ? { minTopUpEgp: parsedMin } : {}),
+      });
+      if (!res.ok) {
+        onNotify?.('error', isAr ? res.messageAr : res.messageEn);
+        return;
+      }
+      const nextMinTopUp = res.config.minTopUpEgp ?? authoritativeMinTopUpEgp;
+      setCloudPaymentConfig(res.config);
+      setPayCfgCardEnabled(res.config.cardEnabled);
+      setPayCfgWalletEnabled(res.config.walletEnabled);
+      setPayCfgMinTopUp(String(nextMinTopUp));
+      setPayCfgMaxTopUp(String(res.config.maxTopUpEgp));
+      setMinTopUpInput(String(nextMinTopUp));
+      setCloudOverview((prev) =>
+        prev
+          ? {
+              ...prev,
+              settings: {
+                ...prev.settings,
+                minTopUpEgp: nextMinTopUp,
+              },
+              paymentConfig: res.config,
+            }
+          : prev
+      );
+      onNotify?.(
+        'success',
+        isAr
+          ? 'تم تحديث إعدادات بوابة Paymob على الخادم بنجاح.'
+          : 'Paymob payment gateway configuration updated on the server.'
+      );
+      await refreshCloudAdminData('ops');
+    } finally {
+      setPayCfgBusy(false);
+    }
+  };
+
+  const handleReconcileShortfall = async (sf: ClientAdminShortfall) => {
+    const note = (reconcileNoteByPayment[sf.paymentId] ?? '').trim();
+    if (note.length < 5) {
+      onNotify?.(
+        'error',
+        isAr
+          ? 'اكتب ملاحظة تسوية واضحة (5 أحرف على الأقل) قبل إغلاق العجز.'
+          : 'Enter a reconciliation note (5+ chars) before closing the shortfall.'
+      );
+      return;
+    }
+    setReconcilingPaymentId(sf.paymentId);
+    try {
+      const idempotencyKey = `sfrec_${sf.paymentId}_${Date.now()}`;
+      const res = await reconcileReversalShortfallViaServer({
+        paymentId: sf.paymentId,
+        recoveryAmountEgp: sf.outstandingAmountEgp,
+        recoverySource: 'EXTERNAL_SETTLEMENT',
+        note,
+        idempotencyKey,
+      });
+      if (!res.ok) {
+        onNotify?.('error', isAr ? res.messageAr : res.messageEn);
+        return;
+      }
+      onNotify?.(
+        'success',
+        isAr
+          ? `تمت تسوية عجز الاسترداد للعملية ${sf.paymentId} بنجاح.`
+          : `Reversal shortfall ${sf.paymentId} reconciled successfully.`
+      );
+      await refreshCloudAdminData('ops');
+    } finally {
+      setReconcilingPaymentId(null);
     }
   };
 
@@ -778,17 +1056,6 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
       });
       setAcpReason('');
       setAcpInternalNote('');
-    } else if (pendingConfirm.kind === 'BULK_PROMO') {
-      onGrantBulkPromo({
-        scope: pendingConfirm.scope,
-        code: pendingConfirm.code,
-        titleAr: pendingConfirm.titleAr,
-        titleEn: pendingConfirm.titleEn,
-        discountType: pendingConfirm.discountType,
-        valueEgp: pendingConfirm.valueEgp,
-        validDays: pendingConfirm.validDays,
-        onlyActiveAccounts: pendingConfirm.onlyActiveAccounts,
-      });
     }
     setPendingConfirm(null);
   };
@@ -860,25 +1127,38 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
       )}
 
       {/* Admin Sub-Navigation (strictly scoped by activeAdminRole) */}
-      <div
-        data-testid="admin-subnav"
-        className="flex flex-wrap items-center gap-1 p-1 bg-stone-200/70 rounded-lg w-fit max-w-full"
-      >
-        {visibleTabs.map((tab) => (
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div
+          data-testid="admin-subnav"
+          className="flex flex-wrap items-center gap-1 p-1 bg-stone-200/70 rounded-lg w-fit max-w-full"
+        >
+          {visibleTabs.map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              data-testid={`admin-tab-${tab.id}`}
+              onClick={() => onTabChange(tab.id)}
+              className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+                effectiveTab === tab.id
+                  ? 'bg-white text-[#14171A] shadow-xs'
+                  : 'text-stone-600 hover:text-[#14171A]'
+              }`}
+            >
+              {isAr ? tab.ar : tab.en}
+            </button>
+          ))}
+        </div>
+        {isFullCloudAdmin && (
           <button
-            key={tab.id}
             type="button"
-            data-testid={`admin-tab-${tab.id}`}
-            onClick={() => onTabChange(tab.id)}
-            className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
-              effectiveTab === tab.id
-                ? 'bg-white text-[#14171A] shadow-xs'
-                : 'text-stone-600 hover:text-[#14171A]'
-            }`}
+            disabled={cloudTabLoading}
+            onClick={() => void refreshCloudAdminData(effectiveTab)}
+            className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg inline-flex items-center gap-1.5"
           >
-            {isAr ? tab.ar : tab.en}
+            <RefreshCw className={`w-3.5 h-3.5 ${cloudTabLoading ? 'animate-spin' : ''}`} />
+            <span>{isAr ? 'تحديث البيانات السحابية' : 'Refresh Cloud Data'}</span>
           </button>
-        ))}
+        )}
       </div>
 
       {/* TAB 0: Unified Customer & Provider Profile Review Queue */}
@@ -1493,7 +1773,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                     onChange={(e) => setFeeCategoryId(e.target.value)}
                     className="w-full min-h-[38px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
                   >
-                    {state.categories.map((cat) => (
+                    {activeCategoriesList.map((cat) => (
                       <option key={cat.id} value={cat.id}>
                         {isAr ? cat.nameAr : cat.nameEn}
                       </option>
@@ -1559,7 +1839,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                   {isAr ? 'القواعد النشطة حالياً' : 'Active Fee Rules'}
                 </p>
                 <div className="divide-y divide-stone-100 text-xs">
-                  {state.feeConfigs.map((cfg) => {
+                  {activeFeeConfigsList.map((cfg) => {
                     const cat = cfg.categoryId
                       ? categoryMap.get(cfg.categoryId) ?? null
                       : null;
@@ -1693,7 +1973,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-stone-100">
-                  {state.categories.map((cat) => (
+                  {activeCategoriesList.map((cat) => (
                     <tr key={cat.id} className="hover:bg-stone-50/60">
                       <td className="py-2.5 px-4 font-semibold text-[#14171A] whitespace-nowrap">
                         {cat.parentId ? '↳ ' : ''}
@@ -1785,265 +2065,64 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
         </div>
       )}
 
-      {/* TAB 4: Platform Credits (Bulk + Single), Approvals, Reviews & Financial Maintenance */}
+      {/* TAB 4: Temporary Free-Match Credits, Finance Operations, Approvals & Reviews */}
       {!isProfileReviewOnly && effectiveTab === 'ops' && (
         <div className="space-y-6">
-          {/* Platform Credit & Bulk Grant Hub (Customers / Providers / Individual) */}
+          {/* Temporary Free-Match Credits Hub (Single User ONLY — No Coupon Codes / No Fixed Discounts / No Bulk) */}
           <section
             data-testid="admin-promo-hub"
             className="bg-white border border-stone-200 rounded-xl p-5 space-y-5"
           >
-            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
-              <div>
-                <h2 className="text-base font-bold text-[#14171A] inline-flex items-center gap-2">
-                  <Gift className="w-4 h-4 text-[#0F766E]" />
-                  <span>
-                    {isAr
-                      ? 'منح الرصيد المنصي والترويجي (جماعي أو فردي)'
-                      : 'Platform Credit Grants (Bulk & Individual)'}
-                  </span>
-                </h2>
-                <p className="text-xs text-stone-500 mt-1">
-                  {isAr
-                    ? 'يمكنك منح رصيد منصي لجميع العملاء دفعة واحدة أو لجميع مقدمي الخدمة دفعة واحدة، أو لمستخدم محدد، مع إشعار فوري وتسجيل في سجل التدقيق.'
-                    : 'Issue platform credit to all customers at once, all service providers at once, everyone, or a specific user with instant notification and audit logging.'}
-                </p>
-              </div>
-            </div>
-
-            {/* Shared Credit Parameters */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              <div>
-                <label htmlFor="promo-code-input" className="block text-xs font-semibold text-stone-700 mb-1">
-                  {isAr ? 'كود الحملة / الرصيد' : 'Credit Code'}
-                </label>
-                <input
-                  id="promo-code-input"
-                  type="text"
-                  value={promoCode}
-                  onChange={(e) => {
-                    setPromoCode(e.target.value.toUpperCase());
-                    setPromoError(null);
-                  }}
-                  placeholder="BONUS20"
-                  className="w-full min-h-[38px] px-3 py-2 text-xs font-mono-num uppercase border border-stone-300 rounded-lg"
-                />
-              </div>
-
-              <div>
-                <label htmlFor="promo-discount-type" className="block text-xs font-semibold text-stone-700 mb-1">
-                  {isAr ? 'نوع الرصيد المنصي' : 'Credit Type'}
-                </label>
-                <select
-                  id="promo-discount-type"
-                  value={promoDiscountType}
-                  onChange={(e) => {
-                    setPromoDiscountType(e.target.value as 'FIXED_EGP' | 'FREE_MATCH');
-                    setPromoError(null);
-                  }}
-                  className="w-full min-h-[38px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
-                >
-                  <option value="FIXED_EGP">
-                    {isAr ? 'مبلغ ثابت (ج.م)' : 'Fixed EGP Amount'}
-                  </option>
-                  <option value="FREE_MATCH">
-                    {isAr ? 'مطابقة مجانية كاملة' : 'Free Match Coverage'}
-                  </option>
-                </select>
-              </div>
-
-              <div>
-                <label htmlFor="promo-value-input" className="block text-xs font-semibold text-stone-700 mb-1">
-                  {isAr ? 'القيمة (ج.م)' : 'Amount (EGP)'}
-                </label>
-                <input
-                  id="promo-value-input"
-                  type="number"
-                  inputMode="decimal"
-                  min={1}
-                  max={10000}
-                  disabled={promoDiscountType === 'FREE_MATCH'}
-                  value={promoDiscountType === 'FREE_MATCH' ? '0' : promoValue}
-                  onChange={(e) => {
-                    setPromoValue(e.target.value);
-                    setPromoError(null);
-                  }}
-                  className="w-full min-h-[38px] px-3 py-2 text-xs font-mono-num border border-stone-300 rounded-lg disabled:bg-stone-100 disabled:text-stone-400"
-                />
-              </div>
-
-              <div>
-                <label htmlFor="promo-days-input" className="block text-xs font-semibold text-stone-700 mb-1">
-                  {isAr ? 'مدة الصلاحية (أيام)' : 'Valid For (Days)'}
-                </label>
-                <input
-                  id="promo-days-input"
-                  type="number"
-                  inputMode="numeric"
-                  min={1}
-                  max={365}
-                  value={promoValidDays}
-                  onChange={(e) => {
-                    setPromoValidDays(e.target.value);
-                    setPromoError(null);
-                  }}
-                  className="w-full min-h-[38px] px-3 py-2 text-xs font-mono-num border border-stone-300 rounded-lg"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
-              <div>
-                <label htmlFor="promo-custom-title" className="block text-xs font-semibold text-stone-700 mb-1">
-                  {isAr ? 'عنوان العرض للمستخدمين (اختياري)' : 'Campaign Title (Optional)'}
-                </label>
-                <input
-                  id="promo-custom-title"
-                  type="text"
-                  value={promoCustomTitle}
-                  onChange={(e) => setPromoCustomTitle(e.target.value)}
-                  placeholder={
-                    isAr ? 'مثال: هدية المنصة لجميع العملاء' : 'e.g. Platform Appreciation Credit'
-                  }
-                  className="w-full min-h-[38px] px-3 py-2 text-xs border border-stone-300 rounded-lg"
-                />
-              </div>
-              <label className="flex items-center gap-2 text-xs text-stone-700 cursor-pointer pt-4 sm:pt-5">
-                <input
-                  type="checkbox"
-                  checked={promoOnlyActive}
-                  onChange={(e) => setPromoOnlyActive(e.target.checked)}
-                  className="accent-[#0F766E]"
-                />
+            <div>
+              <h2 className="text-base font-bold text-[#14171A] inline-flex items-center gap-2">
+                <Gift className="w-4 h-4 text-[#0F766E]" />
                 <span>
                   {isAr
-                    ? 'شمل الحسابات النشطة فقط عند المنح الجماعي (استبعاد الموقوفة)'
-                    : 'Active accounts only for bulk grants (exclude suspended accounts)'}
+                    ? 'منح هدايا الطلبات المجانية المؤقتة (لمستخدم محدد)'
+                    : 'Temporary Free-Match Gift Credits (Single User Grant)'}
                 </span>
-              </label>
-            </div>
-
-            {promoError && (
-              <p className="text-xs text-[#B91C1C]" role="alert">
-                {promoError}
+              </h2>
+              <p className="text-xs text-stone-500 mt-1">
+                {isAr
+                  ? 'امنح مستخدماً محدداً عدداً من الطلبات المجانية المؤقتة (للعميل أو مقدم الخدمة أو كليهما) خلال فترة صلاحية محددة. الرصيد منفصل عن المحفظة النقدية ويُطبّق تلقائياً بدون أكواد خصم.'
+                  : 'Grant a specific user temporary free-match credits (Customer, Provider, or Both) for a defined validity window. Separate from cash wallet balance and applied automatically with no coupon codes.'}
               </p>
-            )}
-
-            {/* Bulk Grant Action Bar */}
-            <div className="p-4 rounded-xl bg-stone-50 border border-stone-200 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-xs font-bold text-[#14171A]">
-                  {isAr ? 'منح جماعي بضغطة واحدة (مع منع التكرار)' : 'One-Click Bulk Platform Credit Grant (Duplicate-Safe)'}
-                </p>
-                {bulkPreview.ALL_USERS.skipped > 0 && (
-                  <span className="text-[11px] font-medium text-[#B45309]">
-                    {isAr
-                      ? `${bulkPreview.ALL_USERS.skipped} حساب يمتلك الكود ${promoCode.trim().toUpperCase()} بالفعل وسيتم تخطيه`
-                      : `${bulkPreview.ALL_USERS.skipped} account(s) already hold ${promoCode.trim().toUpperCase()} and will be skipped`}
-                  </span>
-                )}
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                <button
-                  type="button"
-                  data-testid="bulk-grant-customers-btn"
-                  disabled={bulkPreview.ALL_CUSTOMERS.total === 0}
-                  onClick={() => triggerBulkPromo('ALL_CUSTOMERS')}
-                  className="min-h-[42px] px-4 py-2.5 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 inline-flex items-center justify-center gap-2 whitespace-nowrap"
-                >
-                  <Users className="w-4 h-4 shrink-0" />
-                  <span>
-                    {isAr
-                      ? `منح جميع العملاء (${bulkPreview.ALL_CUSTOMERS.eligible}/${bulkPreview.ALL_CUSTOMERS.total})`
-                      : `Grant All Customers (${bulkPreview.ALL_CUSTOMERS.eligible}/${bulkPreview.ALL_CUSTOMERS.total})`}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  data-testid="bulk-grant-providers-btn"
-                  disabled={bulkPreview.ALL_PROVIDERS.total === 0}
-                  onClick={() => triggerBulkPromo('ALL_PROVIDERS')}
-                  className="min-h-[42px] px-4 py-2.5 text-xs font-semibold text-white bg-[#14171A] hover:bg-stone-800 rounded-lg disabled:opacity-40 inline-flex items-center justify-center gap-2 whitespace-nowrap"
-                >
-                  <Briefcase className="w-4 h-4 shrink-0" />
-                  <span>
-                    {isAr
-                      ? `منح جميع مقدمي الخدمة (${bulkPreview.ALL_PROVIDERS.eligible}/${bulkPreview.ALL_PROVIDERS.total})`
-                      : `Grant All Providers (${bulkPreview.ALL_PROVIDERS.eligible}/${bulkPreview.ALL_PROVIDERS.total})`}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  data-testid="bulk-grant-all-btn"
-                  disabled={bulkPreview.ALL_USERS.total === 0}
-                  onClick={() => triggerBulkPromo('ALL_USERS')}
-                  className="min-h-[42px] px-4 py-2.5 text-xs font-semibold text-[#0F766E] bg-white border border-[#0F766E] hover:bg-teal-50 rounded-lg disabled:opacity-40 inline-flex items-center justify-center gap-2 whitespace-nowrap"
-                >
-                  <Gift className="w-4 h-4 shrink-0" />
-                  <span>
-                    {isAr
-                      ? `منح الجميع معاً (${bulkPreview.ALL_USERS.eligible}/${bulkPreview.ALL_USERS.total})`
-                      : `Grant Everyone (${bulkPreview.ALL_USERS.eligible}/${bulkPreview.ALL_USERS.total})`}
-                  </span>
-                </button>
-              </div>
             </div>
 
-            {/* Individual User Grant */}
-            <div className="pt-3 border-t border-stone-100 grid grid-cols-1 sm:grid-cols-12 items-end gap-3">
-              <div className="sm:col-span-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              <div>
                 <label htmlFor="single-promo-user" className="block text-xs font-semibold text-stone-700 mb-1">
-                  {isAr ? 'اختر من المستخدمين المتاحين' : 'Select Listed User'}
+                  {isAr ? 'اختر من الحسابات المسجلة' : 'Select Account'}
                 </label>
                 <select
                   id="single-promo-user"
-                  value={
-                    customerMap.has(promoUserId) || providerMap.has(promoUserId) ? promoUserId : ''
-                  }
+                  value={allAccounts.some((a) => a.id === promoUserId) ? promoUserId : ''}
                   onChange={(e) => {
                     const nextId = e.target.value;
                     setPromoUserId(nextId);
-                    if (customerMap.has(nextId)) {
-                      setPromoTargetRole('CUSTOMER');
-                    } else if (providerMap.has(nextId)) {
-                      setPromoTargetRole('PROVIDER');
+                    const matched = allAccounts.find((a) => a.id === nextId);
+                    if (matched) {
+                      setPromoAudience(matched.role === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER');
                     }
                     setPromoError(null);
                   }}
                   className="w-full min-h-[38px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
                 >
                   <option value="">
-                    {isAr ? '— اختر أو أدخل المعرف —' : '— Select or enter UID —'}
+                    {isAr ? '— اختر مستخدماً أو أدخل UID —' : '— Select user or enter UID —'}
                   </option>
-                  {state.customers.filter((c) => !cloudAdminEnabled || !isSyntheticDemoAccountId(c.id)).length > 0 && (
-                    <optgroup label={isAr ? 'العملاء' : 'Customers'}>
-                      {state.customers
-                        .filter((c) => !cloudAdminEnabled || !isSyntheticDemoAccountId(c.id))
-                        .slice(0, 100)
-                        .map((c) => (
-                          <option key={c.id} value={c.id}>
-                            {isAr ? c.fullNameAr : c.fullNameEn}
-                          </option>
-                        ))}
-                    </optgroup>
-                  )}
-                  {state.providers.filter((p) => !cloudAdminEnabled || !isSyntheticDemoAccountId(p.id)).length > 0 && (
-                    <optgroup label={isAr ? 'مقدمو الخدمة' : 'Providers'}>
-                      {state.providers
-                        .filter((p) => !cloudAdminEnabled || !isSyntheticDemoAccountId(p.id))
-                        .slice(0, 100)
-                        .map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {isAr ? p.fullNameAr : p.fullNameEn}
-                          </option>
-                        ))}
-                    </optgroup>
-                  )}
+                  {allAccounts
+                    .filter((a) => !cloudAdminEnabled || !isSyntheticDemoAccountId(a.id))
+                    .slice(0, 100)
+                    .map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.name} ({labelUserRole(a.role, locale)})
+                      </option>
+                    ))}
                 </select>
               </div>
-              <div className="sm:col-span-3">
+
+              <div>
                 <label htmlFor="single-promo-user-id" className="block text-xs font-semibold text-stone-700 mb-1">
                   {isAr ? 'معرف المستخدم (UID)' : 'Target User ID'}
                 </label>
@@ -2052,55 +2131,450 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                   type="text"
                   value={promoUserId}
                   onChange={(e) => {
-                    const val = e.target.value;
-                    setPromoUserId(val);
-                    if (customerMap.has(val.trim())) {
-                      setPromoTargetRole('CUSTOMER');
-                    } else if (providerMap.has(val.trim())) {
-                      setPromoTargetRole('PROVIDER');
-                    }
+                    setPromoUserId(e.target.value);
                     setPromoError(null);
                   }}
                   placeholder={isAr ? 'أدخل UID المستهدف' : 'Enter target UID'}
                   className="w-full min-h-[38px] px-3 py-2 text-xs font-mono-num bg-white border border-stone-300 rounded-lg"
                 />
               </div>
-              <div className="sm:col-span-3">
-                <label htmlFor="single-promo-target-role" className="block text-xs font-semibold text-stone-700 mb-1">
-                  {isAr ? 'الدور المستهدف' : 'Target Role'}
+
+              <div>
+                <label htmlFor="single-promo-audience" className="block text-xs font-semibold text-stone-700 mb-1">
+                  {isAr ? 'نطاق الاستخدام (الجمهور)' : 'Credit Audience'}
                 </label>
                 <select
-                  id="single-promo-target-role"
-                  value={promoTargetRole}
+                  id="single-promo-audience"
+                  data-testid="promo-audience-select"
+                  value={promoAudience}
                   onChange={(e) => {
-                    setPromoTargetRole(e.target.value === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER');
+                    const val = e.target.value;
+                    setPromoAudience(
+                      val === 'PROVIDER' || val === 'BOTH' ? val : 'CUSTOMER'
+                    );
                     setPromoError(null);
                   }}
                   className="w-full min-h-[38px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
                 >
-                  <option value="CUSTOMER">{isAr ? 'عميل (CUSTOMER)' : 'Customer (CUSTOMER)'}</option>
-                  <option value="PROVIDER">
-                    {isAr ? 'مقدم خدمة (PROVIDER)' : 'Provider (PROVIDER)'}
-                  </option>
+                  <option value="CUSTOMER">{isAr ? 'عميل فقط (طلب مجاني)' : 'Customer Only (Free Request)'}</option>
+                  <option value="PROVIDER">{isAr ? 'مقدم خدمة فقط (استقبال مجاني)' : 'Provider Only (Free Acceptance)'}</option>
+                  <option value="BOTH">{isAr ? 'كلاهما (عميل + مقدم خدمة)' : 'Both (Customer + Provider)'}</option>
                 </select>
+              </div>
+
+              <div>
+                <label htmlFor="promo-quantity-input" className="block text-xs font-semibold text-stone-700 mb-1">
+                  {isAr ? 'عدد الطلبات المجانية (1–20)' : 'Free Matches Quantity (1–20)'}
+                </label>
+                <input
+                  id="promo-quantity-input"
+                  data-testid="promo-quantity-input"
+                  type="number"
+                  inputMode="numeric"
+                  min={1}
+                  max={20}
+                  value={promoQuantity}
+                  onChange={(e) => {
+                    setPromoQuantity(e.target.value);
+                    setPromoError(null);
+                  }}
+                  className="w-full min-h-[38px] px-3 py-2 text-xs font-mono-num border border-stone-300 rounded-lg"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="promo-valid-from" className="block text-xs font-semibold text-stone-700 mb-1">
+                  {isAr ? 'تاريخ ووقت البدء' : 'Valid From'}
+                </label>
+                <input
+                  id="promo-valid-from"
+                  data-testid="promo-valid-from"
+                  type="datetime-local"
+                  value={promoValidFrom}
+                  onChange={(e) => {
+                    setPromoValidFrom(e.target.value);
+                    setPromoError(null);
+                  }}
+                  className="w-full min-h-[38px] px-3 py-2 text-xs font-mono-num border border-stone-300 rounded-lg"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="promo-valid-to" className="block text-xs font-semibold text-stone-700 mb-1">
+                  {isAr ? 'تاريخ ووقت الانتهاء' : 'Valid To'}
+                </label>
+                <input
+                  id="promo-valid-to"
+                  data-testid="promo-valid-to"
+                  type="datetime-local"
+                  value={promoValidTo}
+                  onChange={(e) => {
+                    setPromoValidTo(e.target.value);
+                    setPromoError(null);
+                  }}
+                  className="w-full min-h-[38px] px-3 py-2 text-xs font-mono-num border border-stone-300 rounded-lg"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-3">
+              <div className="flex-1">
+                <label htmlFor="promo-note-input" className="block text-xs font-semibold text-stone-700 mb-1">
+                  {isAr ? 'ملاحظة أو سبب المنح (اختياري)' : 'Grant Note / Reason (Optional)'}
+                </label>
+                <input
+                  id="promo-note-input"
+                  data-testid="promo-note-input"
+                  type="text"
+                  value={promoNote}
+                  onChange={(e) => setPromoNote(e.target.value)}
+                  placeholder={
+                    isAr ? 'مثال: هدية ترحيبية أو تعويض دعم فني' : 'e.g. Welcome gift or support goodwill'
+                  }
+                  className="w-full min-h-[38px] px-3 py-2 text-xs border border-stone-300 rounded-lg"
+                />
               </div>
               <button
                 type="button"
                 data-testid="single-promo-grant-btn"
                 disabled={isGrantingSinglePromo}
                 onClick={() => void handleSinglePromoGrant()}
-                className="sm:col-span-2 min-h-[38px] px-4 py-2 text-xs font-semibold text-stone-800 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg whitespace-nowrap disabled:opacity-50"
+                className="min-h-[38px] px-5 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg whitespace-nowrap disabled:opacity-50"
               >
                 {isGrantingSinglePromo
                   ? isAr
                     ? 'جارٍ المنح...'
-                    : 'Issuing...'
+                    : 'Granting...'
                   : isAr
-                  ? 'إصدار للمستخدم'
-                  : 'Issue Credit'}
+                  ? 'منح الهدية المجانية'
+                  : 'Grant Free-Match Gift'}
               </button>
             </div>
+
+            {promoError && (
+              <p className="text-xs text-[#B91C1C]" role="alert">
+                {promoError}
+              </p>
+            )}
+
+            {/* Grant History */}
+            <div className="pt-4 border-t border-stone-100 space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <h3 className="font-bold text-[#14171A]">
+                  {isAr ? 'سجل هدايا الطلبات المجانية الممنوحة' : 'Free-Match Gift Grant History'}
+                </h3>
+                <span className="font-mono-num text-stone-500">{activePromotionsHistory.length}</span>
+              </div>
+              {activePromotionsHistory.length === 0 ? (
+                <p className="text-xs text-stone-500">
+                  {isAr ? 'لا توجد هدايا ممنوحة حتى الآن.' : 'No free-match gifts recorded yet.'}
+                </p>
+              ) : (
+                <div className="overflow-x-auto max-h-60 overflow-y-auto">
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="bg-stone-50 border-b border-stone-200 text-stone-500">
+                        <th className="py-2 px-3 text-start font-semibold">{isAr ? 'المستخدم' : 'User'}</th>
+                        <th className="py-2 px-3 text-start font-semibold">{isAr ? 'النوع' : 'Role'}</th>
+                        <th className="py-2 px-3 text-start font-semibold">{isAr ? 'الصلاحية' : 'Validity Window'}</th>
+                        <th className="py-2 px-3 text-start font-semibold">{isAr ? 'ملاحظة' : 'Note'}</th>
+                        <th className="py-2 px-3 text-end font-semibold">{isAr ? 'الحالة' : 'Status'}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-stone-100">
+                      {activePromotionsHistory.slice(0, 30).map((item) => {
+                        const expiresMs = Date.parse(item.expiresAt);
+                        const effectiveStatus =
+                          item.status === 'ACTIVE' && Number.isFinite(expiresMs) && expiresMs <= Date.now()
+                            ? 'EXPIRED'
+                            : item.status;
+                        return (
+                          <tr key={item.id}>
+                            <td className="py-2 px-3 font-medium text-[#14171A]">
+                              {accountNameById.get(item.userId) ?? item.userId}
+                            </td>
+                            <td className="py-2 px-3 text-stone-600 whitespace-nowrap">
+                              {labelUserRole(item.targetRole, locale)}
+                            </td>
+                            <td className="py-2 px-3 font-mono-num text-stone-600 whitespace-nowrap">
+                              {item.validFrom ? `${formatDateTime(item.validFrom, locale)} → ` : ''}
+                              {formatDateTime(item.expiresAt, locale)}
+                            </td>
+                            <td className="py-2 px-3 text-stone-500">
+                              {item.note || (isAr ? item.titleAr : item.titleEn)}
+                            </td>
+                            <td className={`py-2 px-3 text-end font-semibold whitespace-nowrap ${statusColorClass(effectiveStatus)}`}>
+                              {labelPromoStatus(effectiveStatus, locale)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
           </section>
+
+          {/* AUD-08: Finance Operations, Paymob Gateway Config & Reversal Shortfalls (Cloud Admin) */}
+          {isFullCloudAdmin && (
+            <section
+              data-testid="admin-finance-ops-section"
+              className="bg-white border border-stone-200 rounded-xl p-5 space-y-6"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-bold text-[#14171A] inline-flex items-center gap-2">
+                    <Wallet className="w-4 h-4 text-[#0F766E]" />
+                    <span>
+                      {isAr
+                        ? 'العمليات المالية وإعدادات Paymob وتسوية العجز'
+                        : 'Finance Operations, Paymob Config & Shortfall Reconciliation'}
+                    </span>
+                  </h2>
+                  <p className="text-xs text-stone-500 mt-0.5">
+                    {isAr
+                      ? 'أدوات إدارية معتمدة على الخادم لتعديلات المحافظ والقيود المالية وإعدادات Paymob وتسوية عجز الاسترداد.'
+                      : 'Server-authoritative controls for manual wallet adjustments, ledger entries, Paymob config, and reversal shortfall reconciliation.'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+                {/* Manual Wallet Adjustment */}
+                <form onSubmit={(e) => void handleWalletAdjustSubmit(e)} className="p-4 rounded-xl bg-stone-50 border border-stone-200 space-y-3">
+                  <h3 className="text-xs font-bold text-[#14171A]">
+                    {isAr ? 'تعديل رصيد محفظة يدوياً' : 'Manual Wallet Adjustment'}
+                  </h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <input
+                      type="text"
+                      value={walletAdjUserId}
+                      onChange={(e) => setWalletAdjUserId(e.target.value)}
+                      placeholder={isAr ? 'معرف المستخدم (UID)' : 'Target User UID'}
+                      className="min-h-[36px] px-3 py-1.5 text-xs font-mono-num bg-white border border-stone-300 rounded-lg"
+                    />
+                    <input
+                      type="number"
+                      step="0.5"
+                      value={walletAdjAmount}
+                      onChange={(e) => setWalletAdjAmount(e.target.value)}
+                      placeholder={isAr ? 'المبلغ (+/- ج.م)' : 'Amount (+/- EGP)'}
+                      className="min-h-[36px] px-3 py-1.5 text-xs font-mono-num bg-white border border-stone-300 rounded-lg"
+                    />
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={walletAdjReason}
+                      onChange={(e) => setWalletAdjReason(e.target.value)}
+                      placeholder={isAr ? 'سبب التعديل المالي (إلزامي)...' : 'Adjustment reason (required)...'}
+                      className="flex-1 min-h-[36px] px-3 py-1.5 text-xs bg-white border border-stone-300 rounded-lg"
+                    />
+                    <button
+                      type="submit"
+                      disabled={walletAdjBusy}
+                      className="min-h-[36px] px-3.5 py-1.5 text-xs font-semibold text-white bg-[#14171A] hover:bg-stone-800 rounded-lg whitespace-nowrap disabled:opacity-50"
+                    >
+                      {isAr ? 'تنفيذ التعديل' : 'Apply'}
+                    </button>
+                  </div>
+                </form>
+
+                {/* Direct Ledger Entry */}
+                <form onSubmit={(e) => void handleLedgerEntrySubmit(e)} className="p-4 rounded-xl bg-stone-50 border border-stone-200 space-y-3">
+                  <h3 className="text-xs font-bold text-[#14171A]">
+                    {isAr ? 'إضافة قيد دفتر مالي مباشر' : 'Direct Ledger Entry'}
+                  </h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <input
+                      type="text"
+                      value={ledgerUserId}
+                      onChange={(e) => setLedgerUserId(e.target.value)}
+                      placeholder={isAr ? 'معرف المستخدم (UID)' : 'Target UID'}
+                      className="min-h-[36px] px-2.5 py-1.5 text-xs font-mono-num bg-white border border-stone-300 rounded-lg"
+                    />
+                    <select
+                      value={ledgerEntryType}
+                      onChange={(e) =>
+                        setLedgerEntryType(
+                          e.target.value as 'TOP_UP' | 'TECHNICAL_REFUND' | 'ADMIN_ADJUSTMENT'
+                        )
+                      }
+                      className="min-h-[36px] px-2.5 py-1.5 text-xs bg-white border border-stone-300 rounded-lg"
+                    >
+                      <option value="TECHNICAL_REFUND">{isAr ? 'استرداد تقني' : 'Technical Refund'}</option>
+                      <option value="ADMIN_ADJUSTMENT">{isAr ? 'تسوية إدارية' : 'Admin Adjustment'}</option>
+                      <option value="TOP_UP">{isAr ? 'إيداع يدوي' : 'Manual Top-Up'}</option>
+                    </select>
+                    <input
+                      type="number"
+                      step="0.5"
+                      value={ledgerAmount}
+                      onChange={(e) => setLedgerAmount(e.target.value)}
+                      placeholder={isAr ? 'المبلغ (ج.م)' : 'Amount (EGP)'}
+                      className="min-h-[36px] px-2.5 py-1.5 text-xs font-mono-num bg-white border border-stone-300 rounded-lg"
+                    />
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={ledgerNote}
+                      onChange={(e) => setLedgerNote(e.target.value)}
+                      placeholder={isAr ? 'بيان القيد المالي (إلزامي)...' : 'Ledger entry note (required)...'}
+                      className="flex-1 min-h-[36px] px-3 py-1.5 text-xs bg-white border border-stone-300 rounded-lg"
+                    />
+                    <button
+                      type="submit"
+                      disabled={ledgerBusy}
+                      className="min-h-[36px] px-3.5 py-1.5 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg whitespace-nowrap disabled:opacity-50"
+                    >
+                      {isAr ? 'تسجيل القيد' : 'Record'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+
+              {/* Paymob Gateway Config */}
+              <form onSubmit={(e) => void handleSavePaymentConfig(e)} className="p-4 rounded-xl bg-stone-50 border border-stone-200 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-bold text-[#14171A]">
+                    {isAr ? 'إعدادات بوابة الدفع Paymob' : 'Paymob Payment Gateway Config'}
+                  </h3>
+                  {cloudPaymentConfig && (
+                    <span className="text-[11px] font-mono-num text-stone-500">
+                      {cloudPaymentConfig.cardEnabled ? 'CARD' : 'NO-CARD'} · {cloudPaymentConfig.walletEnabled ? 'WALLET' : 'NO-WALLET'}
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 items-end">
+                  <label className="flex items-center gap-2 text-xs text-stone-700 min-h-[36px]">
+                    <input
+                      type="checkbox"
+                      checked={payCfgCardEnabled}
+                      onChange={(e) => setPayCfgCardEnabled(e.target.checked)}
+                      className="accent-[#0F766E]"
+                    />
+                    <span>{isAr ? 'تفعيل البطاقات البنكية' : 'Card Payments Enabled'}</span>
+                  </label>
+                  <label className="flex items-center gap-2 text-xs text-stone-700 min-h-[36px]">
+                    <input
+                      type="checkbox"
+                      checked={payCfgWalletEnabled}
+                      onChange={(e) => setPayCfgWalletEnabled(e.target.checked)}
+                      className="accent-[#0F766E]"
+                    />
+                    <span>{isAr ? 'تفعيل المحافظ الإلكترونية' : 'Mobile Wallets Enabled'}</span>
+                  </label>
+                  <div>
+                    <label
+                      htmlFor="paymob-min-topup-input"
+                      className="block text-[11px] font-semibold text-stone-600 mb-1"
+                    >
+                      {isAr ? 'الحد الأدنى للشحن (ج.م)' : 'Min Top-up (EGP)'}
+                    </label>
+                    <input
+                      id="paymob-min-topup-input"
+                      data-testid="paymob-min-topup-input"
+                      type="number"
+                      min={1}
+                      value={payCfgMinTopUp}
+                      onChange={(e) => setPayCfgMinTopUp(e.target.value)}
+                      placeholder={isAr ? 'الحد الأدنى للشحن (ج.م)' : 'Min Top-up (EGP)'}
+                      className="w-full min-h-[36px] px-2.5 py-1.5 text-xs font-mono-num bg-white border border-stone-300 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="paymob-max-topup-input"
+                      className="block text-[11px] font-semibold text-stone-600 mb-1"
+                    >
+                      {isAr ? 'الحد الأقصى للشحن (ج.م)' : 'Max Top-up (EGP)'}
+                    </label>
+                    <input
+                      id="paymob-max-topup-input"
+                      data-testid="paymob-max-topup-input"
+                      type="number"
+                      min={1}
+                      value={payCfgMaxTopUp}
+                      onChange={(e) => setPayCfgMaxTopUp(e.target.value)}
+                      placeholder={isAr ? 'الحد الأقصى للشحن (ج.م)' : 'Max Top-up (EGP)'}
+                      className="w-full min-h-[36px] px-2.5 py-1.5 text-xs font-mono-num bg-white border border-stone-300 rounded-lg"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={payCfgBusy}
+                    className="min-h-[36px] px-3.5 py-1.5 text-xs font-semibold text-white bg-[#14171A] hover:bg-stone-800 rounded-lg whitespace-nowrap disabled:opacity-50"
+                  >
+                    {isAr ? 'حفظ إعدادات Paymob' : 'Save Paymob Config'}
+                  </button>
+                </div>
+              </form>
+
+              {/* Reversal Shortfalls Reconciliation */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between text-xs">
+                  <h3 className="font-bold text-[#14171A]">
+                    {isAr ? 'سجل عجز الاسترداد المالي (Reversal Shortfalls)' : 'Reversal Shortfalls Queue'}
+                  </h3>
+                  <span className="font-mono-num text-stone-500">{cloudShortfalls?.length ?? 0}</span>
+                </div>
+                {!cloudShortfalls || cloudShortfalls.length === 0 ? (
+                  <p className="text-xs text-stone-500">
+                    {isAr ? 'لا توجد حالات عجز استرداد مفتوحة.' : 'No reversal shortfalls recorded.'}
+                  </p>
+                ) : (
+                  <div className="divide-y divide-stone-100 border border-stone-200 rounded-lg">
+                    {cloudShortfalls.map((sf) => (
+                      <div key={sf.paymentId} className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                        <div className="space-y-0.5">
+                          <p className="font-mono-num font-semibold text-[#14171A]">
+                            {sf.paymentId} · {sf.userId}
+                          </p>
+                          <p className="text-stone-600">
+                            {isAr ? 'العجز المتبقي:' : 'Outstanding:'}{' '}
+                            <strong className="font-mono-num text-[#B91C1C]">
+                              {formatEgp(sf.outstandingAmountEgp, locale)}
+                            </strong>{' '}
+                            · {sf.status}
+                          </p>
+                        </div>
+                        {sf.status !== 'RECOVERED' ? (
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              value={reconcileNoteByPayment[sf.paymentId] ?? ''}
+                              onChange={(e) =>
+                                setReconcileNoteByPayment((prev) => ({
+                                  ...prev,
+                                  [sf.paymentId]: e.target.value,
+                                }))
+                              }
+                              placeholder={isAr ? 'ملاحظة التسوية...' : 'Reconciliation note...'}
+                              className="min-h-[34px] px-2.5 py-1 text-xs border border-stone-300 rounded-lg"
+                            />
+                            <button
+                              type="button"
+                              disabled={reconcilingPaymentId === sf.paymentId}
+                              onClick={() => void handleReconcileShortfall(sf)}
+                              className="min-h-[34px] px-3 py-1 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg whitespace-nowrap disabled:opacity-50"
+                            >
+                              {isAr ? 'تسوية العجز' : 'Reconcile'}
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="text-[#15803D] font-semibold">
+                            {isAr ? 'تمت التسوية' : 'Reconciled'}
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
 
           {/* Financial Maintenance Runner */}
           <section className="bg-white border border-stone-200 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -2110,13 +2584,13 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
               </h2>
               <p className="text-xs text-stone-500 mt-1">
                 {isAr
-                  ? 'يُغلق الطلبات التي انتهت نافذتها ويفك الحجوزات المالية وينهي الأرصدة الترويجية منتهية الصلاحية.'
-                  : 'Closes elapsed open jobs, releases active holds, and expires stale promotion credits.'}
+                  ? 'يُغلق الطلبات التي انتهت نافذتها ويفك الحجوزات المالية وينهي هدايا الطلبات المجانية منتهية الصلاحية.'
+                  : 'Closes elapsed open jobs, releases active holds, and expires stale temporary free-match credits.'}
               </p>
             </div>
             <button
               type="button"
-              onClick={onRunMaintenance}
+              onClick={() => void onRunMaintenance()}
               className="min-h-[40px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
             >
               <RefreshCw className="w-4 h-4" />
@@ -2130,11 +2604,11 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
               <h2 className="text-sm font-bold text-[#14171A]">
                 {isAr ? 'طلبات تعديل الفئات (رئيسية / ثانوية)' : 'Category Change Approvals'}
               </h2>
-              {state.categoryRequests.length === 0 ? (
+              {activeCategoryRequestsList.length === 0 ? (
                 <p className="text-xs text-stone-500">{isAr ? 'لا توجد طلبات.' : 'No requests.'}</p>
               ) : (
                 <div className="divide-y divide-stone-100">
-                  {state.categoryRequests.slice(0, catReqPageSize).map((req) => {
+                  {activeCategoryRequestsList.slice(0, catReqPageSize).map((req) => {
                     const prov = providerMap.get(req.providerId);
                     const targetCat = categoryMap.get(req.targetCategoryId);
                     const noteVal = catDecisionNotes[req.id] ?? '';
@@ -2142,7 +2616,9 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                       <div key={req.id} className="py-3 space-y-2">
                         <div className="flex items-center justify-between text-xs gap-2">
                           <span className="font-bold text-[#14171A]">
-                            {isAr ? prov?.fullNameAr : prov?.fullNameEn}
+                            {isAr
+                              ? prov?.fullNameAr ?? accountNameById.get(req.providerId) ?? req.providerId
+                              : prov?.fullNameEn ?? accountNameById.get(req.providerId) ?? req.providerId}
                           </span>
                           <span className={`font-semibold ${statusColorClass(req.status)}`}>
                             {labelWorkflowStatus(req.status, locale)}
@@ -2150,7 +2626,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                         </div>
                         <p className="text-xs text-stone-600">
                           {labelCategoryRequestType(req.requestType, locale)} →{' '}
-                          {isAr ? targetCat?.nameAr : targetCat?.nameEn} · {req.reason}
+                          {isAr ? targetCat?.nameAr ?? req.targetCategoryId : targetCat?.nameEn ?? req.targetCategoryId} · {req.reason}
                         </p>
                         {req.status === 'PENDING_REVIEW' && (
                           <div className="space-y-2 pt-1">
@@ -2196,7 +2672,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                       </div>
                     );
                   })}
-                  {state.categoryRequests.length > catReqPageSize && (
+                  {activeCategoryRequestsList.length > catReqPageSize && (
                     <div className="pt-2.5 flex justify-center">
                       <button
                         type="button"
@@ -2204,8 +2680,8 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                         className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg"
                       >
                         {isAr
-                          ? `عرض المزيد (${Math.min(catReqPageSize, state.categoryRequests.length)} / ${state.categoryRequests.length})`
-                          : `Load More (${Math.min(catReqPageSize, state.categoryRequests.length)} / ${state.categoryRequests.length})`}
+                          ? `عرض المزيد (${Math.min(catReqPageSize, activeCategoryRequestsList.length)} / ${activeCategoryRequestsList.length})`
+                          : `Load More (${Math.min(catReqPageSize, activeCategoryRequestsList.length)} / ${activeCategoryRequestsList.length})`}
                       </button>
                     </div>
                   )}
@@ -2246,9 +2722,17 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                       onChange={(e) => setProposeProviderId(e.target.value)}
                       className="min-h-[34px] px-2.5 py-1 text-xs bg-white border border-stone-300 rounded-lg"
                     >
-                      {state.providers.slice(0, 100).map((p) => (
+                      {(isFullCloudAdmin && cloudAccounts
+                        ? cloudAccounts
+                            .filter((a) => a.role === 'PROVIDER')
+                            .map((a) => ({ id: a.uid, label: a.displayName }))
+                        : state.providers.slice(0, 100).map((p) => ({
+                            id: p.id,
+                            label: isAr ? p.fullNameAr : p.fullNameEn,
+                          }))
+                      ).map((p) => (
                         <option key={p.id} value={p.id}>
-                          {isAr ? p.fullNameAr : p.fullNameEn}
+                          {p.label}
                         </option>
                       ))}
                     </select>
@@ -2305,20 +2789,22 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                 </div>
               )}
 
-              {state.reclassificationRequests.length === 0 ? (
+              {activeReclassificationsList.length === 0 ? (
                 <p className="text-xs text-stone-500">
                   {isAr ? 'لا توجد طلبات إعادة تصنيف حالياً.' : 'No reclassification requests yet.'}
                 </p>
               ) : (
                 <div className="divide-y divide-stone-100">
-                  {state.reclassificationRequests.slice(0, reclassPageSize).map((req) => {
+                  {activeReclassificationsList.slice(0, reclassPageSize).map((req) => {
                     const prov = providerMap.get(req.providerId);
                     const noteVal = reclassDecisionNotes[req.id] ?? '';
                     return (
                       <div key={req.id} className="py-3 space-y-2">
                         <div className="flex items-center justify-between text-xs gap-2">
                           <span className="font-bold text-[#14171A]">
-                            {isAr ? prov?.fullNameAr : prov?.fullNameEn}
+                            {isAr
+                              ? prov?.fullNameAr ?? accountNameById.get(req.providerId) ?? req.providerId
+                              : prov?.fullNameEn ?? accountNameById.get(req.providerId) ?? req.providerId}
                           </span>
                           <span className={`font-semibold ${statusColorClass(req.status)}`}>
                             {labelWorkflowStatus(req.status, locale)}
@@ -2375,7 +2861,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                       </div>
                     );
                   })}
-                  {state.reclassificationRequests.length > reclassPageSize && (
+                  {activeReclassificationsList.length > reclassPageSize && (
                     <div className="pt-2.5 flex justify-center">
                       <button
                         type="button"
@@ -2383,8 +2869,8 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                         className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg"
                       >
                         {isAr
-                          ? `عرض المزيد (${Math.min(reclassPageSize, state.reclassificationRequests.length)} / ${state.reclassificationRequests.length})`
-                          : `Load More (${Math.min(reclassPageSize, state.reclassificationRequests.length)} / ${state.reclassificationRequests.length})`}
+                          ? `عرض المزيد (${Math.min(reclassPageSize, activeReclassificationsList.length)} / ${activeReclassificationsList.length})`
+                          : `Load More (${Math.min(reclassPageSize, activeReclassificationsList.length)} / ${activeReclassificationsList.length})`}
                       </button>
                     </div>
                   )}
@@ -2398,13 +2884,13 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
             <h2 className="text-sm font-bold text-[#14171A]">
               {isAr ? 'مراجعة وإشراف التقييمات' : 'Review Moderation'}
             </h2>
-            {state.reviews.length === 0 ? (
+            {activeReviewsList.length === 0 ? (
               <p className="text-xs text-stone-500">
                 {isAr ? 'لا توجد تقييمات مسجلة بعد.' : 'No reviews recorded yet.'}
               </p>
             ) : (
               <div className="divide-y divide-stone-100">
-                {state.reviews.slice(0, reviewsPageSize).map((rev) => {
+                {activeReviewsList.slice(0, reviewsPageSize).map((rev) => {
                   const prov = providerMap.get(rev.providerId);
                   const cust = customerMap.get(rev.customerId);
                   return (
@@ -2413,10 +2899,14 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                         <p className="font-semibold text-[#14171A]">
                           <span className="font-mono-num text-[#B45309]">★ {rev.rating}/5</span>
                           {' · '}
-                          {isAr ? prov?.fullNameAr ?? rev.providerId : prov?.fullNameEn ?? rev.providerId}
+                          {isAr
+                            ? prov?.fullNameAr ?? accountNameById.get(rev.providerId) ?? rev.providerId
+                            : prov?.fullNameEn ?? accountNameById.get(rev.providerId) ?? rev.providerId}
                           <span className="text-stone-400 font-normal">
                             {' '}
-                            ({isAr ? cust?.fullNameAr : cust?.fullNameEn})
+                            ({isAr
+                              ? cust?.fullNameAr ?? accountNameById.get(rev.customerId) ?? rev.customerId
+                              : cust?.fullNameEn ?? accountNameById.get(rev.customerId) ?? rev.customerId})
                           </span>
                           {rev.isHidden && (
                             <span className="text-[#B91C1C] ms-1.5">
@@ -2429,11 +2919,15 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                       <button
                         type="button"
                         onClick={() =>
-                          onToggleReviewVisibility(
-                            rev.id,
-                            !rev.isHidden,
-                            rev.isHidden ? 'Restored' : 'Policy moderation'
-                          )
+                          void Promise.resolve(
+                            onToggleReviewVisibility(
+                              rev.id,
+                              !rev.isHidden,
+                              rev.isHidden ? 'Restored' : 'Policy moderation'
+                            )
+                          ).then(() => {
+                            if (isFullCloudAdmin) void refreshCloudAdminData('ops');
+                          })
                         }
                         className="min-h-[30px] px-2.5 py-1 text-xs font-semibold text-[#0F766E] hover:bg-teal-50 rounded-md whitespace-nowrap shrink-0"
                       >
@@ -2448,7 +2942,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                     </div>
                   );
                 })}
-                {state.reviews.length > reviewsPageSize && (
+                {activeReviewsList.length > reviewsPageSize && (
                   <div className="pt-2.5 flex justify-center">
                     <button
                       type="button"
@@ -2456,8 +2950,8 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                       className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg"
                     >
                       {isAr
-                        ? `عرض المزيد (${Math.min(reviewsPageSize, state.reviews.length)} / ${state.reviews.length})`
-                        : `Load More (${Math.min(reviewsPageSize, state.reviews.length)} / ${state.reviews.length})`}
+                        ? `عرض المزيد (${Math.min(reviewsPageSize, activeReviewsList.length)} / ${activeReviewsList.length})`
+                        : `Load More (${Math.min(reviewsPageSize, activeReviewsList.length)} / ${activeReviewsList.length})`}
                     </button>
                   </div>
                 )}
@@ -2547,11 +3041,11 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
         </section>
       )}
 
-      {/* Confirmation Dialog for Dangerous / Bulk Admin Actions */}
+      {/* Confirmation Dialog for Dangerous Admin Actions */}
       <ConfirmDialog
         open={pendingConfirm !== null}
         locale={locale}
-        tone={pendingConfirm?.kind === 'BULK_PROMO' ? 'primary' : 'danger'}
+        tone="danger"
         title={
           pendingConfirm?.kind === 'KYC_DANGER'
             ? pendingConfirm.action === 'REJECT'
@@ -2561,26 +3055,18 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
               : isAr
               ? 'تأكيد تعليق التوثيق'
               : 'Confirm KYC Suspension'
-            : pendingConfirm?.kind === 'SUSPEND_ACCOUNT'
-            ? isAr
-              ? 'تأكيد تعليق الحساب'
-              : 'Confirm Account Suspension'
             : isAr
-            ? 'تأكيد المنح الجماعي للرصيد المنصي'
-            : 'Confirm Bulk Platform Credit Grant'
+            ? 'تأكيد تعليق الحساب'
+            : 'Confirm Account Suspension'
         }
         description={
           pendingConfirm?.kind === 'KYC_DANGER'
             ? isAr
               ? 'سيتم إيقاف توفر مقدم الخدمة فوراً وإبلاغه بسبب القرار وتسجيله في سجل التدقيق.'
               : 'This will immediately disable provider availability, notify them of the reason, and record an audit entry.'
-            : pendingConfirm?.kind === 'SUSPEND_ACCOUNT'
-            ? isAr
-              ? 'سيدخل هذا الحساب في وضع القراءة فقط (يُمنع النشر، الشحن، القبول، والمراسلة) مع إظهار سبب التعليق للمستخدم.'
-              : 'This account will enter read-only mode (no publishing, top-ups, job acceptance, or messaging) with the reason shown to the user.'
             : isAr
-            ? 'سيتم إصدار رصيد منصي وإرسال إشعار لكل حساب مؤهل في المجموعة المحددة دفعة واحدة.'
-            : 'A platform credit and notification will be issued to every eligible account in the selected group at once.'
+            ? 'سيدخل هذا الحساب في وضع القراءة فقط (يُمنع النشر، الشحن، القبول، والمراسلة) مع إظهار سبب التعليق للمستخدم.'
+            : 'This account will enter read-only mode (no publishing, top-ups, job acceptance, or messaging) with the reason shown to the user.'
         }
         details={
           pendingConfirm?.kind === 'KYC_DANGER'
@@ -2593,40 +3079,9 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                 `${isAr ? 'الحساب:' : 'Account:'} ${pendingConfirm.name} (${labelUserRole(pendingConfirm.targetRole, locale)})`,
                 `${isAr ? 'السبب الظاهر:' : 'Visible Reason:'} ${pendingConfirm.visibleReason}`,
               ]
-            : pendingConfirm?.kind === 'BULK_PROMO'
-            ? [
-                `${isAr ? 'الفئة المستهدفة:' : 'Target Group:'} ${labelBulkPromoScope(pendingConfirm.scope, locale)}`,
-                `${isAr ? 'المستفيدون الجدد:' : 'New Recipients:'} ${pendingConfirm.recipientCount}${
-                  pendingConfirm.skippedDuplicateCount > 0
-                    ? isAr
-                      ? ` (سيتم تخطي ${pendingConfirm.skippedDuplicateCount} حساب مكرر)`
-                      : ` (${pendingConfirm.skippedDuplicateCount} duplicate account(s) skipped)`
-                    : ''
-                }`,
-                `${isAr ? 'الكود والقيمة:' : 'Code & Value:'} ${pendingConfirm.code} — ${
-                  pendingConfirm.discountType === 'FREE_MATCH'
-                    ? `${isAr ? 'مطابقة مجانية كاملة' : 'Full Free Match'} (${isAr ? 'الحد الأقصى للتعرض المالي' : 'Max exposure'}: ${formatEgp(
-                        pendingConfirm.maxExposureEgp,
-                        locale
-                      )})`
-                    : `${formatEgp(pendingConfirm.valueEgp, locale)} (${isAr ? 'إجمالي أقصى' : 'Max exposure'}: ${formatEgp(
-                        pendingConfirm.maxExposureEgp,
-                        locale
-                      )})`
-                }`,
-                `${isAr ? 'الصلاحية:' : 'Validity:'} ${pendingConfirm.validDays} ${isAr ? 'يوم' : 'days'}`,
-              ]
             : undefined
         }
-        confirmLabel={
-          pendingConfirm?.kind === 'BULK_PROMO'
-            ? isAr
-              ? `تأكيد المنح (${pendingConfirm.recipientCount})`
-              : `Confirm Grant (${pendingConfirm.recipientCount})`
-            : isAr
-            ? 'تأكيد التنفيذ'
-            : 'Confirm Action'
-        }
+        confirmLabel={isAr ? 'تأكيد التنفيذ' : 'Confirm Action'}
         onCancel={() => setPendingConfirm(null)}
         onConfirm={executeConfirmedAction}
       />

@@ -87,6 +87,7 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
   onTopUp,
 }) => {
   const isAr = locale === 'ar';
+  const isCloudSession = Boolean(signedInUid);
   const isViewingSignedInCloudWallet = Boolean(signedInUid && userId === signedInUid);
   const isViewingDemoPersonaWhileSignedIn = Boolean(signedInUid && userId !== signedInUid);
   const [amountInput, setAmountInput] = useState<string>('100');
@@ -113,6 +114,12 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
     const txs = await fetchUserPaymobTransactions(userId);
     setPaymobTransactions(txs);
   }, [userId]);
+
+  useEffect(() => {
+    if (isCloudSession) {
+      setPaymentRail('PAYMOB_SANDBOX');
+    }
+  }, [isCloudSession]);
 
   useEffect(() => {
     setLedgerPageSize(25);
@@ -271,7 +278,7 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
     }
     lastSubmitMsRef.current = now;
 
-    if (paymentRail === 'LOCAL_SIM') {
+    if (paymentRail === 'LOCAL_SIM' && !isCloudSession) {
       const idempotencyKey = `topup_${userId}_${now}`;
       onTopUp(parsed, idempotencyKey);
       return;
@@ -390,40 +397,42 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
             </div>
           </div>
 
-          {/* Payment Rail Switcher */}
-          <div className="grid grid-cols-2 gap-1.5 p-1 bg-stone-100 rounded-lg">
-            <button
-              type="button"
-              data-testid="wallet-rail-paymob"
-              onClick={() => {
-                setPaymentRail('PAYMOB_SANDBOX');
-                setFormError(null);
-              }}
-              className={`min-h-[34px] px-2.5 py-1.5 text-xs font-semibold rounded-md inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
-                paymentRail === 'PAYMOB_SANDBOX'
-                  ? 'bg-white text-[#14171A] shadow-xs'
-                  : 'text-stone-600 hover:text-[#14171A]'
-              }`}
-            >
-              <CreditCard className="w-3.5 h-3.5 text-[#0F766E] shrink-0" />
-              <span>{isAr ? 'Paymob (تجريبي)' : 'Paymob (Sandbox)'}</span>
-            </button>
-            <button
-              type="button"
-              data-testid="wallet-rail-local"
-              onClick={() => {
-                setPaymentRail('LOCAL_SIM');
-                setFormError(null);
-              }}
-              className={`min-h-[34px] px-2.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
-                paymentRail === 'LOCAL_SIM'
-                  ? 'bg-white text-[#14171A] shadow-xs'
-                  : 'text-stone-600 hover:text-[#14171A]'
-              }`}
-            >
-              {isAr ? 'شحن محلي تجريبي' : 'Local Demo Top-Up'}
-            </button>
-          </div>
+          {/* Payment Rail Switcher (Demo mode only; Cloud sessions use Paymob exclusively) */}
+          {!isCloudSession && (
+            <div className="grid grid-cols-2 gap-1.5 p-1 bg-stone-100 rounded-lg">
+              <button
+                type="button"
+                data-testid="wallet-rail-paymob"
+                onClick={() => {
+                  setPaymentRail('PAYMOB_SANDBOX');
+                  setFormError(null);
+                }}
+                className={`min-h-[34px] px-2.5 py-1.5 text-xs font-semibold rounded-md inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                  paymentRail === 'PAYMOB_SANDBOX'
+                    ? 'bg-white text-[#14171A] shadow-xs'
+                    : 'text-stone-600 hover:text-[#14171A]'
+                }`}
+              >
+                <CreditCard className="w-3.5 h-3.5 text-[#0F766E] shrink-0" />
+                <span>{isAr ? 'Paymob (تجريبي)' : 'Paymob (Sandbox)'}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="wallet-rail-local"
+                onClick={() => {
+                  setPaymentRail('LOCAL_SIM');
+                  setFormError(null);
+                }}
+                className={`min-h-[34px] px-2.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+                  paymentRail === 'LOCAL_SIM'
+                    ? 'bg-white text-[#14171A] shadow-xs'
+                    : 'text-stone-600 hover:text-[#14171A]'
+                }`}
+              >
+                {isAr ? 'شحن محلي تجريبي' : 'Local Demo Top-Up'}
+              </button>
+            </div>
+          )}
 
           <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
             <div>
@@ -636,11 +645,18 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
         </section>
 
         <section className="lg:col-span-7 bg-white border border-stone-200 rounded-xl p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <h2 className="text-base font-bold text-[#14171A]">
-              {isAr ? 'الأرصدة الترويجية والمنصية' : 'Platform & Promotion Credits'}
-            </h2>
-            <span className="text-xs text-stone-500 font-mono-num">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h2 className="text-base font-bold text-[#14171A]">
+                {isAr ? 'هدايا الطلبات المجانية المؤقتة' : 'Temporary Free-Match Gift Credits'}
+              </h2>
+              <p className="text-xs text-stone-500 mt-0.5">
+                {isAr
+                  ? 'رصيد مجاني مؤقت منفصل عن رصيد محفظتك النقدي ويُستخدم تلقائياً لتغطية رسوم المطابقة خلال فترة صلاحيته.'
+                  : 'Temporary free-match credits separate from your cash wallet balance; applied automatically during their active validity window.'}
+              </p>
+            </div>
+            <span className="text-xs text-stone-500 font-mono-num shrink-0">
               {userCredits.length}
             </span>
           </div>
@@ -648,38 +664,54 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
           {userCredits.length === 0 ? (
             <p className="text-sm text-stone-500 py-6 text-center">
               {isAr
-                ? 'لا توجد أرصدة ترويجية مضافة لهذا الحساب حالياً.'
-                : 'No promotion credits are assigned to this account yet.'}
+                ? 'لا توجد هدايا طلبات مجانية مضافة لهذا الحساب حالياً.'
+                : 'No temporary free-match gift credits are assigned to this account yet.'}
             </p>
           ) : (
             <div className="divide-y divide-stone-100 max-h-72 overflow-y-auto">
               {visibleCredits.map((credit) => (
                 <div
                   key={credit.id}
-                  data-testid={`promo-credit-${credit.code}`}
+                  data-testid={`promo-credit-${credit.id}`}
                   className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
                 >
-                  <div>
+                  <div className="space-y-1">
                     <p className="text-sm font-semibold text-[#14171A]">
                       {isAr ? credit.titleAr : credit.titleEn}
                     </p>
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500 mt-0.5">
-                      <span className="font-mono-num font-medium text-stone-700">
-                        {credit.code}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span>
-                        {credit.discountType === 'FREE_MATCH'
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500">
+                      <span className="font-semibold text-[#0F766E]">
+                        {credit.targetRole === 'CUSTOMER'
                           ? isAr
-                            ? 'تغطية كاملة لرسوم المطابقة'
-                            : 'Full match fee coverage'
-                          : formatEgp(credit.valueEgp, locale)}
+                            ? 'طلب مجاني للعميل'
+                            : 'Customer Free Request'
+                          : isAr
+                          ? 'استقبال مجاني لمقدم الخدمة'
+                          : 'Provider Free Acceptance'}
                       </span>
+                      {credit.validFrom && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            {isAr ? 'يبدأ' : 'Starts'} {formatDateTime(credit.validFrom, locale)}
+                          </span>
+                        </>
+                      )}
                       <span aria-hidden="true">·</span>
                       <span>
-                        {isAr ? 'ينتهي' : 'Expires'} {formatDateTime(credit.expiresAt, locale)}
+                        {isAr ? 'ينتهي' : 'Ends'} {formatDateTime(credit.expiresAt, locale)}
                       </span>
                     </div>
+                    {credit.note && (
+                      <p className="text-xs text-stone-600">{credit.note}</p>
+                    )}
+                    {credit.status === 'ACTIVE' && credit.earmarkedJobId && (
+                      <p className="text-[11px] font-medium text-[#B45309]">
+                        {isAr
+                          ? 'محجوز حالياً لطلب مفتوح'
+                          : 'Currently earmarked for an open request'}
+                      </p>
+                    )}
                   </div>
                   <span
                     className={`text-xs font-semibold whitespace-nowrap ${statusColorClass(

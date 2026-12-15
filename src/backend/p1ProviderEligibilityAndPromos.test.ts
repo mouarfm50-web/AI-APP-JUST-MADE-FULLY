@@ -470,25 +470,23 @@ test('P1-06A/B: Enforces craft (primary & secondary), activityType, region, vali
 });
 
 // ============================================================================
-// P1-06C — Authoritative Promotion Resolution & Atomic Consumption (Integer Piastres)
+// P1-06C — Authoritative Temporary Free-Match Credits Resolution & Atomic Consumption
 // ============================================================================
 
-test('P1-06C: Applies eligible customer FIXED_EGP & provider FREE_MATCH promotions in integer piastres, writes double-entry ledgers, and marks USED atomically', async () => {
+test('P1-06C: Applies eligible customer & provider FREE_MATCH credits in integer piastres, writes double-entry ledgers, and marks USED atomically without touching cash wallet', async () => {
   const db = new IndexValidatingFirestoreEngine();
-  // Provider starts with 0 EGP balance -> FREE_MATCH covers 100% of 40 EGP fee!
-  seedMarketplace(db, { customerBalance: 100, providerBalance: 0 });
+  // Both customer and provider start with 0 EGP cash -> FREE_MATCH covers 100% of fees!
+  seedMarketplace(db, { customerBalance: 0, providerBalance: 0 });
   const ts = new Date('2026-12-14T00:00:00.000Z');
 
-  // Customer FIXED_EGP promo with fractional piastres (10.55 EGP off 30 EGP -> net 19.45 EGP)
-  db.seed('promotions/promo_cust_fixed', {
-    id: 'promo_cust_fixed',
-    code: 'WELCOME1055',
+  db.seed('promotions/promo_cust_free', {
+    id: 'promo_cust_free',
     targetRole: 'CUSTOMER',
     targetUserId: 'cust_p3_1',
-    discountType: 'FIXED_EGP',
-    value: 10.55,
-    titleAr: 'خصم ترحيبي',
-    titleEn: 'Welcome discount',
+    discountType: 'FREE_MATCH',
+    titleAr: 'هدية مطابقة مجانية مؤقتة',
+    titleEn: 'Temporary Free-Match Gift Credit',
+    note: 'Goodwill customer gift',
     status: 'ACTIVE',
     validFrom: new Date('2026-12-01T00:00:00.000Z'),
     validTo: new Date('2026-12-31T23:59:59.000Z'),
@@ -496,16 +494,14 @@ test('P1-06C: Applies eligible customer FIXED_EGP & provider FREE_MATCH promotio
     updatedAt: ts,
   });
 
-  // Provider FREE_MATCH promo covering full 40 EGP fee
   db.seed('promotions/promo_prov_free', {
     id: 'promo_prov_free',
-    code: 'PRO_FREE_1',
     targetRole: 'PROVIDER',
     targetUserId: 'prov_p3_1',
     discountType: 'FREE_MATCH',
-    value: 0,
-    titleAr: 'مطابقة مجانية',
-    titleEn: 'Free match credit',
+    titleAr: 'هدية مطابقة مجانية مؤقتة',
+    titleEn: 'Temporary Free-Match Gift Credit',
+    note: 'Goodwill provider gift',
     status: 'ACTIVE',
     validFrom: new Date('2026-12-01T00:00:00.000Z'),
     validTo: new Date('2026-12-31T23:59:59.000Z'),
@@ -516,14 +512,14 @@ test('P1-06C: Applies eligible customer FIXED_EGP & provider FREE_MATCH promotio
   const service = new FirestoreJobService({ db });
   const jobId = await publishStandardJob(service);
 
-  // After publish (publish-time customer promo earmarking):
-  // gross=30, earmarked promo=10.55 -> reserved=19.45, avail=80.55; promo stays ACTIVE until match!
-  assert.equal(db.readRaw('wallets/cust_p3_1')?.reservedBalance, 19.45);
-  assert.equal(db.readRaw('wallets/cust_p3_1')?.availableBalance, 80.55);
-  assert.equal(db.readRaw(`job_reservations/${jobId}`)?.reservedAmountEgp, 19.45);
-  assert.equal(db.readRaw(`job_reservations/${jobId}`)?.promotionCreditId, 'promo_cust_fixed');
-  assert.equal(db.readRaw(`job_reservations/${jobId}`)?.promotionCoverageEgp, 10.55);
-  assert.equal(db.readRaw('promotions/promo_cust_fixed')?.status, 'ACTIVE');
+  // After publish: gross=30, earmarked FREE_MATCH=30 -> reserved=0, avail=0; credit stays ACTIVE until match!
+  assert.equal(db.readRaw('wallets/cust_p3_1')?.reservedBalance, 0);
+  assert.equal(db.readRaw('wallets/cust_p3_1')?.availableBalance, 0);
+  assert.equal(db.readRaw(`job_reservations/${jobId}`)?.reservedAmountEgp, 0);
+  assert.equal(db.readRaw(`job_reservations/${jobId}`)?.promotionCreditId, 'promo_cust_free');
+  assert.equal(db.readRaw(`job_reservations/${jobId}`)?.promotionCoverageEgp, 30);
+  assert.equal(db.readRaw('promotions/promo_cust_free')?.status, 'ACTIVE');
+  assert.equal(db.readRaw('promotions/promo_cust_free')?.earmarkedJobId, jobId);
 
   const acc = await service.acceptJobForMatch({
     provider: PROVIDER_ACTOR,
@@ -534,40 +530,35 @@ test('P1-06C: Applies eligible customer FIXED_EGP & provider FREE_MATCH promotio
   if (!acc.ok) return;
 
   assert.equal(acc.data.customerFee, 30);
-  assert.equal(acc.data.customerCoverage, 10.55);
-  assert.equal(acc.data.customerNetFee, 19.45);
-  assert.equal(acc.data.customerPromotionId, 'promo_cust_fixed');
+  assert.equal(acc.data.customerCoverage, 30);
+  assert.equal(acc.data.customerNetFee, 0);
+  assert.equal(acc.data.customerPromotionId, 'promo_cust_free');
 
   assert.equal(acc.data.providerFee, 40);
   assert.equal(acc.data.providerCoverage, 40);
   assert.equal(acc.data.providerNetFee, 0);
   assert.equal(acc.data.providerPromotionId, 'promo_prov_free');
 
-  // Verify customer wallet: 100 - 19.45 = 80.55 book, 0 reserved, 80.55 available
+  // Cash wallets completely untouched
   assertWalletInvariant(db, 'cust_p3_1');
-  assert.equal(db.readRaw('wallets/cust_p3_1')?.bookBalance, 80.55);
-  assert.equal(db.readRaw('wallets/cust_p3_1')?.reservedBalance, 0);
-  assert.equal(db.readRaw('wallets/cust_p3_1')?.availableBalance, 80.55);
-
-  // Verify provider wallet: 0 - 0 = 0 book, 0 reserved, 0 available
   assertWalletInvariant(db, 'prov_p3_1');
+  assert.equal(db.readRaw('wallets/cust_p3_1')?.bookBalance, 0);
   assert.equal(db.readRaw('wallets/prov_p3_1')?.bookBalance, 0);
-  assert.equal(db.readRaw('wallets/prov_p3_1')?.availableBalance, 0);
 
-  // Verify promotions atomically marked USED
-  assert.equal(db.readRaw('promotions/promo_cust_fixed')?.status, 'USED');
-  assert.equal(db.readRaw('promotions/promo_cust_fixed')?.usedOnMatchId, jobId);
+  // Credits atomically marked USED
+  assert.equal(db.readRaw('promotions/promo_cust_free')?.status, 'USED');
+  assert.equal(db.readRaw('promotions/promo_cust_free')?.usedOnMatchId, jobId);
   assert.equal(db.readRaw('promotions/promo_prov_free')?.status, 'USED');
   assert.equal(db.readRaw('promotions/promo_prov_free')?.usedOnMatchId, jobId);
 
-  // Verify persisted match record reflects real non-zero coverage
+  // Persisted match reflects full coverage
   const matchDoc = db.readRaw(`matches/${jobId}`);
-  assert.equal(matchDoc?.customerCoverage, 10.55);
+  assert.equal(matchDoc?.customerCoverage, 30);
   assert.equal(matchDoc?.providerCoverage, 40);
-  assert.equal(matchDoc?.customerNetFee, 19.45);
+  assert.equal(matchDoc?.customerNetFee, 0);
   assert.equal(matchDoc?.providerNetFee, 0);
 
-  // Verify double-entry ledgers sum exactly to net wallet change on both sides
+  // Double-entry ledgers sum exactly to 0 cash change on both sides
   const custLedgers = (await db.collection('wallets/cust_p3_1/ledgers').get()).docs.map((d) =>
     d.data()
   );
@@ -576,7 +567,7 @@ test('P1-06C: Applies eligible customer FIXED_EGP & provider FREE_MATCH promotio
     (sum, l) => sum + Math.round(Number(l?.amount ?? 0) * 100),
     0
   );
-  assert.equal(custLedgerSumCents, -1945);
+  assert.equal(custLedgerSumCents, 0);
 
   const provLedgers = (await db.collection('wallets/prov_p3_1/ledgers').get()).docs.map((d) =>
     d.data()
@@ -589,7 +580,7 @@ test('P1-06C: Applies eligible customer FIXED_EGP & provider FREE_MATCH promotio
   assert.equal(provLedgerSumCents, 0);
 });
 
-test('P1-06C: Ignores expired, not-yet-valid, USED, REVOKED, wrong-owner, and wrong-role promotions without altering Match Fee accounting', async () => {
+test('P1-06C: Ignores expired, not-yet-valid, USED, legacy FIXED_EGP, wrong-owner, and wrong-role promotions without altering Match Fee accounting', async () => {
   const db = new IndexValidatingFirestoreEngine();
   seedMarketplace(db, { customerBalance: 200, providerBalance: 200 });
   const ts = new Date('2026-12-14T00:00:00.000Z');
@@ -597,11 +588,9 @@ test('P1-06C: Ignores expired, not-yet-valid, USED, REVOKED, wrong-owner, and wr
   // Expired
   db.seed('promotions/promo_expired', {
     id: 'promo_expired',
-    code: 'OLD',
     targetRole: 'CUSTOMER',
     targetUserId: 'cust_p3_1',
     discountType: 'FREE_MATCH',
-    value: 0,
     status: 'ACTIVE',
     validFrom: new Date('2026-11-01T00:00:00.000Z'),
     validTo: new Date('2026-12-14T11:59:59.000Z'),
@@ -612,11 +601,9 @@ test('P1-06C: Ignores expired, not-yet-valid, USED, REVOKED, wrong-owner, and wr
   // Not yet valid (starts in future)
   db.seed('promotions/promo_future', {
     id: 'promo_future',
-    code: 'FUTURE',
     targetRole: 'CUSTOMER',
     targetUserId: 'cust_p3_1',
     discountType: 'FREE_MATCH',
-    value: 0,
     status: 'ACTIVE',
     validFrom: new Date('2026-12-15T00:00:00.000Z'),
     validTo: new Date('2026-12-31T00:00:00.000Z'),
@@ -627,11 +614,9 @@ test('P1-06C: Ignores expired, not-yet-valid, USED, REVOKED, wrong-owner, and wr
   // Already USED
   db.seed('promotions/promo_used', {
     id: 'promo_used',
-    code: 'USED1',
     targetRole: 'PROVIDER',
     targetUserId: 'prov_p3_1',
     discountType: 'FREE_MATCH',
-    value: 0,
     status: 'USED',
     validFrom: new Date('2026-12-01T00:00:00.000Z'),
     validTo: new Date('2026-12-31T00:00:00.000Z'),
@@ -639,15 +624,14 @@ test('P1-06C: Ignores expired, not-yet-valid, USED, REVOKED, wrong-owner, and wr
     updatedAt: ts,
   });
 
-  // REVOKED
-  db.seed('promotions/promo_revoked', {
-    id: 'promo_revoked',
-    code: 'REV1',
+  // Legacy FIXED_EGP ignored (only FREE_MATCH temporary credits are eligible)
+  db.seed('promotions/promo_legacy_fixed', {
+    id: 'promo_legacy_fixed',
     targetRole: 'PROVIDER',
     targetUserId: 'prov_p3_1',
     discountType: 'FIXED_EGP',
     value: 20,
-    status: 'REVOKED',
+    status: 'ACTIVE',
     validFrom: new Date('2026-12-01T00:00:00.000Z'),
     validTo: new Date('2026-12-31T00:00:00.000Z'),
     createdAt: ts,
@@ -657,11 +641,9 @@ test('P1-06C: Ignores expired, not-yet-valid, USED, REVOKED, wrong-owner, and wr
   // Wrong role (CUSTOMER promo assigned to provider UID)
   db.seed('promotions/promo_wrong_role', {
     id: 'promo_wrong_role',
-    code: 'WRONGROLE',
     targetRole: 'CUSTOMER',
     targetUserId: 'prov_p3_1',
     discountType: 'FREE_MATCH',
-    value: 0,
     status: 'ACTIVE',
     validFrom: new Date('2026-12-01T00:00:00.000Z'),
     validTo: new Date('2026-12-31T00:00:00.000Z'),
@@ -672,11 +654,9 @@ test('P1-06C: Ignores expired, not-yet-valid, USED, REVOKED, wrong-owner, and wr
   // Wrong owner
   db.seed('promotions/promo_other_user', {
     id: 'promo_other_user',
-    code: 'OTHER',
     targetRole: 'PROVIDER',
     targetUserId: 'someone_else',
     discountType: 'FREE_MATCH',
-    value: 0,
     status: 'ACTIVE',
     validFrom: new Date('2026-12-01T00:00:00.000Z'),
     validTo: new Date('2026-12-31T00:00:00.000Z'),
@@ -704,19 +684,17 @@ test('P1-06C: Ignores expired, not-yet-valid, USED, REVOKED, wrong-owner, and wr
   assert.equal(db.readRaw('wallets/prov_p3_1')?.bookBalance, 160);
 });
 
-test('P1-06C: Concurrent acceptances across two jobs NEVER double-spend the same promotion credit', async () => {
+test('P1-06C: Concurrent acceptances across two jobs NEVER double-spend the same FREE_MATCH credit', async () => {
   const db = new IndexValidatingFirestoreEngine();
   seedMarketplace(db, { customerBalance: 300, providerBalance: 300 });
   const ts = new Date('2026-12-14T00:00:00.000Z');
 
-  // Single 15 EGP promotion for provider and single 10 EGP promotion for customer
+  // Single FREE_MATCH credit for provider and single FREE_MATCH credit for customer
   db.seed('promotions/promo_single_prov', {
     id: 'promo_single_prov',
-    code: 'ONE_USE_PROV',
     targetRole: 'PROVIDER',
     targetUserId: 'prov_p3_1',
-    discountType: 'FIXED_EGP',
-    value: 15,
+    discountType: 'FREE_MATCH',
     status: 'ACTIVE',
     validFrom: new Date('2026-12-01T00:00:00.000Z'),
     validTo: new Date('2026-12-31T00:00:00.000Z'),
@@ -725,11 +703,9 @@ test('P1-06C: Concurrent acceptances across two jobs NEVER double-spend the same
   });
   db.seed('promotions/promo_single_cust', {
     id: 'promo_single_cust',
-    code: 'ONE_USE_CUST',
     targetRole: 'CUSTOMER',
     targetUserId: 'cust_p3_1',
-    discountType: 'FIXED_EGP',
-    value: 10,
+    discountType: 'FREE_MATCH',
     status: 'ACTIVE',
     validFrom: new Date('2026-12-01T00:00:00.000Z'),
     validTo: new Date('2026-12-31T00:00:00.000Z'),
@@ -751,30 +727,28 @@ test('P1-06C: Concurrent acceptances across two jobs NEVER double-spend the same
   assert.equal(resB.ok, true);
   if (!resA.ok || !resB.ok) return;
 
-  // Strictly ONE of the two matches may consume each promotion (zero double-spend)
+  // Strictly ONE of the two matches may consume each FREE_MATCH credit (zero double-spend)
   const provCoverages = [resA.data.providerCoverage, resB.data.providerCoverage].sort((a, b) => a - b);
-  assert.deepEqual(provCoverages, [0, 15], 'Provider promotion must be applied to strictly one match');
+  assert.deepEqual(provCoverages, [0, 40], 'Provider credit must be applied to strictly one match');
 
   const custCoverages = [resA.data.customerCoverage, resB.data.customerCoverage].sort((a, b) => a - b);
-  assert.deepEqual(custCoverages, [0, 10], 'Customer promotion must be applied to strictly one match');
+  assert.deepEqual(custCoverages, [0, 30], 'Customer credit must be applied to strictly one match');
 
-  // Verify exact final wallet balances:
-  // Customer paid (30 - 10) + 30 = 50 EGP total -> 300 - 50 = 250 EGP
+  // Customer paid 0 + 30 = 30 EGP total -> 300 - 30 = 270 EGP
   assertWalletInvariant(db, 'cust_p3_1');
-  assert.equal(db.readRaw('wallets/cust_p3_1')?.bookBalance, 250);
+  assert.equal(db.readRaw('wallets/cust_p3_1')?.bookBalance, 270);
   assert.equal(db.readRaw('wallets/cust_p3_1')?.reservedBalance, 0);
-  assert.equal(db.readRaw('wallets/cust_p3_1')?.availableBalance, 250);
+  assert.equal(db.readRaw('wallets/cust_p3_1')?.availableBalance, 270);
 
-  // Provider paid (40 - 15) + 40 = 65 EGP total -> 300 - 65 = 235 EGP
+  // Provider paid 0 + 40 = 40 EGP total -> 300 - 40 = 260 EGP
   assertWalletInvariant(db, 'prov_p3_1');
-  assert.equal(db.readRaw('wallets/prov_p3_1')?.bookBalance, 235);
-  assert.equal(db.readRaw('wallets/prov_p3_1')?.availableBalance, 235);
+  assert.equal(db.readRaw('wallets/prov_p3_1')?.bookBalance, 260);
+  assert.equal(db.readRaw('wallets/prov_p3_1')?.availableBalance, 260);
 
-  // Both promotions strictly USED
   assert.equal(db.readRaw('promotions/promo_single_prov')?.status, 'USED');
   assert.equal(db.readRaw('promotions/promo_single_cust')?.status, 'USED');
 
-  // Subsequent third job sees BOTH promotions already consumed -> 0 coverage
+  // Subsequent third job sees BOTH credits already consumed -> 0 coverage
   const jobC = await publishStandardJob(service, { idempotencyKey: 'conc_promo_job_c' });
   const resC = await service.acceptJobForMatch({
     provider: PROVIDER_ACTOR,
@@ -789,39 +763,35 @@ test('P1-06C: Concurrent acceptances across two jobs NEVER double-spend the same
 });
 
 // ============================================================================
-// P1-06 Remediation — Full 10-Scenario Promotion Regression & Admin Grant Suite
+// P1-06 Remediation — Full Temporary Free-Match Credits & Admin Grant Suite
 // ============================================================================
 
-test('P1-06-R1: FIXED_EGP exceeding gross fee is capped at gross fee in integer piastres with zero negative balance', async () => {
+test('P1-06-R1: Fractional-piastre Match Fee is 100% covered by FREE_MATCH with zero negative balance and balanced double-entry ledgers', async () => {
   const db = new IndexValidatingFirestoreEngine();
   seedMarketplace(db, {
     customerBalance: 0,
     providerBalance: 0,
-    customerFeeEgp: 30,
-    providerFeeEgp: 40,
+    customerFeeEgp: 22.75,
+    providerFeeEgp: 35.5,
   });
   const ts = new Date('2026-12-14T00:00:00.000Z');
 
-  db.seed('promotions/promo_cust_big', {
-    id: 'promo_cust_big',
-    code: 'BIG_CUST_50',
+  db.seed('promotions/promo_cust_frac', {
+    id: 'promo_cust_frac',
     targetRole: 'CUSTOMER',
     targetUserId: 'cust_p3_1',
-    discountType: 'FIXED_EGP',
-    value: 50,
+    discountType: 'FREE_MATCH',
     status: 'ACTIVE',
     validFrom: new Date('2026-12-01T00:00:00.000Z'),
     validTo: new Date('2026-12-31T00:00:00.000Z'),
     createdAt: ts,
     updatedAt: ts,
   });
-  db.seed('promotions/promo_prov_big', {
-    id: 'promo_prov_big',
-    code: 'BIG_PROV_6550',
+  db.seed('promotions/promo_prov_frac', {
+    id: 'promo_prov_frac',
     targetRole: 'PROVIDER',
     targetUserId: 'prov_p3_1',
-    discountType: 'FIXED_EGP',
-    value: 65.5,
+    discountType: 'FREE_MATCH',
     status: 'ACTIVE',
     validFrom: new Date('2026-12-01T00:00:00.000Z'),
     validTo: new Date('2026-12-31T00:00:00.000Z'),
@@ -833,7 +803,7 @@ test('P1-06-R1: FIXED_EGP exceeding gross fee is capped at gross fee in integer 
   const jobId = await publishStandardJob(service);
 
   assert.equal(db.readRaw(`job_reservations/${jobId}`)?.reservedAmountEgp, 0);
-  assert.equal(db.readRaw(`job_reservations/${jobId}`)?.promotionCoverageEgp, 30);
+  assert.equal(db.readRaw(`job_reservations/${jobId}`)?.promotionCoverageEgp, 22.75);
 
   const acc = await service.acceptJobForMatch({
     provider: PROVIDER_ACTOR,
@@ -843,49 +813,34 @@ test('P1-06-R1: FIXED_EGP exceeding gross fee is capped at gross fee in integer 
   assert.equal(acc.ok, true);
   if (!acc.ok) return;
 
-  assert.equal(acc.data.customerCoverage, 30);
+  assert.equal(acc.data.customerCoverage, 22.75);
   assert.equal(acc.data.customerNetFee, 0);
-  assert.equal(acc.data.providerCoverage, 40);
+  assert.equal(acc.data.providerCoverage, 35.5);
   assert.equal(acc.data.providerNetFee, 0);
 
   assertWalletInvariant(db, 'cust_p3_1');
   assertWalletInvariant(db, 'prov_p3_1');
   assert.equal(db.readRaw('wallets/cust_p3_1')?.bookBalance, 0);
   assert.equal(db.readRaw('wallets/prov_p3_1')?.bookBalance, 0);
-  assert.equal(db.readRaw('promotions/promo_cust_big')?.status, 'USED');
-  assert.equal(db.readRaw('promotions/promo_prov_big')?.status, 'USED');
+  assert.equal(db.readRaw('promotions/promo_cust_frac')?.status, 'USED');
+  assert.equal(db.readRaw('promotions/promo_prov_frac')?.status, 'USED');
 
   const custLedgers = (await db.collection('wallets/cust_p3_1/ledgers').get()).docs.map((d) => d.data());
   const custSumCents = custLedgers.reduce((s, l) => s + Math.round(Number(l?.amount ?? 0) * 100), 0);
   assert.equal(custSumCents, 0);
 });
 
-test('P1-06-R2: Deterministic best-promotion selection (highest coverage -> earliest validTo -> lexical id)', async () => {
+test('P1-06-R2: Deterministic FREE_MATCH selection (earliest validTo -> lexical id)', async () => {
   const db = new IndexValidatingFirestoreEngine();
   seedMarketplace(db, { customerBalance: 100, providerBalance: 100, customerFeeEgp: 30, providerFeeEgp: 40 });
   const ts = new Date('2026-12-14T00:00:00.000Z');
 
-  // Customer promotions: two equal 20 EGP promos with same earliest validTo -> lexical ID 'promo_c_a' beats 'promo_c_b'
-  db.seed('promotions/promo_c_low', {
-    id: 'promo_c_low',
-    code: 'LOW10',
-    targetRole: 'CUSTOMER',
-    targetUserId: 'cust_p3_1',
-    discountType: 'FIXED_EGP',
-    value: 10,
-    status: 'ACTIVE',
-    validFrom: new Date('2026-12-01T00:00:00.000Z'),
-    validTo: new Date('2026-12-15T00:00:00.000Z'),
-    createdAt: ts,
-    updatedAt: ts,
-  });
+  // Customer FREE_MATCH credits: two with same earliest validTo -> lexical ID 'promo_c_a' beats 'promo_c_b' & later 'promo_c_later'
   db.seed('promotions/promo_c_later', {
     id: 'promo_c_later',
-    code: 'LATER20',
     targetRole: 'CUSTOMER',
     targetUserId: 'cust_p3_1',
-    discountType: 'FIXED_EGP',
-    value: 20,
+    discountType: 'FREE_MATCH',
     status: 'ACTIVE',
     validFrom: new Date('2026-12-01T00:00:00.000Z'),
     validTo: new Date('2026-12-28T00:00:00.000Z'),
@@ -894,11 +849,9 @@ test('P1-06-R2: Deterministic best-promotion selection (highest coverage -> earl
   });
   db.seed('promotions/promo_c_b', {
     id: 'promo_c_b',
-    code: 'TIE20_B',
     targetRole: 'CUSTOMER',
     targetUserId: 'cust_p3_1',
-    discountType: 'FIXED_EGP',
-    value: 20,
+    discountType: 'FREE_MATCH',
     status: 'ACTIVE',
     validFrom: new Date('2026-12-01T00:00:00.000Z'),
     validTo: new Date('2026-12-20T00:00:00.000Z'),
@@ -907,11 +860,9 @@ test('P1-06-R2: Deterministic best-promotion selection (highest coverage -> earl
   });
   db.seed('promotions/promo_c_a', {
     id: 'promo_c_a',
-    code: 'TIE20_A',
     targetRole: 'CUSTOMER',
     targetUserId: 'cust_p3_1',
-    discountType: 'FIXED_EGP',
-    value: 20,
+    discountType: 'FREE_MATCH',
     status: 'ACTIVE',
     validFrom: new Date('2026-12-01T00:00:00.000Z'),
     validTo: new Date('2026-12-20T00:00:00.000Z'),
@@ -919,30 +870,26 @@ test('P1-06-R2: Deterministic best-promotion selection (highest coverage -> earl
     updatedAt: ts,
   });
 
-  // Provider promotions: FREE_MATCH (40 EGP coverage) beats 25 EGP FIXED_EGP even if validTo is later
-  db.seed('promotions/promo_p_fixed25', {
-    id: 'promo_p_fixed25',
-    code: 'PFIXED25',
-    targetRole: 'PROVIDER',
-    targetUserId: 'prov_p3_1',
-    discountType: 'FIXED_EGP',
-    value: 25,
-    status: 'ACTIVE',
-    validFrom: new Date('2026-12-01T00:00:00.000Z'),
-    validTo: new Date('2026-12-16T00:00:00.000Z'),
-    createdAt: ts,
-    updatedAt: ts,
-  });
-  db.seed('promotions/promo_p_free', {
-    id: 'promo_p_free',
-    code: 'PFREE',
+  // Provider FREE_MATCH credits: earliest validTo 'promo_p_soon' beats later 'promo_p_later'
+  db.seed('promotions/promo_p_later', {
+    id: 'promo_p_later',
     targetRole: 'PROVIDER',
     targetUserId: 'prov_p3_1',
     discountType: 'FREE_MATCH',
-    value: 0,
     status: 'ACTIVE',
     validFrom: new Date('2026-12-01T00:00:00.000Z'),
     validTo: new Date('2026-12-30T00:00:00.000Z'),
+    createdAt: ts,
+    updatedAt: ts,
+  });
+  db.seed('promotions/promo_p_soon', {
+    id: 'promo_p_soon',
+    targetRole: 'PROVIDER',
+    targetUserId: 'prov_p3_1',
+    discountType: 'FREE_MATCH',
+    status: 'ACTIVE',
+    validFrom: new Date('2026-12-01T00:00:00.000Z'),
+    validTo: new Date('2026-12-16T00:00:00.000Z'),
     createdAt: ts,
     updatedAt: ts,
   });
@@ -960,25 +907,23 @@ test('P1-06-R2: Deterministic best-promotion selection (highest coverage -> earl
   if (!acc.ok) return;
 
   assert.equal(acc.data.customerPromotionId, 'promo_c_a');
-  assert.equal(acc.data.customerCoverage, 20);
-  assert.equal(acc.data.providerPromotionId, 'promo_p_free');
+  assert.equal(acc.data.customerCoverage, 30);
+  assert.equal(acc.data.providerPromotionId, 'promo_p_soon');
   assert.equal(acc.data.providerCoverage, 40);
   assert.equal(db.readRaw('promotions/promo_c_b')?.status, 'ACTIVE');
-  assert.equal(db.readRaw('promotions/promo_p_fixed25')?.status, 'ACTIVE');
+  assert.equal(db.readRaw('promotions/promo_p_later')?.status, 'ACTIVE');
 });
 
-test('P1-06-R3: Injected ABORTED transaction faults retry cleanly with single promo consumption and zero duplicate ledgers', async () => {
+test('P1-06-R3: Injected ABORTED transaction faults retry cleanly with single FREE_MATCH consumption and zero duplicate ledgers', async () => {
   const db = new IndexValidatingFirestoreEngine();
   seedMarketplace(db, { customerBalance: 100, providerBalance: 100 });
   const ts = new Date('2026-12-14T00:00:00.000Z');
 
   db.seed('promotions/promo_abort_c', {
     id: 'promo_abort_c',
-    code: 'ABORT_C',
     targetRole: 'CUSTOMER',
     targetUserId: 'cust_p3_1',
-    discountType: 'FIXED_EGP',
-    value: 12,
+    discountType: 'FREE_MATCH',
     status: 'ACTIVE',
     validFrom: new Date('2026-12-01T00:00:00.000Z'),
     validTo: new Date('2026-12-31T00:00:00.000Z'),
@@ -987,11 +932,9 @@ test('P1-06-R3: Injected ABORTED transaction faults retry cleanly with single pr
   });
   db.seed('promotions/promo_abort_p', {
     id: 'promo_abort_p',
-    code: 'ABORT_P',
     targetRole: 'PROVIDER',
     targetUserId: 'prov_p3_1',
-    discountType: 'FIXED_EGP',
-    value: 15,
+    discountType: 'FREE_MATCH',
     status: 'ACTIVE',
     validFrom: new Date('2026-12-01T00:00:00.000Z'),
     validTo: new Date('2026-12-31T00:00:00.000Z'),
@@ -1024,12 +967,12 @@ test('P1-06-R3: Injected ABORTED transaction faults retry cleanly with single pr
   assert.equal(acc.ok, true);
   if (!acc.ok) return;
 
-  assert.equal(acc.data.customerNetFee, 18);
-  assert.equal(acc.data.providerNetFee, 25);
+  assert.equal(acc.data.customerNetFee, 0);
+  assert.equal(acc.data.providerNetFee, 0);
   assertWalletInvariant(db, 'cust_p3_1');
   assertWalletInvariant(db, 'prov_p3_1');
-  assert.equal(db.readRaw('wallets/cust_p3_1')?.bookBalance, 82);
-  assert.equal(db.readRaw('wallets/prov_p3_1')?.bookBalance, 75);
+  assert.equal(db.readRaw('wallets/cust_p3_1')?.bookBalance, 100);
+  assert.equal(db.readRaw('wallets/prov_p3_1')?.bookBalance, 100);
   assert.equal(db.readRaw('promotions/promo_abort_c')?.status, 'USED');
   assert.equal(db.readRaw('promotions/promo_abort_p')?.status, 'USED');
 
@@ -1039,31 +982,16 @@ test('P1-06-R3: Injected ABORTED transaction faults retry cleanly with single pr
   assert.equal(provLedgers.length, 2);
 });
 
-test('P1-06-R4: Failed acceptance (craft mismatch or provider insufficient funds) never consumes promotions or mutates wallets', async () => {
+test('P1-06-R4: Failed acceptance (provider insufficient funds without promo) never consumes customer earmarked credit or mutates wallets', async () => {
   const db = new IndexValidatingFirestoreEngine();
   seedMarketplace(db, { customerBalance: 100, providerBalance: 10, customerFeeEgp: 30, providerFeeEgp: 40 });
   const ts = new Date('2026-12-14T00:00:00.000Z');
 
   db.seed('promotions/promo_fail_c', {
     id: 'promo_fail_c',
-    code: 'FAIL_C',
     targetRole: 'CUSTOMER',
     targetUserId: 'cust_p3_1',
-    discountType: 'FIXED_EGP',
-    value: 10,
-    status: 'ACTIVE',
-    validFrom: new Date('2026-12-01T00:00:00.000Z'),
-    validTo: new Date('2026-12-31T00:00:00.000Z'),
-    createdAt: ts,
-    updatedAt: ts,
-  });
-  db.seed('promotions/promo_fail_p', {
-    id: 'promo_fail_p',
-    code: 'FAIL_P',
-    targetRole: 'PROVIDER',
-    targetUserId: 'prov_p3_1',
-    discountType: 'FIXED_EGP',
-    value: 15, // net required for provider = 25 > 10 available -> fails!
+    discountType: 'FREE_MATCH',
     status: 'ACTIVE',
     validFrom: new Date('2026-12-01T00:00:00.000Z'),
     validTo: new Date('2026-12-31T00:00:00.000Z'),
@@ -1086,30 +1014,26 @@ test('P1-06-R4: Failed acceptance (craft mismatch or provider insufficient funds
   }
 
   assert.equal(db.readRaw('promotions/promo_fail_c')?.status, 'ACTIVE');
-  assert.equal(db.readRaw('promotions/promo_fail_p')?.status, 'ACTIVE');
   assert.equal(db.readRaw(`jobs/${jobId}`)?.status, 'OPEN');
   assert.equal(db.readRaw(`job_reservations/${jobId}`)?.status, 'ACTIVE');
   assert.equal(db.readRaw(`matches/${jobId}`), undefined);
-  assert.equal(db.readRaw('wallets/cust_p3_1')?.reservedBalance, 20);
-  assert.equal(db.readRaw('wallets/cust_p3_1')?.availableBalance, 80);
+  assert.equal(db.readRaw('wallets/cust_p3_1')?.reservedBalance, 0);
+  assert.equal(db.readRaw('wallets/cust_p3_1')?.availableBalance, 100);
   assert.equal(db.readRaw('wallets/prov_p3_1')?.availableBalance, 10);
 });
 
-test('P1-06-R5: More than 20 unswept expired ACTIVE promotions NEVER hide a valid promotion', async () => {
+test('P1-06-R5: More than 20 unswept expired ACTIVE promotions NEVER hide a valid FREE_MATCH credit', async () => {
   const db = new IndexValidatingFirestoreEngine();
   seedMarketplace(db, { customerBalance: 100, providerBalance: 100 });
   const ts = new Date('2026-12-01T00:00:00.000Z');
 
-  // Seed 25 expired ACTIVE promotions for customer and 25 for provider
   for (let i = 1; i <= 25; i += 1) {
     const expiredDate = new Date(Date.parse('2026-11-01T00:00:00.000Z') + i * 3600_000);
     db.seed(`promotions/promo_exp_c_${String(i).padStart(2, '0')}`, {
       id: `promo_exp_c_${String(i).padStart(2, '0')}`,
-      code: `EXPC_${i}`,
       targetRole: 'CUSTOMER',
       targetUserId: 'cust_p3_1',
       discountType: 'FREE_MATCH',
-      value: 0,
       status: 'ACTIVE',
       validFrom: new Date('2026-10-01T00:00:00.000Z'),
       validTo: expiredDate,
@@ -1118,11 +1042,9 @@ test('P1-06-R5: More than 20 unswept expired ACTIVE promotions NEVER hide a vali
     });
     db.seed(`promotions/promo_exp_p_${String(i).padStart(2, '0')}`, {
       id: `promo_exp_p_${String(i).padStart(2, '0')}`,
-      code: `EXPP_${i}`,
       targetRole: 'PROVIDER',
       targetUserId: 'prov_p3_1',
       discountType: 'FREE_MATCH',
-      value: 0,
       status: 'ACTIVE',
       validFrom: new Date('2026-10-01T00:00:00.000Z'),
       validTo: expiredDate,
@@ -1131,14 +1053,11 @@ test('P1-06-R5: More than 20 unswept expired ACTIVE promotions NEVER hide a vali
     });
   }
 
-  // Seed 1 valid ACTIVE promotion for each side (with validTo > NOW_ISO)
   db.seed('promotions/promo_valid_c_26', {
     id: 'promo_valid_c_26',
-    code: 'VALID_C26',
     targetRole: 'CUSTOMER',
     targetUserId: 'cust_p3_1',
-    discountType: 'FIXED_EGP',
-    value: 15,
+    discountType: 'FREE_MATCH',
     status: 'ACTIVE',
     validFrom: new Date('2026-12-01T00:00:00.000Z'),
     validTo: new Date('2026-12-31T00:00:00.000Z'),
@@ -1147,11 +1066,9 @@ test('P1-06-R5: More than 20 unswept expired ACTIVE promotions NEVER hide a vali
   });
   db.seed('promotions/promo_valid_p_26', {
     id: 'promo_valid_p_26',
-    code: 'VALID_P26',
     targetRole: 'PROVIDER',
     targetUserId: 'prov_p3_1',
-    discountType: 'FIXED_EGP',
-    value: 20,
+    discountType: 'FREE_MATCH',
     status: 'ACTIVE',
     validFrom: new Date('2026-12-01T00:00:00.000Z'),
     validTo: new Date('2026-12-31T00:00:00.000Z'),
@@ -1162,7 +1079,7 @@ test('P1-06-R5: More than 20 unswept expired ACTIVE promotions NEVER hide a vali
   const service = new FirestoreJobService({ db });
   const jobId = await publishStandardJob(service);
   assert.equal(db.readRaw(`job_reservations/${jobId}`)?.promotionCreditId, 'promo_valid_c_26');
-  assert.equal(db.readRaw('wallets/cust_p3_1')?.reservedBalance, 15);
+  assert.equal(db.readRaw('wallets/cust_p3_1')?.reservedBalance, 0);
 
   const acc = await service.acceptJobForMatch({
     provider: PROVIDER_ACTOR,
@@ -1173,25 +1090,23 @@ test('P1-06-R5: More than 20 unswept expired ACTIVE promotions NEVER hide a vali
   if (!acc.ok) return;
 
   assert.equal(acc.data.customerPromotionId, 'promo_valid_c_26');
-  assert.equal(acc.data.customerCoverage, 15);
+  assert.equal(acc.data.customerCoverage, 30);
   assert.equal(acc.data.providerPromotionId, 'promo_valid_p_26');
-  assert.equal(acc.data.providerCoverage, 20);
+  assert.equal(acc.data.providerCoverage, 40);
 });
 
 test('P1-06-R6: Firestore promotion lookup retries transient UNAVAILABLE and fails closed (503 PROMOTION_LOOKUP_FAILED) on persistent/index errors', async () => {
   const ts = new Date('2026-12-14T00:00:00.000Z');
 
-  // 6a. Transient UNAVAILABLE on first promotions query -> retries and succeeds with promo applied
+  // 6a. Transient UNAVAILABLE on first promotions query -> retries and succeeds with FREE_MATCH applied
   {
     const db = new IndexValidatingFirestoreEngine();
     seedMarketplace(db, { customerBalance: 100, providerBalance: 100 });
     db.seed('promotions/promo_transient_p', {
       id: 'promo_transient_p',
-      code: 'TRANS_P',
       targetRole: 'PROVIDER',
       targetUserId: 'prov_p3_1',
-      discountType: 'FIXED_EGP',
-      value: 10,
+      discountType: 'FREE_MATCH',
       status: 'ACTIVE',
       validFrom: new Date('2026-12-01T00:00:00.000Z'),
       validTo: new Date('2026-12-31T00:00:00.000Z'),
@@ -1223,7 +1138,7 @@ test('P1-06-R6: Firestore promotion lookup retries transient UNAVAILABLE and fai
     assert.equal(acc.ok, true);
     if (acc.ok) {
       assert.equal(acc.data.providerPromotionId, 'promo_transient_p');
-      assert.equal(acc.data.providerCoverage, 10);
+      assert.equal(acc.data.providerCoverage, 40);
     }
   }
 
@@ -1233,11 +1148,9 @@ test('P1-06-R6: Firestore promotion lookup retries transient UNAVAILABLE and fai
     seedMarketplace(db, { customerBalance: 100, providerBalance: 100 });
     db.seed('promotions/promo_failclosed_p', {
       id: 'promo_failclosed_p',
-      code: 'FC_P',
       targetRole: 'PROVIDER',
       targetUserId: 'prov_p3_1',
       discountType: 'FREE_MATCH',
-      value: 0,
       status: 'ACTIVE',
       validFrom: new Date('2026-12-01T00:00:00.000Z'),
       validTo: new Date('2026-12-31T00:00:00.000Z'),
@@ -1320,11 +1233,9 @@ test('P1-06-R7: Customer FREE_MATCH publishes with 0 EGP cash, releases cleanly 
 
   db.seed('promotions/promo_cust_free0', {
     id: 'promo_cust_free0',
-    code: 'FREE_ZERO_CASH',
     targetRole: 'CUSTOMER',
     targetUserId: 'cust_p3_1',
     discountType: 'FREE_MATCH',
-    value: 0,
     status: 'ACTIVE',
     validFrom: new Date('2026-12-01T00:00:00.000Z'),
     validTo: new Date('2026-12-31T00:00:00.000Z'),
@@ -1341,7 +1252,7 @@ test('P1-06-R7: Customer FREE_MATCH publishes with 0 EGP cash, releases cleanly 
   assert.equal(db.readRaw('promotions/promo_cust_free0')?.status, 'ACTIVE');
   assertWalletInvariant(db, 'cust_p3_1');
 
-  // Cancel job1 -> reservation released strictly, earmarkedJobId cleared, promo remains ACTIVE and reusable
+  // Cancel job1 -> reservation released strictly, earmarkedJobId cleared, credit remains ACTIVE and reusable
   const cancelRes = await service.cancelJob({
     actor: CUSTOMER_ACTOR,
     jobId: job1,
@@ -1352,7 +1263,7 @@ test('P1-06-R7: Customer FREE_MATCH publishes with 0 EGP cash, releases cleanly 
   assert.equal(db.readRaw('promotions/promo_cust_free0')?.status, 'ACTIVE');
   assert.equal(db.readRaw('promotions/promo_cust_free0')?.earmarkedJobId ?? null, null);
 
-  // Publish job2 with 0 EGP cash reusing the same FREE_MATCH promo, then accept
+  // Publish job2 with 0 EGP cash reusing the same FREE_MATCH credit, then accept
   const job2 = await publishStandardJob(service, { idempotencyKey: 'free_zero_2' });
   const acc = await service.acceptJobForMatch({
     provider: PROVIDER_ACTOR,
@@ -1370,103 +1281,58 @@ test('P1-06-R7: Customer FREE_MATCH publishes with 0 EGP cash, releases cleanly 
   assertWalletInvariant(db, 'cust_p3_1');
 });
 
-test('P1-06-R8: Customer insufficient cash with partial promotion coverage & mid-window promo expiration fail safely without overdraft', async () => {
+test('P1-06-R8: Mid-window FREE_MATCH expiration fails safely without overdraft when customer has insufficient cash', async () => {
   const ts = new Date('2026-12-14T00:00:00.000Z');
 
-  // 8a. Gross 30, promo 20 -> net 10 required; customer with 5 EGP rejected at publish
-  {
-    const db = new IndexValidatingFirestoreEngine();
-    seedMarketplace(db, { customerBalance: 5, providerBalance: 100, customerFeeEgp: 30 });
-    db.seed('promotions/promo_partial_20', {
-      id: 'promo_partial_20',
-      code: 'PART20',
-      targetRole: 'CUSTOMER',
-      targetUserId: 'cust_p3_1',
-      discountType: 'FIXED_EGP',
-      value: 20,
-      status: 'ACTIVE',
-      validFrom: new Date('2026-12-01T00:00:00.000Z'),
-      validTo: new Date('2026-12-31T00:00:00.000Z'),
-      createdAt: ts,
-      updatedAt: ts,
-    });
-    const service = new FirestoreJobService({ db });
-    const pub = await service.publishJob({
-      actor: CUSTOMER_ACTOR,
-      craftId: 'cat_plumbing',
-      activityType: 'SERVICES',
-      regionId: 'reg_maadi',
-      title: 'Partial coverage short cash',
-      description: 'Customer has 5 EGP but needs 10 EGP net',
-      lat: 29.9615,
-      lng: 31.258,
-      idempotencyKey: 'idem_part_short',
-      nowIso: NOW_ISO,
-    });
-    assert.equal(pub.ok, false);
-    if (!pub.ok) {
-      assert.equal(pub.httpStatus, 400);
-      assert.equal(pub.code, 'INSUFFICIENT_BALANCE');
-    }
-    assert.equal(db.readRaw('promotions/promo_partial_20')?.status, 'ACTIVE');
-    assert.equal(db.readRaw('wallets/cust_p3_1')?.availableBalance, 5);
-    assert.equal(db.readRaw('wallets/cust_p3_1')?.reservedBalance, 0);
-  }
+  // Customer with 5 EGP cash and 1 short-lived FREE_MATCH credit publishes (0 cash reserved),
+  // then credit expires before accept -> 400 CUSTOMER_INSUFFICIENT_BALANCE (zero overdraft!)
+  const db = new IndexValidatingFirestoreEngine();
+  seedMarketplace(db, { customerBalance: 5, providerBalance: 100, customerFeeEgp: 30 });
+  db.seed('promotions/promo_short_window', {
+    id: 'promo_short_window',
+    targetRole: 'CUSTOMER',
+    targetUserId: 'cust_p3_1',
+    discountType: 'FREE_MATCH',
+    status: 'ACTIVE',
+    validFrom: new Date('2026-12-01T00:00:00.000Z'),
+    validTo: new Date('2026-12-14T12:05:00.000Z'), // expires 5 min after NOW_ISO
+    createdAt: ts,
+    updatedAt: ts,
+  });
+  const service = new FirestoreJobService({ db });
+  const jobId = await publishStandardJob(service, { idempotencyKey: 'idem_mid_window_exp' });
+  assert.equal(db.readRaw('wallets/cust_p3_1')?.reservedBalance, 0);
+  assert.equal(db.readRaw('wallets/cust_p3_1')?.availableBalance, 5);
 
-  // 8b. Customer with 15 EGP publishes (reserves 10, avail 5), then promo expires before accept -> 400 CUSTOMER_INSUFFICIENT_BALANCE (no overdraft)
-  {
-    const db = new IndexValidatingFirestoreEngine();
-    seedMarketplace(db, { customerBalance: 15, providerBalance: 100, customerFeeEgp: 30 });
-    db.seed('promotions/promo_short_window', {
-      id: 'promo_short_window',
-      code: 'SHORT20',
-      targetRole: 'CUSTOMER',
-      targetUserId: 'cust_p3_1',
-      discountType: 'FIXED_EGP',
-      value: 20,
-      status: 'ACTIVE',
-      validFrom: new Date('2026-12-01T00:00:00.000Z'),
-      validTo: new Date('2026-12-14T12:05:00.000Z'), // expires 5 min after NOW_ISO
-      createdAt: ts,
-      updatedAt: ts,
-    });
-    const service = new FirestoreJobService({ db });
-    const jobId = await publishStandardJob(service, { idempotencyKey: 'idem_mid_window_exp' });
-    assert.equal(db.readRaw('wallets/cust_p3_1')?.reservedBalance, 10);
-    assert.equal(db.readRaw('wallets/cust_p3_1')?.availableBalance, 5);
-
-    // Accept 10 min later (job still OPEN in 45m window, but promo expired -> gross 30 > 15 total cash)
-    const acc = await service.acceptJobForMatch({
-      provider: PROVIDER_ACTOR,
-      jobId,
-      nowIso: '2026-12-14T12:10:00.000Z',
-    });
-    assert.equal(acc.ok, false);
-    if (!acc.ok) {
-      assert.equal(acc.httpStatus, 400);
-      assert.equal(acc.code, 'CUSTOMER_INSUFFICIENT_BALANCE');
-    }
-    assertWalletInvariant(db, 'cust_p3_1');
-    assert.equal(db.readRaw('wallets/cust_p3_1')?.bookBalance, 15);
-    assert.equal(db.readRaw('wallets/cust_p3_1')?.reservedBalance, 10);
-    assert.equal(db.readRaw('wallets/cust_p3_1')?.availableBalance, 5);
+  // Accept 10 min later (job still OPEN in 45m window, but FREE_MATCH expired -> gross 30 > 5 total cash)
+  const acc = await service.acceptJobForMatch({
+    provider: PROVIDER_ACTOR,
+    jobId,
+    nowIso: '2026-12-14T12:10:00.000Z',
+  });
+  assert.equal(acc.ok, false);
+  if (!acc.ok) {
+    assert.equal(acc.httpStatus, 400);
+    assert.equal(acc.code, 'CUSTOMER_INSUFFICIENT_BALANCE');
   }
+  assertWalletInvariant(db, 'cust_p3_1');
+  assert.equal(db.readRaw('wallets/cust_p3_1')?.bookBalance, 5);
+  assert.equal(db.readRaw('wallets/cust_p3_1')?.reservedBalance, 0);
+  assert.equal(db.readRaw('wallets/cust_p3_1')?.availableBalance, 5);
 });
 
-test('P1-06-R9: Concurrent publishJob calls NEVER double-earmark a single customer promotion', async () => {
+test('P1-06-R9: Concurrent publishJob calls NEVER double-earmark a single customer FREE_MATCH credit', async () => {
   const ts = new Date('2026-12-14T00:00:00.000Z');
 
-  // 9a. Customer with 50 EGP + 1 promo (20 EGP off 30) fires 2 concurrent publishes -> 1 reserves 10, 1 reserves 30 (40 total)
+  // 9a. Customer with 50 EGP + 1 FREE_MATCH fires 2 concurrent publishes -> 1 reserves 0, 1 reserves 30 (30 total)
   {
     const db = new IndexValidatingFirestoreEngine();
     seedMarketplace(db, { customerBalance: 50, providerBalance: 200, customerFeeEgp: 30 });
     db.seed('promotions/promo_conc_pub', {
       id: 'promo_conc_pub',
-      code: 'CONC_PUB_20',
       targetRole: 'CUSTOMER',
       targetUserId: 'cust_p3_1',
-      discountType: 'FIXED_EGP',
-      value: 20,
+      discountType: 'FREE_MATCH',
       status: 'ACTIVE',
       validFrom: new Date('2026-12-01T00:00:00.000Z'),
       validTo: new Date('2026-12-31T00:00:00.000Z'),
@@ -1509,25 +1375,23 @@ test('P1-06-R9: Concurrent publishJob calls NEVER double-earmark a single custom
     const r1 = db.readRaw(`job_reservations/${p1.data.job.id}`);
     const r2 = db.readRaw(`job_reservations/${p2.data.job.id}`);
     const reservedAmounts = [Number(r1?.reservedAmountEgp), Number(r2?.reservedAmountEgp)].sort((a, b) => a - b);
-    assert.deepEqual(reservedAmounts, [10, 30]);
+    assert.deepEqual(reservedAmounts, [0, 30]);
     const promoIds = [r1?.promotionCreditId ?? null, r2?.promotionCreditId ?? null].filter(Boolean);
     assert.deepEqual(promoIds, ['promo_conc_pub']);
     assertWalletInvariant(db, 'cust_p3_1');
-    assert.equal(db.readRaw('wallets/cust_p3_1')?.reservedBalance, 40);
-    assert.equal(db.readRaw('wallets/cust_p3_1')?.availableBalance, 10);
+    assert.equal(db.readRaw('wallets/cust_p3_1')?.reservedBalance, 30);
+    assert.equal(db.readRaw('wallets/cust_p3_1')?.availableBalance, 20);
   }
 
-  // 9b. Customer with 25 EGP + 1 promo (20 EGP off 30) fires 2 concurrent publishes -> strictly ONE succeeds, ONE rejected INSUFFICIENT_BALANCE
+  // 9b. Customer with 10 EGP + 1 FREE_MATCH fires 2 concurrent publishes -> strictly ONE succeeds (0 cash), ONE rejected INSUFFICIENT_BALANCE
   {
     const db = new IndexValidatingFirestoreEngine();
-    seedMarketplace(db, { customerBalance: 25, providerBalance: 200, customerFeeEgp: 30 });
+    seedMarketplace(db, { customerBalance: 10, providerBalance: 200, customerFeeEgp: 30 });
     db.seed('promotions/promo_conc_tight', {
       id: 'promo_conc_tight',
-      code: 'CONC_TIGHT',
       targetRole: 'CUSTOMER',
       targetUserId: 'cust_p3_1',
-      discountType: 'FIXED_EGP',
-      value: 20,
+      discountType: 'FREE_MATCH',
       status: 'ACTIVE',
       validFrom: new Date('2026-12-01T00:00:00.000Z'),
       validTo: new Date('2026-12-31T00:00:00.000Z'),
@@ -1571,86 +1435,17 @@ test('P1-06-R9: Concurrent publishJob calls NEVER double-earmark a single custom
       assert.equal(failResults[0].code, 'INSUFFICIENT_BALANCE');
     }
     assertWalletInvariant(db, 'cust_p3_1');
-    assert.equal(db.readRaw('wallets/cust_p3_1')?.reservedBalance, 10);
-    assert.equal(db.readRaw('wallets/cust_p3_1')?.availableBalance, 15);
+    assert.equal(db.readRaw('wallets/cust_p3_1')?.reservedBalance, 0);
+    assert.equal(db.readRaw('wallets/cust_p3_1')?.availableBalance, 10);
   }
 });
 
-test('P1-06-R10: Customer and provider fractional-piastre FIXED_EGP promotions settle together with exact double-entry ledgers', async () => {
-  const db = new IndexValidatingFirestoreEngine();
-  seedMarketplace(db, {
-    customerBalance: 50,
-    providerBalance: 60,
-    customerFeeEgp: 25,
-    providerFeeEgp: 35,
-  });
-  const ts = new Date('2026-12-14T00:00:00.000Z');
-
-  db.seed('promotions/promo_both_c', {
-    id: 'promo_both_c',
-    code: 'CUST_1235',
-    targetRole: 'CUSTOMER',
-    targetUserId: 'cust_p3_1',
-    discountType: 'FIXED_EGP',
-    value: 12.35,
-    status: 'ACTIVE',
-    validFrom: new Date('2026-12-01T00:00:00.000Z'),
-    validTo: new Date('2026-12-31T00:00:00.000Z'),
-    createdAt: ts,
-    updatedAt: ts,
-  });
-  db.seed('promotions/promo_both_p', {
-    id: 'promo_both_p',
-    code: 'PROV_1575',
-    targetRole: 'PROVIDER',
-    targetUserId: 'prov_p3_1',
-    discountType: 'FIXED_EGP',
-    value: 15.75,
-    status: 'ACTIVE',
-    validFrom: new Date('2026-12-01T00:00:00.000Z'),
-    validTo: new Date('2026-12-31T00:00:00.000Z'),
-    createdAt: ts,
-    updatedAt: ts,
-  });
-
-  const service = new FirestoreJobService({ db });
-  const jobId = await publishStandardJob(service);
-  // Customer reserved 25.00 - 12.35 = 12.65 EGP (1265 piastres)
-  assert.equal(db.readRaw('wallets/cust_p3_1')?.reservedBalance, 12.65);
-  assert.equal(db.readRaw('wallets/cust_p3_1')?.availableBalance, 37.35);
-
-  const acc = await service.acceptJobForMatch({
-    provider: PROVIDER_ACTOR,
-    jobId,
-    nowIso: NOW_ISO,
-  });
-  assert.equal(acc.ok, true);
-  if (!acc.ok) return;
-
-  assert.equal(acc.data.customerCoverage, 12.35);
-  assert.equal(acc.data.customerNetFee, 12.65);
-  assert.equal(acc.data.providerCoverage, 15.75);
-  assert.equal(acc.data.providerNetFee, 19.25);
-
-  assertWalletInvariant(db, 'cust_p3_1');
-  assertWalletInvariant(db, 'prov_p3_1');
-  assert.equal(db.readRaw('wallets/cust_p3_1')?.bookBalance, 37.35);
-  assert.equal(db.readRaw('wallets/prov_p3_1')?.bookBalance, 40.75);
-
-  const custSumCents = (await db.collection('wallets/cust_p3_1/ledgers').get()).docs
-    .map((d) => d.data())
-    .reduce((s, l) => s + Math.round(Number(l?.amount ?? 0) * 100), 0);
-  const provSumCents = (await db.collection('wallets/prov_p3_1/ledgers').get()).docs
-    .map((d) => d.data())
-    .reduce((s, l) => s + Math.round(Number(l?.amount ?? 0) * 100), 0);
-  assert.equal(custSumCents, -1265);
-  assert.equal(provSumCents, -1925);
-});
-
-test('P1-06-Admin: Trusted backend POST /api/admin/promotions enforces RBAC, schema targetRole, idempotency, duplicate active code, and audit logging', async () => {
+test('P1-06-Admin: Trusted backend POST /api/admin/promotions enforces RBAC, rejects coupon codes & FIXED_EGP, supports CUSTOMER/PROVIDER/BOTH with quantity 1..20, idempotency, and audit logging', async () => {
   const db = new IndexValidatingFirestoreEngine();
   seedMarketplace(db);
   const ts = new Date('2026-12-14T00:00:00.000Z');
+  const validFrom = '2026-12-14T12:00:00.000Z';
+  const validTo = '2027-01-14T12:00:00.000Z';
 
   db.seed('platform_ownership/founder', {
     id: 'founder',
@@ -1718,96 +1513,128 @@ test('P1-06-Admin: Trusted backend POST /api/admin/promotions enforces RBAC, sch
       headers: { 'Content-Type': 'application/json', 'x-test-admin-uid': 'adm_reviewer_1' },
       body: JSON.stringify({
         targetUserId: 'cust_p3_1',
-        targetRole: 'CUSTOMER',
-        code: 'DENIED_CODE',
-        discountType: 'FIXED_EGP',
-        valueEgp: 10,
-        validDays: 14,
+        audience: 'CUSTOMER',
+        quantity: 1,
+        validFrom,
+        validTo,
         idempotencyKey: 'idem_denied_promo',
       }),
     });
     assert.equal(denied.status, 403);
 
-    // 2. Invalid targetRole 'BOTH' rejected -> 400 INVALID_TARGET_ROLE
-    const badRole = await fetch(`${baseUrl}/api/admin/promotions`, {
+    // 2. Coupon code rejected -> 400 PROMO_CODES_DISABLED
+    const withCode = await fetch(`${baseUrl}/api/admin/promotions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-test-admin-uid': 'adm_super_1' },
       body: JSON.stringify({
         targetUserId: 'cust_p3_1',
-        targetRole: 'BOTH',
-        code: 'BAD_ROLE',
-        discountType: 'FIXED_EGP',
-        valueEgp: 10,
-        validDays: 14,
-        idempotencyKey: 'idem_bad_role',
+        audience: 'CUSTOMER',
+        quantity: 1,
+        validFrom,
+        validTo,
+        code: 'DISCOUNT50',
+        idempotencyKey: 'idem_bad_code',
       }),
     });
-    assert.equal(badRole.status, 400);
-    assert.equal(((await badRole.json()) as { code: string }).code, 'INVALID_TARGET_ROLE');
+    assert.equal(withCode.status, 400);
+    assert.equal(((await withCode.json()) as { code: string }).code, 'PROMO_CODES_DISABLED');
 
-    // 3. Valid SUPER_ADMIN grant -> 201, persisted in promotions/ + audit_logs/
+    // 3. FIXED_EGP rejected -> 400 FIXED_DISCOUNT_DISABLED
+    const withFixed = await fetch(`${baseUrl}/api/admin/promotions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-admin-uid': 'adm_super_1' },
+      body: JSON.stringify({
+        targetUserId: 'cust_p3_1',
+        audience: 'CUSTOMER',
+        quantity: 1,
+        validFrom,
+        validTo,
+        discountType: 'FIXED_EGP',
+        valueEgp: 15,
+        idempotencyKey: 'idem_bad_fixed',
+      }),
+    });
+    assert.equal(withFixed.status, 400);
+    assert.equal(((await withFixed.json()) as { code: string }).code, 'FIXED_DISCOUNT_DISABLED');
+
+    // 4. Invalid window (validFrom >= validTo) -> 400 INVALID_VALIDITY_WINDOW
+    const badWin = await fetch(`${baseUrl}/api/admin/promotions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-admin-uid': 'adm_super_1' },
+      body: JSON.stringify({
+        targetUserId: 'cust_p3_1',
+        audience: 'CUSTOMER',
+        quantity: 1,
+        validFrom: validTo,
+        validTo: validFrom,
+        idempotencyKey: 'idem_bad_win',
+      }),
+    });
+    assert.equal(badWin.status, 400);
+    assert.equal(((await badWin.json()) as { code: string }).code, 'INVALID_VALIDITY');
+
+    // 5. Valid SUPER_ADMIN grant with audience: 'BOTH' & quantity: 2 -> 201, 4 atomic FREE_MATCH docs (2 CUSTOMER + 2 PROVIDER) + audit_logs
     const created = await fetch(`${baseUrl}/api/admin/promotions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-test-admin-uid': 'adm_super_1' },
       body: JSON.stringify({
         targetUserId: 'cust_p3_1',
-        targetRole: 'CUSTOMER',
-        code: 'TRUSTED_15',
-        discountType: 'FIXED_EGP',
-        valueEgp: 15,
-        validDays: 30,
-        idempotencyKey: 'idem_trusted_grant_1',
+        audience: 'BOTH',
+        quantity: 2,
+        validFrom,
+        validTo,
+        note: 'VIP dual goodwill',
+        idempotencyKey: 'idem_trusted_grant_both_1',
       }),
     });
     assert.equal(created.status, 201);
     const createdJson = (await created.json()) as {
       ok: boolean;
       duplicate: boolean;
-      promotion: { id: string; code: string; value: number; status: string; targetRole: string };
+      grantGroupId: string;
+      grantedCount: number;
+      promotions: Array<{ id: string; discountType: string; targetRole: string; status: string }>;
+      promotion: { id: string; discountType: string; targetRole: string; status: string };
     };
     assert.equal(createdJson.ok, true);
     assert.equal(createdJson.duplicate, false);
-    assert.equal(createdJson.promotion.code, 'TRUSTED_15');
-    assert.equal(createdJson.promotion.value, 15);
-    assert.equal(createdJson.promotion.targetRole, 'CUSTOMER');
-    assert.ok(db.readRaw(`promotions/${createdJson.promotion.id}`));
-    assert.ok(db.readRaw(`audit_logs/aud_${createdJson.promotion.id}`));
+    assert.equal(createdJson.grantedCount, 4);
+    assert.equal(createdJson.promotions.length, 4);
+    assert.equal(createdJson.promotions.filter((p) => p.targetRole === 'CUSTOMER').length, 2);
+    assert.equal(createdJson.promotions.filter((p) => p.targetRole === 'PROVIDER').length, 2);
+    assert.ok(createdJson.promotions.every((p) => p.discountType === 'FREE_MATCH' && p.status === 'ACTIVE'));
+    for (const p of createdJson.promotions) {
+      const stored = db.readRaw(`promotions/${p.id}`);
+      assert.ok(stored, `Expected promotions/${p.id} in Firestore`);
+      assert.equal('code' in stored, false, 'No coupon code field should be stored on temporary free-match credit');
+    }
+    assert.ok(db.readRaw(`audit_logs/aud_${createdJson.grantGroupId}`));
 
-    // 4. Idempotent replay with same idempotencyKey -> 200 duplicate: true
+    // 6. Idempotent replay with same idempotencyKey -> 200 duplicate: true with identical promotions
     const replay = await fetch(`${baseUrl}/api/admin/promotions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-test-admin-uid': 'adm_super_1' },
       body: JSON.stringify({
         targetUserId: 'cust_p3_1',
-        targetRole: 'CUSTOMER',
-        code: 'TRUSTED_15',
-        discountType: 'FIXED_EGP',
-        valueEgp: 15,
-        validDays: 30,
-        idempotencyKey: 'idem_trusted_grant_1',
+        audience: 'BOTH',
+        quantity: 2,
+        validFrom,
+        validTo,
+        note: 'VIP dual goodwill',
+        idempotencyKey: 'idem_trusted_grant_both_1',
       }),
     });
     assert.equal(replay.status, 200);
-    const replayJson = (await replay.json()) as { duplicate: boolean; promotion: { id: string } };
+    const replayJson = (await replay.json()) as {
+      duplicate: boolean;
+      grantGroupId: string;
+      grantedCount: number;
+      promotion: { id: string };
+    };
     assert.equal(replayJson.duplicate, true);
+    assert.equal(replayJson.grantGroupId, createdJson.grantGroupId);
+    assert.equal(replayJson.grantedCount, 4);
     assert.equal(replayJson.promotion.id, createdJson.promotion.id);
-
-    // 5. Duplicate active code with DIFFERENT idempotencyKey -> 409 DUPLICATE_ACTIVE_PROMO
-    const dupCode = await fetch(`${baseUrl}/api/admin/promotions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-test-admin-uid': 'adm_super_1' },
-      body: JSON.stringify({
-        targetUserId: 'cust_p3_1',
-        targetRole: 'CUSTOMER',
-        code: 'TRUSTED_15',
-        discountType: 'FIXED_EGP',
-        valueEgp: 15,
-        validDays: 30,
-        idempotencyKey: 'idem_trusted_grant_2',
-      }),
-    });
-    assert.equal(dupCode.status, 409);
-    assert.equal(((await dupCode.json()) as { code: string }).code, 'DUPLICATE_ACTIVE_PROMO');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

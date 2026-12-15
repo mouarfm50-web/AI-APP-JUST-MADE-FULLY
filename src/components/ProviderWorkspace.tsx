@@ -242,6 +242,29 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
     [provider.id, state.ledgers, state.reservations, state.promotionCredits, nowIso]
   );
 
+  const activeProviderGifts = useMemo(() => {
+    return state.promotionCredits
+      .filter((c) => {
+        if (c.userId !== provider.id) return false;
+        if (c.targetRole !== 'PROVIDER') return false;
+        if (c.status !== 'ACTIVE') return false;
+        const startsAt = c.validFrom ? Date.parse(c.validFrom) : 0;
+        const endsAt = Date.parse(c.expiresAt);
+        return (!Number.isFinite(startsAt) || startsAt <= nowMs) && Number.isFinite(endsAt) && endsAt > nowMs;
+      })
+      .sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt));
+  }, [state.promotionCredits, provider.id, nowMs]);
+
+  const soonestGiftDateLabel = useMemo(() => {
+    const first = activeProviderGifts[0];
+    if (!first) return '';
+    return new Date(first.expiresAt).toLocaleDateString(isAr ? 'ar-EG' : 'en-GB', {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+    });
+  }, [activeProviderGifts, isAr]);
+
   const openCorrectionTask = useMemo(
     () => state.kycTasks.find((t) => t.providerId === provider.id && t.status === 'OPEN') ?? null,
     [state.kycTasks, provider.id]
@@ -966,6 +989,30 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
         </section>
       ))}
 
+      {/* Provider Free-Match Gift Banner */}
+      {!isSuspended && activeProviderGifts.length > 0 && (
+        <div
+          role="status"
+          data-testid="provider-gift-banner"
+          className="bg-emerald-50/90 border border-emerald-200 rounded-xl px-4 py-3.5 flex flex-wrap items-center justify-between gap-3"
+        >
+          <p className="text-sm font-bold text-[#14532D]">
+            {isAr
+              ? activeProviderGifts.length === 1
+                ? `🎁 هدية لك! يمكنك استقبال طلب واحد مجانًا حتى ${soonestGiftDateLabel}.`
+                : `🎁 هدية لك! يمكنك استقبال ${activeProviderGifts.length} طلبات مجانًا حتى ${soonestGiftDateLabel}.`
+              : activeProviderGifts.length === 1
+              ? `🎁 A gift for you! You can accept 1 free job request until ${soonestGiftDateLabel}.`
+              : `🎁 A gift for you! You can accept ${activeProviderGifts.length} free job requests until ${soonestGiftDateLabel}.`}
+          </p>
+          <span className="text-xs font-medium text-[#15803D]">
+            {isAr
+              ? 'يُطبّق تلقائياً عند قبول الطلب دون خصم من محفظتك النقدية'
+              : 'Applied automatically on acceptance with 0 EGP deducted from your cash wallet'}
+          </span>
+        </div>
+      )}
+
       {/* Operational Header Bar & Availability Toggle */}
       <div className="bg-white border border-stone-200 rounded-xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="space-y-1">
@@ -1016,13 +1063,13 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                 )}
               </strong>
             </span>
-            {wallet.activePromotionCreditsCount > 0 && (
+            {activeProviderGifts.length > 0 && (
               <>
                 <span aria-hidden="true">·</span>
                 <span className="text-[#15803D] font-semibold">
                   {isAr
-                    ? `${wallet.activePromotionCreditsCount} رصيد منصي`
-                    : `${wallet.activePromotionCreditsCount} promo credit`}
+                    ? `${activeProviderGifts.length} هدية استقبال مجاني`
+                    : `${activeProviderGifts.length} free match gift`}
                 </span>
               </>
             )}

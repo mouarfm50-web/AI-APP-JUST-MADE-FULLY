@@ -54,9 +54,9 @@ export type LedgerEntryType =
 
 export type PromotionTargetRole = 'CUSTOMER' | 'PROVIDER';
 
-export type BulkPromoScope = 'ALL_CUSTOMERS' | 'ALL_PROVIDERS' | 'ALL_USERS';
+export type PromotionAudience = 'CUSTOMER' | 'PROVIDER' | 'BOTH';
 
-export type PromotionCreditStatus = 'ACTIVE' | 'USED' | 'EXPIRED' | 'REVOKED';
+export type PromotionCreditStatus = 'ACTIVE' | 'USED' | 'EXPIRED';
 
 export type CorrectionFieldKey =
   | 'base_location'
@@ -330,16 +330,19 @@ export interface CustomerReservation {
 export interface PromotionCredit {
   id: string;
   userId: string;
-  code: string;
   titleAr: string;
   titleEn: string;
+  note?: string | null;
+  grantGroupId?: string | null;
   targetRole: PromotionTargetRole;
-  discountType: 'FREE_MATCH' | 'FIXED_EGP';
-  valueEgp: number; // if FREE_MATCH, covers full match fee
+  discountType: 'FREE_MATCH';
   status: PromotionCreditStatus;
+  validFrom: string;
   expiresAt: string;
   usedAt: string | null;
   matchId: string | null;
+  earmarkedJobId?: string | null;
+  createdAt?: string;
 }
 
 export interface JobCommercialSnapshot {

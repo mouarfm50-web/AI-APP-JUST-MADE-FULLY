@@ -1,14 +1,47 @@
 import { auth } from './firebase';
 import type {
   ActivityType,
+  AdminRegion,
   AdminRole,
+  CategoryChangeRequest,
+  CategoryRequestType,
   KycStatus,
   LedgerEntryType,
+  MatchFeeConfig,
+  PlatformSettings,
+  ProviderReclassificationRequest,
+  ProviderServiceListing,
   ProviderType,
+  ServiceCategory,
 } from '../domain/types';
-import { isPersistenceUnavailableResponse, type ServerApiFailure } from './jobsClient';
+import {
+  isJsonContentType,
+  isPersistenceUnavailableResponse,
+  type ServerApiFailure,
+} from './jobsClient';
 
 export type AccountApiResult<T> = ({ ok: true; data: T }) | ServerApiFailure;
+
+export interface ClientPublicMarketplaceConfig {
+  settings: PlatformSettings;
+  feeConfigs: MatchFeeConfig[];
+  categories: ServiceCategory[];
+  regions: AdminRegion[];
+}
+
+export interface ClientIncomingFounderTransfer {
+  id: string;
+  fromUid: string;
+  fromEmail: string;
+  toUid: string;
+  toEmail: string;
+  toDisplayName?: string;
+  status: 'PENDING' | 'COMPLETED' | 'CANCELLED' | 'EXPIRED';
+  reason: string;
+  initiatedAt?: string;
+  createdAt?: string;
+  expiresAt: string;
+}
 
 export interface ClientCloudProviderProfile {
   id: string;
@@ -80,6 +113,12 @@ export interface ClientCloudAccountState {
   matches: Array<Record<string, unknown> & { id: string }>;
   chatMessages?: Array<Record<string, unknown> & { id: string }>;
   promotions: Array<Record<string, unknown> & { id: string }>;
+  incomingFounderTransfer?: ClientIncomingFounderTransfer | null;
+  marketplaceConfig?: ClientPublicMarketplaceConfig;
+  categoryRequests?: CategoryChangeRequest[];
+  reclassificationRequests?: ProviderReclassificationRequest[];
+  providerServices?: ProviderServiceListing[];
+  reviews?: Array<Record<string, unknown> & { id: string }>;
 }
 
 async function getBearerHeaders(): Promise<Record<string, string>> {
@@ -112,10 +151,14 @@ async function requestMeJson<T>(
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
     });
     const contentType = res.headers.get('content-type');
+    const hasJsonHeader = isJsonContentType(contentType);
     let parsed: Record<string, unknown> | null = null;
-    if (contentType && contentType.includes('application/json')) {
+    if (hasJsonHeader) {
       try {
-        parsed = (await res.json()) as Record<string, unknown>;
+        const raw: unknown = await res.json();
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+          parsed = raw as Record<string, unknown>;
+        }
       } catch {
         parsed = null;
       }
@@ -131,17 +174,28 @@ async function requestMeJson<T>(
         persistenceUnavailable: true,
       };
     }
-    if (!res.ok || parsed?.ok === false || !parsed?.data) {
+    // AUD-01: Fail closed on HTML 200 SPA fallback or malformed non-JSON responses
+    if (!hasJsonHeader || !parsed) {
+      return {
+        ok: false,
+        httpStatus: res.status,
+        code: 'INVALID_SERVER_RESPONSE',
+        messageEn: `Account server returned a non-JSON response (${res.status}).`,
+        messageAr: `أعاد خادم الحسابات استجابة غير صالحة (${res.status}).`,
+        persistenceUnavailable: false,
+      };
+    }
+    if (!res.ok || parsed.ok === false || !parsed.data) {
       return {
         ok: false,
         httpStatus: res.status,
         code,
         messageEn:
-          typeof parsed?.messageEn === 'string'
+          typeof parsed.messageEn === 'string'
             ? parsed.messageEn
             : `Account request failed (${res.status}).`,
         messageAr:
-          typeof parsed?.messageAr === 'string'
+          typeof parsed.messageAr === 'string'
             ? parsed.messageAr
             : `تعذر تنفيذ العملية على الخادم (${res.status}).`,
         persistenceUnavailable: false,
@@ -240,5 +294,120 @@ export function getMyKycDocumentSignedUrlViaServer(
 ): Promise<AccountApiResult<ClientSignedKycDocumentUrl>> {
   return requestMeJson(`/kyc-documents/${encodeURIComponent(docKey)}/signed-url`, {
     method: 'GET',
+  });
+}
+
+export async function fetchPublicMarketplaceConfig(): Promise<
+  AccountApiResult<ClientPublicMarketplaceConfig>
+> {
+  try {
+    const res = await fetch('/api/marketplace/config', {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    });
+    const contentType = res.headers.get('content-type');
+    if (!isJsonContentType(contentType)) {
+      return {
+        ok: false,
+        httpStatus: res.status,
+        code: 'INVALID_SERVER_RESPONSE',
+        messageEn: 'Marketplace config endpoint returned non-JSON response.',
+        messageAr: 'أعاد خادم إعدادات المنصة استجابة غير صالحة.',
+        persistenceUnavailable: false,
+      };
+    }
+    const parsed = (await res.json()) as Record<string, unknown>;
+    if (!res.ok || parsed.ok === false || !parsed.data) {
+      return {
+        ok: false,
+        httpStatus: res.status,
+        code: typeof parsed.code === 'string' ? parsed.code : `HTTP_${res.status}`,
+        messageEn:
+          typeof parsed.messageEn === 'string'
+            ? parsed.messageEn
+            : 'Unable to load marketplace config.',
+        messageAr:
+          typeof parsed.messageAr === 'string'
+            ? parsed.messageAr
+            : 'تعذر تحميل إعدادات المنصة.',
+        persistenceUnavailable: false,
+      };
+    }
+    return {
+      ok: true,
+      data: parsed.data as ClientPublicMarketplaceConfig,
+    };
+  } catch {
+    return {
+      ok: false,
+      httpStatus: 0,
+      code: 'NETWORK_ERROR',
+      messageEn: 'Unable to reach marketplace config endpoint.',
+      messageAr: 'تعذر الاتصال بخادم إعدادات المنصة.',
+      persistenceUnavailable: false,
+    };
+  }
+}
+
+export function submitCategoryRequestViaServer(payload: {
+  requestType: CategoryRequestType;
+  targetCategoryId: string;
+  retainOldPrimaryAsSecondary?: boolean;
+  reconciliationPlan?: Array<{
+    serviceId: string;
+    action: 'REMAP' | 'WITHDRAW';
+    newCategoryId?: string;
+  }>;
+  reason: string;
+}): Promise<AccountApiResult<{ request: CategoryChangeRequest }>> {
+  return requestMeJson('/category-requests', {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export function toggleServiceListingViaServer(payload: {
+  serviceId: string;
+  isActive: boolean;
+  titleAr?: string;
+  titleEn?: string;
+  categoryId?: string;
+  activityType?: 'SERVICES' | 'PRODUCTS_AND_GOODS';
+}): Promise<AccountApiResult<{ service: ProviderServiceListing }>> {
+  return requestMeJson(`/services/${encodeURIComponent(payload.serviceId)}`, {
+    method: 'PATCH',
+    body: {
+      isActive: payload.isActive,
+      titleAr: payload.titleAr,
+      titleEn: payload.titleEn,
+      categoryId: payload.categoryId,
+      activityType: payload.activityType,
+    },
+  });
+}
+
+export function submitReclassificationViaServer(payload: {
+  targetProviderType: ProviderType;
+  targetActivityType: ActivityType;
+  reason: string;
+  storefrontPhotoUrl?: string;
+}): Promise<AccountApiResult<{ request: ProviderReclassificationRequest }>> {
+  return requestMeJson('/reclassifications', {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export function respondReclassificationViaServer(payload: {
+  requestId: string;
+  accept: boolean;
+  storefrontPhotoUrl?: string;
+}): Promise<AccountApiResult<{ request: ProviderReclassificationRequest }>> {
+  return requestMeJson(`/reclassifications/${encodeURIComponent(payload.requestId)}/respond`, {
+    method: 'POST',
+    body: {
+      accept: payload.accept,
+      storefrontPhotoUrl: payload.storefrontPhotoUrl,
+    },
   });
 }

@@ -1,0 +1,29 @@
+# Sanayee Cloud Scheduler Configuration — Internal Financial Maintenance (P1-10)
+#
+# Local IaC specification ONLY (do NOT run unattended remote deploys from AI Studio).
+# Deploy via `gcloud scheduler jobs create http` / `update http` targeting the Cloud Run
+# application service (`/api/internal/maintenance/run`) with OIDC authentication.
+#
+# Required environment variables on the Cloud Run app service (`deploy/cloudrun-app.yaml`):
+#   - MAINTENANCE_OIDC_AUDIENCE=https://<APP_DOMAIN>/api/internal/maintenance/run
+#   - MAINTENANCE_OIDC_SERVICE_ACCOUNT_EMAIL=<SCHEDULER_INVOKER_SA>@<PROJECT_ID>.iam.gserviceaccount.com
+
+name: sanayee-financial-maintenance
+description: Scheduled bounded job-expiry, reservation-release, and promotion-expiry maintenance
+schedule: "*/5 * * * *"
+timeZone: "Africa/Cairo"
+attemptDeadline: "180s"
+retryConfig:
+  retryCount: 2
+  minBackoffDuration: "10s"
+  maxBackoffDuration: "60s"
+  maxDoublings: 2
+httpTarget:
+  httpMethod: POST
+  uri: "https://${SANAYEE_APP_HOST}/api/internal/maintenance/run"
+  headers:
+    Content-Type: "application/json"
+  body: '{"batchLimit":100}'
+  oidcToken:
+    serviceAccountEmail: "${MAINTENANCE_OIDC_SERVICE_ACCOUNT_EMAIL}"
+    audience: "${MAINTENANCE_OIDC_AUDIENCE}"

@@ -7,6 +7,7 @@ import type {
   MarketplaceState,
   MatchChatMessage,
   MatchRecord,
+  MatchReview,
   PromotionCredit,
   ProviderProfile,
   WalletLedgerEntry,
@@ -14,7 +15,28 @@ import type {
 import type {
   ClientCloudAccountProfile,
   ClientCloudAccountState,
+  ClientPublicMarketplaceConfig,
 } from './accountClient';
+
+export function applyPublicMarketplaceConfigIntoMarketplace(
+  prev: MarketplaceState,
+  config: ClientPublicMarketplaceConfig
+): MarketplaceState {
+  return {
+    ...prev,
+    settings: config.settings ?? prev.settings,
+    feeConfigs:
+      Array.isArray(config.feeConfigs) && config.feeConfigs.length > 0
+        ? config.feeConfigs
+        : prev.feeConfigs,
+    categories:
+      Array.isArray(config.categories) && config.categories.length > 0
+        ? config.categories
+        : prev.categories,
+    regions:
+      Array.isArray(config.regions) && config.regions.length > 0 ? config.regions : prev.regions,
+  };
+}
 
 export function buildCustomerProfileFromAuth(params: {
   uid: string;
@@ -262,11 +284,11 @@ export function mergeCloudAccountStateIntoMarketplace(
       snapshot: {
         jobId: j.id,
         currency: 'EGP',
-        customerGrossFeeEgp: Number(j.customerGrossFee ?? 25),
-        providerGrossFeeEgp: Number(j.providerGrossFee ?? 35),
+        customerGrossFeeEgp: Number(j.customerGrossFee ?? 20),
+        providerGrossFeeEgp: Number(j.providerGrossFee ?? 20),
         customerResolverScope: 'GENERAL_DEFAULT',
         providerResolverScope: 'GENERAL_DEFAULT',
-        openWindowMinutes: Number(j.openWindowMinutes ?? 30),
+        openWindowMinutes: Number(j.openWindowMinutes ?? 15),
         openWindowSource: 'GLOBAL_DEFAULT',
         capturedAt: createdAt,
       },
@@ -289,7 +311,9 @@ export function mergeCloudAccountStateIntoMarketplace(
     const providerFee = Number(m.providerFee ?? 0);
     const hoursRaw = Number(m.communicationWindowHours);
     const commHours =
-      Number.isFinite(hoursRaw) && hoursRaw >= 1 && hoursRaw <= 720 ? Math.round(hoursRaw) : 24;
+      Number.isFinite(hoursRaw) && hoursRaw >= 1 && hoursRaw <= 720
+        ? Math.round(hoursRaw)
+        : cloud.marketplaceConfig?.settings.communicationWindowHours ?? 48;
     const explicitExpires =
       typeof m.communicationExpiresAt === 'string' ? m.communicationExpiresAt : '';
     const createdMs = Date.parse(createdAt);
@@ -360,28 +384,98 @@ export function mergeCloudAccountStateIntoMarketplace(
     a.createdAt.localeCompare(b.createdAt)
   );
 
-  // Merge active promotions for uid
-  const serverPromos: PromotionCredit[] = cloud.promotions.map((p) => ({
-    id: p.id,
-    userId: uid,
-    code: typeof p.code === 'string' ? p.code : 'PROMO',
-    titleAr: typeof p.titleAr === 'string' ? p.titleAr : 'رصيد منصي',
-    titleEn: typeof p.titleEn === 'string' ? p.titleEn : 'Platform Credit',
-    targetRole: p.targetRole === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER',
-    discountType: p.discountType === 'FREE_MATCH' ? 'FREE_MATCH' : 'FIXED_EGP',
-    valueEgp: Number(p.value ?? p.valueEgp ?? 0),
-    status: p.status === 'USED' || p.status === 'EXPIRED' || p.status === 'REVOKED' ? p.status : 'ACTIVE',
-    expiresAt: typeof p.validTo === 'string' ? p.validTo : account.createdAt,
-    usedAt: typeof p.usedAt === 'string' ? p.usedAt : null,
-    matchId: typeof p.matchId === 'string' ? p.matchId : null,
-  }));
+  // Merge Temporary Free-Match Gift Credits (ACTIVE, USED, EXPIRED history — ZERO coupon codes)
+  const serverPromos: PromotionCredit[] = cloud.promotions
+    .filter((p) => !p.discountType || p.discountType === 'FREE_MATCH')
+    .map((p) => ({
+      id: p.id,
+      userId: uid,
+      targetRole: p.targetRole === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER',
+      discountType: 'FREE_MATCH',
+      titleAr:
+        typeof p.titleAr === 'string' && p.titleAr
+          ? p.titleAr
+          : 'هدية مطابقة مجانية مؤقتة',
+      titleEn:
+        typeof p.titleEn === 'string' && p.titleEn
+          ? p.titleEn
+          : 'Temporary Free-Match Gift Credit',
+      note: typeof p.note === 'string' ? p.note : null,
+      grantGroupId: typeof p.grantGroupId === 'string' ? p.grantGroupId : null,
+      status: p.status === 'USED' || p.status === 'EXPIRED' ? p.status : 'ACTIVE',
+      validFrom:
+        typeof p.validFrom === 'string'
+          ? p.validFrom
+          : typeof p.createdAt === 'string'
+            ? p.createdAt
+            : account.createdAt,
+      expiresAt: typeof p.validTo === 'string' ? p.validTo : account.createdAt,
+      usedAt: typeof p.usedAt === 'string' ? p.usedAt : null,
+      matchId:
+        typeof p.usedOnMatchId === 'string'
+          ? p.usedOnMatchId
+          : typeof p.matchId === 'string'
+            ? p.matchId
+            : null,
+      earmarkedJobId: typeof p.earmarkedJobId === 'string' ? p.earmarkedJobId : null,
+      createdAt: typeof p.createdAt === 'string' ? p.createdAt : account.createdAt,
+    }));
   const nextPromos = [
     ...serverPromos,
     ...prev.promotionCredits.filter((c) => c.userId !== uid),
   ];
 
+  // Merge provider category requests, reclassification requests, service listings, and reviews
+  const nextCategoryRequests = Array.isArray(cloud.categoryRequests)
+    ? [
+        ...cloud.categoryRequests,
+        ...prev.categoryRequests.filter((r) => r.providerId !== uid),
+      ]
+    : prev.categoryRequests;
+
+  const nextReclassifications = Array.isArray(cloud.reclassificationRequests)
+    ? [
+        ...cloud.reclassificationRequests,
+        ...prev.reclassificationRequests.filter((r) => r.providerId !== uid),
+      ]
+    : prev.reclassificationRequests;
+
+  const nextServices = Array.isArray(cloud.providerServices)
+    ? [
+        ...cloud.providerServices,
+        ...prev.providerServices.filter((s) => s.providerId !== uid),
+      ]
+    : prev.providerServices;
+
+  const serverReviews: MatchReview[] = Array.isArray(cloud.reviews)
+    ? cloud.reviews.map((r) => ({
+        id: r.id,
+        matchId: typeof r.matchId === 'string' ? r.matchId : r.id,
+        jobId: typeof r.jobId === 'string' ? r.jobId : r.id,
+        customerId: typeof r.customerId === 'string' ? r.customerId : '',
+        providerId: typeof r.providerId === 'string' ? r.providerId : '',
+        rating: Number(r.rating ?? 5),
+        comment: typeof r.comment === 'string' ? r.comment : '',
+        isHidden: Boolean(r.isHidden),
+        moderationNote: typeof r.moderationNote === 'string' ? r.moderationNote : null,
+        createdAt: typeof r.createdAt === 'string' ? r.createdAt : account.createdAt,
+      }))
+    : [];
+  const serverReviewIds = new Set(serverReviews.map((r) => r.id));
+  const nextReviews =
+    serverReviews.length > 0
+      ? [
+          ...serverReviews,
+          ...prev.reviews.filter((r) => !serverReviewIds.has(r.id)),
+        ]
+      : prev.reviews;
+
+  const baseState = cloud.marketplaceConfig
+    ? applyPublicMarketplaceConfigIntoMarketplace(prev, cloud.marketplaceConfig)
+    : prev;
+
   return {
-    ...prev,
+    ...baseState,
     customers: nextCustomers,
     providers: nextProviders,
     ledgers: nextLedgers,
@@ -390,5 +484,9 @@ export function mergeCloudAccountStateIntoMarketplace(
     matches: nextMatches,
     chatMessages: nextChatMessages,
     promotionCredits: nextPromos,
+    categoryRequests: nextCategoryRequests,
+    reclassificationRequests: nextReclassifications,
+    providerServices: nextServices,
+    reviews: nextReviews,
   };
 }

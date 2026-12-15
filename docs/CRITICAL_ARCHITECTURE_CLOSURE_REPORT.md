@@ -182,7 +182,7 @@ gcloud projects add-iam-policy-binding scenic-slate-d4cnq \
   --member="serviceAccount:sanayee-paymob-webhook@scenic-slate-d4cnq.iam.gserviceaccount.com" \
   --role="roles/datastore.user"
 ```
-*(Store `PAYMOB_SECRET_KEY`, `PAYMOB_PUBLIC_KEY`, `PAYMOB_HMAC_SECRET` in Secret Manager and grant `roles/secretmanager.secretAccessor` only to `sanayee-paymob-webhook@scenic-slate-d4cnq.iam.gserviceaccount.com` — full commands in `docs/CLOUD_RUN_WEBHOOK_DEPLOYMENT.md`.)*
+*(Store `PAYMOB_HMAC_SECRET` in Secret Manager and grant `roles/secretmanager.secretAccessor` to `sanayee-paymob-webhook@scenic-slate-d4cnq.iam.gserviceaccount.com`; `PAYMOB_SECRET_KEY` and `PAYMOB_PUBLIC_KEY` are mounted only on the full API backend — full commands in `docs/CLOUD_RUN_WEBHOOK_DEPLOYMENT.md`.)*
 
 ### Step 5 — Build & Deploy Isolated `Dockerfile.webhook` to Cloud Run Staging
 ```bash
@@ -197,8 +197,8 @@ gcloud run deploy sanayee-paymob-webhook-staging \
   --platform managed \
   --service-account "sanayee-paymob-webhook@scenic-slate-d4cnq.iam.gserviceaccount.com" \
   --allow-unauthenticated \
-  --set-env-vars "NODE_ENV=production,WEBHOOK_ONLY_MODE=true,WEBHOOK_STRICT_PERSISTENCE=true,ENABLE_FIRESTORE_PERSISTENCE=true,PAYMOB_SANDBOX_MODE=true,PAYMOB_BASE_URL=https://accept.paymob.com,PAYMOB_CARD_INTEGRATION_ID=5900404,PAYMOB_CARD_ENABLED=true,PAYMOB_WALLET_INTEGRATION_ID=6104343,PAYMOB_WALLET_ENABLED=false,FIRESTORE_PROJECT_ID=scenic-slate-d4cnq,FIRESTORE_DATABASE_ID=ai-studio-remixsanayeecraf-80c59a5b-b59d-4fbd-8780-44e112b992d0" \
-  --set-secrets "PAYMOB_SECRET_KEY=paymob-sandbox-secret-key:latest,PAYMOB_PUBLIC_KEY=paymob-sandbox-public-key:latest,PAYMOB_HMAC_SECRET=paymob-sandbox-hmac-secret:latest"
+  --set-env-vars "NODE_ENV=production,WEBHOOK_ONLY_MODE=true,WEBHOOK_STRICT_PERSISTENCE=true,ENABLE_FIRESTORE_PERSISTENCE=true,PAYMOB_SANDBOX_MODE=true,PAYMOB_CARD_INTEGRATION_ID=5900404,PAYMOB_CARD_ENABLED=true,PAYMOB_WALLET_INTEGRATION_ID=6104343,PAYMOB_WALLET_ENABLED=false,FIRESTORE_PROJECT_ID=scenic-slate-d4cnq,FIRESTORE_DATABASE_ID=ai-studio-remixsanayeecraf-80c59a5b-b59d-4fbd-8780-44e112b992d0" \
+  --set-secrets "PAYMOB_HMAC_SECRET=paymob-sandbox-hmac-secret:latest"
 ```
 
 ### Step 6 — Verify Live Staging Endpoints & Paymob Sandbox Lifecycle

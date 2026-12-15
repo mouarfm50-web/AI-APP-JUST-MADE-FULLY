@@ -99,8 +99,9 @@ export function buildFinancialIndex(params: {
 
   for (let i = 0; i < promotionCredits.length; i += 1) {
     const c = promotionCredits[i];
-    if (c.status !== 'ACTIVE') continue;
+    if (c.status !== 'ACTIVE' || c.discountType !== 'FREE_MATCH') continue;
     if (targetUserIds && !targetUserIds.has(c.userId)) continue;
+    if (c.validFrom && !(Date.parse(c.validFrom) <= nowMs)) continue;
     if (!(Date.parse(c.expiresAt) > nowMs)) continue;
     const list = activeCreditsByUser.get(c.userId);
     if (list) {
@@ -165,7 +166,13 @@ export function computeWalletSummary(params: {
   let activePromotionCreditsCount = 0;
   for (let i = 0; i < promotionCredits.length; i += 1) {
     const c = promotionCredits[i];
-    if (c.userId === userId && c.status === 'ACTIVE' && Date.parse(c.expiresAt) > nowMs) {
+    if (
+      c.userId === userId &&
+      c.status === 'ACTIVE' &&
+      c.discountType === 'FREE_MATCH' &&
+      (!c.validFrom || Date.parse(c.validFrom) <= nowMs) &&
+      Date.parse(c.expiresAt) > nowMs
+    ) {
       activePromotionCreditsCount += 1;
     }
   }
@@ -374,7 +381,9 @@ export function findEligibleJobsForProvider(params: {
     (c) =>
       c.userId === provider.id &&
       c.status === 'ACTIVE' &&
+      c.discountType === 'FREE_MATCH' &&
       c.targetRole === 'PROVIDER' &&
+      (!c.validFrom || Date.parse(c.validFrom) <= nowMs) &&
       Date.parse(c.expiresAt) > nowMs
   );
 

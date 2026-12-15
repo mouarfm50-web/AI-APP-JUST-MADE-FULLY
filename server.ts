@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  loadPaymobConfigFromEnv,
+  loadWebhookPaymobConfigFromEnv,
   PaymobPaymentService,
   type PaymobBillingDataInput,
 } from './src/backend/paymob.ts';
@@ -25,6 +25,20 @@ import {
   createRouteRateLimiters,
   type HttpSecurityOptions,
 } from './src/backend/httpSecurity.ts';
+
+function createPersistenceRequiredRouter(scope: string): express.Router {
+  const router = express.Router();
+  router.use((_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(503).json({
+      ok: false,
+      code: 'PERSISTENCE_REQUIRED',
+      messageEn: `Durable Firestore persistence is required for ${scope} backend operations.`,
+      messageAr: 'يتطلب هذا المسار تفعيل قاعدة بيانات Firestore الدائمة على الخادم.',
+    });
+  });
+  return router;
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -63,8 +77,13 @@ function sanitizedJsonErrorHandler(
 ): void {
   if (res.headersSent) return;
   const errObj = err && typeof err === 'object' ? (err as { code?: unknown; status?: unknown }) : {};
-  const code = typeof errObj.code === 'string' ? errObj.code.toLowerCase() : '';
+  const rawCode = errObj.code;
+  const code = typeof rawCode === 'string' ? rawCode.toLowerCase() : '';
   const isTransient =
+    rawCode === 4 ||
+    rawCode === 8 ||
+    rawCode === 10 ||
+    rawCode === 14 ||
     code.includes('unavailable') ||
     code.includes('deadline-exceeded') ||
     code.includes('aborted') ||
@@ -140,9 +159,12 @@ export function createPaymobRouter(
   });
 
   // 1. Safe public readiness check (NEVER exposes secrets or credentials)
-  router.get('/config', (_req: Request, res: Response) => {
-    res.json(service.getPublicConfigStatus());
-  });
+  router.get(
+    '/config',
+    asyncRoute(async (_req: Request, res: Response) => {
+      res.json(await service.getPublicConfigStatusAsync());
+    })
+  );
 
   // 2. Create Paymob Intention (server-side only, returns Unified Checkout URL)
   router.post(
@@ -448,9 +470,9 @@ export function createWebhookOnlyApp(
     } as const;
   };
 
-  // Process liveness probe (checks process + Paymob env config; never leaks secrets or raw IDs)
+  // Process liveness probe (checks process + minimal webhook HMAC config; never requires secretKey/publicKey)
   app.get('/healthz', (_req: Request, res: Response) => {
-    const cfg = service.getPublicConfigStatus();
+    const cfg = service.getWebhookConfigStatus();
     const meta = resolvePersistenceMeta();
     const liveOk = cfg.configured && (!strictPersistence || meta.durable);
     res.status(liveOk ? 200 : 503).json({
@@ -464,11 +486,11 @@ export function createWebhookOnlyApp(
     });
   });
 
-  // Payment-processing readiness probe (verifies durable persistence requirement + live Firestore reachability)
+  // Payment-processing readiness probe (verifies webhook HMAC config + durable persistence + live Firestore reachability)
   app.get(
     '/readyz',
     asyncRoute(async (_req: Request, res: Response) => {
-      const cfg = service.getPublicConfigStatus();
+      const cfg = service.getWebhookConfigStatus();
       const meta = resolvePersistenceMeta();
 
       if (!cfg.configured) {
@@ -481,7 +503,7 @@ export function createWebhookOnlyApp(
           persistence: meta.persistence,
           persistenceMode: meta.persistenceMode,
           durable: meta.durable,
-          reason: 'Paymob server credentials are incomplete.',
+          reason: 'Paymob webhook verification credentials (PAYMOB_HMAC_SECRET) are incomplete.',
         });
         return;
       }
@@ -610,6 +632,8 @@ export function createApiApp(
     adminRouter?: express.Router;
     jobsRouter?: express.Router;
     meRouter?: express.Router;
+    internalMaintenanceHandler?: (req: Request, res: Response) => Promise<void> | void;
+    marketplaceConfigProvider?: () => Promise<unknown> | unknown;
     paymobOptions?: PaymobRouterOptions;
     requirePersistence?: boolean;
     adminPersistenceMode?: 'firestore' | 'memory' | 'disabled_fail_closed';
@@ -715,6 +739,53 @@ export function createApiApp(
     })
   );
 
+  // AUD-06: Authoritative public marketplace configuration (settings, fees, categories, regions)
+  app.get(
+    '/api/marketplace/config',
+    rateLimiters.marketplaceConfig,
+    asyncRoute(async (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      if (options?.marketplaceConfigProvider) {
+        const data = await options.marketplaceConfigProvider();
+        res.status(200).json({ ok: true, data });
+        return;
+      }
+      const { createInitialMarketplaceState } = await import('./src/domain/seed.ts');
+      const defaults = createInitialMarketplaceState();
+      res.status(200).json({
+        ok: true,
+        data: {
+          settings: defaults.settings,
+          feeConfigs: defaults.feeConfigs,
+          categories: defaults.categories,
+          regions: defaults.regions,
+        },
+      });
+    })
+  );
+
+  // P1-10: Cloud Scheduler OIDC-authenticated internal maintenance trigger
+  if (options?.internalMaintenanceHandler) {
+    app.post(
+      '/api/internal/maintenance/run',
+      rateLimiters.internalMaintenance,
+      asyncRoute(async (req: Request, res: Response) => {
+        res.setHeader('Cache-Control', 'no-store');
+        await options.internalMaintenanceHandler!(req, res);
+      })
+    );
+  } else {
+    app.post('/api/internal/maintenance/run', rateLimiters.internalMaintenance, (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(503).json({
+        ok: false,
+        code: 'PERSISTENCE_REQUIRED',
+        messageEn: 'Durable Firestore persistence is required for scheduled maintenance.',
+        messageAr: 'تتطلب الصيانة المجدولة تفعيل قاعدة بيانات Firestore الدائمة.',
+      });
+    });
+  }
+
   // Route-specific rate limits (Paymob webhook POST /api/payments/paymob/webhook is intentionally excluded
   // so legitimate Paymob retries are never dropped; HMAC + idempotency remain enforced unconditionally).
   app.get('/api/payments/paymob/config', rateLimiters.paymobRead);
@@ -729,18 +800,45 @@ export function createApiApp(
   if (options?.jobsRouter) {
     app.get('/api/jobs/mine', rateLimiters.jobsMine);
     app.get('/api/jobs/open', rateLimiters.jobsOpen);
+    app.post('/api/jobs/drafts', rateLimiters.jobsPublish);
+    app.delete('/api/jobs/:jobId/draft', rateLimiters.jobsCancel);
     app.post('/api/jobs/publish', rateLimiters.jobsPublish);
     app.post('/api/jobs/:jobId/accept', rateLimiters.jobsAccept);
     app.post('/api/jobs/:jobId/cancel', rateLimiters.jobsCancel);
+    app.post('/api/jobs/matches/:matchId/review', rateLimiters.matchMessages);
     app.get('/api/jobs/matches/:matchId/messages', rateLimiters.matchMessages);
     app.post('/api/jobs/matches/:matchId/messages', rateLimiters.matchMessages);
     app.use('/api/jobs', options.jobsRouter);
+  } else {
+    // AUD-01: Never allow /api/jobs/* to fall through to Vite SPA HTML
+    app.use('/api/jobs', createPersistenceRequiredRouter('jobs'));
   }
   if (options?.meRouter) {
     app.use('/api/me', rateLimiters.me, options.meRouter);
+  } else {
+    // AUD-01: Never allow /api/me/* to fall through to Vite SPA HTML
+    app.use('/api/me', createPersistenceRequiredRouter('account'));
   }
+
+  // AUD-01: Unconditional JSON 404 catch-all for any unmatched /api/* route BEFORE SPA/Vite middleware
+  app.use('/api', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(404).json({
+      ok: false,
+      code: 'NOT_FOUND',
+      messageEn: 'Requested API endpoint does not exist.',
+      messageAr: 'نقطة الـAPI المطلوبة غير موجودة.',
+    });
+  });
+
   app.use(sanitizedJsonErrorHandler);
   return app;
+}
+
+export function validateWebhookOnlyRuntimeConfig(
+  env: Record<string, string | undefined> = process.env
+) {
+  return loadWebhookPaymobConfigFromEnv(env);
 }
 
 async function startServer(): Promise<void> {
@@ -760,7 +858,7 @@ async function startServer(): Promise<void> {
   };
 
   if (webhookOnly) {
-    const configValidation = loadPaymobConfigFromEnv(process.env);
+    const configValidation = validateWebhookOnlyRuntimeConfig(process.env);
     if (!configValidation.ok) {
       console.error(
         `WEBHOOK_ONLY_MODE startup failed (${configValidation.code}): ${configValidation.messageEn}`
@@ -829,6 +927,7 @@ async function startServer(): Promise<void> {
       KycMediaSigningError,
       resolveConfiguredStorageBucket,
     },
+    { createScheduledMaintenanceHandler },
   ] = await Promise.all([
     import('./src/backend/profileReviewAdmin.ts'),
     import('./src/backend/firebaseAdminAuth.ts'),
@@ -836,6 +935,7 @@ async function startServer(): Promise<void> {
     import('./src/backend/firestoreJobService.ts'),
     import('./src/backend/firestoreAccountService.ts'),
     import('./src/backend/kycMediaService.ts'),
+    import('./src/backend/scheduledMaintenance.ts'),
   ]);
 
   const nodeEnv = (process.env.NODE_ENV ?? 'development').trim().toLowerCase();
@@ -982,6 +1082,12 @@ async function startServer(): Promise<void> {
       return promise;
     };
 
+    const accountService = profileReviewPersistence
+      ? new FirestoreAccountService({
+          db: profileReviewPersistence.getDb(),
+          toTimestamp: profileReviewPersistence.getToTimestamp(),
+        })
+      : undefined;
     const jobsRouter = profileReviewPersistence
       ? createJobsRouter(
           new FirestoreJobService({
@@ -991,14 +1097,22 @@ async function startServer(): Promise<void> {
           { resolveActor: memoizedResolveActor }
         )
       : undefined;
-    const meRouter = profileReviewPersistence
-      ? createMeRouter(
-          new FirestoreAccountService({
-            db: profileReviewPersistence.getDb(),
-            toTimestamp: profileReviewPersistence.getToTimestamp(),
-          }),
-          { resolveActor: memoizedResolveActor, kycMediaService }
-        )
+    const meRouter = accountService
+      ? createMeRouter(accountService, { resolveActor: memoizedResolveActor, kycMediaService })
+      : undefined;
+    const adminOpsAdapter = profileReviewPersistence?.getAdminOperationsAdapter();
+    const internalMaintenanceHandler = adminOpsAdapter
+      ? createScheduledMaintenanceHandler({
+          executeMaintenance: async (input) => {
+            const res = await adminOpsAdapter.runScheduledMaintenance(input);
+            if (!res.ok) return res;
+            return {
+              ok: true,
+              httpStatus: res.httpStatus,
+              data: res.data as unknown as Record<string, unknown>,
+            };
+          },
+        })
       : undefined;
     app = createApiApp(service, {
       adminRouter: createAdminRouter(adminService, {
@@ -1007,6 +1121,10 @@ async function startServer(): Promise<void> {
       }),
       jobsRouter,
       meRouter,
+      internalMaintenanceHandler,
+      marketplaceConfigProvider: accountService
+        ? () => accountService.getPublicMarketplaceConfig()
+        : undefined,
       requirePersistence: isProduction,
       adminPersistenceMode: adminPersistenceMode as 'firestore' | 'memory',
       securityOptions: {
