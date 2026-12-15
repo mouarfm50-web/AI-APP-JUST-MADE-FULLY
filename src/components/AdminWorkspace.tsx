@@ -309,7 +309,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   }, [state.settings]);
 
   // Platform Credit (Single + Bulk) state
-  const [promoUserId, setPromoUserId] = useState<string>(state.customers[0]?.id ?? 'cust_nour');
+  const [promoUserId, setPromoUserId] = useState<string>(state.customers[0]?.id ?? '');
   const [promoCode, setPromoCode] = useState('BONUS20');
   const [promoDiscountType, setPromoDiscountType] = useState<'FIXED_EGP' | 'FREE_MATCH'>('FIXED_EGP');
   const [promoValue, setPromoValue] = useState('20');

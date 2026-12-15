@@ -87,7 +87,7 @@ export const AdminRolesPanel: React.FC<AdminRolesPanelProps> = ({
         setPendingTransfer(res.pendingTransfer);
         return;
       }
-      if (res.persistenceUnavailable) {
+      if (res.persistenceUnavailable && !cloudAccount) {
         setFounderInitialized(null);
         return;
       }
@@ -95,7 +95,7 @@ export const AdminRolesPanel: React.FC<AdminRolesPanelProps> = ({
     } finally {
       setFounderBusy(false);
     }
-  }, [isAr]);
+  }, [isAr, cloudAccount]);
 
   useEffect(() => {
     if (cloudAccount?.emailVerified && cloudAccount.adminRole) {

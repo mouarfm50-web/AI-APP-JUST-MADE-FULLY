@@ -68,7 +68,6 @@ import type {
 import {
   assignProfileReviewAdminInFirestore,
   checkIsVerifiedAdmin,
-  deleteDraftJobFromFirestore,
   recordProfileReviewDecisionInFirestore,
   recordProfileReviewNoteInFirestore,
   resolveVerifiedAdminRole,
@@ -77,16 +76,12 @@ import {
   signOutUser,
   subscribeScopedMatchMessages,
   subscribeToAuth,
-  syncAuditLogToFirestore,
   syncJobStatusToFirestore,
   syncPlatformSettingsToFirestore,
   syncOwnerKycDocumentsToFirestore,
-  syncPromotionCreditsToFirestore,
   syncPublishedJobToFirestore,
-  syncWalletLedgerToFirestore,
   testFirestoreConnection,
 } from './lib/firebase';
-import { computeWalletSummary } from './domain/eligibility';
 import { backfillGeohashesInState, computeGeoFields } from './domain/geohash';
 import { marketplaceListenerManager } from './lib/realtimeStore';
 import { labelAdminRole, labelKycStatus } from './i18n/translations';
@@ -122,6 +117,25 @@ import {
   updatePlatformSettingsViaServer,
   upsertFeeConfigViaServer,
 } from './lib/adminClient';
+import {
+  beginAuthenticatedSession,
+  canFallbackToDemoMutation,
+  clearDemoStateStorage,
+  createAuthenticatedCustomerStub,
+  createCleanAuthenticatedMarketplaceState,
+  createUnactivatedCloudProviderStub,
+  DEMO_STATE_STORAGE_KEY,
+  executeUnifiedSignOutCleanup,
+  filterVisibleAdminCandidates,
+  filterVisibleCustomers,
+  filterVisibleProviders,
+  guardCloudOnlyLocalMutation,
+  isSessionActiveFor,
+  loadSavedLocalePreference,
+  persistDemoStateIfAllowed,
+  sanitizeMarketplaceStateForAuthenticatedUser,
+  saveLocalePreference,
+} from './lib/clientSessionGuard';
 import type { CustomerTab } from './components/CustomerWorkspace';
 import type { ProviderTab } from './components/ProviderWorkspace';
 import type { AdminTab } from './components/AdminWorkspace';
@@ -143,7 +157,7 @@ const NotificationsPanel = lazy(() =>
   import('./components/NotificationsPanel').then((m) => ({ default: m.NotificationsPanel }))
 );
 
-const STORAGE_KEY = 'sanayee_marketplace_state_v1';
+const STORAGE_KEY = DEMO_STATE_STORAGE_KEY;
 
 interface ToastMessage {
   kind: 'success' | 'error';
@@ -167,7 +181,9 @@ function loadPersistedState(): MarketplaceState {
 
 export default function App() {
   const [state, setState] = useState<MarketplaceState>(() => loadPersistedState());
-  const [locale, setLocale] = useState<Locale>('ar');
+  const [locale, setLocale] = useState<Locale>(() =>
+    loadSavedLocalePreference(typeof window !== 'undefined' ? window.localStorage : null)
+  );
   const [activeRole, setActiveRole] = useState<UserRole>('CUSTOMER');
   const [activeCustomerId, setActiveCustomerId] = useState<string>('cust_nour');
   const [activeProviderId, setActiveProviderId] = useState<string>('prov_hassan');
@@ -184,18 +200,28 @@ export default function App() {
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [authResolved, setAuthResolved] = useState<boolean>(false);
   const [isCloudAdmin, setIsCloudAdmin] = useState<boolean>(false);
   const [cloudAdminRole, setCloudAdminRole] = useState<AdminRole | null>(null);
   const [cloudAccount, setCloudAccount] = useState<ClientCloudAccountProfile | null>(null);
   const [cloudProfileRefreshNonce, setCloudProfileRefreshNonce] = useState<number>(0);
+  const authSessionGenRef = useRef<number>(0);
+  const activeAuthUidRef = useRef<string | null>(null);
+  const firebaseUserRef = useRef<User | null>(null);
   const cloudSyncSeqRef = useRef<number>(0);
+  const hadAuthenticatedUserRef = useRef<boolean>(false);
+  const sessionRefs = useMemo(
+    () => ({ authSessionGenRef, cloudSyncSeqRef, activeAuthUidRef }),
+    []
+  );
 
   const isAr = locale === 'ar';
 
-  // Sync HTML dir/lang with active locale
+  // Sync HTML dir/lang with active locale and persist non-sensitive language preference
   useEffect(() => {
     document.documentElement.lang = locale;
     document.documentElement.dir = locale === 'ar' ? 'rtl' : 'ltr';
+    saveLocalePreference(window.localStorage, locale);
   }, [locale]);
 
   // Close mobile drawer on Escape and lock background body scroll while open
@@ -213,17 +239,27 @@ export default function App() {
     };
   }, [mobileMenuOpen]);
 
-  // Debounce local persistence so high-volume state mutations never block main-thread frames
+  // P1-02: Persist Demo state to localStorage ONLY when unauthenticated and auth has resolved.
+  // Authenticated cloud users NEVER persist cloud data (phones, chats, ledgers, KYC) to localStorage.
   useEffect(() => {
+    if (firebaseUser) {
+      clearDemoStateStorage(window.localStorage);
+      return;
+    }
+    if (!authResolved) {
+      return;
+    }
     const timer = window.setTimeout(() => {
-      try {
-        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-      } catch {
-        // Ignore storage quota errors cleanly
+      if (activeAuthUidRef.current !== null) {
+        clearDemoStateStorage(window.localStorage);
+        return;
       }
+      persistDemoStateIfAllowed(window.localStorage, state, {
+        isAuthenticatedCloudUser: false,
+      });
     }, 350);
     return () => window.clearTimeout(timer);
-  }, [state]);
+  }, [state, firebaseUser, authResolved]);
 
   // Live countdown ticker (every 10 seconds to keep UI light and deterministic)
   useEffect(() => {
@@ -231,88 +267,124 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, []);
 
-  const syncCloudAccountFromServer = useCallback(async (user: User | null) => {
-    if (!user) return;
-    const seq = ++cloudSyncSeqRef.current;
-    await bootstrapMeViaServer(user.displayName ?? undefined);
-    const meRes = await fetchMeStateFromServer();
-    if (!meRes.ok || seq !== cloudSyncSeqRef.current) return;
-
-    const acc = meRes.data.account;
-    setCloudAccount(acc);
-    if (acc.adminRole) {
-      setIsCloudAdmin(true);
-      setCloudAdminRole(acc.adminRole);
-    }
-
-    let openServerJobs: Array<Record<string, unknown> & { id: string }> = [];
-    if (acc.providerProfile?.kycStatus === 'APPROVED') {
-      const openRes = await fetchOpenJobsFromServer({ limit: 50 });
-      if (seq !== cloudSyncSeqRef.current) return;
-      if (openRes.ok && Array.isArray(openRes.jobs)) {
-        openServerJobs = openRes.jobs;
-      }
-    }
-
-    if (seq !== cloudSyncSeqRef.current) return;
-
-    setState((prev) => {
-      let next = mergeCloudAccountStateIntoMarketplace(prev, meRes.data);
-      if (openServerJobs.length > 0) {
-        const mergedJobsMap = new Map<string, JobRequest>(next.jobs.map((j) => [j.id, j]));
-        for (const rawJob of openServerJobs) {
-          const lat = typeof rawJob.lat === 'number' ? rawJob.lat : 29.9602;
-          const lng = typeof rawJob.lng === 'number' ? rawJob.lng : 31.2569;
-          const geo = computeGeoFields({ lat, lng });
-          const createdAt = typeof rawJob.createdAt === 'string' ? rawJob.createdAt : acc.createdAt;
-          const expiresAt = typeof rawJob.expiresAt === 'string' ? rawJob.expiresAt : acc.createdAt;
-          const status: JobStatus =
-            rawJob.status === 'MATCHED' || rawJob.status === 'EXPIRED' || rawJob.status === 'DRAFT'
-              ? rawJob.status
-              : 'OPEN';
-          mergedJobsMap.set(rawJob.id, {
-            id: rawJob.id,
-            customerId: typeof rawJob.customerId === 'string' ? rawJob.customerId : '',
-            craftId: typeof rawJob.craftId === 'string' ? rawJob.craftId : 'cat_plumbing',
-            activityType:
-              rawJob.activityType === 'PRODUCTS_AND_GOODS' ? 'PRODUCTS_AND_GOODS' : 'SERVICES',
-            regionId: typeof rawJob.regionId === 'string' ? rawJob.regionId : 'reg_maadi',
-            location: { lat, lng },
-            geohash5: typeof rawJob.geohash5 === 'string' ? rawJob.geohash5 : geo.geohash5,
-            geohash6: typeof rawJob.geohash6 === 'string' ? rawJob.geohash6 : geo.geohash6,
-            addressDetails: typeof rawJob.addressDetails === 'string' ? rawJob.addressDetails : '',
-            title: typeof rawJob.title === 'string' ? rawJob.title : '',
-            description: typeof rawJob.description === 'string' ? rawJob.description : '',
-            budgetText: typeof rawJob.budgetText === 'string' ? rawJob.budgetText : '',
-            status,
-            expiredReason: typeof rawJob.expiredReason === 'string' ? rawJob.expiredReason : null,
-            eligibleProviderCountAtPublish: Number(rawJob.eligibleProviderCountAtPublish ?? 0),
-            snapshot: {
-              jobId: rawJob.id,
-              currency: 'EGP',
-              customerGrossFeeEgp: Number(rawJob.customerGrossFee ?? 25),
-              providerGrossFeeEgp: Number(rawJob.providerGrossFee ?? 35),
-              customerResolverScope: 'GENERAL_DEFAULT',
-              providerResolverScope: 'GENERAL_DEFAULT',
-              openWindowMinutes: Number(rawJob.openWindowMinutes ?? 30),
-              openWindowSource: 'GLOBAL_DEFAULT',
-              capturedAt: createdAt,
-            },
-            publishedAt: createdAt,
-            expiresAt,
-            createdAt,
-            updatedAt: typeof rawJob.updatedAt === 'string' ? rawJob.updatedAt : createdAt,
-          });
-        }
-        next = { ...next, jobs: Array.from(mergedJobsMap.values()) };
-      }
-      return next;
+  // P1-03: Single unified sign-out cleanup invoked from both handleSignOut and subscribeToAuth(null)
+  const performSignOutCleanup = useCallback(() => {
+    hadAuthenticatedUserRef.current = false;
+    firebaseUserRef.current = null;
+    executeUnifiedSignOutCleanup({
+      authSessionGenRef,
+      activeAuthUidRef,
+      cloudSyncSeqRef,
+      listenerManager: marketplaceListenerManager,
+      storage: typeof window !== 'undefined' ? window.localStorage : null,
+      setState,
+      setOpenMatchId,
+      setCloudAccount,
+      setIsCloudAdmin,
+      setCloudAdminRole,
+      setActiveCustomerId,
+      setActiveProviderId,
+      setActiveAdminActorId,
+      setFirebaseUser,
+      setShowNotifications,
     });
-
-    if (acc.providerProfile) {
-      setActiveProviderId((prevId) => (prevId === 'prov_hassan' || prevId === user.uid ? user.uid : prevId));
-    }
   }, []);
+
+  const syncCloudAccountFromServer = useCallback(
+    async (user: User | null, expectedSessionGen?: number) => {
+      if (!user) return;
+      const sessionGen = expectedSessionGen ?? authSessionGenRef.current;
+      const expectedUid = user.uid;
+      const syncSeq = ++cloudSyncSeqRef.current;
+      const isSyncStillValid = () =>
+        isSessionActiveFor(sessionRefs, sessionGen, expectedUid) &&
+        syncSeq === cloudSyncSeqRef.current;
+
+      await bootstrapMeViaServer(user.displayName ?? undefined);
+      if (!isSyncStillValid()) return;
+      const meRes = await fetchMeStateFromServer();
+      if (!meRes.ok || !isSyncStillValid()) return;
+
+      const acc = meRes.data.account;
+      setCloudAccount(acc);
+      if (acc.adminRole) {
+        setIsCloudAdmin(true);
+        setCloudAdminRole(acc.adminRole);
+      }
+
+      let openServerJobs: Array<Record<string, unknown> & { id: string }> = [];
+      if (acc.providerProfile?.kycStatus === 'APPROVED') {
+        const openRes = await fetchOpenJobsFromServer({ limit: 50 });
+        if (!isSyncStillValid()) return;
+        if (openRes.ok && Array.isArray(openRes.jobs)) {
+          openServerJobs = openRes.jobs;
+        }
+      }
+
+      if (!isSyncStillValid()) return;
+
+      setState((prev) => {
+        const cleanPrev = sanitizeMarketplaceStateForAuthenticatedUser(prev, expectedUid);
+        let next = mergeCloudAccountStateIntoMarketplace(cleanPrev, meRes.data);
+        if (openServerJobs.length > 0) {
+          const mergedJobsMap = new Map<string, JobRequest>(next.jobs.map((j) => [j.id, j]));
+          for (const rawJob of openServerJobs) {
+            const lat = typeof rawJob.lat === 'number' ? rawJob.lat : 29.9602;
+            const lng = typeof rawJob.lng === 'number' ? rawJob.lng : 31.2569;
+            const geo = computeGeoFields({ lat, lng });
+            const createdAt = typeof rawJob.createdAt === 'string' ? rawJob.createdAt : acc.createdAt;
+            const expiresAt = typeof rawJob.expiresAt === 'string' ? rawJob.expiresAt : acc.createdAt;
+            const status: JobStatus =
+              rawJob.status === 'MATCHED' || rawJob.status === 'EXPIRED' || rawJob.status === 'DRAFT'
+                ? rawJob.status
+                : 'OPEN';
+            mergedJobsMap.set(rawJob.id, {
+              id: rawJob.id,
+              customerId: typeof rawJob.customerId === 'string' ? rawJob.customerId : '',
+              craftId: typeof rawJob.craftId === 'string' ? rawJob.craftId : 'cat_plumbing',
+              activityType:
+                rawJob.activityType === 'PRODUCTS_AND_GOODS' ? 'PRODUCTS_AND_GOODS' : 'SERVICES',
+              regionId: typeof rawJob.regionId === 'string' ? rawJob.regionId : 'reg_maadi',
+              location: { lat, lng },
+              geohash5: typeof rawJob.geohash5 === 'string' ? rawJob.geohash5 : geo.geohash5,
+              geohash6: typeof rawJob.geohash6 === 'string' ? rawJob.geohash6 : geo.geohash6,
+              addressDetails: typeof rawJob.addressDetails === 'string' ? rawJob.addressDetails : '',
+              title: typeof rawJob.title === 'string' ? rawJob.title : '',
+              description: typeof rawJob.description === 'string' ? rawJob.description : '',
+              budgetText: typeof rawJob.budgetText === 'string' ? rawJob.budgetText : '',
+              status,
+              expiredReason: typeof rawJob.expiredReason === 'string' ? rawJob.expiredReason : null,
+              eligibleProviderCountAtPublish: Number(rawJob.eligibleProviderCountAtPublish ?? 0),
+              snapshot: {
+                jobId: rawJob.id,
+                currency: 'EGP',
+                customerGrossFeeEgp: Number(rawJob.customerGrossFee ?? 25),
+                providerGrossFeeEgp: Number(rawJob.providerGrossFee ?? 35),
+                customerResolverScope: 'GENERAL_DEFAULT',
+                providerResolverScope: 'GENERAL_DEFAULT',
+                openWindowMinutes: Number(rawJob.openWindowMinutes ?? 30),
+                openWindowSource: 'GLOBAL_DEFAULT',
+                capturedAt: createdAt,
+              },
+              publishedAt: createdAt,
+              expiresAt,
+              createdAt,
+              updatedAt: typeof rawJob.updatedAt === 'string' ? rawJob.updatedAt : createdAt,
+            });
+          }
+          next = { ...next, jobs: Array.from(mergedJobsMap.values()) };
+        }
+        return sanitizeMarketplaceStateForAuthenticatedUser(next, expectedUid);
+      });
+
+      if (acc.providerProfile) {
+        setActiveProviderId((prevId) =>
+          prevId === 'prov_hassan' || prevId === expectedUid ? expectedUid : prevId
+        );
+      }
+    },
+    [sessionRefs]
+  );
 
   // Firebase Auth listener + startup Firestore reachability check + scoped listener cleanup
   useEffect(() => {
@@ -322,27 +394,74 @@ export default function App() {
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
     const unsub = subscribeToAuth((user) => {
-      setFirebaseUser(user);
+      setAuthResolved(true);
       if (user) {
-        setState((prev) =>
-          upsertSignedInUserInState(prev, {
-            uid: user.uid,
-            email: user.email ?? '',
-            displayName: user.displayName ?? user.email ?? 'حسابي المسجل',
-          })
-        );
+        const { sessionGen, isNewSession } = beginAuthenticatedSession(sessionRefs, user.uid);
+        firebaseUserRef.current = user;
+        clearDemoStateStorage(window.localStorage);
+        setFirebaseUser(user);
+
+        if (isNewSession) {
+          if (hadAuthenticatedUserRef.current) {
+            marketplaceListenerManager.cleanupAll();
+            setOpenMatchId(null);
+            setCloudAccount(null);
+            setIsCloudAdmin(false);
+            setCloudAdminRole(null);
+          }
+          hadAuthenticatedUserRef.current = true;
+          // P1-02: Always start a newly authenticated cloud session from a clean state
+          // so stale Demo localStorage records can NEVER leak into authenticated state.
+          setState(
+            upsertSignedInUserInState(createCleanAuthenticatedMarketplaceState(), {
+              uid: user.uid,
+              email: user.email ?? '',
+              displayName: user.displayName ?? user.email ?? 'حسابي المسجل',
+            })
+          );
+        } else {
+          hadAuthenticatedUserRef.current = true;
+          setState((prev) =>
+            upsertSignedInUserInState(
+              sanitizeMarketplaceStateForAuthenticatedUser(prev, user.uid),
+              {
+                uid: user.uid,
+                email: user.email ?? '',
+                displayName: user.displayName ?? user.email ?? 'حسابي المسجل',
+              }
+            )
+          );
+        }
+
         setActiveCustomerId(user.uid);
-        void checkIsVerifiedAdmin(user).then(setIsCloudAdmin);
-        void resolveVerifiedAdminRole(user).then((role) => {
-          if (role) setCloudAdminRole(role);
+        setActiveProviderId(user.uid);
+
+        // P1-03A: Guard parallel admin checks against sessionGen (NOT cloudSyncSeqRef),
+        // so syncCloudAccountFromServer does NOT cancel legitimate sign-in role checks,
+        // while sign-out or switching to Session B invalidates them immediately.
+        void checkIsVerifiedAdmin(user).then((isAdm) => {
+          if (!isSessionActiveFor(sessionRefs, sessionGen, user.uid)) return;
+          setIsCloudAdmin(isAdm);
         });
-        void syncCloudAccountFromServer(user);
+        void resolveVerifiedAdminRole(user).then((role) => {
+          if (!isSessionActiveFor(sessionRefs, sessionGen, user.uid)) return;
+          setCloudAdminRole(role);
+        });
+        void syncCloudAccountFromServer(user, sessionGen);
       } else {
-        setCloudAccount(null);
-        setIsCloudAdmin(false);
-        setCloudAdminRole(null);
-        setActiveCustomerId('cust_nour');
-        setActiveProviderId('prov_hassan');
+        firebaseUserRef.current = null;
+        if (hadAuthenticatedUserRef.current) {
+          performSignOutCleanup();
+        } else {
+          activeAuthUidRef.current = null;
+          setFirebaseUser(null);
+          setCloudAccount(null);
+          setIsCloudAdmin(false);
+          setCloudAdminRole(null);
+          setActiveCustomerId('cust_nour');
+          setActiveProviderId('prov_hassan');
+          setActiveAdminActorId('admin_ops');
+        }
       }
     });
     return () => {
@@ -351,7 +470,7 @@ export default function App() {
       marketplaceListenerManager.cleanupAll();
       unsub();
     };
-  }, [syncCloudAccountFromServer]);
+  }, [syncCloudAccountFromServer, performSignOutCleanup, sessionRefs]);
 
   // Auto-dismiss toast
   useEffect(() => {
@@ -397,7 +516,16 @@ export default function App() {
       return;
     }
 
+    const redirectSessionGen = authSessionGenRef.current;
+    const redirectUid = activeAuthUidRef.current;
     void fetchPaymobPaymentStatus(paymentId).then((res) => {
+      // P1-03B: Guard post-await Paymob redirect callback against session changes/sign-out
+      const currentUid = activeAuthUidRef.current;
+      const sessionChanged =
+        redirectUid !== null && !isSessionActiveFor(sessionRefs, redirectSessionGen, redirectUid);
+      if (sessionChanged) {
+        return;
+      }
       if (!res.ok || !res.transaction) {
         setToast({
           kind: 'error',
@@ -408,17 +536,21 @@ export default function App() {
         return;
       }
       const tx = res.transaction;
+      if (currentUid !== null && tx.userId !== currentUid) {
+        return;
+      }
       if (tx.status === 'PAID' && tx.credited) {
-        setState((prev) => {
-          const topUpRes = topUpWallet(prev, {
-            userId: tx.userId,
-            amountEgp: tx.amountEgp,
-            idempotencyKey: tx.idempotencyKey,
+        if (currentUid !== null && firebaseUserRef.current) {
+          void syncCloudAccountFromServer(firebaseUserRef.current, authSessionGenRef.current);
+        } else if (currentUid === null && redirectSessionGen === authSessionGenRef.current) {
+          setState((prev) => {
+            const topUpRes = topUpWallet(prev, {
+              userId: tx.userId,
+              amountEgp: tx.amountEgp,
+              idempotencyKey: tx.idempotencyKey,
+            });
+            return topUpRes.ok ? topUpRes.state : prev;
           });
-          return topUpRes.ok ? topUpRes.state : prev;
-        });
-        if (firebaseUser) {
-          void syncCloudAccountFromServer(firebaseUser);
         }
         setToast({
           kind: 'success',
@@ -442,12 +574,69 @@ export default function App() {
         });
       }
     });
-  }, []);
+  }, [syncCloudAccountFromServer, sessionRefs]);
+
+  // P1-01A: Always pass sanitized MarketplaceState to EVERY child workspace when signed in
+  // so synthetic Demo personas & seeded Demo operational records NEVER reach child components.
+  const workspaceState = useMemo(
+    () =>
+      firebaseUser
+        ? sanitizeMarketplaceStateForAuthenticatedUser(state, firebaseUser.uid)
+        : state,
+    [state, firebaseUser]
+  );
+
+  const visibleCustomers = useMemo(
+    () =>
+      filterVisibleCustomers(workspaceState.customers, {
+        authenticatedUid: firebaseUser?.uid ?? null,
+      }),
+    [workspaceState.customers, firebaseUser]
+  );
+
+  const visibleProviders = useMemo(
+    () =>
+      filterVisibleProviders(workspaceState.providers, {
+        authenticatedUid: firebaseUser?.uid ?? null,
+      }),
+    [workspaceState.providers, firebaseUser]
+  );
+
+  const authenticatedCustomerStub = useMemo(
+    () =>
+      firebaseUser
+        ? createAuthenticatedCustomerStub({
+            uid: firebaseUser.uid,
+            email: firebaseUser.email ?? '',
+            displayName: firebaseUser.displayName ?? firebaseUser.email ?? '',
+          })
+        : null,
+    [firebaseUser]
+  );
+
+  const unactivatedCloudProviderStub = useMemo(
+    () =>
+      firebaseUser
+        ? createUnactivatedCloudProviderStub({
+            uid: firebaseUser.uid,
+            email: firebaseUser.email ?? '',
+            displayName: firebaseUser.displayName ?? firebaseUser.email ?? '',
+          })
+        : null,
+    [firebaseUser]
+  );
 
   const activeCustomer =
-    state.customers.find((c) => c.id === activeCustomerId) ?? state.customers[0];
+    visibleCustomers.find((c) => c.id === activeCustomerId) ??
+    visibleCustomers[0] ??
+    authenticatedCustomerStub ??
+    state.customers[0];
+
   const activeProvider =
-    state.providers.find((p) => p.id === activeProviderId) ?? state.providers[0];
+    visibleProviders.find((p) => p.id === activeProviderId) ??
+    visibleProviders[0] ??
+    unactivatedCloudProviderStub ??
+    state.providers[0];
 
   const activeAdminCandidates = useMemo(() => {
     const cloudCand =
@@ -491,7 +680,9 @@ export default function App() {
     for (const c of [...cloudCand, founder, ...assigned]) {
       if (!dedup.has(c.uid)) dedup.set(c.uid, c);
     }
-    return Array.from(dedup.values());
+    return filterVisibleAdminCandidates(Array.from(dedup.values()), {
+      authenticatedUid: firebaseUser?.uid ?? null,
+    });
   }, [firebaseUser, cloudAdminRole, state.admin, state.adminRoleAssignments]);
 
   useEffect(() => {
@@ -500,8 +691,27 @@ export default function App() {
     }
   }, [firebaseUser, cloudAdminRole]);
 
-  const activeAdminSelection =
-    activeAdminCandidates.find((c) => c.uid === activeAdminActorId) ?? activeAdminCandidates[0];
+  const activeAdminSelection = useMemo(() => {
+    const found =
+      activeAdminCandidates.find((c) => c.uid === activeAdminActorId) ?? activeAdminCandidates[0];
+    if (found) return found;
+    if (firebaseUser) {
+      return {
+        uid: firebaseUser.uid,
+        email: firebaseUser.email ?? '',
+        fullNameAr: firebaseUser.displayName || firebaseUser.email || 'الحساب المسجل',
+        fullNameEn: firebaseUser.displayName || firebaseUser.email || 'Signed-in Account',
+        adminRole: (cloudAdminRole ?? 'PROFILE_REVIEW_ADMIN') as AdminRole,
+      };
+    }
+    return {
+      uid: state.admin.id,
+      email: state.admin.email,
+      fullNameAr: state.admin.fullNameAr,
+      fullNameEn: state.admin.fullNameEn,
+      adminRole: (state.admin.adminRole ?? 'SUPER_ADMIN') as AdminRole,
+    };
+  }, [activeAdminCandidates, activeAdminActorId, firebaseUser, cloudAdminRole, state.admin]);
 
   useEffect(() => {
     if (activeAdminSelection.uid !== activeAdminActorId) {
@@ -514,9 +724,9 @@ export default function App() {
       uid: activeAdminSelection.uid,
       email: activeAdminSelection.email,
       displayName: activeAdminSelection.fullNameEn,
-      emailVerified: true,
+      emailVerified: firebaseUser ? Boolean(firebaseUser.emailVerified) : true,
     }),
-    [activeAdminSelection]
+    [activeAdminSelection, firebaseUser]
   );
 
   const resolvedAdmin = useMemo(
@@ -524,10 +734,9 @@ export default function App() {
     [state, activeAdminActor]
   );
 
-  const activeAdminRole: AdminRole =
-    firebaseUser && activeAdminSelection.uid === firebaseUser.uid && cloudAdminRole
-      ? cloudAdminRole
-      : resolvedAdmin?.role ?? 'SUPER_ADMIN';
+  const activeAdminRole: AdminRole = firebaseUser
+    ? cloudAdminRole ?? 'PROFILE_REVIEW_ADMIN'
+    : resolvedAdmin?.role ?? 'SUPER_ADMIN';
 
   // Immediately lock restricted admin tabs whenever switching to PROFILE_REVIEW_ADMIN
   useEffect(() => {
@@ -546,8 +755,8 @@ export default function App() {
       : activeAdminSelection.uid;
 
   const actorNotifications = useMemo(
-    () => state.notifications.filter((n) => n.userId === activeActorId),
-    [state.notifications, activeActorId]
+    () => workspaceState.notifications.filter((n) => n.userId === activeActorId),
+    [workspaceState.notifications, activeActorId]
   );
   const unreadCount = useMemo(
     () => actorNotifications.filter((n) => !n.read).length,
@@ -555,14 +764,16 @@ export default function App() {
   );
 
   const openMatch: MatchRecord | null = useMemo(
-    () => (openMatchId ? state.matches.find((m) => m.id === openMatchId) ?? null : null),
-    [openMatchId, state.matches]
+    () => (openMatchId ? workspaceState.matches.find((m) => m.id === openMatchId) ?? null : null),
+    [openMatchId, workspaceState.matches]
   );
 
   // Scoped real-time Firestore chat listener + initial server hydration while MatchChatModal is open
   useEffect(() => {
     if (!openMatchId || !firebaseUser) return;
     let active = true;
+    const chatSessionGen = authSessionGenRef.current;
+    const chatUid = firebaseUser.uid;
 
     const toIsoSafe = (val: unknown, fallback: string): string => {
       if (typeof val === 'string' && val.trim()) return val;
@@ -594,7 +805,7 @@ export default function App() {
       }>,
       updatedExpiresAt?: string
     ) => {
-      if (!active) return;
+      if (!active || !isSessionActiveFor(sessionRefs, chatSessionGen, chatUid)) return;
       setState((prev) => {
         const matchObj = prev.matches.find((m) => m.id === matchId);
         const existingMap = new Map(
@@ -634,7 +845,7 @@ export default function App() {
     };
 
     void fetchMatchMessagesFromServer(openMatchId, 50).then((res) => {
-      if (active && res.ok) {
+      if (active && isSessionActiveFor(sessionRefs, chatSessionGen, chatUid) && res.ok) {
         mergeLiveMessages(openMatchId, res.messages, res.communicationExpiresAt);
       }
     });
@@ -642,9 +853,11 @@ export default function App() {
     const unsubMessages = subscribeScopedMatchMessages(
       openMatchId,
       (docs) => {
-        if (!active || docs.length === 0) return;
+        if (!active || !isSessionActiveFor(sessionRefs, chatSessionGen, chatUid) || docs.length === 0) {
+          return;
+        }
         const nowIso = new Date().toISOString();
-        const matchObj = state.matches.find((m) => m.id === openMatchId);
+        const matchObj = workspaceState.matches.find((m) => m.id === openMatchId);
         const mapped = docs.map((d) => {
           const senderId = String(d.senderId ?? '');
           const senderRole: 'CUSTOMER' | 'PROVIDER' =
@@ -669,7 +882,7 @@ export default function App() {
       active = false;
       unsubMessages();
     };
-  }, [openMatchId, firebaseUser]);
+  }, [openMatchId, firebaseUser, sessionRefs]);
 
   function applyResult<T>(
     result: EngineResult<T>,
@@ -701,6 +914,17 @@ export default function App() {
   };
 
   const handleResetDemo = () => {
+    const guard = guardCloudOnlyLocalMutation({
+      isAuthenticatedCloudUser: Boolean(firebaseUser),
+      locale,
+      actionLabelAr: 'إعادة ضبط البيانات التجريبية',
+      actionLabelEn: 'Resetting demo data',
+    });
+    if (!guard.allowed) {
+      setShowResetConfirm(false);
+      setToast({ kind: 'error', text: guard.message });
+      return;
+    }
     const fresh = createInitialMarketplaceState();
     setState(fresh);
     setOpenMatchId(null);
@@ -710,6 +934,11 @@ export default function App() {
       text: isAr ? 'تمت إعادة ضبط بيانات المنصة بنجاح.' : 'Marketplace workspace reset to defaults.',
     });
   };
+
+  const handleSignOut = useCallback(async () => {
+    performSignOutCleanup();
+    await signOutUser();
+  }, [performSignOutCleanup]);
 
   const handleGoogleSignIn = async () => {
     const { user, error } = await signInWithGoogle();
@@ -731,6 +960,19 @@ export default function App() {
   };
 
   const handleTopUp = (userId: string, amountEgp: number, idempotencyKey: string) => {
+    const cloudGuard = guardCloudOnlyLocalMutation({
+      isAuthenticatedCloudUser: Boolean(firebaseUser),
+      locale,
+      actionLabelAr: 'الشحن المحلي الفوري للمحفظة',
+      actionLabelEn: 'Local simulated wallet top-up',
+      hintAr: 'استخدم بوابة الدفع المعتمدة Paymob لشحن رصيد حسابك الحقيقي.',
+      hintEn: 'Please use the official Paymob checkout flow to top up your real wallet.',
+    });
+    if (!cloudGuard.allowed) {
+      setToast({ kind: 'error', text: cloudGuard.message });
+      return;
+    }
+
     const res = topUpWallet(state, { userId, amountEgp, idempotencyKey });
     if (!res.ok) {
       setToast({
@@ -748,31 +990,11 @@ export default function App() {
       });
       return;
     }
-    const data = applyResult(
+    applyResult(
       res,
       `تم شحن المحفظة بمبلغ ${amountEgp} ج.م بنجاح.`,
       `Wallet topped up with ${amountEgp} EGP.`
     );
-    if (data && firebaseUser?.emailVerified && isCloudAdmin) {
-      const summary = computeWalletSummary({
-        userId,
-        ledgers: res.state.ledgers,
-        reservations: res.state.reservations,
-        promotionCredits: res.state.promotionCredits,
-        nowIso: new Date().toISOString(),
-      });
-      void syncWalletLedgerToFirestore({
-        targetUserId: userId,
-        entryId: data.ledgerEntryId,
-        entryType: 'TOP_UP',
-        amount: amountEgp,
-        idempotencyKey,
-        note: `Top-up ${amountEgp} EGP`,
-        bookBalance: summary.bookBalanceEgp,
-        reservedBalance: summary.reservedBalanceEgp,
-        availableBalance: summary.availableBalanceEgp,
-      });
-    }
   };
 
   const topBarTitle =
@@ -923,16 +1145,12 @@ export default function App() {
               onChange={(e) => setActiveCustomerId(e.target.value)}
               className="w-full min-h-[38px] px-3 py-2 text-xs font-semibold bg-stone-50 border border-stone-200 rounded-lg text-[#14171A]"
             >
-              {state.customers.slice(0, 100).map((c) => {
+              {visibleCustomers.slice(0, 100).map((c) => {
                 const isMe = Boolean(firebaseUser && c.id === firebaseUser.uid);
-                const roleTag = firebaseUser
-                  ? isMe
-                    ? isAr
-                      ? ' (حسابك المسجل)'
-                      : ' (Your Account)'
-                    : isAr
-                    ? ' (تجريبي)'
-                    : ' (Demo)'
+                const roleTag = firebaseUser && isMe
+                  ? isAr
+                    ? ' (حسابك المسجل)'
+                    : ' (Your Account)'
                   : '';
                 return (
                   <option key={c.id} value={c.id}>
@@ -958,35 +1176,32 @@ export default function App() {
             >
               {isAr ? 'حساب مقدم الخدمة النشط' : 'Active Provider Account'}
             </label>
-            <select
-              id="active-provider-select"
-              value={activeProvider.id}
-              onChange={(e) => setActiveProviderId(e.target.value)}
-              className="w-full min-h-[38px] px-3 py-2 text-xs font-semibold bg-stone-50 border border-stone-200 rounded-lg text-[#14171A]"
-            >
-              {state.providers.slice(0, 100).map((p) => {
-                const isMe = Boolean(firebaseUser && p.id === firebaseUser.uid);
-                const roleTag = firebaseUser
-                  ? isMe
+            {visibleProviders.length > 0 ? (
+              <select
+                id="active-provider-select"
+                value={activeProvider.id}
+                onChange={(e) => setActiveProviderId(e.target.value)}
+                className="w-full min-h-[38px] px-3 py-2 text-xs font-semibold bg-stone-50 border border-stone-200 rounded-lg text-[#14171A]"
+              >
+                {visibleProviders.slice(0, 100).map((p) => {
+                  const isMe = Boolean(firebaseUser && p.id === firebaseUser.uid);
+                  const roleTag = firebaseUser && isMe
                     ? isAr
                       ? ' (حسابك المسجل)'
                       : ' (Your Account)'
-                    : isAr
-                    ? ' (تجريبي)'
-                    : ' (Demo)'
-                  : '';
-                return (
-                  <option key={p.id} value={p.id}>
-                    {isAr ? p.fullNameAr : p.fullNameEn}
-                    {roleTag} — {labelKycStatus(p.kycStatus, locale)}
-                  </option>
-                );
-              })}
-            </select>
-            {firebaseUser && !cloudAccount?.providerProfile && (
+                    : '';
+                  return (
+                    <option key={p.id} value={p.id}>
+                      {isAr ? p.fullNameAr : p.fullNameEn}
+                      {roleTag} — {labelKycStatus(p.kycStatus, locale)}
+                    </option>
+                  );
+                })}
+              </select>
+            ) : (
               <p className="px-2 text-[11px] text-[#0F766E] leading-snug">
                 {isAr
-                  ? 'فعّل حسابك الحقيقي كمقدم خدمة من النموذج أعلاه.'
+                  ? 'فعّل حسابك الحقيقي كمقدم خدمة من النموذج في مساحة العمل.'
                   : 'Activate your real provider account from the form in this workspace.'}
               </p>
             )}
@@ -1001,26 +1216,34 @@ export default function App() {
             >
               {isAr ? 'هوية ودور المشرف النشط' : 'Active Admin Identity'}
             </label>
-            <select
-              id="active-admin-select"
-              data-testid="active-admin-select"
-              value={activeAdminSelection.uid}
-              onChange={(e) => {
-                const nextId = e.target.value;
-                setActiveAdminActorId(nextId);
-                const nextCand = activeAdminCandidates.find((c) => c.uid === nextId);
-                if (nextCand?.adminRole === 'PROFILE_REVIEW_ADMIN') {
-                  setAdminTab('profile_review');
-                }
-              }}
-              className="w-full min-h-[38px] px-3 py-2 text-xs font-semibold bg-stone-50 border border-stone-200 rounded-lg text-[#14171A]"
-            >
-              {activeAdminCandidates.map((cand) => (
-                <option key={cand.uid} value={cand.uid}>
-                  {isAr ? cand.fullNameAr : cand.fullNameEn} — {labelAdminRole(cand.adminRole, locale)}
-                </option>
-              ))}
-            </select>
+            {activeAdminCandidates.length > 0 ? (
+              <select
+                id="active-admin-select"
+                data-testid="active-admin-select"
+                value={activeAdminSelection.uid}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setActiveAdminActorId(nextId);
+                  const nextCand = activeAdminCandidates.find((c) => c.uid === nextId);
+                  if (nextCand?.adminRole === 'PROFILE_REVIEW_ADMIN') {
+                    setAdminTab('profile_review');
+                  }
+                }}
+                className="w-full min-h-[38px] px-3 py-2 text-xs font-semibold bg-stone-50 border border-stone-200 rounded-lg text-[#14171A]"
+              >
+                {activeAdminCandidates.map((cand) => (
+                  <option key={cand.uid} value={cand.uid}>
+                    {isAr ? cand.fullNameAr : cand.fullNameEn} — {labelAdminRole(cand.adminRole, locale)}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <p className="px-2 text-[11px] text-stone-500">
+                {isAr
+                  ? 'لا توجد صلاحية إدارية نشطة لهذا الحساب.'
+                  : 'No active administrative role assigned to this account.'}
+              </p>
+            )}
             <p className="px-2 text-[11px] text-stone-500 truncate">
               {activeAdminSelection.email}
             </p>
@@ -1074,7 +1297,7 @@ export default function App() {
               </div>
               <button
                 type="button"
-                onClick={() => void signOutUser()}
+                onClick={() => void handleSignOut()}
                 className="w-full min-h-[36px] px-3 py-1.5 text-xs font-semibold text-stone-700 bg-stone-50 hover:bg-stone-100 border border-stone-200 rounded-lg flex items-center justify-between gap-2"
               >
                 <span className="inline-flex items-center gap-2">
@@ -1099,14 +1322,16 @@ export default function App() {
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={() => setShowResetConfirm(true)}
-            className="w-full min-h-[38px] px-3 py-2 text-xs font-medium text-stone-500 hover:text-[#14171A] hover:bg-stone-100 rounded-lg flex items-center gap-2"
-          >
-            <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-            <span>{isAr ? 'إعادة ضبط البيانات التجريبية' : 'Reset Demo Data'}</span>
-          </button>
+          {!firebaseUser && (
+            <button
+              type="button"
+              onClick={() => setShowResetConfirm(true)}
+              className="w-full min-h-[38px] px-3 py-2 text-xs font-medium text-stone-500 hover:text-[#14171A] hover:bg-stone-100 rounded-lg flex items-center gap-2"
+            >
+              <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+              <span>{isAr ? 'إعادة ضبط البيانات التجريبية' : 'Reset Demo Data'}</span>
+            </button>
+          )}
         </div>
       </div>
     </div>
@@ -1215,7 +1440,7 @@ export default function App() {
           >
           {activeRole === 'CUSTOMER' && (
             <CustomerWorkspace
-              state={state}
+              state={workspaceState}
               customer={activeCustomer}
               activeTab={customerTab}
               onTabChange={setCustomerTab}
@@ -1228,7 +1453,9 @@ export default function App() {
                 if (firebaseUser) setActiveCustomerId(firebaseUser.uid);
               }}
               onRefreshCloudState={async () => {
-                if (firebaseUser) await syncCloudAccountFromServer(firebaseUser);
+                if (firebaseUser) {
+                  await syncCloudAccountFromServer(firebaseUser, authSessionGenRef.current);
+                }
               }}
               onCreateJob={(payload) => {
                 const runLocalCreateAndSync = () => {
@@ -1276,11 +1503,36 @@ export default function App() {
                   }
                 };
 
-                if (!payload.publishImmediately || !firebaseUser?.emailVerified) {
+                if (!firebaseUser) {
                   runLocalCreateAndSync();
                   return;
                 }
 
+                if (!payload.publishImmediately) {
+                  const guard = guardCloudOnlyLocalMutation({
+                    isAuthenticatedCloudUser: true,
+                    locale,
+                    actionLabelAr: 'حفظ مسودات الطلبات محلياً',
+                    actionLabelEn: 'Saving draft jobs locally',
+                  });
+                  if (!guard.allowed) {
+                    setToast({ kind: 'error', text: guard.message });
+                    return;
+                  }
+                }
+
+                if (!firebaseUser.emailVerified) {
+                  setToast({
+                    kind: 'error',
+                    text: isAr
+                      ? 'يجب توثيق البريد الإلكتروني قبل نشر الطلب على الخادم.'
+                      : 'Please verify your email address before publishing a job.',
+                  });
+                  return;
+                }
+
+                const reqSessionGen = authSessionGenRef.current;
+                const reqUid = firebaseUser.uid;
                 const idemKey = `jobpub_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
                 void publishJobViaServer({
                   craftId: payload.craftId,
@@ -1293,8 +1545,9 @@ export default function App() {
                   lng: payload.lng,
                   idempotencyKey: idemKey,
                 }).then((srv) => {
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
                   if (srv.ok) {
-                    void syncCloudAccountFromServer(firebaseUser);
+                    void syncCloudAccountFromServer(firebaseUser, reqSessionGen);
                     setToast({
                       kind: 'success',
                       text: isAr
@@ -1303,7 +1556,12 @@ export default function App() {
                     });
                     return;
                   }
-                  if (srv.persistenceUnavailable) {
+                  if (
+                    canFallbackToDemoMutation({
+                      isAuthenticatedCloudUser: Boolean(firebaseUser),
+                      persistenceUnavailable: srv.persistenceUnavailable,
+                    })
+                  ) {
                     runLocalCreateAndSync();
                     return;
                   }
@@ -1314,7 +1572,7 @@ export default function App() {
                 });
               }}
               onPublishDraft={(jobId) => {
-                const draft = state.jobs.find((j) => j.id === jobId);
+                const draft = workspaceState.jobs.find((j) => j.id === jobId);
                 const runLocalPublishAndSync = () => {
                   const res = publishDraftJob(state, {
                     jobId,
@@ -1348,11 +1606,29 @@ export default function App() {
                   }
                 };
 
-                if (!firebaseUser?.emailVerified || !draft) {
+                if (!firebaseUser) {
                   runLocalPublishAndSync();
                   return;
                 }
+                if (!firebaseUser.emailVerified) {
+                  setToast({
+                    kind: 'error',
+                    text: isAr
+                      ? 'يجب توثيق البريد الإلكتروني قبل نشر المسودة على الخادم.'
+                      : 'Please verify your email address before publishing this draft.',
+                  });
+                  return;
+                }
+                if (!draft) {
+                  setToast({
+                    kind: 'error',
+                    text: isAr ? 'المسودة المطلوبة غير موجودة.' : 'Draft job was not found.',
+                  });
+                  return;
+                }
 
+                const reqSessionGen = authSessionGenRef.current;
+                const reqUid = firebaseUser.uid;
                 void publishJobViaServer({
                   craftId: draft.craftId,
                   activityType: draft.activityType,
@@ -1364,12 +1640,13 @@ export default function App() {
                   lng: draft.location.lng,
                   idempotencyKey: `draftpub_${jobId}`,
                 }).then((srv) => {
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
                   if (srv.ok) {
                     setState((prev) => ({
                       ...prev,
                       jobs: prev.jobs.filter((j) => j.id !== jobId),
                     }));
-                    void syncCloudAccountFromServer(firebaseUser);
+                    void syncCloudAccountFromServer(firebaseUser, reqSessionGen);
                     setToast({
                       kind: 'success',
                       text: isAr
@@ -1378,7 +1655,12 @@ export default function App() {
                     });
                     return;
                   }
-                  if (srv.persistenceUnavailable) {
+                  if (
+                    canFallbackToDemoMutation({
+                      isAuthenticatedCloudUser: Boolean(firebaseUser),
+                      persistenceUnavailable: srv.persistenceUnavailable,
+                    })
+                  ) {
                     runLocalPublishAndSync();
                     return;
                   }
@@ -1404,19 +1686,34 @@ export default function App() {
                   }
                 };
 
-                if (!firebaseUser?.emailVerified) {
+                if (!firebaseUser) {
                   runLocalCancel();
                   return;
                 }
+                if (!firebaseUser.emailVerified) {
+                  setToast({
+                    kind: 'error',
+                    text: isAr
+                      ? 'يجب توثيق البريد الإلكتروني لإلغاء الطلب على الخادم.'
+                      : 'Please verify your email address to cancel this job.',
+                  });
+                  return;
+                }
 
+                const reqSessionGen = authSessionGenRef.current;
+                const reqUid = firebaseUser.uid;
+                const reqCustomerId = activeCustomer.id;
                 void cancelJobViaServer(jobId).then((srv) => {
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
                   if (srv.ok) {
-                    const localRes = customerCancelOpenJob(state, {
-                      jobId,
-                      customerId: activeCustomer.id,
+                    setState((prev) => {
+                      const localRes = customerCancelOpenJob(prev, {
+                        jobId,
+                        customerId: reqCustomerId,
+                      });
+                      return localRes.ok ? localRes.state : prev;
                     });
-                    if (localRes.ok) setState(localRes.state);
-                    void syncCloudAccountFromServer(firebaseUser);
+                    void syncCloudAccountFromServer(firebaseUser, reqSessionGen);
                     setToast({
                       kind: 'success',
                       text: isAr
@@ -1425,7 +1722,12 @@ export default function App() {
                     });
                     return;
                   }
-                  if (srv.persistenceUnavailable) {
+                  if (
+                    canFallbackToDemoMutation({
+                      isAuthenticatedCloudUser: Boolean(firebaseUser),
+                      persistenceUnavailable: srv.persistenceUnavailable,
+                    })
+                  ) {
                     runLocalCancel();
                     return;
                   }
@@ -1436,14 +1738,21 @@ export default function App() {
                 });
               }}
               onDeleteDraftJob={(jobId) => {
+                const guard = guardCloudOnlyLocalMutation({
+                  isAuthenticatedCloudUser: Boolean(firebaseUser),
+                  locale,
+                  actionLabelAr: 'حذف مسودات الطلبات محلياً',
+                  actionLabelEn: 'Deleting draft jobs locally',
+                });
+                if (!guard.allowed) {
+                  setToast({ kind: 'error', text: guard.message });
+                  return;
+                }
                 const res = customerDeleteDraftJob(state, {
                   jobId,
                   customerId: activeCustomer.id,
                 });
-                const data = applyResult(res, 'تم حذف المسودة بنجاح.', 'Draft request deleted.');
-                if (data && firebaseUser?.emailVerified) {
-                  void deleteDraftJobFromFirestore(jobId);
-                }
+                applyResult(res, 'تم حذف المسودة بنجاح.', 'Draft request deleted.');
               }}
               onTopUp={(amount, idemKey) => handleTopUp(activeCustomer.id, amount, idemKey)}
               onOpenMatch={(match) => setOpenMatchId(match.id)}
@@ -1452,7 +1761,7 @@ export default function App() {
 
           {activeRole === 'PROVIDER' && (
             <ProviderWorkspace
-              state={state}
+              state={workspaceState}
               provider={activeProvider}
               activeTab={providerTab}
               onTabChange={setProviderTab}
@@ -1475,7 +1784,9 @@ export default function App() {
                 }
               }}
               onRefreshCloudState={async () => {
-                if (firebaseUser) await syncCloudAccountFromServer(firebaseUser);
+                if (firebaseUser) {
+                  await syncCloudAccountFromServer(firebaseUser, authSessionGenRef.current);
+                }
               }}
               onActivateCloudProvider={async (payload) => {
                 if (!firebaseUser) {
@@ -1484,14 +1795,22 @@ export default function App() {
                     message: isAr ? 'يجب تسجيل الدخول أولاً.' : 'Please sign in first.',
                   };
                 }
+                const reqSessionGen = authSessionGenRef.current;
+                const reqUid = firebaseUser.uid;
                 const res = await activateProviderViaServer(payload);
+                if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) {
+                  return { ok: false, message: '' };
+                }
                 if (!res.ok) {
                   const msg = isAr ? res.messageAr : res.messageEn;
                   setToast({ kind: 'error', text: msg });
                   return { ok: false, message: msg };
                 }
-                await syncCloudAccountFromServer(firebaseUser);
-                setActiveProviderId(firebaseUser.uid);
+                await syncCloudAccountFromServer(firebaseUser, reqSessionGen);
+                if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) {
+                  return { ok: false, message: '' };
+                }
+                setActiveProviderId(reqUid);
                 setCloudProfileRefreshNonce((n) => n + 1);
                 setToast({
                   kind: 'success',
@@ -1517,14 +1836,27 @@ export default function App() {
                   }
                 };
 
-                if (!firebaseUser?.emailVerified) {
+                if (!firebaseUser) {
                   runLocalAccept();
                   return;
                 }
+                if (!firebaseUser.emailVerified) {
+                  setToast({
+                    kind: 'error',
+                    text: isAr
+                      ? 'يجب توثيق البريد الإلكتروني قبل قبول الطلب على الخادم.'
+                      : 'Please verify your email address before accepting jobs.',
+                  });
+                  return;
+                }
 
+                const reqSessionGen = authSessionGenRef.current;
+                const reqUid = firebaseUser.uid;
                 void acceptJobViaServer(jobId).then(async (srv) => {
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
                   if (srv.ok) {
-                    await syncCloudAccountFromServer(firebaseUser);
+                    await syncCloudAccountFromServer(firebaseUser, reqSessionGen);
+                    if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
                     setOpenMatchId(srv.matchId);
                     setToast({
                       kind: 'success',
@@ -1534,7 +1866,12 @@ export default function App() {
                     });
                     return;
                   }
-                  if (srv.persistenceUnavailable) {
+                  if (
+                    canFallbackToDemoMutation({
+                      isAuthenticatedCloudUser: Boolean(firebaseUser),
+                      persistenceUnavailable: srv.persistenceUnavailable,
+                    })
+                  ) {
                     runLocalAccept();
                     return;
                   }
@@ -1585,11 +1922,9 @@ export default function App() {
                     return false;
                   }
                   setState(res.state);
-                  try {
-                    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(res.state));
-                  } catch {
-                    // Ignore storage quota errors cleanly
-                  }
+                  persistDemoStateIfAllowed(window.localStorage, res.state, {
+                    isAuthenticatedCloudUser: Boolean(firebaseUser),
+                  });
                   setToast({
                     kind: 'success',
                     text: getSuccessToastText(payload.isAvailable),
@@ -1610,25 +1945,28 @@ export default function App() {
                   return true;
                 };
 
-                if (firebaseUser && activeProvider.id === firebaseUser.uid) {
+                if (firebaseUser) {
+                  const reqSessionGen = authSessionGenRef.current;
+                  const reqUid = firebaseUser.uid;
                   // Invalidate any earlier in-flight /api/me/state hydration before persisting
                   cloudSyncSeqRef.current += 1;
                   const srv = isAvailabilityToggle
                     ? await updateProviderAvailabilityViaServer(Boolean(payload.isAvailable))
                     : await updateProviderProfileViaServer(payload);
 
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) {
+                    return false;
+                  }
+
                   if (srv.ok) {
                     cloudSyncSeqRef.current += 1;
                     setCloudAccount(srv.data);
-                    setState((prev) => {
-                      const next = applyCloudAccountProfileIntoMarketplace(prev, srv.data);
-                      try {
-                        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-                      } catch {
-                        // Ignore storage quota errors cleanly
-                      }
-                      return next;
-                    });
+                    setState((prev) =>
+                      sanitizeMarketplaceStateForAuthenticatedUser(
+                        applyCloudAccountProfileIntoMarketplace(prev, srv.data),
+                        reqUid
+                      )
+                    );
                     setToast({
                       kind: 'success',
                       text: getSuccessToastText(srv.data.providerProfile?.isAvailable),
@@ -1637,12 +1975,17 @@ export default function App() {
                       srv.data.providerProfile?.isAvailable &&
                       srv.data.providerProfile.kycStatus === 'APPROVED'
                     ) {
-                      void syncCloudAccountFromServer(firebaseUser);
+                      void syncCloudAccountFromServer(firebaseUser, reqSessionGen);
                     }
                     return true;
                   }
 
-                  if (srv.persistenceUnavailable && !cloudAccount) {
+                  if (
+                    canFallbackToDemoMutation({
+                      isAuthenticatedCloudUser: Boolean(firebaseUser),
+                      persistenceUnavailable: srv.persistenceUnavailable,
+                    })
+                  ) {
                     return runLocalUpdate();
                   }
 
@@ -1684,7 +2027,9 @@ export default function App() {
                   }
                 };
 
-                if (firebaseUser && activeProvider.id === firebaseUser.uid && cloudAccount?.providerProfile) {
+                if (firebaseUser) {
+                  const reqSessionGen = authSessionGenRef.current;
+                  const reqUid = firebaseUser.uid;
                   void updateProviderProfileViaServer({
                     baseAddress: updates.baseLocationAddress,
                     lat: updates.baseLocation?.lat,
@@ -1693,8 +2038,9 @@ export default function App() {
                     nationalIdBackUrl: updates.nationalIdBackUrl,
                     resubmitForReview: mode === 'RESUBMIT',
                   }).then((srv) => {
+                    if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
                     if (srv.ok) {
-                      void syncCloudAccountFromServer(firebaseUser);
+                      void syncCloudAccountFromServer(firebaseUser, reqSessionGen);
                       setCloudProfileRefreshNonce((n) => n + 1);
                       setToast({
                         kind: 'success',
@@ -1709,7 +2055,12 @@ export default function App() {
                       });
                       return;
                     }
-                    if (srv.persistenceUnavailable) {
+                    if (
+                      canFallbackToDemoMutation({
+                        isAuthenticatedCloudUser: Boolean(firebaseUser),
+                        persistenceUnavailable: srv.persistenceUnavailable,
+                      })
+                    ) {
                       runLocalCorrection();
                       return;
                     }
@@ -1724,6 +2075,16 @@ export default function App() {
                 runLocalCorrection();
               }}
               onSubmitCategoryRequest={(payload) => {
+                const guard = guardCloudOnlyLocalMutation({
+                  isAuthenticatedCloudUser: Boolean(firebaseUser),
+                  locale,
+                  actionLabelAr: 'تقديم طلب تعديل الفئة',
+                  actionLabelEn: 'Submitting category change requests',
+                });
+                if (!guard.allowed) {
+                  setToast({ kind: 'error', text: guard.message });
+                  return;
+                }
                 const res = submitCategoryChangeRequest(state, {
                   providerId: activeProvider.id,
                   ...payload,
@@ -1735,6 +2096,16 @@ export default function App() {
                 );
               }}
               onToggleServiceListing={(serviceId, isActive) => {
+                const guard = guardCloudOnlyLocalMutation({
+                  isAuthenticatedCloudUser: Boolean(firebaseUser),
+                  locale,
+                  actionLabelAr: 'تعديل حالة قوائم الخدمات',
+                  actionLabelEn: 'Toggling service listings',
+                });
+                if (!guard.allowed) {
+                  setToast({ kind: 'error', text: guard.message });
+                  return;
+                }
                 const res = providerToggleServiceListing(state, {
                   providerId: activeProvider.id,
                   serviceId,
@@ -1747,6 +2118,16 @@ export default function App() {
                 );
               }}
               onSubmitReclassification={(payload) => {
+                const guard = guardCloudOnlyLocalMutation({
+                  isAuthenticatedCloudUser: Boolean(firebaseUser),
+                  locale,
+                  actionLabelAr: 'تقديم طلب إعادة التصنيف',
+                  actionLabelEn: 'Submitting reclassification requests',
+                });
+                if (!guard.allowed) {
+                  setToast({ kind: 'error', text: guard.message });
+                  return;
+                }
                 const res = submitReclassificationRequest(state, {
                   providerId: activeProvider.id,
                   initiatedBy: 'PROVIDER',
@@ -1759,6 +2140,16 @@ export default function App() {
                 );
               }}
               onRespondReclassification={(requestId, action, storefrontPhotoUrl) => {
+                const guard = guardCloudOnlyLocalMutation({
+                  isAuthenticatedCloudUser: Boolean(firebaseUser),
+                  locale,
+                  actionLabelAr: 'الرد على مقترح إعادة التصنيف',
+                  actionLabelEn: 'Responding to reclassification proposals',
+                });
+                if (!guard.allowed) {
+                  setToast({ kind: 'error', text: guard.message });
+                  return;
+                }
                 const res = decideReclassificationRequest(state, {
                   requestId,
                   actor: 'PROVIDER',
@@ -1782,7 +2173,7 @@ export default function App() {
 
           {activeRole === 'ADMIN' && (
             <AdminWorkspace
-              state={state}
+              state={workspaceState}
               activeTab={adminTab}
               onTabChange={setAdminTab}
               activeAdminRole={activeAdminRole}
@@ -1801,13 +2192,17 @@ export default function App() {
               cloudProfileRefreshNonce={cloudProfileRefreshNonce}
               onRefreshCloudRole={async () => {
                 if (!firebaseUser) return;
+                const reqSessionGen = authSessionGenRef.current;
+                const reqUid = firebaseUser.uid;
                 const [isAdm, role] = await Promise.all([
                   checkIsVerifiedAdmin(firebaseUser),
                   resolveVerifiedAdminRole(firebaseUser),
                 ]);
+                if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
                 setIsCloudAdmin(isAdm);
                 setCloudAdminRole(role);
-                await syncCloudAccountFromServer(firebaseUser);
+                await syncCloudAccountFromServer(firebaseUser, reqSessionGen);
+                if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
                 setCloudProfileRefreshNonce((n) => n + 1);
               }}
               onNotify={(kind, text) => setToast({ kind, text })}
@@ -1848,11 +2243,23 @@ export default function App() {
                   }
                 };
 
-                if (!firebaseUser?.emailVerified || !cloudAdminRole) {
+                if (!firebaseUser) {
                   runLocalAndDirectSync();
                   return;
                 }
+                if (!firebaseUser.emailVerified || !cloudAdminRole) {
+                  setToast({
+                    kind: 'error',
+                    text: isAr
+                      ? 'لا تملك صلاحية إدارية نشطة لتسجيل قرار مراجعة.'
+                      : 'You do not hold an active administrative role to record a review decision.',
+                  });
+                  return;
+                }
 
+                const reqSessionGen = authSessionGenRef.current;
+                const reqUid = firebaseUser.uid;
+                const reqActor = activeAdminActor;
                 void decideProfileReviewViaServer({
                   profileId: payload.profileId,
                   profileType: payload.profileType,
@@ -1862,14 +2269,17 @@ export default function App() {
                   requestedFields: payload.requestedFields,
                   expectedVersion: payload.expectedVersion,
                 }).then((srv) => {
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
                   if (srv.ok) {
-                    const localRes = decideProfileReview(state, {
-                      actor: activeAdminActor,
-                      ...payload,
+                    setState((prev) => {
+                      const localRes = decideProfileReview(prev, {
+                        actor: reqActor,
+                        ...payload,
+                      });
+                      return localRes.ok ? localRes.state : prev;
                     });
-                    if (localRes.ok) setState(localRes.state);
                     setCloudProfileRefreshNonce((n) => n + 1);
-                    void syncCloudAccountFromServer(firebaseUser);
+                    void syncCloudAccountFromServer(firebaseUser, reqSessionGen);
                     setToast({
                       kind: 'success',
                       text: isAr
@@ -1878,7 +2288,12 @@ export default function App() {
                     });
                     return;
                   }
-                  if (srv.persistenceUnavailable) {
+                  if (
+                    canFallbackToDemoMutation({
+                      isAuthenticatedCloudUser: Boolean(firebaseUser),
+                      persistenceUnavailable: srv.persistenceUnavailable,
+                    })
+                  ) {
                     runLocalAndDirectSync();
                     return;
                   }
@@ -1910,22 +2325,37 @@ export default function App() {
                   }
                 };
 
-                if (!firebaseUser?.emailVerified || !cloudAdminRole) {
+                if (!firebaseUser) {
                   runLocalAndDirectSync();
                   return;
                 }
+                if (!firebaseUser.emailVerified || !cloudAdminRole) {
+                  setToast({
+                    kind: 'error',
+                    text: isAr
+                      ? 'لا تملك صلاحية إدارية نشطة لإضافة ملاحظة مراجعة.'
+                      : 'You do not hold an active administrative role to add a review note.',
+                  });
+                  return;
+                }
 
+                const reqSessionGen = authSessionGenRef.current;
+                const reqUid = firebaseUser.uid;
+                const reqActor = activeAdminActor;
                 void addProfileNoteViaServer({
                   profileId: payload.profileId,
                   profileType: payload.profileType,
                   note: payload.note,
                 }).then((srv) => {
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
                   if (srv.ok) {
-                    const localRes = addProfileInternalReviewNote(state, {
-                      actor: activeAdminActor,
-                      ...payload,
+                    setState((prev) => {
+                      const localRes = addProfileInternalReviewNote(prev, {
+                        actor: reqActor,
+                        ...payload,
+                      });
+                      return localRes.ok ? localRes.state : prev;
                     });
-                    if (localRes.ok) setState(localRes.state);
                     setCloudProfileRefreshNonce((n) => n + 1);
                     setToast({
                       kind: 'success',
@@ -1935,7 +2365,12 @@ export default function App() {
                     });
                     return;
                   }
-                  if (srv.persistenceUnavailable) {
+                  if (
+                    canFallbackToDemoMutation({
+                      isAuthenticatedCloudUser: Boolean(firebaseUser),
+                      persistenceUnavailable: srv.persistenceUnavailable,
+                    })
+                  ) {
                     runLocalAndDirectSync();
                     return;
                   }
@@ -1967,22 +2402,37 @@ export default function App() {
                   }
                 };
 
-                if (!firebaseUser?.emailVerified || cloudAdminRole !== 'SUPER_ADMIN') {
+                if (!firebaseUser) {
                   runLocalAndDirectSync();
                   return;
                 }
+                if (!firebaseUser.emailVerified || cloudAdminRole !== 'SUPER_ADMIN') {
+                  setToast({
+                    kind: 'error',
+                    text: isAr
+                      ? 'تعيين مشرفي المراجعة مقتصر على حساب المؤسس (SUPER_ADMIN) فقط.'
+                      : 'Assigning review admins is restricted to the active Founder (SUPER_ADMIN).',
+                  });
+                  return;
+                }
 
+                const reqSessionGen = authSessionGenRef.current;
+                const reqUid = firebaseUser.uid;
+                const reqActor = activeAdminActor;
                 void assignProfileReviewAdminViaServer({
                   targetIdentifier: payload.targetIdentifier,
                   reason: payload.reason ?? '',
                 }).then((srv) => {
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
                   if (srv.ok) {
-                    const localRes = assignProfileReviewAdminRole(state, {
-                      actor: activeAdminActor,
-                      targetIdentifier: payload.targetIdentifier,
-                      reason: payload.reason,
+                    setState((prev) => {
+                      const localRes = assignProfileReviewAdminRole(prev, {
+                        actor: reqActor,
+                        targetIdentifier: payload.targetIdentifier,
+                        reason: payload.reason,
+                      });
+                      return localRes.ok ? localRes.state : prev;
                     });
-                    if (localRes.ok) setState(localRes.state);
                     setToast({
                       kind: 'success',
                       text: isAr
@@ -1991,7 +2441,12 @@ export default function App() {
                     });
                     return;
                   }
-                  if (srv.persistenceUnavailable) {
+                  if (
+                    canFallbackToDemoMutation({
+                      isAuthenticatedCloudUser: Boolean(firebaseUser),
+                      persistenceUnavailable: srv.persistenceUnavailable,
+                    })
+                  ) {
                     runLocalAndDirectSync();
                     return;
                   }
@@ -2023,22 +2478,37 @@ export default function App() {
                   }
                 };
 
-                if (!firebaseUser?.emailVerified || cloudAdminRole !== 'SUPER_ADMIN') {
+                if (!firebaseUser) {
                   runLocalAndDirectSync();
                   return;
                 }
+                if (!firebaseUser.emailVerified || cloudAdminRole !== 'SUPER_ADMIN') {
+                  setToast({
+                    kind: 'error',
+                    text: isAr
+                      ? 'سحب صلاحيات المشرفين مقتصر على حساب المؤسس (SUPER_ADMIN) فقط.'
+                      : 'Revoking review admin roles is restricted to the active Founder (SUPER_ADMIN).',
+                  });
+                  return;
+                }
 
+                const reqSessionGen = authSessionGenRef.current;
+                const reqUid = firebaseUser.uid;
+                const reqActor = activeAdminActor;
                 void revokeProfileReviewAdminViaServer({
                   targetUserId: payload.targetUserId,
                   reason: payload.reason,
                 }).then((srv) => {
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
                   if (srv.ok) {
-                    const localRes = revokeProfileReviewAdminRole(state, {
-                      actor: activeAdminActor,
-                      targetUserId: payload.targetUserId,
-                      reason: payload.reason,
+                    setState((prev) => {
+                      const localRes = revokeProfileReviewAdminRole(prev, {
+                        actor: reqActor,
+                        targetUserId: payload.targetUserId,
+                        reason: payload.reason,
+                      });
+                      return localRes.ok ? localRes.state : prev;
                     });
-                    if (localRes.ok) setState(localRes.state);
                     setToast({
                       kind: 'success',
                       text: isAr
@@ -2047,7 +2517,12 @@ export default function App() {
                     });
                     return;
                   }
-                  if (srv.persistenceUnavailable) {
+                  if (
+                    canFallbackToDemoMutation({
+                      isAuthenticatedCloudUser: Boolean(firebaseUser),
+                      persistenceUnavailable: srv.persistenceUnavailable,
+                    })
+                  ) {
                     runLocalAndDirectSync();
                     return;
                   }
@@ -2058,6 +2533,18 @@ export default function App() {
                 });
               }}
               onReviewKyc={(payload) => {
+                const guard = guardCloudOnlyLocalMutation({
+                  isAuthenticatedCloudUser: Boolean(firebaseUser),
+                  locale,
+                  actionLabelAr: 'مراجعة التوثيق المحلية',
+                  actionLabelEn: 'Local KYC review',
+                  hintAr: 'استخدم بوابة مراجعة الملفات السحابية المعتمدة.',
+                  hintEn: 'Use the Cloud Profile Review panel instead.',
+                });
+                if (!guard.allowed) {
+                  setToast({ kind: 'error', text: guard.message });
+                  return;
+                }
                 const res = adminReviewKyc(state, payload);
                 applyResult(
                   res,
@@ -2079,11 +2566,22 @@ export default function App() {
                   );
                 };
 
-                if (!firebaseUser?.emailVerified || !isCloudAdmin) {
+                if (!firebaseUser) {
                   runLocalStatus();
                   return;
                 }
+                if (!firebaseUser.emailVerified || !isCloudAdmin) {
+                  setToast({
+                    kind: 'error',
+                    text: isAr
+                      ? 'تغيير حالة الحسابات مقتصر على مسؤولي المنصة المعتمدين.'
+                      : 'Updating account status requires an authorized platform administrator.',
+                  });
+                  return;
+                }
 
+                const reqSessionGen = authSessionGenRef.current;
+                const reqUid = firebaseUser.uid;
                 void updateAccountStatusViaServer({
                   userId: payload.userId,
                   targetRole: payload.targetRole,
@@ -2091,9 +2589,12 @@ export default function App() {
                   visibleReason: payload.visibleReason,
                   internalNote: payload.internalNote,
                 }).then((srv) => {
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
                   if (srv.ok) {
-                    const localRes = adminSetAccountStatus(state, payload);
-                    if (localRes.ok) setState(localRes.state);
+                    setState((prev) => {
+                      const localRes = adminSetAccountStatus(prev, payload);
+                      return localRes.ok ? localRes.state : prev;
+                    });
                     setToast({
                       kind: 'success',
                       text:
@@ -2107,7 +2608,12 @@ export default function App() {
                     });
                     return;
                   }
-                  if (srv.persistenceUnavailable) {
+                  if (
+                    canFallbackToDemoMutation({
+                      isAuthenticatedCloudUser: Boolean(firebaseUser),
+                      persistenceUnavailable: srv.persistenceUnavailable,
+                    })
+                  ) {
                     runLocalStatus();
                     return;
                   }
@@ -2127,15 +2633,29 @@ export default function App() {
                   );
                 };
 
-                if (!firebaseUser?.emailVerified || !isCloudAdmin) {
+                if (!firebaseUser) {
                   runLocalFees();
                   return;
                 }
+                if (!firebaseUser.emailVerified || !isCloudAdmin) {
+                  setToast({
+                    kind: 'error',
+                    text: isAr
+                      ? 'تعديل قواعد الرسوم مقتصر على مسؤولي المنصة المعتمدين.'
+                      : 'Updating match fee rules requires an authorized platform administrator.',
+                  });
+                  return;
+                }
 
+                const reqSessionGen = authSessionGenRef.current;
+                const reqUid = firebaseUser.uid;
                 void upsertFeeConfigViaServer(payload).then((srv) => {
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
                   if (srv.ok) {
-                    const localRes = adminUpsertFeeConfig(state, payload);
-                    if (localRes.ok) setState(localRes.state);
+                    setState((prev) => {
+                      const localRes = adminUpsertFeeConfig(prev, payload);
+                      return localRes.ok ? localRes.state : prev;
+                    });
                     setToast({
                       kind: 'success',
                       text: isAr
@@ -2144,7 +2664,12 @@ export default function App() {
                     });
                     return;
                   }
-                  if (srv.persistenceUnavailable) {
+                  if (
+                    canFallbackToDemoMutation({
+                      isAuthenticatedCloudUser: Boolean(firebaseUser),
+                      persistenceUnavailable: srv.persistenceUnavailable,
+                    })
+                  ) {
                     runLocalFees();
                     return;
                   }
@@ -2155,6 +2680,16 @@ export default function App() {
                 });
               }}
               onUpdateCategory={(payload) => {
+                const guard = guardCloudOnlyLocalMutation({
+                  isAuthenticatedCloudUser: Boolean(firebaseUser),
+                  locale,
+                  actionLabelAr: 'تعديل إعدادات الفئات',
+                  actionLabelEn: 'Updating category configuration',
+                });
+                if (!guard.allowed) {
+                  setToast({ kind: 'error', text: guard.message });
+                  return;
+                }
                 const res = adminUpdateCategoryConfig(state, payload);
                 applyResult(
                   res,
@@ -2191,19 +2726,33 @@ export default function App() {
                   }
                 };
 
-                if (!firebaseUser?.emailVerified || !isCloudAdmin) {
+                if (!firebaseUser) {
                   runLocalSettings();
                   return;
                 }
+                if (!firebaseUser.emailVerified || !isCloudAdmin) {
+                  setToast({
+                    kind: 'error',
+                    text: isAr
+                      ? 'تحديث إعدادات المنصة مقتصر على مسؤولي المنصة المعتمدين.'
+                      : 'Updating platform settings requires an authorized platform administrator.',
+                  });
+                  return;
+                }
 
+                const reqSessionGen = authSessionGenRef.current;
+                const reqUid = firebaseUser.uid;
                 void updatePlatformSettingsViaServer({
                   jobOpenWindowMinutes: payload.jobOpenWindowMinutes,
                   communicationWindowHours: payload.communicationWindowHours,
                   minTopUpEgp: payload.minTopUpEgp,
                 }).then((srv) => {
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
                   if (srv.ok) {
-                    const localRes = adminUpdatePlatformSettings(state, payload);
-                    if (localRes.ok) setState(localRes.state);
+                    setState((prev) => {
+                      const localRes = adminUpdatePlatformSettings(prev, payload);
+                      return localRes.ok ? localRes.state : prev;
+                    });
                     setToast({
                       kind: 'success',
                       text: isAr
@@ -2212,7 +2761,12 @@ export default function App() {
                     });
                     return;
                   }
-                  if (srv.persistenceUnavailable) {
+                  if (
+                    canFallbackToDemoMutation({
+                      isAuthenticatedCloudUser: Boolean(firebaseUser),
+                      persistenceUnavailable: srv.persistenceUnavailable,
+                    })
+                  ) {
                     runLocalSettings();
                     return;
                   }
@@ -2223,6 +2777,16 @@ export default function App() {
                 });
               }}
               onDecideCategoryRequest={(requestId, decision, adminNote) => {
+                const guard = guardCloudOnlyLocalMutation({
+                  isAuthenticatedCloudUser: Boolean(firebaseUser),
+                  locale,
+                  actionLabelAr: 'البت في طلبات تعديل الفئة',
+                  actionLabelEn: 'Deciding category change requests',
+                });
+                if (!guard.allowed) {
+                  setToast({ kind: 'error', text: guard.message });
+                  return;
+                }
                 const res = adminDecideCategoryChangeRequest(state, {
                   requestId,
                   decision,
@@ -2235,6 +2799,16 @@ export default function App() {
                 );
               }}
               onDecideReclassification={(requestId, action, note) => {
+                const guard = guardCloudOnlyLocalMutation({
+                  isAuthenticatedCloudUser: Boolean(firebaseUser),
+                  locale,
+                  actionLabelAr: 'البت في طلبات إعادة التصنيف',
+                  actionLabelEn: 'Deciding reclassification requests',
+                });
+                if (!guard.allowed) {
+                  setToast({ kind: 'error', text: guard.message });
+                  return;
+                }
                 const res = decideReclassificationRequest(state, {
                   requestId,
                   actor: 'ADMIN',
@@ -2248,6 +2822,16 @@ export default function App() {
                 );
               }}
               onAdminInitiateReclassification={(payload) => {
+                const guard = guardCloudOnlyLocalMutation({
+                  isAuthenticatedCloudUser: Boolean(firebaseUser),
+                  locale,
+                  actionLabelAr: 'إرسال مقترح إعادة التصنيف',
+                  actionLabelEn: 'Initiating reclassification proposals',
+                });
+                if (!guard.allowed) {
+                  setToast({ kind: 'error', text: guard.message });
+                  return;
+                }
                 const res = submitReclassificationRequest(state, {
                   ...payload,
                   initiatedBy: 'ADMIN',
@@ -2259,47 +2843,34 @@ export default function App() {
                 );
               }}
               onGrantPromo={(payload) => {
+                const guard = guardCloudOnlyLocalMutation({
+                  isAuthenticatedCloudUser: Boolean(firebaseUser),
+                  locale,
+                  actionLabelAr: 'منح الأرصدة الترويجية',
+                  actionLabelEn: 'Granting promotional credits',
+                });
+                if (!guard.allowed) {
+                  setToast({ kind: 'error', text: guard.message });
+                  return;
+                }
                 const res = adminGrantPromotionCredit(state, payload);
-                const data = applyResult(
+                applyResult(
                   res,
                   'تم منح الرصيد المنصي بنجاح وإخطار المستخدم.',
                   'Platform credit issued and user notified.'
                 );
-                if (data && res.ok && isCloudAdmin) {
-                  const created = res.state.promotionCredits.find((c) => c.id === data.creditId);
-                  if (created) {
-                    const role: 'CUSTOMER' | 'PROVIDER' =
-                      created.targetRole === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER';
-                    const nowIso = new Date().toISOString();
-                    void syncPromotionCreditsToFirestore([
-                      {
-                        id: created.id,
-                        code: created.code,
-                        targetRole: role,
-                        targetUserId: created.userId,
-                        discountType: created.discountType,
-                        value: created.valueEgp,
-                        titleAr: created.titleAr,
-                        titleEn: created.titleEn,
-                        status: created.status,
-                        validFrom: nowIso,
-                        validTo: created.expiresAt,
-                      },
-                    ]);
-                  }
-                  const latestAudit = res.state.auditLogs[0];
-                  if (latestAudit) {
-                    void syncAuditLogToFirestore({
-                      id: latestAudit.id,
-                      action: latestAudit.action,
-                      targetType: latestAudit.targetType,
-                      targetId: latestAudit.targetId,
-                      summary: latestAudit.summaryEn,
-                    });
-                  }
-                }
               }}
               onGrantBulkPromo={(payload) => {
+                const guard = guardCloudOnlyLocalMutation({
+                  isAuthenticatedCloudUser: Boolean(firebaseUser),
+                  locale,
+                  actionLabelAr: 'منح الأرصدة الترويجية الجماعية',
+                  actionLabelEn: 'Granting bulk promotional credits',
+                });
+                if (!guard.allowed) {
+                  setToast({ kind: 'error', text: guard.message });
+                  return;
+                }
                 const res = adminGrantBulkPromotionCredit(state, payload);
                 const count = res.ok ? res.data.grantedCount : 0;
                 const skipped = res.ok ? res.data.skippedDuplicateCount : 0;
@@ -2308,45 +2879,23 @@ export default function App() {
                   skipped > 0 ? ` (تم تخطي ${skipped} حساب لامتلاكه الكود بالفعل)` : '';
                 const skippedEn =
                   skipped > 0 ? ` (${skipped} duplicate account(s) skipped)` : '';
-                const data = applyResult(
+                applyResult(
                   res,
                   `تم منح الرصيد المنصي (${payload.code}) لعدد ${count} حساب بإجمالي أقصى ${exposure} ج.م${skippedAr}.`,
                   `Issued platform credit (${payload.code}) to ${count} account(s) (max exposure ${exposure} EGP)${skippedEn}.`
                 );
-                if (data && res.ok && isCloudAdmin) {
-                  const idSet = new Set(data.creditIds);
-                  const createdCredits = res.state.promotionCredits.filter((c) => idSet.has(c.id));
-                  const nowIso = new Date().toISOString();
-                  if (createdCredits.length > 0) {
-                    void syncPromotionCreditsToFirestore(
-                      createdCredits.map((c) => ({
-                        id: c.id,
-                        code: c.code,
-                        targetRole: c.targetRole === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER',
-                        targetUserId: c.userId,
-                        discountType: c.discountType,
-                        value: c.valueEgp,
-                        titleAr: c.titleAr,
-                        titleEn: c.titleEn,
-                        status: c.status,
-                        validFrom: nowIso,
-                        validTo: c.expiresAt,
-                      }))
-                    );
-                  }
-                  const latestAudit = res.state.auditLogs[0];
-                  if (latestAudit) {
-                    void syncAuditLogToFirestore({
-                      id: latestAudit.id,
-                      action: latestAudit.action,
-                      targetType: latestAudit.targetType,
-                      targetId: latestAudit.targetId,
-                      summary: latestAudit.summaryEn,
-                    });
-                  }
-                }
               }}
               onToggleReviewVisibility={(reviewId, hide, note) => {
+                const guard = guardCloudOnlyLocalMutation({
+                  isAuthenticatedCloudUser: Boolean(firebaseUser),
+                  locale,
+                  actionLabelAr: 'إخفاء أو استعادة التقييمات',
+                  actionLabelEn: 'Toggling review visibility',
+                });
+                if (!guard.allowed) {
+                  setToast({ kind: 'error', text: guard.message });
+                  return;
+                }
                 const res = adminToggleReviewVisibility(state, { reviewId, hide, note });
                 applyResult(
                   res,
@@ -2366,15 +2915,29 @@ export default function App() {
                   }
                 };
 
-                if (!firebaseUser?.emailVerified || !isCloudAdmin) {
+                if (!firebaseUser) {
                   runLocalMaintenance();
                   return;
                 }
+                if (!firebaseUser.emailVerified || !isCloudAdmin) {
+                  setToast({
+                    kind: 'error',
+                    text: isAr
+                      ? 'تشغيل الصيانة المالية مقتصر على مسؤولي المنصة المعتمدين.'
+                      : 'Running financial maintenance requires an authorized platform administrator.',
+                  });
+                  return;
+                }
 
+                const reqSessionGen = authSessionGenRef.current;
+                const reqUid = firebaseUser.uid;
                 void runMaintenanceViaServer().then((srv) => {
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
                   if (srv.ok) {
-                    const localRes = runFinancialMaintenance(state);
-                    if (localRes.ok) setState(localRes.state);
+                    setState((prev) => {
+                      const localRes = runFinancialMaintenance(prev);
+                      return localRes.ok ? localRes.state : prev;
+                    });
                     setToast({
                       kind: 'success',
                       text: isAr
@@ -2383,7 +2946,12 @@ export default function App() {
                     });
                     return;
                   }
-                  if (srv.persistenceUnavailable) {
+                  if (
+                    canFallbackToDemoMutation({
+                      isAuthenticatedCloudUser: Boolean(firebaseUser),
+                      persistenceUnavailable: srv.persistenceUnavailable,
+                    })
+                  ) {
                     runLocalMaintenance();
                     return;
                   }
@@ -2403,7 +2971,7 @@ export default function App() {
       <Suspense fallback={null}>
         {openMatch && (activeRole === 'CUSTOMER' || activeRole === 'PROVIDER') && (
           <MatchChatModal
-            state={state}
+            state={workspaceState}
             match={openMatch}
             viewerRole={activeRole}
             viewerId={activeRole === 'CUSTOMER' ? activeCustomer.id : activeProvider.id}
@@ -2425,14 +2993,24 @@ export default function App() {
                 applyResult(res, 'تم إرسال الرسالة.', 'Message sent.');
               };
 
-              const currentViewerId =
-                activeRole === 'CUSTOMER' ? activeCustomer.id : activeProvider.id;
-              if (!firebaseUser?.emailVerified || currentViewerId !== firebaseUser.uid) {
+              if (!firebaseUser) {
                 runLocalSend();
                 return;
               }
+              if (!firebaseUser.emailVerified) {
+                setToast({
+                  kind: 'error',
+                  text: isAr
+                    ? 'يجب توثيق البريد الإلكتروني لإرسال الرسائل.'
+                    : 'Please verify your email address before sending messages.',
+                });
+                return;
+              }
 
+              const reqSessionGen = authSessionGenRef.current;
+              const reqUid = firebaseUser.uid;
               void sendMatchMessageViaServer(matchId, body).then((srv) => {
+                if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
                 if (srv.ok) {
                   setState((prev) => {
                     const exists = prev.chatMessages.some((m) => m.id === srv.message.id);
@@ -2460,7 +3038,12 @@ export default function App() {
                   });
                   return;
                 }
-                if (srv.persistenceUnavailable) {
+                if (
+                  canFallbackToDemoMutation({
+                    isAuthenticatedCloudUser: Boolean(firebaseUser),
+                    persistenceUnavailable: srv.persistenceUnavailable,
+                  })
+                ) {
                   runLocalSend();
                   return;
                 }
@@ -2473,6 +3056,16 @@ export default function App() {
             onSubmitReview={
               activeRole === 'CUSTOMER'
                 ? (matchId, rating, comment) => {
+                    const guard = guardCloudOnlyLocalMutation({
+                      isAuthenticatedCloudUser: Boolean(firebaseUser),
+                      locale,
+                      actionLabelAr: 'إرسال التقييمات',
+                      actionLabelEn: 'Submitting match reviews',
+                    });
+                    if (!guard.allowed) {
+                      setToast({ kind: 'error', text: guard.message });
+                      return;
+                    }
                     const res = submitMatchReview(state, {
                       matchId,
                       customerId: activeCustomer.id,

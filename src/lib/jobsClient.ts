@@ -140,9 +140,9 @@ export async function publishJobViaServer(payload: {
       ok: false,
       httpStatus: 0,
       code: 'NETWORK_ERROR',
-      messageEn: 'Unable to reach job publishing server.',
-      messageAr: 'تعذر الاتصال بخادم نشر الطلبات.',
-      persistenceUnavailable: true,
+      messageEn: 'Unable to reach job publishing server. Please check your connection and try again.',
+      messageAr: 'تعذر الاتصال بخادم نشر الطلبات. يرجى التحقق من الاتصال والمحاولة مرة أخرى.',
+      persistenceUnavailable: false,
     };
   }
 }
@@ -166,9 +166,9 @@ export async function cancelJobViaServer(jobId: string): Promise<
       ok: false,
       httpStatus: 0,
       code: 'NETWORK_ERROR',
-      messageEn: 'Unable to reach job cancellation endpoint.',
-      messageAr: 'تعذر الاتصال بخدمة إلغاء الطلب.',
-      persistenceUnavailable: true,
+      messageEn: 'Unable to reach job cancellation endpoint. Please check your connection and try again.',
+      messageAr: 'تعذر الاتصال بخدمة إلغاء الطلب. يرجى التحقق من الاتصال والمحاولة مرة أخرى.',
+      persistenceUnavailable: false,
     };
   }
 }
@@ -199,9 +199,9 @@ export async function acceptJobViaServer(jobId: string): Promise<
       ok: false,
       httpStatus: 0,
       code: 'NETWORK_ERROR',
-      messageEn: 'Unable to reach job matching endpoint.',
-      messageAr: 'تعذر الاتصال بخدمة قبول الطلب.',
-      persistenceUnavailable: true,
+      messageEn: 'Unable to reach job matching endpoint. Please check your connection and try again.',
+      messageAr: 'تعذر الاتصال بخدمة قبول الطلب. يرجى التحقق من الاتصال والمحاولة مرة أخرى.',
+      persistenceUnavailable: false,
     };
   }
 }
@@ -234,9 +234,9 @@ export async function fetchMatchMessagesFromServer(
       ok: false,
       httpStatus: 0,
       code: 'NETWORK_ERROR',
-      messageEn: 'Unable to reach match chat server.',
-      messageAr: 'تعذر الاتصال بخدمة رسائل المحادثة.',
-      persistenceUnavailable: true,
+      messageEn: 'Unable to reach match chat server. Please check your connection and try again.',
+      messageAr: 'تعذر الاتصال بخدمة رسائل المحادثة. يرجى التحقق من الاتصال والمحاولة مرة أخرى.',
+      persistenceUnavailable: false,
     };
   }
 }
@@ -270,9 +270,9 @@ export async function sendMatchMessageViaServer(
       ok: false,
       httpStatus: 0,
       code: 'NETWORK_ERROR',
-      messageEn: 'Unable to send chat message to server.',
-      messageAr: 'تعذر إرسال الرسالة إلى الخادم.',
-      persistenceUnavailable: true,
+      messageEn: 'Unable to send chat message to server. Please check your connection and try again.',
+      messageAr: 'تعذر إرسال الرسالة إلى الخادم. يرجى التحقق من الاتصال والمحاولة مرة أخرى.',
+      persistenceUnavailable: false,
     };
   }
 }
@@ -291,9 +291,9 @@ export async function fetchMyJobsFromServer(limit = 25): Promise<
       ok: false,
       httpStatus: 0,
       code: 'NETWORK_ERROR',
-      messageEn: 'Unable to reach jobs server.',
-      messageAr: 'تعذر الاتصال بخادم الطلبات.',
-      persistenceUnavailable: true,
+      messageEn: 'Unable to reach jobs server. Please check your connection and try again.',
+      messageAr: 'تعذر الاتصال بخادم الطلبات. يرجى التحقق من الاتصال والمحاولة مرة أخرى.',
+      persistenceUnavailable: false,
     };
   }
 }
@@ -321,9 +321,9 @@ export async function fetchOpenJobsFromServer(params?: {
       ok: false,
       httpStatus: 0,
       code: 'NETWORK_ERROR',
-      messageEn: 'Unable to reach open jobs server.',
-      messageAr: 'تعذر الاتصال بخدمة الطلبات المفتوحة.',
-      persistenceUnavailable: true,
+      messageEn: 'Unable to reach open jobs server. Please check your connection and try again.',
+      messageAr: 'تعذر الاتصال بخدمة الطلبات المفتوحة. يرجى التحقق من الاتصال والمحاولة مرة أخرى.',
+      persistenceUnavailable: false,
     };
   }
 }

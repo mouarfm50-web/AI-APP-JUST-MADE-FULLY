@@ -101,9 +101,9 @@ async function requestAdminJson<T>(
       ok: false,
       httpStatus: 0,
       code: 'NETWORK_ERROR',
-      messageEn: 'Unable to reach admin backend server.',
-      messageAr: 'تعذر الاتصال بخادم الإدارة.',
-      persistenceUnavailable: true,
+      messageEn: 'Unable to reach admin backend server. Please check your connection and try again.',
+      messageAr: 'تعذر الاتصال بخادم الإدارة. يرجى التحقق من الاتصال والمحاولة مرة أخرى.',
+      persistenceUnavailable: false,
     };
   }
 }

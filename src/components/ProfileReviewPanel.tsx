@@ -104,6 +104,7 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
 
   const [cloudProfiles, setCloudProfiles] = useState<ReviewableProfileSummary[] | null>(null);
   const [cloudLoading, setCloudLoading] = useState<boolean>(false);
+  const [cloudLoadError, setCloudLoadError] = useState<string | null>(null);
   const [localRefreshTick, setLocalRefreshTick] = useState<number>(0);
   const [cloudDetails, setCloudDetails] = useState<{
     profileId: string;
@@ -127,10 +128,12 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
   useEffect(() => {
     if (!cloudAdminEnabled) {
       setCloudProfiles(null);
+      setCloudLoadError(null);
       return;
     }
     let cancelled = false;
     setCloudLoading(true);
+    setCloudLoadError(null);
     void listProfilesForReviewViaServer({
       type: typeFilter,
       status: statusFilter,
@@ -141,9 +144,11 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
       setCloudLoading(false);
       if (res.ok) {
         setCloudProfiles(res.profiles);
+        setCloudLoadError(null);
         onCloudPendingCountChange?.(res.pendingCount);
-      } else if (res.persistenceUnavailable) {
-        setCloudProfiles(null);
+      } else {
+        setCloudProfiles([]);
+        setCloudLoadError(isAr ? res.messageAr : res.messageEn);
       }
     });
     return () => {
@@ -157,9 +162,11 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
     cloudRefreshNonce,
     localRefreshTick,
     onCloudPendingCountChange,
+    isAr,
   ]);
 
   const localProfiles = useMemo<ReviewableProfileSummary[]>(() => {
+    if (cloudAdminEnabled) return [];
     const res = listProfilesForReview(state, {
       actor,
       profileType: typeFilter,
@@ -167,7 +174,7 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
       search,
     });
     return res.ok ? res.data : [];
-  }, [state, actor, typeFilter, statusFilter, search]);
+  }, [cloudAdminEnabled, state, actor, typeFilter, statusFilter, search]);
 
   const cloudProfileIds = useMemo(
     () => new Set((cloudProfiles ?? []).map((p) => p.profileId)),
@@ -175,10 +182,9 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
   );
 
   const profiles = useMemo<ReviewableProfileSummary[]>(() => {
-    if (!cloudProfiles) return localProfiles;
-    const remainder = localProfiles.filter((p) => !cloudProfileIds.has(p.profileId));
-    return [...cloudProfiles, ...remainder];
-  }, [cloudProfiles, localProfiles, cloudProfileIds]);
+    if (cloudAdminEnabled) return cloudProfiles ?? [];
+    return localProfiles;
+  }, [cloudAdminEnabled, cloudProfiles, localProfiles]);
 
   const [selectedProfileId, setSelectedProfileId] = useState<string>('');
 
@@ -472,6 +478,14 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
                 </span>
               </div>
             </div>
+            {cloudLoadError && (
+              <div
+                role="alert"
+                className="px-4 py-2.5 text-xs font-semibold text-[#B91C1C] bg-red-50 border-b border-red-200"
+              >
+                {cloudLoadError}
+              </div>
+            )}
 
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-stone-400 absolute start-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />

@@ -32,6 +32,16 @@ service cloud.firestore {
         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.accountStatus == 'ACTIVE';
     }
 
+    // Active, verified, KYC-approved service provider eligible to browse OPEN jobs (P1-04)
+    function isActiveApprovedProvider() {
+      return isVerified() &&
+        isActiveAccount() &&
+        'role' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'PROVIDER' &&
+        'kycStatus' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.kycStatus == 'APPROVED';
+    }
+
     function hasActiveAdminRecord() {
       return isVerified() &&
         isActiveAccount() &&
@@ -433,14 +443,24 @@ service cloud.firestore {
           d.updatedAt is timestamp;
       }
 
+      function isOpenJobUnexpired(d) {
+        return d.status == 'OPEN' &&
+          'expiresAt' in d &&
+          d.expiresAt is timestamp &&
+          d.expiresAt > request.time;
+      }
+
+      // SECURITY (P1-04): Direct OPEN job reads are restricted to the job owner,
+      // active KYC-approved providers (only for strictly unexpired OPEN jobs),
+      // or fully authorized platform administrators.
       allow get: if isValidId(jobId) && isSignedIn() && (
         resource.data.customerId == request.auth.uid ||
-        resource.data.status == 'OPEN' ||
+        (isOpenJobUnexpired(resource.data) && isActiveApprovedProvider()) ||
         isFullAdmin()
       );
       allow list: if isSignedIn() && (
         resource.data.customerId == request.auth.uid ||
-        resource.data.status == 'OPEN' ||
+        (isOpenJobUnexpired(resource.data) && isActiveApprovedProvider()) ||
         isFullAdmin()
       );
       // SECURITY: Clients may ONLY create DRAFT jobs with zero fees.

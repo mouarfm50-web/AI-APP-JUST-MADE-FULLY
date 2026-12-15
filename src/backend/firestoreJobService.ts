@@ -32,12 +32,43 @@ import {
 } from './firestorePaymobAdapter.ts';
 import type { ProfileReviewFirestoreClient } from './firestoreProfileReviewAdapter.ts';
 import {
+  FOUNDER_OWNERSHIP_DOC_PATH,
+  resolveAuthoritativeAdminRoleFromSnapshots,
+} from './firestoreFounderOwnership.ts';
+import {
   extractValidWalletCents,
   fromPiastresStrict,
   releaseJobReservationStrictInTx,
   toPiastresStrict,
   type ReservationDiscrepancyCode,
 } from './reservationRelease.ts';
+
+function parseStrictExpiryMs(raw: unknown): number | null {
+  if (raw === null || raw === undefined) return null;
+  if (raw instanceof Date) {
+    const ms = raw.getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if (
+    typeof raw === 'object' &&
+    'toDate' in raw &&
+    typeof (raw as { toDate?: unknown }).toDate === 'function'
+  ) {
+    try {
+      const ms = (raw as { toDate: () => Date }).toDate().getTime();
+      return Number.isFinite(ms) ? ms : null;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const ms = Date.parse(trimmed);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return null;
+}
 
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 
@@ -1808,14 +1839,26 @@ export class FirestoreJobService {
   }
 
   /**
-   * Lists OPEN jobs using composite index #3/#4 when `regionId` is specified
-   * or single-field `status == 'OPEN'` index otherwise, strictly bounded <= 50.
+   * Lists active (non-expired) OPEN jobs using composite index #3/#4 when `regionId` is
+   * specified or single-field `status == 'OPEN'` index otherwise, strictly bounded <= 50.
+   *
+   * SECURITY (P1-04):
+   * - Authorizes ONLY:
+   *   1. An active, KYC-approved provider (`role === 'PROVIDER'`, `kycStatus === 'APPROVED'`,
+   *      `accountStatus === 'ACTIVE'`), OR
+   *   2. An actively authorized full administrator (`SUPER_ADMIN` Founder or active `ADMIN`)
+   *      verified via the authoritative P0 RBAC mechanism.
+   * - Rejects ordinary customers, unapproved providers, suspended/inactive accounts,
+   *   and unauthorized administrators with HTTP 403.
+   * - Strictly excludes expired jobs (`Date.parse(expiresAt) <= nowMs`) and safely
+   *   drops any record with a missing or invalid `expiresAt` value.
    */
   async listOpenJobs(params: {
     actor: JobActorIdentity | null | undefined;
     regionId?: string;
     craftId?: string;
     limit?: number;
+    nowIso?: string;
   }): Promise<JobServiceResult<{ jobs: PublishedJobSummary[] }>> {
     if (!params.actor || !params.actor.uid || !VALID_ID_REGEX.test(params.actor.uid)) {
       return {
@@ -1827,24 +1870,146 @@ export class FirestoreJobService {
       };
     }
 
+    if (!params.actor.emailVerified) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'EMAIL_NOT_VERIFIED',
+        messageEn: 'A verified email address is required to view open jobs.',
+        messageAr: 'يجب توثيق البريد الإلكتروني أولاً لعرض الطلبات المفتوحة.',
+      };
+    }
+
+    const actorUid = params.actor.uid.trim();
+    const [userSnap, ownershipSnap, adminSnap] = await Promise.all([
+      this.db.doc(`users/${actorUid}`).get(),
+      this.db.doc(FOUNDER_OWNERSHIP_DOC_PATH).get(),
+      this.db.doc(`admins/${actorUid}`).get(),
+    ]);
+
+    const userData = userSnap.exists && userSnap.data() ? userSnap.data()! : null;
+    const isApprovedActiveProvider = Boolean(
+      userData &&
+        userData.role === 'PROVIDER' &&
+        userData.kycStatus === 'APPROVED' &&
+        userData.accountStatus === 'ACTIVE'
+    );
+
+    const adminAuthz = isApprovedActiveProvider
+      ? null
+      : resolveAuthoritativeAdminRoleFromSnapshots({
+          actor: {
+            uid: actorUid,
+            email: params.actor.email,
+            emailVerified: params.actor.emailVerified,
+          },
+          ownershipSnap,
+          actorAdminSnap: adminSnap,
+          actorUserSnap: userSnap,
+          requiredPermission: 'audit:read',
+        });
+
+    if (!isApprovedActiveProvider && (!adminAuthz || !adminAuthz.ok)) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'FORBIDDEN_OPEN_JOBS_ACCESS',
+        messageEn:
+          'Only active KYC-approved providers and authorized administrators may browse open jobs.',
+        messageAr:
+          'عرض الطلبات المفتوحة مقتصر على مقدمي الخدمة المعتمدين والنشطين ومسؤولي المنصة المعتمدين فقط.',
+      };
+    }
+
     const safeLimit = Math.min(50, Math.max(1, Math.floor(Number(params.limit ?? 25) || 25)));
     const regionId = clampString(params.regionId, 128);
     const craftId = clampString(params.craftId, 128);
-    const fallbackIso = new Date().toISOString();
-
-    let queryRef = this.db.collection('jobs').where('status', '==', 'OPEN');
-    if (regionId) {
-      queryRef = queryRef.where('regionId', '==', regionId);
-      if (craftId) {
-        queryRef = queryRef.where('craftId', '==', craftId);
-      }
-      queryRef = queryRef.orderBy('createdAt', 'desc').orderBy('__name__', 'desc');
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const nowMs = Date.parse(nowIso);
+    if (!Number.isFinite(nowMs)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_TIMESTAMP',
+        messageEn: 'Invalid reference timestamp.',
+        messageAr: 'الطابع الزمني المرجعي غير صالح.',
+      };
     }
 
-    const snap = await queryRef.limit(safeLimit).get();
-    const jobs = snap.docs
-      .map((d) => this.deserializeJob(d.id, (d.data() ?? {}) as Record<string, unknown>, fallbackIso))
-      .filter((job) => (craftId && !regionId ? job.craftId === craftId : true));
+    let baseQuery = this.db.collection('jobs').where('status', '==', 'OPEN');
+    if (regionId) {
+      baseQuery = baseQuery.where('regionId', '==', regionId);
+      if (craftId) {
+        baseQuery = baseQuery.where('craftId', '==', craftId);
+      }
+      baseQuery = baseQuery.orderBy('createdAt', 'desc').orderBy('__name__', 'desc');
+    } else {
+      // Single-field automatic index on `status` + implicit `__name__` ASC order supports
+      // deterministic cursor pagination without requiring any new composite index.
+      baseQuery = baseQuery.orderBy('__name__', 'asc');
+    }
+
+    // Bounded cursor-paginated scan (P1-04A): prevents expired OPEN jobs or unmatched
+    // `craftId` docs from consuming `safeLimit` and hiding valid unexpired jobs while
+    // keeping read fan-out strictly bounded.
+    const MAX_SCAN_PAGES = 10;
+    const MAX_SCANNED_DOCS = 500;
+    const batchSize = Math.min(50, Math.max(safeLimit, 25));
+
+    const jobs: PublishedJobSummary[] = [];
+    let scannedDocs = 0;
+    let cursorArgs: unknown[] | null = null;
+    let lastCursorDocId: string | null = null;
+
+    for (let page = 0; page < MAX_SCAN_PAGES && jobs.length < safeLimit && scannedDocs < MAX_SCANNED_DOCS; page += 1) {
+      let pageQuery = baseQuery;
+      if (cursorArgs && pageQuery.startAfter) {
+        pageQuery = pageQuery.startAfter(...cursorArgs);
+      }
+      const snap = await pageQuery.limit(batchSize).get();
+      if (snap.docs.length === 0) {
+        break;
+      }
+      scannedDocs += snap.docs.length;
+
+      for (const d of snap.docs) {
+        if (jobs.length >= safeLimit) break;
+        const raw = (d.data() ?? {}) as Record<string, unknown>;
+        const expiryMs = parseStrictExpiryMs(raw.expiresAt);
+        if (expiryMs === null || expiryMs <= nowMs) {
+          continue;
+        }
+        const job = this.deserializeJob(d.id, raw, nowIso);
+        const deserializedExpiryMs = Date.parse(job.expiresAt);
+        if (!Number.isFinite(deserializedExpiryMs) || deserializedExpiryMs <= nowMs) {
+          continue;
+        }
+        if (craftId && !regionId && job.craftId !== craftId) {
+          continue;
+        }
+        jobs.push(job);
+      }
+
+      if (snap.docs.length < batchSize || !baseQuery.startAfter) {
+        break;
+      }
+
+      const lastDoc = snap.docs[snap.docs.length - 1];
+      if (!lastDoc || lastDoc.id === lastCursorDocId) {
+        break;
+      }
+      lastCursorDocId = lastDoc.id;
+
+      if (regionId) {
+        const lastRaw = (lastDoc.data() ?? {}) as Record<string, unknown>;
+        if (lastRaw.createdAt === undefined || lastRaw.createdAt === null) {
+          break;
+        }
+        cursorArgs = [lastRaw.createdAt, lastDoc.id];
+      } else {
+        cursorArgs = [lastDoc.id];
+      }
+    }
 
     return {
       ok: true,
