@@ -1006,3 +1006,111 @@ test('Priority 2 E2E & RBAC: Provider specialty changes, reclassification decisi
     }
   });
 });
+
+test('Lock Hygiene: 30s TTL recovers abandoned locks and blocks stale lock owner from committing Phase 3 after expiry', async () => {
+  // 1. Abandoned lock whose 30s TTL has already expired recovers cleanly on retry
+  const { engine: abandonedEngine, app: abandonedApp } = buildClosureHarness();
+  abandonedEngine.seed('categories/cat_abandoned', {
+    id: 'cat_abandoned',
+    slug: 'cat-abandoned',
+    nameAr: 'فئة متروكة',
+    nameEn: 'Abandoned Lock Cat',
+    parentId: null,
+    activityApplicability: 'SERVICES',
+    isActive: true,
+    openWindowMinutes: null,
+  });
+  abandonedEngine.seed('category_deletion_locks/cat_abandoned', {
+    categoryId: 'cat_abandoned',
+    status: 'DELETING',
+    lockToken: 'crashed_process_token',
+    actorId: 'founder_uid',
+    expiresAtEpochMs: Date.now() - 5_000,
+    updatedAt: new Date('2026-12-15T10:00:00.000Z'),
+  });
+
+  await withServer(abandonedApp, async (baseUrl) => {
+    const recoveryDel = await fetch(`${baseUrl}/api/admin/categories/cat_abandoned`, {
+      method: 'DELETE',
+      headers: { Authorization: 'Bearer tok-founder' },
+    });
+    assert.equal(recoveryDel.status, 200);
+    const body = (await recoveryDel.json()) as { action: string };
+    assert.equal(body.action, 'DELETED');
+  });
+
+  // 2. Stale lock owner whose 30s TTL expired before Phase 3 commit is rejected with 409 CATEGORY_DELETION_LOCK_LOST
+  let simulatedTimeMs = Date.UTC(2026, 11, 15, 12, 0, 0);
+  const originalDateNow = Date.now;
+  try {
+    let jobsQueryCalls = 0;
+    const { engine: staleEngine, app: staleApp } = buildClosureHarness({
+      wrapDb: (inner) => ({
+        doc: (p) => inner.doc(p),
+        getAll: (...refs) => inner.getAll(...refs),
+        runTransaction: (fn) => inner.runTransaction(fn as never),
+        collectionGroup: (id) => inner.collectionGroup(id),
+        collection: (collectionPath: string) => {
+          const base = inner.collection(collectionPath);
+          if (collectionPath !== 'jobs') return base;
+          const wrapQuery = (q: ReturnType<typeof inner.collection>) => ({
+            where: (f: string, op: '==' | 'in' | '<=' | '>=' | '<' | '>', v: unknown) =>
+              wrapQuery(q.where(f, op, v) as never),
+            orderBy: (f: string, dir?: 'asc' | 'desc') =>
+              wrapQuery((q.orderBy ? q.orderBy(f, dir) : q) as never),
+            startAfter: (...vals: unknown[]) =>
+              wrapQuery((q.startAfter ? q.startAfter(...vals) : q) as never),
+            limit: (n: number) => wrapQuery((q.limit ? q.limit(n) : q) as never),
+            count: () =>
+              q.count ? q.count() : { get: async () => ({ data: () => ({ count: 0 }) }) },
+            get: async () => {
+              jobsQueryCalls += 1;
+              // Simulate a 35-second stall during Phase 2 scan (exceeding the 30s lock TTL)
+              if (jobsQueryCalls === 1) {
+                simulatedTimeMs += 35_000;
+              }
+              return q.get();
+            },
+          });
+          return wrapQuery(base);
+        },
+      }),
+    });
+    Date.now = () => simulatedTimeMs;
+
+    staleEngine.seed('categories/cat_stale_ttl', {
+      id: 'cat_stale_ttl',
+      slug: 'cat-stale-ttl',
+      nameAr: 'فئة متأخرة',
+      nameEn: 'Stale TTL Cat',
+      parentId: null,
+      activityApplicability: 'SERVICES',
+      isActive: true,
+      openWindowMinutes: null,
+    });
+
+    await withServer(staleApp, async (baseUrl) => {
+      const staleRes = await fetch(`${baseUrl}/api/admin/categories/cat_stale_ttl`, {
+        method: 'DELETE',
+        headers: { Authorization: 'Bearer tok-founder' },
+      });
+      assert.equal(staleRes.status, 409);
+      const staleBody = (await staleRes.json()) as { code: string };
+      assert.equal(staleBody.code, 'CATEGORY_DELETION_LOCK_LOST');
+
+      // Category must NOT be deleted or tombstoned by the stale lock owner
+      const catSnap = await staleEngine.doc('categories/cat_stale_ttl').get();
+      assert.equal(catSnap.exists, true);
+      const tombSnap = await staleEngine.doc('platform_settings/category_tombstones').get();
+      const deletedIds = (tombSnap.data()?.deletedIds as string[] | undefined) ?? [];
+      assert.equal(deletedIds.includes('cat_stale_ttl'), false);
+
+      // Lock cleanup releases cleanly
+      const lockSnap = await staleEngine.doc('category_deletion_locks/cat_stale_ttl').get();
+      assert.equal(lockSnap.data()?.status, 'RELEASED');
+    });
+  } finally {
+    Date.now = originalDateNow;
+  }
+});
+

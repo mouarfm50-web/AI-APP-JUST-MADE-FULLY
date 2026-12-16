@@ -4993,10 +4993,13 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             tx.get(lockRef),
           ]);
           const currentLockData = lockSnap.exists ? lockSnap.data() : undefined;
+          const lockExpiresAtMs = Number(currentLockData?.expiresAtEpochMs ?? 0);
           if (
             !currentLockData ||
             currentLockData.status !== 'DELETING' ||
-            currentLockData.lockToken !== lockToken
+            currentLockData.lockToken !== lockToken ||
+            !Number.isFinite(lockExpiresAtMs) ||
+            lockExpiresAtMs <= Date.now()
           ) {
             return {
               ok: false as const,
