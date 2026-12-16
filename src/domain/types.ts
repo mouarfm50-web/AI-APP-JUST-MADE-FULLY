@@ -134,6 +134,19 @@ export interface ServiceCategory {
   openWindowMinutes: number | null;
 }
 
+export interface CategoryReferenceReport {
+  categoryId: string;
+  total: number;
+  providersPrimary: number;
+  providersSecondary: number;
+  services: number;
+  jobs: number;
+  matches: number;
+  categoryRequests: number;
+  feeConfigs: number;
+  childCategories: number;
+}
+
 export interface MatchFeeConfig {
   id: string;
   side: FeeSide;
@@ -153,6 +166,7 @@ export interface PlatformSettings {
   broadcastFanoutLimit: number;
   defaultCustomerFeeEgp: number;
   defaultProviderFeeEgp: number;
+  defaultCommercialFeeEgp: number;
 }
 
 export interface CustomerProfile {
@@ -164,6 +178,7 @@ export interface CustomerProfile {
   email: string;
   emailVerified?: boolean;
   regionId: string;
+  defaultAddress?: string | null;
   accountStatus: AccountStatus;
   suspensionReasonVisible: string | null;
   suspensionNoteInternal: string | null;

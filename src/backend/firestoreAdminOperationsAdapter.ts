@@ -13,7 +13,7 @@
  * - Bounded, index-aligned maintenance queries (reusing verified composite indexes #9 & #13)
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   type AdminActorIdentity,
   type AdminPermission,
@@ -23,6 +23,7 @@ import type {
   ActivityType,
   AdminRole,
   CategoryChangeRequest,
+  CategoryReferenceReport,
   FeeResolverScope,
   FeeSide,
   JobActivityType,
@@ -31,14 +32,23 @@ import type {
   ProviderType,
   ServiceCategory,
 } from '../domain/types.ts';
+import {
+  generateUniqueCategoryId,
+  slugifyCategoryName,
+} from '../domain/categories.ts';
 import { createInitialMarketplaceState } from '../domain/seed.ts';
 import { runWithContentionRetry } from '../lib/shardedCounters.ts';
 import {
   getPublicPaymobConfigStatus,
   type PublicPaymobConfigStatus,
 } from './paymob.ts';
-import type { FirestoreTimestampFactory } from './firestorePaymobAdapter.ts';
 import type {
+  FirestoreDocRefLike,
+  FirestoreDocSnapshotLike,
+  FirestoreTimestampFactory,
+} from './firestorePaymobAdapter.ts';
+import type {
+  FirestoreQueryLike,
   ProfileReviewFirestoreClient,
   ProfileReviewTransactionLike,
 } from './firestoreProfileReviewAdapter.ts';
@@ -77,6 +87,7 @@ export type AdminOpResult<T> =
       code: string;
       messageEn: string;
       messageAr: string;
+      details?: unknown;
     };
 
 export interface PersistedPaymentGatewayConfig {
@@ -96,6 +107,7 @@ export interface PersistedPlatformSettingsRecord {
   minTopUpEgp: number;
   defaultCustomerFeeEgp: number;
   defaultProviderFeeEgp: number;
+  defaultCommercialFeeEgp: number;
   updatedAt: string;
   updatedBy: string;
 }
@@ -297,6 +309,26 @@ export interface FirestoreAdminOperationsBackend {
     nowIso?: string;
   }): Promise<AdminOpResult<{ updated: boolean; feeConfig: PersistedFeeConfigRecord }>>;
 
+  deleteFeeConfig(params: {
+    actor: AdminActorIdentity;
+    feeId: string;
+    nowIso?: string;
+  }): Promise<AdminOpResult<{ deleted: boolean; feeId: string }>>;
+
+  resetFeeExceptions(params: {
+    actor: AdminActorIdentity;
+    defaultCustomerFeeEgp?: number;
+    defaultProviderFeeEgp?: number;
+    defaultCommercialFeeEgp?: number;
+    nowIso?: string;
+  }): Promise<
+    AdminOpResult<{
+      resetCount: number;
+      settings: PersistedPlatformSettingsRecord;
+      feeConfigs: PersistedFeeConfigRecord[];
+    }>
+  >;
+
   updatePlatformSettings(params: {
     actor: AdminActorIdentity;
     jobOpenWindowMinutes?: number;
@@ -304,6 +336,7 @@ export interface FirestoreAdminOperationsBackend {
     minTopUpEgp?: number;
     defaultCustomerFeeEgp?: number;
     defaultProviderFeeEgp?: number;
+    defaultCommercialFeeEgp?: number;
     nowIso?: string;
   }): Promise<AdminOpResult<{ updated: boolean; settings: PersistedPlatformSettingsRecord }>>;
 
@@ -450,11 +483,52 @@ export interface FirestoreAdminOperationsBackend {
     limit?: number;
   }): Promise<AdminOpResult<{ reviews: AdminReviewRecord[] }>>;
 
+  createCategory(params: {
+    actor: AdminActorIdentity;
+    id?: string;
+    nameAr: string;
+    nameEn: string;
+    parentId?: string | null;
+    activityApplicability: ActivityType;
+    openWindowMinutes?: number | null;
+    isActive?: boolean;
+    nowIso?: string;
+  }): Promise<AdminOpResult<{ category: ServiceCategory }>>;
+
   updateCategoryConfig(params: {
     actor: AdminActorIdentity;
     categoryId: string;
+    nameAr?: string;
+    nameEn?: string;
+    parentId?: string | null;
+    activityApplicability?: ActivityType;
     isActive?: boolean;
     openWindowMinutes?: number | null;
+    nowIso?: string;
+  }): Promise<AdminOpResult<{ category: ServiceCategory }>>;
+
+  inspectCategoryReferences(params: {
+    actor: AdminActorIdentity;
+    categoryId: string;
+  }): Promise<AdminOpResult<{ categoryId: string; references: CategoryReferenceReport }>>;
+
+  deleteOrDeactivateCategory(params: {
+    actor: AdminActorIdentity;
+    categoryId: string;
+    mode?: 'DELETE' | 'DEACTIVATE';
+    nowIso?: string;
+  }): Promise<
+    AdminOpResult<{
+      action: 'DELETED' | 'DEACTIVATED';
+      categoryId: string;
+      category?: ServiceCategory;
+      references: CategoryReferenceReport;
+    }>
+  >;
+
+  reactivateCategory(params: {
+    actor: AdminActorIdentity;
+    categoryId: string;
     nowIso?: string;
   }): Promise<AdminOpResult<{ category: ServiceCategory }>>;
 
@@ -554,6 +628,79 @@ function buildFeeConfigDocId(params: {
   return raw.slice(0, 120);
 }
 
+const CATEGORY_DELETION_LOCK_TTL_MS = 30_000;
+const CATEGORY_SCAN_PAGE_SIZE = 250;
+
+function isCategoryDeletionLocked(
+  lockSnap: FirestoreDocSnapshotLike | null | undefined,
+  nowMs = Date.now()
+): boolean {
+  if (!lockSnap || !lockSnap.exists) return false;
+  const data = lockSnap.data();
+  if (!data || data.status !== 'DELETING') return false;
+  const expiresAtEpochMs = Number(data.expiresAtEpochMs ?? 0);
+  return Number.isFinite(expiresAtEpochMs) && expiresAtEpochMs > nowMs;
+}
+
+async function paginateAllCollectionDocs(
+  buildBaseQuery: () => FirestoreQueryLike,
+  pageSize = CATEGORY_SCAN_PAGE_SIZE
+): Promise<FirestoreDocSnapshotLike[]> {
+  const allDocs: FirestoreDocSnapshotLike[] = [];
+  let cursorDocId: string | null = null;
+
+  while (true) {
+    let query = buildBaseQuery();
+    if (typeof query.orderBy === 'function') {
+      query = query.orderBy('__name__', 'asc');
+    }
+    if (cursorDocId !== null) {
+      if (typeof query.startAfter !== 'function') {
+        throw new Error('Pagination requires startAfter support on Firestore query.');
+      }
+      query = query.startAfter(cursorDocId);
+    }
+    if (typeof query.limit === 'function') {
+      query = query.limit(pageSize);
+    }
+    const snap = await query.get();
+    const docs = snap.docs ?? [];
+    if (docs.length === 0) break;
+
+    allDocs.push(...docs);
+    const lastId = docs[docs.length - 1]?.id;
+    if (docs.length < pageSize) {
+      break;
+    }
+    if (!lastId || lastId === cursorDocId || typeof query.startAfter !== 'function') {
+      throw new Error('Incomplete category reference scan: pagination cursor cannot advance.');
+    }
+    cursorDocId = lastId;
+  }
+
+  return allDocs;
+}
+
+async function readDocSnapshotsChunked(
+  db: ProfileReviewFirestoreClient,
+  refs: ReadonlyArray<FirestoreDocRefLike>,
+  chunkSize = 100
+): Promise<FirestoreDocSnapshotLike[]> {
+  if (refs.length === 0) return [];
+  const results: FirestoreDocSnapshotLike[] = [];
+  for (let i = 0; i < refs.length; i += chunkSize) {
+    const chunk = refs.slice(i, i + chunkSize);
+    if (typeof db.getAll === 'function') {
+      const snaps = await db.getAll(...chunk);
+      results.push(...snaps);
+    } else {
+      const snaps = await Promise.all(chunk.map((ref) => ref.get()));
+      results.push(...snaps);
+    }
+  }
+  return results;
+}
+
 const DEFAULT_MIN_TOPUP_EGP = 20;
 const DEFAULT_MAX_TOPUP_EGP = 50_000;
 
@@ -563,6 +710,7 @@ const DEFAULT_PLATFORM_SETTINGS: Omit<PersistedPlatformSettingsRecord, 'updatedA
   minTopUpEgp: DEFAULT_MIN_TOPUP_EGP,
   defaultCustomerFeeEgp: 20,
   defaultProviderFeeEgp: 20,
+  defaultCommercialFeeEgp: 25,
 };
 
 const DEFAULT_PAYMENT_GATEWAY_CONFIG: Omit<
@@ -1068,6 +1216,15 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     const normalizedAmountEgp = fromCents(toCents(amountNum));
     const docId = buildFeeConfigDocId(params);
     const feeRef = this.db.doc(`fee_configs/${docId}`);
+    const requiresCategoryRef =
+      (params.scope === 'CATEGORY_OVERRIDE' || params.scope === 'PARENT_OVERRIDE') &&
+      Boolean(params.categoryId);
+    const catRef = requiresCategoryRef ? this.db.doc(`categories/${params.categoryId}`) : null;
+    const catLockRef = requiresCategoryRef
+      ? this.db.doc(`category_deletion_locks/${params.categoryId}`)
+      : null;
+    const tombRef = requiresCategoryRef ? this.db.doc('platform_settings/category_tombstones') : null;
+    const seedCategories = createInitialMarketplaceState(nowIso).categories;
     const auditId = `aud_fee_${shortSha256(`${docId}:${nowIso}:${normalizedAmountEgp}`, 24)}`;
     const auditRef = this.db.doc(`audit_logs/${auditId}`);
 
@@ -1077,7 +1234,39 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
           const authz = await this.verifyActorInTx(tx, params.actor, 'fees:manage');
           if (!authz.ok) return authz;
 
-          const existingSnap = await tx.get(feeRef);
+          const [existingSnap, catSnap, catLockSnap, tombSnap] = await Promise.all([
+            tx.get(feeRef),
+            catRef ? tx.get(catRef) : Promise.resolve(null),
+            catLockRef ? tx.get(catLockRef) : Promise.resolve(null),
+            tombRef ? tx.get(tombRef) : Promise.resolve(null),
+          ]);
+
+          if (requiresCategoryRef && params.categoryId) {
+            if (isCategoryDeletionLocked(catLockSnap)) {
+              return {
+                ok: false as const,
+                httpStatus: 409,
+                code: 'CATEGORY_DELETION_IN_PROGRESS',
+                messageEn: `Category "${params.categoryId}" is currently undergoing deletion verification.`,
+                messageAr: 'الفئة المختارة قيد التحقق للحذف حالياً ولا يمكن ربط قاعدة رسوم بها.',
+              };
+            }
+            const rawTombDeleted = tombSnap?.exists ? tombSnap.data()?.deletedIds : undefined;
+            const deletedIds = Array.isArray(rawTombDeleted)
+              ? rawTombDeleted.filter((x: unknown): x is string => typeof x === 'string')
+              : [];
+            const seedCat = seedCategories.find((c) => c.id === params.categoryId);
+            if (deletedIds.includes(params.categoryId) || (!(catSnap && catSnap.exists) && !seedCat)) {
+              return {
+                ok: false as const,
+                httpStatus: 404,
+                code: 'CATEGORY_NOT_FOUND',
+                messageEn: `Category "${params.categoryId}" was not found.`,
+                messageAr: 'الفئة المختارة غير موجودة أو تم حذفها.',
+              };
+            }
+          }
+
           const prevAmount = existingSnap.exists ? existingSnap.data()?.amountEgp : undefined;
 
           const record: PersistedFeeConfigRecord = {
@@ -1091,10 +1280,25 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             updatedBy: authz.actorId,
           };
 
+          const nowTs = this.toTimestamp(nowIso);
           tx.set(feeRef, {
             ...record,
-            updatedAt: this.toTimestamp(nowIso),
+            updatedAt: nowTs,
           });
+
+          // Keep global platform_settings synced whenever a global/commercial default fee row is edited
+          if (params.scope === 'GENERAL_DEFAULT' || (params.scope === 'ACTIVITY_DEFAULT' && params.side === 'CUSTOMER' && params.activityType === 'PRODUCTS_AND_GOODS')) {
+            const globalRef = this.db.doc('platform_settings/global');
+            const globalPatch: Record<string, unknown> = { updatedAt: nowTs, updatedBy: authz.actorId };
+            if (params.scope === 'GENERAL_DEFAULT' && params.side === 'CUSTOMER') {
+              globalPatch.defaultCustomerFeeEgp = normalizedAmountEgp;
+            } else if (params.scope === 'GENERAL_DEFAULT' && params.side === 'PROVIDER') {
+              globalPatch.defaultProviderFeeEgp = normalizedAmountEgp;
+            } else {
+              globalPatch.defaultCommercialFeeEgp = normalizedAmountEgp;
+            }
+            tx.set(globalRef, globalPatch, { merge: true });
+          }
 
           tx.set(auditRef, {
             id: auditId,
@@ -1103,7 +1307,7 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             targetType: 'FEE_CONFIG',
             targetId: docId,
             summary: `Updated fee ${docId} (${params.side}/${params.scope}): ${prevAmount ?? 'unset'} -> ${normalizedAmountEgp} EGP.`,
-            createdAt: this.toTimestamp(nowIso),
+            createdAt: nowTs,
           });
 
           return {
@@ -1118,6 +1322,322 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     return retryRes.value;
   }
 
+  async deleteFeeConfig(params: {
+    actor: AdminActorIdentity;
+    feeId: string;
+    nowIso?: string;
+  }): Promise<AdminOpResult<{ deleted: boolean; feeId: string }>> {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const feeId = clampString(params.feeId, 128);
+    if (!feeId || !VALID_ID_REGEX.test(feeId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_FEE_ID',
+        messageEn: 'Invalid fee configuration ID.',
+        messageAr: 'معرف قاعدة التسعير غير صالح.',
+      };
+    }
+
+    const seed = createInitialMarketplaceState();
+    const feeSnapList = await this.db.collection('fee_configs').limit(100).get();
+    const matchedDoc = feeSnapList.docs.find((d) => d.id === feeId);
+
+    const retryRes = await runWithContentionRetry(() =>
+      this.db.runTransaction(async (tx) => {
+        const authz = await this.verifyActorInTx(tx, params.actor, 'fees:manage');
+        if (!authz.ok) return authz;
+
+        const targetRef = this.db.doc(`fee_configs/${feeId}`);
+        const snap = await tx.get(targetRef);
+        const raw = snap.exists ? snap.data() : undefined;
+        const seedMatch = seed.feeConfigs.find(
+          (fc) =>
+            fc.id === feeId ||
+            buildFeeConfigDocId({
+              side: fc.side,
+              scope: fc.scope,
+              categoryId: fc.categoryId,
+              activityType: fc.activityType,
+            }) === feeId
+        );
+
+        const scope = raw?.scope ?? seedMatch?.scope;
+        if (scope !== 'CATEGORY_OVERRIDE' && scope !== 'PARENT_OVERRIDE') {
+          if (!snap.exists && !matchedDoc && !seedMatch) {
+            return {
+              ok: false as const,
+              httpStatus: 404,
+              code: 'FEE_CONFIG_NOT_FOUND',
+              messageEn: 'Fee exception rule was not found.',
+              messageAr: 'الاستثناء المخصص غير موجود.',
+            };
+          }
+          return {
+            ok: false as const,
+            httpStatus: 400,
+            code: 'CANNOT_DELETE_DEFAULT_FEE',
+            messageEn: 'Default general fee rules cannot be deleted; update their value above instead.',
+            messageAr: 'لا يمكن حذف الأسعار العامة الافتراضية؛ يمكنك تعديل قيمتها من الأعلى.',
+          };
+        }
+
+        const nowTs = this.toTimestamp(nowIso);
+        // Materialize global defaults in fee_configs if collection was empty so seed override does not resurrect
+        if (feeSnapList.docs.length === 0) {
+          const custGenRef = this.db.doc('fee_configs/fee_customer_general_default_all_all');
+          const provGenRef = this.db.doc('fee_configs/fee_provider_general_default_all_all');
+          const commRef = this.db.doc('fee_configs/fee_customer_activity_default_all_products_and_goods');
+          const [cG, pG, cA] = await Promise.all([tx.get(custGenRef), tx.get(provGenRef), tx.get(commRef)]);
+          if (!cG.exists) {
+            tx.set(custGenRef, {
+              id: 'fee_customer_general_default_all_all',
+              side: 'CUSTOMER',
+              scope: 'GENERAL_DEFAULT',
+              categoryId: null,
+              activityType: null,
+              amountEgp: seed.settings.defaultCustomerFeeEgp,
+              updatedAt: nowTs,
+              updatedBy: authz.actorId,
+            });
+          }
+          if (!pG.exists) {
+            tx.set(provGenRef, {
+              id: 'fee_provider_general_default_all_all',
+              side: 'PROVIDER',
+              scope: 'GENERAL_DEFAULT',
+              categoryId: null,
+              activityType: null,
+              amountEgp: seed.settings.defaultProviderFeeEgp,
+              updatedAt: nowTs,
+              updatedBy: authz.actorId,
+            });
+          }
+          if (!cA.exists) {
+            tx.set(commRef, {
+              id: 'fee_customer_activity_default_all_products_and_goods',
+              side: 'CUSTOMER',
+              scope: 'ACTIVITY_DEFAULT',
+              categoryId: null,
+              activityType: 'PRODUCTS_AND_GOODS',
+              amountEgp: seed.settings.defaultCommercialFeeEgp,
+              updatedAt: nowTs,
+              updatedBy: authz.actorId,
+            });
+          }
+        }
+
+        if (snap.exists) {
+          if (typeof tx.delete === 'function') {
+            tx.delete(targetRef);
+          } else {
+            tx.set(targetRef, { ...raw, deleted: true, updatedAt: nowTs }, { merge: true });
+          }
+        }
+        // Also delete legacy seed alias if different from feeId
+        if (seedMatch && seedMatch.id !== feeId) {
+          const legacyRef = this.db.doc(`fee_configs/${seedMatch.id}`);
+          if (typeof tx.delete === 'function') {
+            tx.delete(legacyRef);
+          } else {
+            tx.set(legacyRef, { deleted: true, updatedAt: nowTs }, { merge: true });
+          }
+        }
+
+        const auditId = `aud_feedel_${shortSha256(`${feeId}:${nowIso}`, 24)}`;
+        tx.set(this.db.doc(`audit_logs/${auditId}`), {
+          id: auditId,
+          actorId: authz.actorId,
+          action: 'ADMIN_FEE_EXCEPTION_DELETED',
+          targetType: 'FEE_CONFIG',
+          targetId: feeId,
+          summary: `Deleted custom fee exception ${feeId}.`,
+          createdAt: nowTs,
+        });
+
+        return {
+          ok: true as const,
+          httpStatus: 200,
+          data: { deleted: true, feeId },
+        };
+      })
+    );
+    return retryRes.value;
+  }
+
+  async resetFeeExceptions(params: {
+    actor: AdminActorIdentity;
+    defaultCustomerFeeEgp?: number;
+    defaultProviderFeeEgp?: number;
+    defaultCommercialFeeEgp?: number;
+    nowIso?: string;
+  }): Promise<
+    AdminOpResult<{
+      resetCount: number;
+      settings: PersistedPlatformSettingsRecord;
+      feeConfigs: PersistedFeeConfigRecord[];
+    }>
+  > {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const validateFee = (val: number | undefined, field: string) => {
+      if (val === undefined) return null;
+      if (!Number.isFinite(val) || val < 0 || val > MAX_FEE_AMOUNT_EGP) {
+        return `${field} must be between 0 and ${MAX_FEE_AMOUNT_EGP}.`;
+      }
+      return null;
+    };
+    const err =
+      validateFee(params.defaultCustomerFeeEgp, 'defaultCustomerFeeEgp') ??
+      validateFee(params.defaultProviderFeeEgp, 'defaultProviderFeeEgp') ??
+      validateFee(params.defaultCommercialFeeEgp, 'defaultCommercialFeeEgp');
+    if (err) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_FEE_AMOUNT',
+        messageEn: err,
+        messageAr: 'قيمة أحد الرسوم العامة غير صالحة.',
+      };
+    }
+
+    const allFeeDocs = await this.db.collection('fee_configs').limit(150).get();
+    const overrideIds = allFeeDocs.docs
+      .filter((d) => {
+        const data = d.data();
+        return (
+          data &&
+          !data.deleted &&
+          (data.scope === 'CATEGORY_OVERRIDE' || data.scope === 'PARENT_OVERRIDE')
+        );
+      })
+      .map((d) => d.id);
+
+    const settingsRef = this.db.doc('platform_settings/global');
+    const custGenRef = this.db.doc('fee_configs/fee_customer_general_default_all_all');
+    const provGenRef = this.db.doc('fee_configs/fee_provider_general_default_all_all');
+    const commRef = this.db.doc('fee_configs/fee_customer_activity_default_all_products_and_goods');
+
+    const retryRes = await runWithContentionRetry(() =>
+      this.db.runTransaction(async (tx) => {
+        const authz = await this.verifyActorInTx(tx, params.actor, 'fees:manage');
+        if (!authz.ok) return authz;
+
+        const [globalSnap, ...overrideSnaps] = await Promise.all([
+          tx.get(settingsRef),
+          ...overrideIds.map((id) => tx.get(this.db.doc(`fee_configs/${id}`))),
+        ]);
+        const current = globalSnap.exists ? globalSnap.data() ?? {} : {};
+        const nextCustomerFee = fromCents(
+          toCents(
+            params.defaultCustomerFeeEgp ??
+              Number(current.defaultCustomerFeeEgp ?? DEFAULT_PLATFORM_SETTINGS.defaultCustomerFeeEgp)
+          )
+        );
+        const nextProviderFee = fromCents(
+          toCents(
+            params.defaultProviderFeeEgp ??
+              Number(current.defaultProviderFeeEgp ?? DEFAULT_PLATFORM_SETTINGS.defaultProviderFeeEgp)
+          )
+        );
+        const nextCommercialFee = fromCents(
+          toCents(
+            params.defaultCommercialFeeEgp ??
+              Number(current.defaultCommercialFeeEgp ?? DEFAULT_PLATFORM_SETTINGS.defaultCommercialFeeEgp)
+          )
+        );
+
+        const nowTs = this.toTimestamp(nowIso);
+        const merged: PersistedPlatformSettingsRecord = {
+          jobOpenWindowMinutes: Math.round(
+            Number(current.jobOpenWindowMinutes ?? DEFAULT_PLATFORM_SETTINGS.jobOpenWindowMinutes)
+          ),
+          communicationWindowHours: Math.round(
+            Number(
+              current.communicationWindowHours ?? DEFAULT_PLATFORM_SETTINGS.communicationWindowHours
+            )
+          ),
+          minTopUpEgp: fromCents(
+            toCents(Number(current.minTopUpEgp ?? DEFAULT_PLATFORM_SETTINGS.minTopUpEgp))
+          ),
+          defaultCustomerFeeEgp: nextCustomerFee,
+          defaultProviderFeeEgp: nextProviderFee,
+          defaultCommercialFeeEgp: nextCommercialFee,
+          updatedAt: nowIso,
+          updatedBy: authz.actorId,
+        };
+
+        let resetCount = 0;
+        for (let i = 0; i < overrideIds.length; i += 1) {
+          const snap = overrideSnaps[i];
+          if (!snap?.exists) continue;
+          const ref = this.db.doc(`fee_configs/${overrideIds[i]}`);
+          if (typeof tx.delete === 'function') {
+            tx.delete(ref);
+          } else {
+            tx.set(ref, { ...snap.data(), deleted: true, updatedAt: nowTs }, { merge: true });
+          }
+          resetCount += 1;
+        }
+
+        const feeConfigs: PersistedFeeConfigRecord[] = [
+          {
+            id: 'fee_customer_general_default_all_all',
+            side: 'CUSTOMER',
+            scope: 'GENERAL_DEFAULT',
+            categoryId: null,
+            activityType: null,
+            amountEgp: nextCustomerFee,
+            updatedAt: nowIso,
+            updatedBy: authz.actorId,
+          },
+          {
+            id: 'fee_provider_general_default_all_all',
+            side: 'PROVIDER',
+            scope: 'GENERAL_DEFAULT',
+            categoryId: null,
+            activityType: null,
+            amountEgp: nextProviderFee,
+            updatedAt: nowIso,
+            updatedBy: authz.actorId,
+          },
+          {
+            id: 'fee_customer_activity_default_all_products_and_goods',
+            side: 'CUSTOMER',
+            scope: 'ACTIVITY_DEFAULT',
+            categoryId: null,
+            activityType: 'PRODUCTS_AND_GOODS',
+            amountEgp: nextCommercialFee,
+            updatedAt: nowIso,
+            updatedBy: authz.actorId,
+          },
+        ];
+
+        tx.set(custGenRef, { ...feeConfigs[0], updatedAt: nowTs });
+        tx.set(provGenRef, { ...feeConfigs[1], updatedAt: nowTs });
+        tx.set(commRef, { ...feeConfigs[2], updatedAt: nowTs });
+        tx.set(settingsRef, { ...merged, updatedAt: nowTs });
+
+        const auditId = `aud_feerst_${shortSha256(`${nowIso}:${resetCount}`, 24)}`;
+        tx.set(this.db.doc(`audit_logs/${auditId}`), {
+          id: auditId,
+          actorId: authz.actorId,
+          action: 'ADMIN_FEE_EXCEPTIONS_RESET',
+          targetType: 'FEE_CONFIG',
+          targetId: 'all_exceptions',
+          summary: `Reset ${resetCount} custom fee exceptions; applied defaults cust=${nextCustomerFee}, prov=${nextProviderFee}, commercial=${nextCommercialFee} EGP.`,
+          createdAt: nowTs,
+        });
+
+        return {
+          ok: true as const,
+          httpStatus: 200,
+          data: { resetCount, settings: merged, feeConfigs },
+        };
+      })
+    );
+    return retryRes.value;
+  }
+
   // ---------------------------------------------------------------------------
   // 4. Durable Platform Settings Update
   // ---------------------------------------------------------------------------
@@ -1129,6 +1649,7 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     minTopUpEgp?: number;
     defaultCustomerFeeEgp?: number;
     defaultProviderFeeEgp?: number;
+    defaultCommercialFeeEgp?: number;
     nowIso?: string;
   }): Promise<AdminOpResult<{ updated: boolean; settings: PersistedPlatformSettingsRecord }>> {
     const nowIso = params.nowIso ?? new Date().toISOString();
@@ -1137,7 +1658,8 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
       params.communicationWindowHours !== undefined ||
       params.minTopUpEgp !== undefined ||
       params.defaultCustomerFeeEgp !== undefined ||
-      params.defaultProviderFeeEgp !== undefined;
+      params.defaultProviderFeeEgp !== undefined ||
+      params.defaultCommercialFeeEgp !== undefined;
 
     if (!hasAnyField) {
       return {
@@ -1167,7 +1689,8 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
       validateRange(params.communicationWindowHours, 1, 168, 'communicationWindowHours') ??
       validateRange(params.minTopUpEgp, 1, 50_000, 'minTopUpEgp') ??
       validateRange(params.defaultCustomerFeeEgp, 0, MAX_FEE_AMOUNT_EGP, 'defaultCustomerFeeEgp') ??
-      validateRange(params.defaultProviderFeeEgp, 0, MAX_FEE_AMOUNT_EGP, 'defaultProviderFeeEgp');
+      validateRange(params.defaultProviderFeeEgp, 0, MAX_FEE_AMOUNT_EGP, 'defaultProviderFeeEgp') ??
+      validateRange(params.defaultCommercialFeeEgp, 0, MAX_FEE_AMOUNT_EGP, 'defaultCommercialFeeEgp');
 
     if (validationError) {
       return {
@@ -1181,6 +1704,9 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
 
     const settingsRef = this.db.doc('platform_settings/global');
     const paymentConfigRef = this.db.doc('platform_settings/payment_config');
+    const custGenRef = this.db.doc('fee_configs/fee_customer_general_default_all_all');
+    const provGenRef = this.db.doc('fee_configs/fee_provider_general_default_all_all');
+    const commRef = this.db.doc('fee_configs/fee_customer_activity_default_all_products_and_goods');
     const auditId = `aud_set_${shortSha256(`${nowIso}:${JSON.stringify(params)}`, 24)}`;
     const auditRef = this.db.doc(`audit_logs/${auditId}`);
 
@@ -1245,14 +1771,60 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
                   )
               )
             ),
+            defaultCommercialFeeEgp: fromCents(
+              toCents(
+                params.defaultCommercialFeeEgp ??
+                  Number(
+                    current.defaultCommercialFeeEgp ?? DEFAULT_PLATFORM_SETTINGS.defaultCommercialFeeEgp
+                  )
+              )
+            ),
             updatedAt: nowIso,
             updatedBy: authz.actorId,
           };
 
+          const nowTs = this.toTimestamp(nowIso);
           tx.set(settingsRef, {
             ...merged,
-            updatedAt: this.toTimestamp(nowIso),
+            updatedAt: nowTs,
           });
+
+          if (params.defaultCustomerFeeEgp !== undefined) {
+            tx.set(custGenRef, {
+              id: 'fee_customer_general_default_all_all',
+              side: 'CUSTOMER',
+              scope: 'GENERAL_DEFAULT',
+              categoryId: null,
+              activityType: null,
+              amountEgp: merged.defaultCustomerFeeEgp,
+              updatedAt: nowTs,
+              updatedBy: authz.actorId,
+            });
+          }
+          if (params.defaultProviderFeeEgp !== undefined) {
+            tx.set(provGenRef, {
+              id: 'fee_provider_general_default_all_all',
+              side: 'PROVIDER',
+              scope: 'GENERAL_DEFAULT',
+              categoryId: null,
+              activityType: null,
+              amountEgp: merged.defaultProviderFeeEgp,
+              updatedAt: nowTs,
+              updatedBy: authz.actorId,
+            });
+          }
+          if (params.defaultCommercialFeeEgp !== undefined) {
+            tx.set(commRef, {
+              id: 'fee_customer_activity_default_all_products_and_goods',
+              side: 'CUSTOMER',
+              scope: 'ACTIVITY_DEFAULT',
+              categoryId: null,
+              activityType: 'PRODUCTS_AND_GOODS',
+              amountEgp: merged.defaultCommercialFeeEgp,
+              updatedAt: nowTs,
+              updatedBy: authz.actorId,
+            });
+          }
 
           tx.set(auditRef, {
             id: auditId,
@@ -1260,8 +1832,8 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             action: 'ADMIN_PLATFORM_SETTINGS_UPDATE',
             targetType: 'PLATFORM_SETTINGS',
             targetId: 'global',
-            summary: `Updated platform settings: openWindow=${merged.jobOpenWindowMinutes}m, commWindow=${merged.communicationWindowHours}h, minTopUp=${merged.minTopUpEgp}, custFee=${merged.defaultCustomerFeeEgp}, provFee=${merged.defaultProviderFeeEgp}.`,
-            createdAt: this.toTimestamp(nowIso),
+            summary: `Updated platform settings: openWindow=${merged.jobOpenWindowMinutes}m, commWindow=${merged.communicationWindowHours}h, minTopUp=${merged.minTopUpEgp}, custFee=${merged.defaultCustomerFeeEgp}, provFee=${merged.defaultProviderFeeEgp}, commercialFee=${merged.defaultCommercialFeeEgp}.`,
+            createdAt: nowTs,
           });
 
           return {
@@ -1517,6 +2089,14 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
                     Number(
                       globalCurrent.defaultProviderFeeEgp ??
                         DEFAULT_PLATFORM_SETTINGS.defaultProviderFeeEgp
+                    )
+                  )
+                ),
+                defaultCommercialFeeEgp: fromCents(
+                  toCents(
+                    Number(
+                      globalCurrent.defaultCommercialFeeEgp ??
+                        DEFAULT_PLATFORM_SETTINGS.defaultCommercialFeeEgp
                     )
                   )
                 ),
@@ -3086,6 +3666,9 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
       defaultProviderFeeEgp: Number(
         sd.defaultProviderFeeEgp ?? DEFAULT_PLATFORM_SETTINGS.defaultProviderFeeEgp
       ),
+      defaultCommercialFeeEgp: Number(
+        sd.defaultCommercialFeeEgp ?? DEFAULT_PLATFORM_SETTINGS.defaultCommercialFeeEgp
+      ),
       updatedAt: toIsoString(sd.updatedAt, nowIso),
       updatedBy: typeof sd.updatedBy === 'string' ? sd.updatedBy : 'system',
     };
@@ -3233,30 +3816,35 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     const authz = await this.verifyActorForRead(params.actor, 'fees:manage');
     if (!authz.ok) return authz;
     const fallbackIso = new Date().toISOString();
-    const snap = await this.db.collection('fee_configs').limit(50).get();
+    const [snap, settingsSnap] = await Promise.all([
+      this.db.collection('fee_configs').limit(150).get(),
+      this.db.doc('platform_settings/global').get(),
+    ]);
     const map = new Map<string, PersistedFeeConfigRecord>();
-    const seed = createInitialMarketplaceState();
-    for (const fc of seed.feeConfigs) {
-      const docId = buildFeeConfigDocId({
-        side: fc.side,
-        scope: fc.scope,
-        categoryId: fc.categoryId,
-        activityType: fc.activityType,
-      });
-      map.set(docId, {
-        id: docId,
-        side: fc.side,
-        scope: fc.scope,
-        categoryId: fc.categoryId,
-        activityType: fc.activityType,
-        amountEgp: fc.amountEgp,
-        updatedAt: fc.updatedAt,
-        updatedBy: 'seed',
-      });
+    const activeDocs = snap.docs.filter((d) => Boolean(d.data()) && !d.data()!.deleted);
+    if (snap.docs.length === 0 && !settingsSnap.exists) {
+      const seed = createInitialMarketplaceState();
+      for (const fc of seed.feeConfigs) {
+        const docId = buildFeeConfigDocId({
+          side: fc.side,
+          scope: fc.scope,
+          categoryId: fc.categoryId,
+          activityType: fc.activityType,
+        });
+        map.set(docId, {
+          id: docId,
+          side: fc.side,
+          scope: fc.scope,
+          categoryId: fc.categoryId,
+          activityType: fc.activityType,
+          amountEgp: fc.amountEgp,
+          updatedAt: fc.updatedAt,
+          updatedBy: 'seed',
+        });
+      }
     }
-    for (const d of snap.docs) {
-      const data = d.data();
-      if (!data) continue;
+    for (const d of activeDocs) {
+      const data = d.data()!;
       map.set(d.id, {
         id: d.id,
         side: data.side === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER',
@@ -3386,19 +3974,38 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     const authz = await this.verifyActorForRead(params.actor, 'settings:manage');
     if (!authz.ok) return authz;
     const seed = createInitialMarketplaceState();
+    const [catDocs, tombSnap] = await Promise.all([
+      paginateAllCollectionDocs(() => this.db.collection('categories')),
+      this.db.doc('platform_settings/category_tombstones').get(),
+    ]);
+    const snap = { docs: catDocs };
+    const rawTombDeleted = tombSnap.exists ? tombSnap.data()?.deletedIds : undefined;
+    const deletedIds = new Set<string>(
+      Array.isArray(rawTombDeleted)
+        ? rawTombDeleted.filter((x: unknown): x is string => typeof x === 'string')
+        : []
+    );
     const map = new Map<string, ServiceCategory>();
-    for (const c of seed.categories) map.set(c.id, { ...c });
-    const snap = await this.db.collection('categories').limit(100).get();
+    for (const c of seed.categories) {
+      if (!deletedIds.has(c.id)) {
+        map.set(c.id, { ...c });
+      }
+    }
     for (const d of snap.docs) {
       const data = d.data();
-      if (!data) continue;
+      if (!data || deletedIds.has(d.id)) continue;
       const base = map.get(d.id);
       map.set(d.id, {
         id: d.id,
         slug: typeof data.slug === 'string' ? data.slug : base?.slug ?? d.id,
         nameAr: typeof data.nameAr === 'string' ? data.nameAr : base?.nameAr ?? d.id,
         nameEn: typeof data.nameEn === 'string' ? data.nameEn : base?.nameEn ?? d.id,
-        parentId: typeof data.parentId === 'string' ? data.parentId : base?.parentId ?? null,
+        parentId:
+          typeof data.parentId === 'string'
+            ? data.parentId
+            : data.parentId === null
+              ? null
+              : base?.parentId ?? null,
         activityApplicability:
           data.activityApplicability === 'SERVICES' ||
           data.activityApplicability === 'PRODUCTS_AND_GOODS' ||
@@ -3540,13 +4147,351 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     return { ok: true, httpStatus: 200, data: { reviews } };
   }
 
-  // ---------------------------------------------------------------------------
-  // 10. Authoritative Admin Workflow Writes (AUD-05)
-  // ---------------------------------------------------------------------------
+  private async computeCategoryReferences(categoryId: string): Promise<CategoryReferenceReport> {
+    const [
+      userDocs,
+      serviceDocs,
+      jobDocs,
+      matchDocs,
+      catReqDocs,
+      feeDocs,
+      catDocs,
+      tombSnap,
+    ] = await Promise.all([
+      paginateAllCollectionDocs(() => this.db.collection('users')),
+      paginateAllCollectionDocs(() =>
+        this.db.collection('provider_services').where('categoryId', '==', categoryId)
+      ),
+      paginateAllCollectionDocs(() =>
+        this.db.collection('jobs').where('craftId', '==', categoryId)
+      ),
+      paginateAllCollectionDocs(() =>
+        this.db.collection('matches').where('craftId', '==', categoryId)
+      ),
+      paginateAllCollectionDocs(() =>
+        this.db.collection('category_requests').where('targetCategoryId', '==', categoryId)
+      ),
+      paginateAllCollectionDocs(() =>
+        this.db.collection('fee_configs').where('categoryId', '==', categoryId)
+      ),
+      paginateAllCollectionDocs(() => this.db.collection('categories')),
+      this.db.doc('platform_settings/category_tombstones').get(),
+    ]);
+
+    const privRefs = userDocs.map((u) => this.db.doc(`users/${u.id}/private/info`));
+    const privSnaps = await readDocSnapshotsChunked(this.db, privRefs, 100);
+
+    let providersPrimary = 0;
+    let providersSecondary = 0;
+    for (let i = 0; i < userDocs.length; i += 1) {
+      const ud = userDocs[i].data() ?? {};
+      const pd = privSnaps[i]?.exists ? privSnaps[i].data() ?? {} : {};
+      const isProviderRecord =
+        ud.role === 'PROVIDER' || pd.providerEnabled === true || ud.providerEnabled === true;
+      if (!isProviderRecord) continue;
+      const primary =
+        typeof pd.primaryCategoryId === 'string'
+          ? pd.primaryCategoryId
+          : typeof ud.primaryCategoryId === 'string'
+            ? ud.primaryCategoryId
+            : '';
+      const secondaries = Array.isArray(pd.secondaryCategoryIds)
+        ? pd.secondaryCategoryIds.filter((x): x is string => typeof x === 'string')
+        : Array.isArray(ud.secondaryCategoryIds)
+          ? ud.secondaryCategoryIds.filter((x): x is string => typeof x === 'string')
+          : [];
+      if (primary === categoryId) providersPrimary += 1;
+      if (secondaries.includes(categoryId)) providersSecondary += 1;
+    }
+
+    const rawTombDeleted = tombSnap.exists ? tombSnap.data()?.deletedIds : undefined;
+    const deletedIds = new Set<string>(
+      Array.isArray(rawTombDeleted)
+        ? rawTombDeleted.filter((x: unknown): x is string => typeof x === 'string')
+        : []
+    );
+    const seed = createInitialMarketplaceState();
+    const catParentMap = new Map<string, string | null>();
+    for (const sc of seed.categories) {
+      if (!deletedIds.has(sc.id)) catParentMap.set(sc.id, sc.parentId);
+    }
+    for (const d of catDocs) {
+      if (!d.data() || deletedIds.has(d.id)) continue;
+      const p = d.data()!.parentId;
+      catParentMap.set(d.id, typeof p === 'string' ? p : p === null ? null : catParentMap.get(d.id) ?? null);
+    }
+    let childCategories = 0;
+    for (const [id, parentId] of catParentMap.entries()) {
+      if (id !== categoryId && parentId === categoryId) childCategories += 1;
+    }
+
+    const services = serviceDocs.filter((d) => Boolean(d.data())).length;
+    const jobs = jobDocs.filter((d) => Boolean(d.data()) && d.data()?.status !== 'DELETED').length;
+    const matches = matchDocs.filter((d) => Boolean(d.data())).length;
+    const categoryRequests = catReqDocs.filter((d) => Boolean(d.data())).length;
+    const feeConfigs = feeDocs.filter((d) => Boolean(d.data()) && !d.data()?.deleted).length;
+
+    const total =
+      providersPrimary +
+      providersSecondary +
+      services +
+      jobs +
+      matches +
+      categoryRequests +
+      feeConfigs +
+      childCategories;
+
+    return {
+      categoryId,
+      total,
+      providersPrimary,
+      providersSecondary,
+      services,
+      jobs,
+      matches,
+      categoryRequests,
+      feeConfigs,
+      childCategories,
+    };
+  }
+
+  async createCategory(params: {
+    actor: AdminActorIdentity;
+    id?: string;
+    nameAr: string;
+    nameEn: string;
+    parentId?: string | null;
+    activityApplicability: ActivityType;
+    openWindowMinutes?: number | null;
+    isActive?: boolean;
+    nowIso?: string;
+  }): Promise<AdminOpResult<{ category: ServiceCategory }>> {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const nameAr = clampString(params.nameAr, 120);
+    const nameEn = clampString(params.nameEn, 120);
+    if (!nameAr || !nameEn) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_CATEGORY_NAME',
+        messageEn: 'Both nameAr and nameEn are required.',
+        messageAr: 'الاسم العربي والاسم الإنجليزي مطلوبان للفئة.',
+      };
+    }
+    if (
+      params.activityApplicability !== 'SERVICES' &&
+      params.activityApplicability !== 'PRODUCTS_AND_GOODS' &&
+      params.activityApplicability !== 'BOTH'
+    ) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_APPLICABILITY',
+        messageEn: 'activityApplicability must be SERVICES, PRODUCTS_AND_GOODS, or BOTH.',
+        messageAr: 'نطاق الفئة غير صالح.',
+      };
+    }
+    if (
+      params.openWindowMinutes !== undefined &&
+      params.openWindowMinutes !== null &&
+      (!Number.isFinite(params.openWindowMinutes) ||
+        params.openWindowMinutes < 1 ||
+        params.openWindowMinutes > 1440)
+    ) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_WINDOW',
+        messageEn: 'openWindowMinutes must be null or between 1 and 1440.',
+        messageAr: 'مدة فتح الطلب يجب أن تكون بين دقيقة و1440 دقيقة.',
+      };
+    }
+
+    const parentId =
+      typeof params.parentId === 'string' && params.parentId.trim()
+        ? clampString(params.parentId, 128)
+        : null;
+    if (parentId && !VALID_ID_REGEX.test(parentId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_PARENT_ID',
+        messageEn: 'Invalid parentId.',
+        messageAr: 'معرف الفئة الأم غير صالح.',
+      };
+    }
+
+    const explicitId = params.id ? clampString(params.id, 128) : '';
+    if (explicitId && !VALID_ID_REGEX.test(explicitId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_CATEGORY_ID',
+        messageEn: 'Invalid category id format.',
+        messageAr: 'معرف الفئة غير صالح.',
+      };
+    }
+
+    const [catDocs, tombSnap] = await Promise.all([
+      paginateAllCollectionDocs(() => this.db.collection('categories')),
+      this.db.doc('platform_settings/category_tombstones').get(),
+    ]);
+    const seed = createInitialMarketplaceState();
+    const rawTombDeleted = tombSnap.exists ? tombSnap.data()?.deletedIds : undefined;
+    const deletedIds = new Set<string>(
+      Array.isArray(rawTombDeleted)
+        ? rawTombDeleted.filter((x: unknown): x is string => typeof x === 'string')
+        : []
+    );
+    const activeIds = new Set<string>();
+    for (const c of seed.categories) {
+      if (!deletedIds.has(c.id)) activeIds.add(c.id);
+    }
+    for (const d of catDocs) {
+      if (d.data() && !deletedIds.has(d.id)) activeIds.add(d.id);
+    }
+
+    const categoryId = explicitId || generateUniqueCategoryId(nameEn, nameAr, new Set([...activeIds, ...deletedIds]));
+    if (activeIds.has(categoryId)) {
+      return {
+        ok: false,
+        httpStatus: 409,
+        code: 'CATEGORY_ALREADY_EXISTS',
+        messageEn: `Category "${categoryId}" already exists.`,
+        messageAr: 'توجد فئة بنفس المعرف بالفعل.',
+      };
+    }
+
+    const catRef = this.db.doc(`categories/${categoryId}`);
+    const lockRef = this.db.doc(`category_deletion_locks/${categoryId}`);
+    const tombRef = this.db.doc('platform_settings/category_tombstones');
+    const parentRef = parentId ? this.db.doc(`categories/${parentId}`) : null;
+    const parentLockRef = parentId ? this.db.doc(`category_deletion_locks/${parentId}`) : null;
+    const auditId = `aud_catcrt_${shortSha256(`${categoryId}:${nowIso}`, 24)}`;
+    const auditRef = this.db.doc(`audit_logs/${auditId}`);
+
+    const retryRes = await runWithContentionRetry(() =>
+      this.db.runTransaction(async (tx) => {
+        const authz = await this.verifyActorInTx(tx, params.actor, 'settings:manage');
+        if (!authz.ok) return authz;
+        if (authz.role !== 'SUPER_ADMIN') {
+          return {
+            ok: false as const,
+            httpStatus: 403,
+            code: 'SUPER_ADMIN_REQUIRED',
+            messageEn: 'Only SUPER_ADMIN can create, modify, deactivate, or delete categories.',
+            messageAr: 'إنشاء وتعديل وتعطيل وحذف الفئات متاح للمؤسس (SUPER_ADMIN) فقط.',
+          };
+        }
+
+        const [existingSnap, lockSnap, tSnap, pSnap, pLockSnap] = await Promise.all([
+          tx.get(catRef),
+          tx.get(lockRef),
+          tx.get(tombRef),
+          parentRef ? tx.get(parentRef) : Promise.resolve(null),
+          parentLockRef ? tx.get(parentLockRef) : Promise.resolve(null),
+        ]);
+        if (isCategoryDeletionLocked(lockSnap)) {
+          return {
+            ok: false as const,
+            httpStatus: 409,
+            code: 'CATEGORY_DELETION_IN_PROGRESS',
+            messageEn: `Category "${categoryId}" is currently undergoing deletion.`,
+            messageAr: 'هذا المعرف قيد الحذف حالياً.',
+          };
+        }
+        const rawTxTombDeleted = tSnap.exists ? tSnap.data()?.deletedIds : undefined;
+        const currentDeleted: string[] = Array.isArray(rawTxTombDeleted)
+          ? rawTxTombDeleted.filter((x: unknown): x is string => typeof x === 'string')
+          : [];
+        if (existingSnap.exists && !currentDeleted.includes(categoryId)) {
+          return {
+            ok: false as const,
+            httpStatus: 409,
+            code: 'CATEGORY_ALREADY_EXISTS',
+            messageEn: `Category "${categoryId}" already exists.`,
+            messageAr: 'توجد فئة بنفس المعرف بالفعل.',
+          };
+        }
+
+        if (parentId) {
+          if (isCategoryDeletionLocked(pLockSnap)) {
+            return {
+              ok: false as const,
+              httpStatus: 409,
+              code: 'CATEGORY_DELETION_IN_PROGRESS',
+              messageEn: `Parent category "${parentId}" is currently undergoing deletion.`,
+              messageAr: 'الفئة الأم قيد التحقق للحذف حالياً ولا يمكن ربط فئة فرعية بها.',
+            };
+          }
+          const seedParent = seed.categories.find((c) => c.id === parentId);
+          const parentIsTombstoned = currentDeleted.includes(parentId);
+          if (parentIsTombstoned || (!(pSnap && pSnap.exists) && !seedParent) || parentId === categoryId) {
+            return {
+              ok: false as const,
+              httpStatus: 400,
+              code: 'PARENT_CATEGORY_NOT_FOUND',
+              messageEn: 'Selected parent category does not exist.',
+              messageAr: 'الفئة الأم المختارة غير موجودة.',
+            };
+          }
+        }
+
+        const slug = slugifyCategoryName(nameEn, nameAr) || categoryId;
+        const created: ServiceCategory = {
+          id: categoryId,
+          slug,
+          nameAr,
+          nameEn,
+          parentId,
+          activityApplicability: params.activityApplicability,
+          isActive: params.isActive !== false,
+          openWindowMinutes:
+            params.openWindowMinutes !== undefined && params.openWindowMinutes !== null
+              ? Math.round(params.openWindowMinutes)
+              : null,
+        };
+
+        const nowTs = this.toTimestamp(nowIso);
+        tx.set(catRef, {
+          ...created,
+          updatedBy: authz.actorId,
+          createdAt: nowTs,
+          updatedAt: nowTs,
+        });
+        if (currentDeleted.includes(categoryId)) {
+          tx.set(
+            tombRef,
+            {
+              deletedIds: currentDeleted.filter((id) => id !== categoryId),
+              updatedAt: nowTs,
+            },
+            { merge: true }
+          );
+        }
+        tx.set(auditRef, {
+          id: auditId,
+          actorId: authz.actorId,
+          action: 'CATEGORY_CREATED',
+          targetType: 'CATEGORY',
+          targetId: categoryId,
+          summary: `Created category ${categoryId} (${nameEn} / ${nameAr}, ${created.activityApplicability}).`,
+          createdAt: nowTs,
+        });
+
+        return { ok: true as const, httpStatus: 201, data: { category: created } };
+      })
+    );
+    return retryRes.value;
+  }
 
   async updateCategoryConfig(params: {
     actor: AdminActorIdentity;
     categoryId: string;
+    nameAr?: string;
+    nameEn?: string;
+    parentId?: string | null;
+    activityApplicability?: ActivityType;
     isActive?: boolean;
     openWindowMinutes?: number | null;
     nowIso?: string;
@@ -3560,6 +4505,21 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
         code: 'INVALID_CATEGORY_ID',
         messageEn: 'Invalid categoryId.',
         messageAr: 'معرف الفئة غير صالح.',
+      };
+    }
+
+    if (
+      params.activityApplicability !== undefined &&
+      params.activityApplicability !== 'SERVICES' &&
+      params.activityApplicability !== 'PRODUCTS_AND_GOODS' &&
+      params.activityApplicability !== 'BOTH'
+    ) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_APPLICABILITY',
+        messageEn: 'activityApplicability must be SERVICES, PRODUCTS_AND_GOODS, or BOTH.',
+        messageAr: 'نطاق الفئة غير صالح.',
       };
     }
 
@@ -3579,8 +4539,26 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
       };
     }
 
+    if (params.parentId === categoryId) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_PARENT_ID',
+        messageEn: 'A category cannot be its own parent.',
+        messageAr: 'لا يمكن أن تكون الفئة أماً لنفسها.',
+      };
+    }
+
     const seedBase = createInitialMarketplaceState().categories.find((c) => c.id === categoryId);
     const catRef = this.db.doc(`categories/${categoryId}`);
+    const lockRef = this.db.doc(`category_deletion_locks/${categoryId}`);
+    const tombRef = this.db.doc('platform_settings/category_tombstones');
+    const parentIdTrimmed =
+      typeof params.parentId === 'string' && params.parentId.trim() ? params.parentId.trim() : '';
+    const parentRef = parentIdTrimmed ? this.db.doc(`categories/${parentIdTrimmed}`) : null;
+    const parentLockRef = parentIdTrimmed
+      ? this.db.doc(`category_deletion_locks/${parentIdTrimmed}`)
+      : null;
     const auditId = `aud_cat_${shortSha256(`${categoryId}:${nowIso}`, 24)}`;
     const auditRef = this.db.doc(`audit_logs/${auditId}`);
 
@@ -3588,9 +4566,37 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
       this.db.runTransaction(async (tx) => {
         const authz = await this.verifyActorInTx(tx, params.actor, 'settings:manage');
         if (!authz.ok) return authz;
-        const snap = await tx.get(catRef);
+        if (authz.role !== 'SUPER_ADMIN') {
+          return {
+            ok: false as const,
+            httpStatus: 403,
+            code: 'SUPER_ADMIN_REQUIRED',
+            messageEn: 'Only SUPER_ADMIN can modify categories.',
+            messageAr: 'تعديل الفئات متاح للمؤسس (SUPER_ADMIN) فقط.',
+          };
+        }
+        const [snap, lockSnap, tombSnap, pSnap, pLockSnap] = await Promise.all([
+          tx.get(catRef),
+          tx.get(lockRef),
+          tx.get(tombRef),
+          parentRef ? tx.get(parentRef) : Promise.resolve(null),
+          parentLockRef ? tx.get(parentLockRef) : Promise.resolve(null),
+        ]);
+        if (isCategoryDeletionLocked(lockSnap)) {
+          return {
+            ok: false as const,
+            httpStatus: 409,
+            code: 'CATEGORY_DELETION_IN_PROGRESS',
+            messageEn: `Category "${categoryId}" is currently undergoing deletion.`,
+            messageAr: 'الفئة قيد الحذف حالياً ولا يمكن تعديلها.',
+          };
+        }
+        const rawTxTombDeleted = tombSnap.exists ? tombSnap.data()?.deletedIds : undefined;
+        const deletedIds: string[] = Array.isArray(rawTxTombDeleted)
+          ? rawTxTombDeleted.filter((x: unknown): x is string => typeof x === 'string')
+          : [];
         const existing = snap.exists ? snap.data() ?? {} : {};
-        if (!snap.exists && !seedBase) {
+        if (deletedIds.includes(categoryId) || (!snap.exists && !seedBase)) {
           return {
             ok: false as const,
             httpStatus: 404,
@@ -3600,23 +4606,70 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
           };
         }
 
+        if (parentRef && parentIdTrimmed) {
+          if (isCategoryDeletionLocked(pLockSnap)) {
+            return {
+              ok: false as const,
+              httpStatus: 409,
+              code: 'CATEGORY_DELETION_IN_PROGRESS',
+              messageEn: `Parent category "${parentIdTrimmed}" is currently undergoing deletion.`,
+              messageAr: 'الفئة الأم قيد التحقق للحذف حالياً ولا يمكن ربط فئة فرعية بها.',
+            };
+          }
+          const seedParent = createInitialMarketplaceState().categories.find(
+            (c) => c.id === parentIdTrimmed
+          );
+          if (deletedIds.includes(parentIdTrimmed) || (!(pSnap && pSnap.exists) && !seedParent)) {
+            return {
+              ok: false as const,
+              httpStatus: 400,
+              code: 'PARENT_CATEGORY_NOT_FOUND',
+              messageEn: 'Selected parent category does not exist.',
+              messageAr: 'الفئة الأم المختارة غير موجودة.',
+            };
+          }
+        }
+
+        const nextNameAr =
+          params.nameAr !== undefined
+            ? clampString(params.nameAr, 120)
+            : typeof existing.nameAr === 'string'
+              ? existing.nameAr
+              : seedBase?.nameAr ?? categoryId;
+        const nextNameEn =
+          params.nameEn !== undefined
+            ? clampString(params.nameEn, 120)
+            : typeof existing.nameEn === 'string'
+              ? existing.nameEn
+              : seedBase?.nameEn ?? categoryId;
+        if (!nextNameAr || !nextNameEn) {
+          return {
+            ok: false as const,
+            httpStatus: 400,
+            code: 'INVALID_CATEGORY_NAME',
+            messageEn: 'Category names cannot be empty.',
+            messageAr: 'اسم الفئة لا يمكن أن يكون فارغاً.',
+          };
+        }
+
         const nextCategory: ServiceCategory = {
           id: categoryId,
           slug: typeof existing.slug === 'string' ? existing.slug : seedBase?.slug ?? categoryId,
-          nameAr:
-            typeof existing.nameAr === 'string' ? existing.nameAr : seedBase?.nameAr ?? categoryId,
-          nameEn:
-            typeof existing.nameEn === 'string' ? existing.nameEn : seedBase?.nameEn ?? categoryId,
+          nameAr: nextNameAr,
+          nameEn: nextNameEn,
           parentId:
-            typeof existing.parentId === 'string'
-              ? existing.parentId
-              : seedBase?.parentId ?? null,
+            params.parentId !== undefined
+              ? params.parentId
+              : typeof existing.parentId === 'string'
+                ? existing.parentId
+                : seedBase?.parentId ?? null,
           activityApplicability:
-            existing.activityApplicability === 'SERVICES' ||
+            params.activityApplicability ??
+            (existing.activityApplicability === 'SERVICES' ||
             existing.activityApplicability === 'PRODUCTS_AND_GOODS' ||
             existing.activityApplicability === 'BOTH'
               ? existing.activityApplicability
-              : seedBase?.activityApplicability ?? 'SERVICES',
+              : seedBase?.activityApplicability ?? 'SERVICES'),
           isActive:
             typeof params.isActive === 'boolean'
               ? params.isActive
@@ -3645,7 +4698,7 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
           action: 'CATEGORY_CONFIG_UPDATED',
           targetType: 'CATEGORY',
           targetId: categoryId,
-          summary: `Updated category ${categoryId} (isActive=${nextCategory.isActive}, openWindowMinutes=${String(nextCategory.openWindowMinutes)}).`,
+          summary: `Updated category ${categoryId} (isActive=${nextCategory.isActive}, applicability=${nextCategory.activityApplicability}, openWindowMinutes=${String(nextCategory.openWindowMinutes)}).`,
           createdAt: nowTs,
         });
 
@@ -3653,6 +4706,405 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
       })
     );
     return retryRes.value;
+  }
+
+  async inspectCategoryReferences(params: {
+    actor: AdminActorIdentity;
+    categoryId: string;
+  }): Promise<AdminOpResult<{ categoryId: string; references: CategoryReferenceReport }>> {
+    const authz = await this.verifyActorForRead(params.actor, 'settings:manage');
+    if (!authz.ok) return authz;
+    if (authz.role !== 'SUPER_ADMIN') {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'SUPER_ADMIN_REQUIRED',
+        messageEn: 'Only SUPER_ADMIN can inspect category deletion references.',
+        messageAr: 'فحص ارتباطات الفئة قبل الحذف متاح للمؤسس (SUPER_ADMIN) فقط.',
+      };
+    }
+    const categoryId = clampString(params.categoryId, 128);
+    if (!categoryId || !VALID_ID_REGEX.test(categoryId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_CATEGORY_ID',
+        messageEn: 'Invalid categoryId.',
+        messageAr: 'معرف الفئة غير صالح.',
+      };
+    }
+    const references = await this.computeCategoryReferences(categoryId);
+    return { ok: true, httpStatus: 200, data: { categoryId, references } };
+  }
+
+  async deleteOrDeactivateCategory(params: {
+    actor: AdminActorIdentity;
+    categoryId: string;
+    mode?: 'DELETE' | 'DEACTIVATE';
+    nowIso?: string;
+  }): Promise<
+    AdminOpResult<{
+      action: 'DELETED' | 'DEACTIVATED';
+      categoryId: string;
+      category?: ServiceCategory;
+      references: CategoryReferenceReport;
+    }>
+  > {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const categoryId = clampString(params.categoryId, 128);
+    if (!categoryId || !VALID_ID_REGEX.test(categoryId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_CATEGORY_ID',
+        messageEn: 'Invalid categoryId.',
+        messageAr: 'معرف الفئة غير صالح.',
+      };
+    }
+    const mode = params.mode === 'DEACTIVATE' ? 'DEACTIVATE' : 'DELETE';
+    const seedBase = createInitialMarketplaceState().categories.find((c) => c.id === categoryId);
+    const catRef = this.db.doc(`categories/${categoryId}`);
+    const tombRef = this.db.doc('platform_settings/category_tombstones');
+    const lockRef = this.db.doc(`category_deletion_locks/${categoryId}`);
+    const auditId = `aud_catdel_${shortSha256(`${categoryId}:${mode}:${nowIso}`, 24)}`;
+    const auditRef = this.db.doc(`audit_logs/${auditId}`);
+
+    if (mode === 'DEACTIVATE') {
+      let references: CategoryReferenceReport;
+      try {
+        references = await this.computeCategoryReferences(categoryId);
+      } catch {
+        references = {
+          categoryId,
+          total: 0,
+          providersPrimary: 0,
+          providersSecondary: 0,
+          services: 0,
+          jobs: 0,
+          matches: 0,
+          categoryRequests: 0,
+          feeConfigs: 0,
+          childCategories: 0,
+        };
+      }
+      const retryRes = await runWithContentionRetry(() =>
+        this.db.runTransaction(async (tx) => {
+          const authz = await this.verifyActorInTx(tx, params.actor, 'settings:manage');
+          if (!authz.ok) return authz;
+          if (authz.role !== 'SUPER_ADMIN') {
+            return {
+              ok: false as const,
+              httpStatus: 403,
+              code: 'SUPER_ADMIN_REQUIRED',
+              messageEn: 'Only SUPER_ADMIN can delete or deactivate categories.',
+              messageAr: 'حذف أو تعطيل الفئات متاح للمؤسس (SUPER_ADMIN) فقط.',
+            };
+          }
+
+          const [snap, tombSnap, lockSnap] = await Promise.all([
+            tx.get(catRef),
+            tx.get(tombRef),
+            tx.get(lockRef),
+          ]);
+          const rawTxTombDeleted = tombSnap.exists ? tombSnap.data()?.deletedIds : undefined;
+          const deletedIds: string[] = Array.isArray(rawTxTombDeleted)
+            ? rawTxTombDeleted.filter((x: unknown): x is string => typeof x === 'string')
+            : [];
+          if (deletedIds.includes(categoryId) || (!snap.exists && !seedBase)) {
+            return {
+              ok: false as const,
+              httpStatus: 404,
+              code: 'CATEGORY_NOT_FOUND',
+              messageEn: `Category "${categoryId}" was not found.`,
+              messageAr: 'الفئة المطلوبة غير موجودة.',
+            };
+          }
+          if (isCategoryDeletionLocked(lockSnap)) {
+            return {
+              ok: false as const,
+              httpStatus: 409,
+              code: 'CATEGORY_DELETION_IN_PROGRESS',
+              messageEn: `Category "${categoryId}" is currently locked for deletion verification.`,
+              messageAr: 'الفئة قيد الحذف حالياً، يرجى الانتظار قليلاً ثم إعادة المحاولة.',
+            };
+          }
+
+          const nowTs = this.toTimestamp(nowIso);
+          const existing = snap.exists ? snap.data() ?? {} : {};
+          const deactivated: ServiceCategory = {
+            id: categoryId,
+            slug: typeof existing.slug === 'string' ? existing.slug : seedBase?.slug ?? categoryId,
+            nameAr: typeof existing.nameAr === 'string' ? existing.nameAr : seedBase?.nameAr ?? categoryId,
+            nameEn: typeof existing.nameEn === 'string' ? existing.nameEn : seedBase?.nameEn ?? categoryId,
+            parentId:
+              typeof existing.parentId === 'string'
+                ? existing.parentId
+                : existing.parentId === null
+                  ? null
+                  : seedBase?.parentId ?? null,
+            activityApplicability:
+              existing.activityApplicability === 'SERVICES' ||
+              existing.activityApplicability === 'PRODUCTS_AND_GOODS' ||
+              existing.activityApplicability === 'BOTH'
+                ? existing.activityApplicability
+                : seedBase?.activityApplicability ?? 'SERVICES',
+            isActive: false,
+            openWindowMinutes:
+              typeof existing.openWindowMinutes === 'number'
+                ? existing.openWindowMinutes
+                : existing.openWindowMinutes === null
+                  ? null
+                  : seedBase?.openWindowMinutes ?? null,
+          };
+
+          tx.set(catRef, {
+            ...deactivated,
+            updatedBy: authz.actorId,
+            updatedAt: nowTs,
+          });
+          tx.set(auditRef, {
+            id: auditId,
+            actorId: authz.actorId,
+            action: 'CATEGORY_DEACTIVATED',
+            targetType: 'CATEGORY',
+            targetId: categoryId,
+            summary: `Deactivated category ${categoryId} (${references.total} existing references preserved).`,
+            createdAt: nowTs,
+          });
+
+          return {
+            ok: true as const,
+            httpStatus: 200,
+            data: { action: 'DEACTIVATED' as const, categoryId, category: deactivated, references },
+          };
+        })
+      );
+      return retryRes.value;
+    }
+
+    // Two-phase locked hard-delete protocol:
+    // Phase 1: Acquire exclusive deletion lock transactionally so all reference-creating writers
+    // abort via OCC or reject with 409 CATEGORY_DELETION_IN_PROGRESS before Phase 2 starts.
+    const lockToken = `del_${randomBytes(12).toString('hex')}`;
+    const phase1Res = await runWithContentionRetry(() =>
+      this.db.runTransaction(async (tx) => {
+        const authz = await this.verifyActorInTx(tx, params.actor, 'settings:manage');
+        if (!authz.ok) return authz;
+        if (authz.role !== 'SUPER_ADMIN') {
+          return {
+            ok: false as const,
+            httpStatus: 403,
+            code: 'SUPER_ADMIN_REQUIRED',
+            messageEn: 'Only SUPER_ADMIN can delete or deactivate categories.',
+            messageAr: 'حذف أو تعطيل الفئات متاح للمؤسس (SUPER_ADMIN) فقط.',
+          };
+        }
+
+        const [snap, tombSnap, lockSnap] = await Promise.all([
+          tx.get(catRef),
+          tx.get(tombRef),
+          tx.get(lockRef),
+        ]);
+        const rawTxTombDeleted = tombSnap.exists ? tombSnap.data()?.deletedIds : undefined;
+        const deletedIds: string[] = Array.isArray(rawTxTombDeleted)
+          ? rawTxTombDeleted.filter((x: unknown): x is string => typeof x === 'string')
+          : [];
+        if (deletedIds.includes(categoryId) || (!snap.exists && !seedBase)) {
+          return {
+            ok: false as const,
+            httpStatus: 404,
+            code: 'CATEGORY_NOT_FOUND',
+            messageEn: `Category "${categoryId}" was not found.`,
+            messageAr: 'الفئة المطلوبة غير موجودة.',
+          };
+        }
+        if (isCategoryDeletionLocked(lockSnap)) {
+          return {
+            ok: false as const,
+            httpStatus: 409,
+            code: 'CATEGORY_DELETION_IN_PROGRESS',
+            messageEn: `Another deletion check is already running for category "${categoryId}".`,
+            messageAr: 'عملية فحص وحذف لهذه الفئة قيد التنفيذ بالفعل.',
+          };
+        }
+
+        const nowTs = this.toTimestamp(nowIso);
+        tx.set(lockRef, {
+          categoryId,
+          status: 'DELETING',
+          lockToken,
+          actorId: authz.actorId,
+          expiresAtEpochMs: Date.now() + CATEGORY_DELETION_LOCK_TTL_MS,
+          updatedAt: nowTs,
+        });
+        return { ok: true as const, httpStatus: 200, data: { lockToken } };
+      })
+    );
+
+    if (!phase1Res.value.ok) {
+      return phase1Res.value;
+    }
+
+    let committed = false;
+    try {
+      // Phase 2: Full paginated reference scan (fail closed on any query/pagination error)
+      let references: CategoryReferenceReport;
+      try {
+        references = await this.computeCategoryReferences(categoryId);
+      } catch {
+        return {
+          ok: false,
+          httpStatus: 503,
+          code: 'CATEGORY_REFERENCE_SCAN_FAILED',
+          messageEn: `Unable to verify all references for category "${categoryId}". Hard deletion aborted safely; deactivate/archive instead.`,
+          messageAr: 'تعذر التحقق الكامل من كافة ارتباطات الفئة. تم إلغاء الحذف النهائي حفاظاً على سلامة البيانات؛ يمكنك التعطيل بدلاً من ذلك.',
+        };
+      }
+
+      if (references.total > 0) {
+        return {
+          ok: false,
+          httpStatus: 409,
+          code: 'CATEGORY_HAS_REFERENCES',
+          messageEn: `Cannot permanently delete category "${categoryId}" because ${references.total} existing record(s) reference it. Deactivate/archive it instead.`,
+          messageAr: `لا يمكن حذف الفئة نهائياً لوجود ${references.total} سجل مرتبط بها. يمكنك تعطيلها بدلاً من الحذف.`,
+          details: { references },
+        };
+      }
+
+      // Phase 3: Commit delete + tombstone atomically only if our exclusive lockToken is still held
+      const phase3Res = await runWithContentionRetry(() =>
+        this.db.runTransaction(async (tx) => {
+          const authz = await this.verifyActorInTx(tx, params.actor, 'settings:manage');
+          if (!authz.ok) return authz;
+          if (authz.role !== 'SUPER_ADMIN') {
+            return {
+              ok: false as const,
+              httpStatus: 403,
+              code: 'SUPER_ADMIN_REQUIRED',
+              messageEn: 'Only SUPER_ADMIN can delete or deactivate categories.',
+              messageAr: 'حذف أو تعطيل الفئات متاح للمؤسس (SUPER_ADMIN) فقط.',
+            };
+          }
+
+          const [snap, tombSnap, lockSnap] = await Promise.all([
+            tx.get(catRef),
+            tx.get(tombRef),
+            tx.get(lockRef),
+          ]);
+          const currentLockData = lockSnap.exists ? lockSnap.data() : undefined;
+          if (
+            !currentLockData ||
+            currentLockData.status !== 'DELETING' ||
+            currentLockData.lockToken !== lockToken
+          ) {
+            return {
+              ok: false as const,
+              httpStatus: 409,
+              code: 'CATEGORY_DELETION_LOCK_LOST',
+              messageEn: `Deletion lock for category "${categoryId}" expired or was superseded. Please retry.`,
+              messageAr: 'انتهت صلاحية قفل التحقق للحذف. يرجى المحاولة مرة أخرى.',
+            };
+          }
+
+          const rawTxTombDeleted = tombSnap.exists ? tombSnap.data()?.deletedIds : undefined;
+          const deletedIds: string[] = Array.isArray(rawTxTombDeleted)
+            ? rawTxTombDeleted.filter((x: unknown): x is string => typeof x === 'string')
+            : [];
+          if (deletedIds.includes(categoryId) || (!snap.exists && !seedBase)) {
+            return {
+              ok: false as const,
+              httpStatus: 404,
+              code: 'CATEGORY_NOT_FOUND',
+              messageEn: `Category "${categoryId}" was not found.`,
+              messageAr: 'الفئة المطلوبة غير موجودة.',
+            };
+          }
+
+          const nowTs = this.toTimestamp(nowIso);
+          const existing = snap.exists ? snap.data() ?? {} : {};
+          if (snap.exists && typeof tx.delete === 'function') {
+            tx.delete(catRef);
+          } else if (snap.exists) {
+            tx.set(catRef, { ...existing, isActive: false, updatedAt: nowTs }, { merge: true });
+          }
+
+          const nextDeletedIds = Array.from(new Set([...deletedIds, categoryId]));
+          tx.set(
+            tombRef,
+            {
+              deletedIds: nextDeletedIds,
+              updatedAt: nowTs,
+              updatedBy: authz.actorId,
+            },
+            { merge: true }
+          );
+          tx.set(lockRef, {
+            categoryId,
+            status: 'DELETED',
+            lockToken: null,
+            actorId: authz.actorId,
+            expiresAtEpochMs: 0,
+            updatedAt: nowTs,
+          });
+          tx.set(auditRef, {
+            id: auditId,
+            actorId: authz.actorId,
+            action: 'CATEGORY_DELETED',
+            targetType: 'CATEGORY',
+            targetId: categoryId,
+            summary: `Permanently deleted unreferenced category ${categoryId}.`,
+            createdAt: nowTs,
+          });
+
+          return {
+            ok: true as const,
+            httpStatus: 200,
+            data: { action: 'DELETED' as const, categoryId, references },
+          };
+        })
+      );
+      if (phase3Res.value.ok) {
+        committed = true;
+      }
+      return phase3Res.value;
+    } finally {
+      if (!committed) {
+        try {
+          await runWithContentionRetry(() =>
+            this.db.runTransaction(async (tx) => {
+              const lockSnap = await tx.get(lockRef);
+              const ld = lockSnap.exists ? lockSnap.data() : undefined;
+              if (ld && ld.status === 'DELETING' && ld.lockToken === lockToken) {
+                tx.set(lockRef, {
+                  categoryId,
+                  status: 'RELEASED',
+                  lockToken: null,
+                  actorId: ld.actorId ?? params.actor.uid,
+                  expiresAtEpochMs: 0,
+                  updatedAt: this.toTimestamp(new Date().toISOString()),
+                });
+              }
+            })
+          );
+        } catch {
+          // TTL auto-expires lock if cleanup fails transiently
+        }
+      }
+    }
+  }
+
+  async reactivateCategory(params: {
+    actor: AdminActorIdentity;
+    categoryId: string;
+    nowIso?: string;
+  }): Promise<AdminOpResult<{ category: ServiceCategory }>> {
+    return this.updateCategoryConfig({
+      actor: params.actor,
+      categoryId: params.categoryId,
+      isActive: true,
+      nowIso: params.nowIso,
+    });
   }
 
   async decideCategoryRequest(params: {
@@ -3675,6 +5127,8 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     }
 
     const reqRef = this.db.doc(`category_requests/${requestId}`);
+    const tombRef = this.db.doc('platform_settings/category_tombstones');
+    const seedCategories = createInitialMarketplaceState(nowIso).categories;
     const adminNote = clampString(params.adminNote, 400) || null;
     const auditId = `aud_catreq_${shortSha256(`${requestId}:${params.approve}:${nowIso}`, 24)}`;
     const auditRef = this.db.doc(`audit_logs/${auditId}`);
@@ -3705,8 +5159,63 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
         }
 
         const providerId = String(rd.providerId ?? '');
+        const targetCat = String(rd.targetCategoryId ?? '').trim();
         const privRef = this.db.doc(`users/${providerId}/private/info`);
-        const privSnap = await tx.get(privRef);
+        const needsTargetCategoryCheck =
+          params.approve &&
+          Boolean(targetCat) &&
+          (rd.requestType === 'ADD_SECONDARY' || rd.requestType === 'CHANGE_PRIMARY');
+
+        const [privSnap, targetCatSnap, targetLockSnap, tombSnap] = await Promise.all([
+          tx.get(privRef),
+          needsTargetCategoryCheck ? tx.get(this.db.doc(`categories/${targetCat}`)) : Promise.resolve(null),
+          needsTargetCategoryCheck
+            ? tx.get(this.db.doc(`category_deletion_locks/${targetCat}`))
+            : Promise.resolve(null),
+          needsTargetCategoryCheck ? tx.get(tombRef) : Promise.resolve(null),
+        ]);
+
+        if (needsTargetCategoryCheck) {
+          if (isCategoryDeletionLocked(targetLockSnap)) {
+            return {
+              ok: false as const,
+              httpStatus: 409,
+              code: 'CATEGORY_DELETION_IN_PROGRESS',
+              messageEn: `Target category "${targetCat}" is currently locked for deletion.`,
+              messageAr: 'الفئة المستهدفة قيد الحذف حالياً ولا يمكن اعتماد الطلب.',
+            };
+          }
+          const rawTombDeleted = tombSnap?.exists ? tombSnap.data()?.deletedIds : undefined;
+          const deletedIds = Array.isArray(rawTombDeleted)
+            ? rawTombDeleted.filter((x: unknown): x is string => typeof x === 'string')
+            : [];
+          const seedCat = seedCategories.find((c) => c.id === targetCat);
+          if (
+            deletedIds.includes(targetCat) ||
+            (!(targetCatSnap && targetCatSnap.exists) && !seedCat)
+          ) {
+            return {
+              ok: false as const,
+              httpStatus: 404,
+              code: 'CATEGORY_NOT_FOUND',
+              messageEn: `Target category "${targetCat}" no longer exists.`,
+              messageAr: 'الفئة المستهدفة لم تعد موجودة.',
+            };
+          }
+          const catData = targetCatSnap?.exists ? targetCatSnap.data() ?? {} : {};
+          const catIsActive =
+            typeof catData.isActive === 'boolean' ? catData.isActive : seedCat?.isActive ?? true;
+          if (!catIsActive) {
+            return {
+              ok: false as const,
+              httpStatus: 400,
+              code: 'CATEGORY_INACTIVE',
+              messageEn: `Target category "${targetCat}" is currently inactive.`,
+              messageAr: 'الفئة المستهدفة معطلة حالياً.',
+            };
+          }
+        }
+
         const nowTs = this.toTimestamp(nowIso);
         const nextStatus: 'APPROVED' | 'REJECTED' = params.approve ? 'APPROVED' : 'REJECTED';
 
@@ -3716,7 +5225,6 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
           let secondaries = Array.isArray(pd.secondaryCategoryIds)
             ? pd.secondaryCategoryIds.filter((x): x is string => typeof x === 'string')
             : [];
-          const targetCat = String(rd.targetCategoryId ?? '');
           if (rd.requestType === 'ADD_SECONDARY' && targetCat && targetCat !== primary) {
             if (!secondaries.includes(targetCat)) secondaries = [...secondaries, targetCat];
           } else if (rd.requestType === 'REMOVE_SECONDARY') {
@@ -3940,7 +5448,8 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
 
         const providerId = String(rd.providerId ?? '');
         const userRef = this.db.doc(`users/${providerId}`);
-        const userSnap = await tx.get(userRef);
+        const privRef = this.db.doc(`users/${providerId}/private/info`);
+        const [userSnap, privSnap] = await Promise.all([tx.get(userRef), tx.get(privRef)]);
         const nowTs = this.toTimestamp(nowIso);
         const nextStatus: 'APPROVED' | 'REJECTED' = params.approve ? 'APPROVED' : 'REJECTED';
 
@@ -3954,6 +5463,20 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             },
             { merge: true }
           );
+          if (
+            typeof rd.storefrontPhotoUrl === 'string' &&
+            rd.storefrontPhotoUrl.trim().length > 0 &&
+            privSnap.exists
+          ) {
+            tx.set(
+              privRef,
+              {
+                storefrontPhotoUrl: rd.storefrontPhotoUrl.trim(),
+                updatedAt: nowTs,
+              },
+              { merge: true }
+            );
+          }
         }
 
         tx.set(

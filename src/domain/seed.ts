@@ -65,7 +65,7 @@ export const ADOPTED_REGIONS: AdminRegion[] = [
 ];
 
 /**
- * 10 Adopted SERVICES Starter Categories (Blueprint §M / Founder Addendum §3.1)
+ * 10 Adopted Starter Categories (Blueprint §M / Founder Addendum §3.1 — Plumbing supports BOTH)
  * plus realistic subcategories and a hybrid electrical supplies category to exercise
  * parent-override and BOTH-activity fee resolution paths.
  */
@@ -76,7 +76,7 @@ export const ADOPTED_CATEGORIES: ServiceCategory[] = [
     nameAr: 'سباكة',
     nameEn: 'Plumbing',
     parentId: null,
-    activityApplicability: 'SERVICES',
+    activityApplicability: 'BOTH',
     isActive: true,
     openWindowMinutes: null,
   },
@@ -210,6 +210,7 @@ export function createInitialMarketplaceState(nowIso: string = new Date().toISOS
       broadcastFanoutLimit: 50,
       defaultCustomerFeeEgp: 20,
       defaultProviderFeeEgp: 20,
+      defaultCommercialFeeEgp: 25,
     },
     regions: ADOPTED_REGIONS,
     categories: ADOPTED_CATEGORIES,

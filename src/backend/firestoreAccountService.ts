@@ -20,6 +20,10 @@ import {
   resolveStoredKycDocumentReference,
   validateSubmittedKycObjectPath,
 } from '../domain/kycMedia.ts';
+import {
+  isProviderModeCompatibleWithCategory,
+  requiresStorefrontForProviderType,
+} from '../domain/categories.ts';
 import type {
   AccountStatus,
   ActivityType,
@@ -81,6 +85,17 @@ export type AccountServiceResult<T> =
       messageAr: string;
     };
 
+function isCategoryDeletionLockedSnap(
+  lockSnap: { exists: boolean; data(): Record<string, unknown> | undefined } | null | undefined,
+  nowMs = Date.now()
+): boolean {
+  if (!lockSnap || !lockSnap.exists) return false;
+  const data = lockSnap.data();
+  if (!data || data.status !== 'DELETING') return false;
+  const expiresAtEpochMs = Number(data.expiresAtEpochMs ?? 0);
+  return Number.isFinite(expiresAtEpochMs) && expiresAtEpochMs > nowMs;
+}
+
 export interface CloudProviderProfileSnapshot {
   id: string;
   displayName: string;
@@ -110,6 +125,7 @@ export interface CloudAccountProfileSnapshot {
   email: string;
   displayName: string;
   phone: string;
+  defaultAddress: string | null;
   regionId: string;
   role: 'CUSTOMER' | 'PROVIDER';
   accountStatus: AccountStatus;
@@ -425,6 +441,10 @@ export class FirestoreAccountService {
       email,
       displayName,
       phone,
+      defaultAddress:
+        typeof privateData.defaultAddress === 'string' && privateData.defaultAddress.trim()
+          ? privateData.defaultAddress.trim()
+          : null,
       regionId,
       role,
       accountStatus,
@@ -636,11 +656,12 @@ export class FirestoreAccountService {
     const refNow = nowIso ?? new Date().toISOString();
     const defaults = createInitialMarketplaceState();
 
-    const [settingsSnap, feesSnap, categoriesSnap, regionsSnap] = await Promise.all([
+    const [settingsSnap, feesSnap, categoriesSnap, regionsSnap, tombSnap] = await Promise.all([
       this.db.doc('platform_settings/global').get(),
       this.db.collection('fee_configs').limit(100).get(),
       this.db.collection('categories').limit(100).get(),
       this.db.collection('regions').limit(100).get(),
+      this.db.doc('platform_settings/category_tombstones').get(),
     ]);
 
     const rawSettings = settingsSnap.exists ? settingsSnap.data() ?? {} : {};
@@ -676,41 +697,55 @@ export class FirestoreAccountService {
         rawSettings.defaultProviderFeeEgp >= 0
           ? Number(rawSettings.defaultProviderFeeEgp)
           : defaults.settings.defaultProviderFeeEgp,
+      defaultCommercialFeeEgp:
+        typeof rawSettings.defaultCommercialFeeEgp === 'number' &&
+        Number.isFinite(rawSettings.defaultCommercialFeeEgp) &&
+        rawSettings.defaultCommercialFeeEgp >= 0
+          ? Number(rawSettings.defaultCommercialFeeEgp)
+          : defaults.settings.defaultCommercialFeeEgp,
     };
 
+    const activeFeeDocs = feesSnap.docs.filter((d) => Boolean(d.data()) && !d.data()!.deleted);
     const feeConfigs: MatchFeeConfig[] =
-      feesSnap.docs.length > 0
-        ? feesSnap.docs
-            .filter((d) => Boolean(d.data()))
-            .map((d) => {
-              const fd = d.data()!;
-              return {
-                id: d.id,
-                side: fd.side === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER',
-                scope:
-                  fd.scope === 'CATEGORY_OVERRIDE' ||
-                  fd.scope === 'PARENT_OVERRIDE' ||
-                  fd.scope === 'ACTIVITY_DEFAULT'
-                    ? fd.scope
-                    : 'GENERAL_DEFAULT',
-                categoryId: typeof fd.categoryId === 'string' ? fd.categoryId : null,
-                activityType:
-                  fd.activityType === 'SERVICES' || fd.activityType === 'PRODUCTS_AND_GOODS'
-                    ? fd.activityType
-                    : null,
-                amountEgp: Number(fd.amountEgp ?? 20),
-                updatedAt: toIsoString(fd.updatedAt, refNow),
-              };
-            })
-        : defaults.feeConfigs;
+      feesSnap.docs.length === 0 && !settingsSnap.exists
+        ? defaults.feeConfigs
+        : activeFeeDocs.map((d) => {
+            const fd = d.data()!;
+            return {
+              id: d.id,
+              side: fd.side === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER',
+              scope:
+                fd.scope === 'CATEGORY_OVERRIDE' ||
+                fd.scope === 'PARENT_OVERRIDE' ||
+                fd.scope === 'ACTIVITY_DEFAULT'
+                  ? fd.scope
+                  : 'GENERAL_DEFAULT',
+              categoryId: typeof fd.categoryId === 'string' ? fd.categoryId : null,
+              activityType:
+                fd.activityType === 'SERVICES' || fd.activityType === 'PRODUCTS_AND_GOODS'
+                  ? fd.activityType
+                  : null,
+              amountEgp: Number(fd.amountEgp ?? 20),
+              updatedAt: toIsoString(fd.updatedAt, refNow),
+            };
+          });
+
+    const rawTombDeleted = tombSnap.exists ? tombSnap.data()?.deletedIds : undefined;
+    const deletedCategoryIds = new Set<string>(
+      Array.isArray(rawTombDeleted)
+        ? rawTombDeleted.filter((x: unknown): x is string => typeof x === 'string')
+        : []
+    );
 
     const categoryMap = new Map<string, ServiceCategory>();
     for (const defCat of defaults.categories) {
-      categoryMap.set(defCat.id, { ...defCat });
+      if (!deletedCategoryIds.has(defCat.id)) {
+        categoryMap.set(defCat.id, { ...defCat });
+      }
     }
     for (const doc of categoriesSnap.docs) {
       const cd = doc.data();
-      if (!cd) continue;
+      if (!cd || deletedCategoryIds.has(doc.id)) continue;
       const base = categoryMap.get(doc.id);
       const rawApplicability = cd.activityApplicability ?? cd.activityType;
       categoryMap.set(doc.id, {
@@ -1426,10 +1461,7 @@ export class FirestoreAccountService {
       };
     }
 
-    const requiresStorefront =
-      providerType === 'SHOP_STORE' ||
-      providerType === 'TRADER_MERCHANT' ||
-      providerType === 'HYBRID';
+    const requiresStorefront = requiresStorefrontForProviderType(providerType);
     if (requiresStorefront && !rawStorefront) {
       return {
         ok: false,
@@ -1472,16 +1504,126 @@ export class FirestoreAccountService {
     const walletRef = this.db.doc(`wallets/${actor.uid}`);
     const adminRef = this.db.doc(`admins/${actor.uid}`);
     const founderRef = this.db.doc(FOUNDER_OWNERSHIP_DOC_PATH);
+    const categoryRef = this.db.doc(`categories/${primaryCategoryId}`);
+    const categoryLockRef = this.db.doc(`category_deletion_locks/${primaryCategoryId}`);
+    const secondaryCatRefs = secondaryCategoryIds.map((secId) => ({
+      secId,
+      catRef: this.db.doc(`categories/${secId}`),
+      lockRef: this.db.doc(`category_deletion_locks/${secId}`),
+    }));
+    const tombRef = this.db.doc('platform_settings/category_tombstones');
+    const seedCategories = createInitialMarketplaceState(nowIso).categories;
 
     const retryRes = await runWithContentionRetry(() =>
       this.db.runTransaction<AccountServiceResult<CloudAccountProfileSnapshot>>(async (tx) => {
-        const [userSnap, privateSnap, walletSnap, adminSnap, founderSnap] = await Promise.all([
+        const [
+          userSnap,
+          privateSnap,
+          walletSnap,
+          adminSnap,
+          founderSnap,
+          categorySnap,
+          categoryLockSnap,
+          tombSnap,
+          ...secondarySnaps
+        ] = await Promise.all([
           tx.get(userRef),
           tx.get(privateRef),
           tx.get(walletRef),
           tx.get(adminRef),
           tx.get(founderRef),
+          tx.get(categoryRef),
+          tx.get(categoryLockRef),
+          tx.get(tombRef),
+          ...secondaryCatRefs.flatMap((entry) => [tx.get(entry.catRef), tx.get(entry.lockRef)]),
         ]);
+
+        if (isCategoryDeletionLockedSnap(categoryLockSnap)) {
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: 'CATEGORY_DELETION_IN_PROGRESS',
+            messageEn: `Primary category "${primaryCategoryId}" is currently undergoing deletion verification.`,
+            messageAr: 'التخصص الأساسي المختار قيد التحقق للحذف حالياً.',
+          };
+        }
+
+        const rawTombDeleted = tombSnap.exists ? tombSnap.data()?.deletedIds : undefined;
+        const deletedIds = Array.isArray(rawTombDeleted)
+          ? rawTombDeleted.filter((x: unknown): x is string => typeof x === 'string')
+          : [];
+        const seedCat = seedCategories.find((c) => c.id === primaryCategoryId);
+        if (deletedIds.includes(primaryCategoryId) || (!categorySnap.exists && !seedCat)) {
+          return {
+            ok: false,
+            httpStatus: 404,
+            code: 'CATEGORY_NOT_FOUND',
+            messageEn: `Primary category "${primaryCategoryId}" was not found.`,
+            messageAr: 'التخصص الأساسي المختار غير موجود أو تم حذفه.',
+          };
+        }
+        const catData = categorySnap.exists ? categorySnap.data() ?? {} : {};
+        const catIsActive =
+          typeof catData.isActive === 'boolean' ? catData.isActive : seedCat?.isActive ?? true;
+        if (!catIsActive) {
+          return {
+            ok: false,
+            httpStatus: 400,
+            code: 'CATEGORY_INACTIVE',
+            messageEn: 'Selected primary category is currently inactive.',
+            messageAr: 'التخصص الأساسي المختار معطل حالياً.',
+          };
+        }
+        for (let idx = 0; idx < secondaryCatRefs.length; idx += 1) {
+          const secId = secondaryCatRefs[idx].secId;
+          const secCatSnap = secondarySnaps[idx * 2];
+          const secLockSnap = secondarySnaps[idx * 2 + 1];
+          if (isCategoryDeletionLockedSnap(secLockSnap)) {
+            return {
+              ok: false,
+              httpStatus: 409,
+              code: 'CATEGORY_DELETION_IN_PROGRESS',
+              messageEn: `Secondary category "${secId}" is currently undergoing deletion verification.`,
+              messageAr: 'أحد التخصصات الفرعية قيد التحقق للحذف حالياً.',
+            };
+          }
+          const secSeed = seedCategories.find((c) => c.id === secId);
+          if (deletedIds.includes(secId) || (!secCatSnap.exists && !secSeed)) {
+            return {
+              ok: false,
+              httpStatus: 404,
+              code: 'CATEGORY_NOT_FOUND',
+              messageEn: `Secondary category "${secId}" was not found.`,
+              messageAr: 'أحد التخصصات الفرعية المختارة غير موجود أو تم حذفه.',
+            };
+          }
+          const secData = secCatSnap.exists ? secCatSnap.data() ?? {} : {};
+          const secActive =
+            typeof secData.isActive === 'boolean' ? secData.isActive : secSeed?.isActive ?? true;
+          if (!secActive) {
+            return {
+              ok: false,
+              httpStatus: 400,
+              code: 'CATEGORY_INACTIVE',
+              messageEn: `Secondary category "${secId}" is currently inactive.`,
+              messageAr: 'أحد التخصصات الفرعية المختارة معطل حالياً.',
+            };
+          }
+        }
+        const rawCatApp = catData.activityApplicability ?? catData.activityType;
+        const catApplicability: ActivityType =
+          rawCatApp === 'SERVICES' || rawCatApp === 'PRODUCTS_AND_GOODS' || rawCatApp === 'BOTH'
+            ? rawCatApp
+            : seedCat?.activityApplicability ?? 'SERVICES';
+        if (!isProviderModeCompatibleWithCategory(providerType, activityType, catApplicability)) {
+          return {
+            ok: false,
+            httpStatus: 400,
+            code: 'PROVIDER_MODE_CATEGORY_MISMATCH',
+            messageEn: `Provider mode (${providerType}/${activityType}) is not compatible with category "${primaryCategoryId}" (${catApplicability}).`,
+            messageAr: 'نوع الحساب وطريقة الشغل المختارة غير متوافقة مع التخصص الأساسي المختار.',
+          };
+        }
 
         const existingUser = userSnap.exists ? userSnap.data() ?? {} : {};
         const existingStatus = normalizeAccountStatus(existingUser.accountStatus);
@@ -1876,10 +2018,30 @@ export class FirestoreAccountService {
     const userRef = this.db.doc(`users/${actor.uid}`);
     const privateRef = this.db.doc(`users/${actor.uid}/private/info`);
     const reqRef = this.db.doc(`category_requests/${requestId}`);
+    const catRef = this.db.doc(`categories/${targetCategoryId}`);
+    const catLockRef = this.db.doc(`category_deletion_locks/${targetCategoryId}`);
+    const tombRef = this.db.doc('platform_settings/category_tombstones');
+    const seedCategories = createInitialMarketplaceState(nowIso).categories;
+
+    const existingReqsSnap = await this.db
+      .collection('category_requests')
+      .where('providerId', '==', actor.uid)
+      .limit(30)
+      .get();
+    const candidatePendingRefs = existingReqsSnap.docs
+      .filter((d) => d.data()?.status === 'PENDING_REVIEW')
+      .map((d) => this.db.doc(`category_requests/${d.id}`));
 
     const retryRes = await runWithContentionRetry(() =>
       this.db.runTransaction<AccountServiceResult<{ request: CategoryChangeRequest }>>(async (tx) => {
-        const [userSnap, privSnap] = await Promise.all([tx.get(userRef), tx.get(privateRef)]);
+        const [userSnap, privSnap, catSnap, catLockSnap, tombSnap, ...pendingSnaps] = await Promise.all([
+          tx.get(userRef),
+          tx.get(privateRef),
+          tx.get(catRef),
+          tx.get(catLockRef),
+          tx.get(tombRef),
+          ...candidatePendingRefs.map((ref) => tx.get(ref)),
+        ]);
         const u = userSnap.exists ? userSnap.data() ?? {} : {};
         const p = privSnap.exists ? privSnap.data() ?? {} : {};
         if (u.role !== 'PROVIDER' && p.providerEnabled !== true) {
@@ -1897,6 +2059,83 @@ export class FirestoreAccountService {
             'submit category change requests',
             'إرسال طلبات تعديل التخصص'
           );
+        }
+
+        if (isCategoryDeletionLockedSnap(catLockSnap)) {
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: 'CATEGORY_DELETION_IN_PROGRESS',
+            messageEn: `Category "${targetCategoryId}" is currently undergoing deletion verification.`,
+            messageAr: 'الفئة المختارة قيد التحقق للحذف حالياً ولا يمكن تقديم طلب عليها.',
+          };
+        }
+
+        const rawTombDeleted = tombSnap.exists ? tombSnap.data()?.deletedIds : undefined;
+        const deletedIds = Array.isArray(rawTombDeleted)
+          ? rawTombDeleted.filter((x: unknown): x is string => typeof x === 'string')
+          : [];
+        const seedCat = seedCategories.find((c) => c.id === targetCategoryId);
+        if (deletedIds.includes(targetCategoryId) || (!catSnap.exists && !seedCat)) {
+          return {
+            ok: false,
+            httpStatus: 404,
+            code: 'CATEGORY_NOT_FOUND',
+            messageEn: `Category "${targetCategoryId}" was not found.`,
+            messageAr: 'الفئة المستهدفة غير موجودة.',
+          };
+        }
+        const catData = catSnap.exists ? catSnap.data() ?? {} : {};
+        const catIsActive =
+          typeof catData.isActive === 'boolean' ? catData.isActive : seedCat?.isActive ?? true;
+        if (!catIsActive && params.requestType !== 'REMOVE_SECONDARY') {
+          return {
+            ok: false,
+            httpStatus: 400,
+            code: 'CATEGORY_INACTIVE',
+            messageEn: 'Cannot select an inactive category.',
+            messageAr: 'لا يمكن اختيار فئة معطلة حالياً.',
+          };
+        }
+
+        const currentPrimary = typeof p.primaryCategoryId === 'string' ? p.primaryCategoryId : '';
+        if (params.requestType === 'CHANGE_PRIMARY' && targetCategoryId === currentPrimary) {
+          return {
+            ok: false,
+            httpStatus: 400,
+            code: 'SAME_PRIMARY_CATEGORY',
+            messageEn: 'Target category is already your primary category.',
+            messageAr: 'الفئة المختارة هي تخصصك الأساسي الحالي بالفعل.',
+          };
+        }
+        if (params.requestType === 'ADD_SECONDARY' && targetCategoryId === currentPrimary) {
+          return {
+            ok: false,
+            httpStatus: 400,
+            code: 'CATEGORY_ALREADY_PRIMARY',
+            messageEn: 'Target category is already your primary category.',
+            messageAr: 'الفئة المختارة هي تخصصك الأساسي بالفعل ولا يمكن إضافتها كفرعية.',
+          };
+        }
+
+        for (const pSnap of pendingSnaps) {
+          const pd = pSnap.exists ? pSnap.data() : undefined;
+          if (!pd || pd.status !== 'PENDING_REVIEW') continue;
+          const existingType =
+            pd.requestType === 'CHANGE_PRIMARY' || pd.requestType === 'CHANGE_PRIMARY_CATEGORY'
+              ? 'CHANGE_PRIMARY'
+              : pd.requestType === 'REMOVE_SECONDARY' || pd.requestType === 'REMOVE_SECONDARY_CATEGORY'
+                ? 'REMOVE_SECONDARY'
+                : 'ADD_SECONDARY';
+          if (existingType === params.requestType) {
+            return {
+              ok: false,
+              httpStatus: 409,
+              code: 'PENDING_CATEGORY_REQUEST_EXISTS',
+              messageEn: 'You already have a pending category request of this type under admin review.',
+              messageAr: 'لديك طلب تعديل تخصص من نفس النوع قيد المراجعة حالياً عند الإدارة.',
+            };
+          }
         }
 
         const record: CategoryChangeRequest = {
@@ -1990,13 +2229,59 @@ export class FirestoreAccountService {
         }
 
         const existing = svcSnap.exists ? svcSnap.data() ?? {} : {};
+        const effectiveCategoryId =
+          (params.categoryId && params.categoryId.trim()) ||
+          (typeof existing.categoryId === 'string' && existing.categoryId) ||
+          (typeof p.primaryCategoryId === 'string' && p.primaryCategoryId) ||
+          'cat_plumbing';
+
+        const [catSnap, catLockSnap, tombSnap] = await Promise.all([
+          tx.get(this.db.doc(`categories/${effectiveCategoryId}`)),
+          tx.get(this.db.doc(`category_deletion_locks/${effectiveCategoryId}`)),
+          tx.get(this.db.doc('platform_settings/category_tombstones')),
+        ]);
+        if (isCategoryDeletionLockedSnap(catLockSnap)) {
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: 'CATEGORY_DELETION_IN_PROGRESS',
+            messageEn: `Category "${effectiveCategoryId}" is currently undergoing deletion verification.`,
+            messageAr: 'الفئة المختارة قيد التحقق للحذف حالياً ولا يمكن حفظ خدمة عليها.',
+          };
+        }
+        const rawTombDeleted = tombSnap.exists ? tombSnap.data()?.deletedIds : undefined;
+        const deletedIds = Array.isArray(rawTombDeleted)
+          ? rawTombDeleted.filter((x: unknown): x is string => typeof x === 'string')
+          : [];
+        const seedCat = createInitialMarketplaceState(nowIso).categories.find(
+          (c) => c.id === effectiveCategoryId
+        );
+        if (deletedIds.includes(effectiveCategoryId) || (!catSnap.exists && !seedCat)) {
+          return {
+            ok: false,
+            httpStatus: 404,
+            code: 'CATEGORY_NOT_FOUND',
+            messageEn: `Category "${effectiveCategoryId}" was not found.`,
+            messageAr: 'الفئة المختارة غير موجودة أو تم حذفها.',
+          };
+        }
+        const catData = catSnap.exists ? catSnap.data() ?? {} : {};
+        const catIsActive =
+          typeof catData.isActive === 'boolean' ? catData.isActive : seedCat?.isActive ?? true;
+        if (params.isActive && !catIsActive) {
+          return {
+            ok: false,
+            httpStatus: 400,
+            code: 'CATEGORY_INACTIVE',
+            messageEn: `Category "${effectiveCategoryId}" is currently inactive.`,
+            messageAr: 'الفئة المختارة معطلة حالياً.',
+          };
+        }
+
         const listing: ProviderServiceListing = {
           id: serviceId,
           providerId: actor.uid,
-          categoryId:
-            (params.categoryId && params.categoryId.trim()) ||
-            (typeof existing.categoryId === 'string' && existing.categoryId) ||
-            (typeof p.primaryCategoryId === 'string' ? p.primaryCategoryId : 'cat_plumbing'),
+          categoryId: effectiveCategoryId,
           titleAr:
             (params.titleAr && params.titleAr.trim()) ||
             (typeof existing.titleAr === 'string' && existing.titleAr) ||
@@ -2081,11 +2366,34 @@ export class FirestoreAccountService {
     const userRef = this.db.doc(`users/${actor.uid}`);
     const privRef = this.db.doc(`users/${actor.uid}/private/info`);
     const reqRef = this.db.doc(`reclassification_requests/${requestId}`);
+    const tombRef = this.db.doc('platform_settings/category_tombstones');
+    const seedCategories = createInitialMarketplaceState(nowIso).categories;
+
+    const existingReclassSnap = await this.db
+      .collection('reclassification_requests')
+      .where('providerId', '==', actor.uid)
+      .limit(30)
+      .get();
+    const openReclassRefs = existingReclassSnap.docs
+      .filter((d) => {
+        const st = d.data()?.status;
+        return (
+          st === 'PENDING_REVIEW' ||
+          st === 'AWAITING_PROVIDER_CONFIRMATION' ||
+          st === 'AWAITING_PROVIDER_CONSENT'
+        );
+      })
+      .map((d) => this.db.doc(`reclassification_requests/${d.id}`));
 
     const retryRes = await runWithContentionRetry(() =>
       this.db.runTransaction<AccountServiceResult<{ request: ProviderReclassificationRequest }>>(
         async (tx) => {
-          const [userSnap, privSnap] = await Promise.all([tx.get(userRef), tx.get(privRef)]);
+          const [userSnap, privSnap, tombSnap, ...openSnaps] = await Promise.all([
+            tx.get(userRef),
+            tx.get(privRef),
+            tx.get(tombRef),
+            ...openReclassRefs.map((ref) => tx.get(ref)),
+          ]);
           const u = userSnap.exists ? userSnap.data() ?? {} : {};
           const p = privSnap.exists ? privSnap.data() ?? {} : {};
           if (u.role !== 'PROVIDER' && p.providerEnabled !== true) {
@@ -2104,6 +2412,70 @@ export class FirestoreAccountService {
               'إرسال طلبات إعادة التصنيف'
             );
           }
+
+          for (const os of openSnaps) {
+            const st = os.exists ? os.data()?.status : undefined;
+            if (
+              st === 'PENDING_REVIEW' ||
+              st === 'AWAITING_PROVIDER_CONFIRMATION' ||
+              st === 'AWAITING_PROVIDER_CONSENT'
+            ) {
+              return {
+                ok: false,
+                httpStatus: 409,
+                code: 'PENDING_RECLASSIFICATION_EXISTS',
+                messageEn: 'You already have an open account classification request under review.',
+                messageAr: 'لديك طلب تعديل نوع حساب قيد المراجعة حالياً عند الإدارة.',
+              };
+            }
+          }
+
+          const primaryCategoryId =
+            typeof p.primaryCategoryId === 'string' && p.primaryCategoryId
+              ? p.primaryCategoryId
+              : 'cat_plumbing';
+          const [primaryCatSnap, primaryLockSnap] = await Promise.all([
+            tx.get(this.db.doc(`categories/${primaryCategoryId}`)),
+            tx.get(this.db.doc(`category_deletion_locks/${primaryCategoryId}`)),
+          ]);
+          if (isCategoryDeletionLockedSnap(primaryLockSnap)) {
+            return {
+              ok: false,
+              httpStatus: 409,
+              code: 'CATEGORY_DELETION_IN_PROGRESS',
+              messageEn: `Primary category "${primaryCategoryId}" is currently undergoing deletion verification.`,
+              messageAr: 'التخصص الأساسي قيد التحقق للحذف حالياً.',
+            };
+          }
+          const rawTombDeleted = tombSnap.exists ? tombSnap.data()?.deletedIds : undefined;
+          const deletedIds = Array.isArray(rawTombDeleted)
+            ? rawTombDeleted.filter((x: unknown): x is string => typeof x === 'string')
+            : [];
+          const seedCat = seedCategories.find((c) => c.id === primaryCategoryId);
+          if (!deletedIds.includes(primaryCategoryId) && (primaryCatSnap.exists || seedCat)) {
+            const catData = primaryCatSnap.exists ? primaryCatSnap.data() ?? {} : {};
+            const rawCatApp = catData.activityApplicability ?? catData.activityType;
+            const catApp: ActivityType =
+              rawCatApp === 'SERVICES' || rawCatApp === 'PRODUCTS_AND_GOODS' || rawCatApp === 'BOTH'
+                ? rawCatApp
+                : seedCat?.activityApplicability ?? 'BOTH';
+            if (
+              !isProviderModeCompatibleWithCategory(
+                targetProviderType,
+                targetActivityType,
+                catApp
+              )
+            ) {
+              return {
+                ok: false,
+                httpStatus: 400,
+                code: 'PROVIDER_MODE_CATEGORY_MISMATCH',
+                messageEn: `Target classification (${targetProviderType}/${targetActivityType}) is incompatible with primary category (${catApp}).`,
+                messageAr: 'نوع الحساب المطلوب غير متوافق مع تخصصك الأساسي الحالي.',
+              };
+            }
+          }
+
           const existingStorefront =
             typeof p.storefrontPhotoUrl === 'string' && p.storefrontPhotoUrl.trim()
               ? p.storefrontPhotoUrl.trim()
@@ -2115,7 +2487,7 @@ export class FirestoreAccountService {
               httpStatus: 400,
               code: 'STOREFRONT_PHOTO_REQUIRED',
               messageEn: 'Storefront photo is required for shop, trader, or hybrid classification.',
-              messageAr: 'صورة واجهة المحل مطلوبة لإعادة التصنيف إلى محل أو تاجر أو هجين.',
+              messageAr: 'صورة واجهة المحل مطلوبة لتحويل نوع الحساب إلى محل أو هجين.',
             };
           }
 

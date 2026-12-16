@@ -1,11 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Gift,
+  Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
   ShieldOff,
+  Trash2,
   Wallet,
+  X,
 } from 'lucide-react';
 import type {
   AccountStatus,
@@ -14,6 +18,7 @@ import type {
   AdminRole,
   AuditLogEntry,
   CategoryChangeRequest,
+  CategoryReferenceReport,
   CorrectionFieldKey,
   FeeResolverScope,
   FeeSide,
@@ -51,6 +56,7 @@ import {
 import { ConfirmDialog } from './ConfirmDialog';
 import { ProfileReviewPanel } from './ProfileReviewPanel';
 import { AdminRolesPanel } from './AdminRolesPanel';
+import { isCustomFeeException } from '../domain/fees';
 import { canAccessAdminConsole, isSyntheticDemoAccountId } from '../lib/clientSessionGuard';
 import {
   adjustWalletViaServer,
@@ -141,14 +147,43 @@ interface AdminWorkspaceProps {
     categoryId: string | null;
     activityType: JobActivityType | null;
     amountEgp: number;
-  }) => void;
+  }) => Promise<void> | void;
+  onDeleteFeeConfig?: (feeId: string) => Promise<void> | void;
+  onResetFeeExceptions?: (defaults?: {
+    defaultCustomerFeeEgp?: number;
+    defaultProviderFeeEgp?: number;
+    defaultCommercialFeeEgp?: number;
+  }) => Promise<void> | void;
+  onCreateCategory?: (payload: {
+    nameAr: string;
+    nameEn: string;
+    parentId: string | null;
+    activityApplicability: ActivityType;
+    openWindowMinutes: number | null;
+  }) => Promise<{ ok: boolean; message?: string } | void> | void;
   onUpdateCategory: (payload: {
     categoryId: string;
+    nameAr?: string;
+    nameEn?: string;
+    parentId?: string | null;
     activityApplicability: ActivityType;
     openWindowMinutes: number | null;
     isActive: boolean;
-  }) => void;
-  onUpdateSettings: (payload: Partial<PlatformSettings>) => void;
+  }) => Promise<{ ok: boolean; message?: string } | void> | void;
+  onDeleteOrDeactivateCategory?: (payload: {
+    categoryId: string;
+    mode: 'delete' | 'deactivate';
+  }) => Promise<
+    | {
+        ok: boolean;
+        action?: 'DELETED' | 'DEACTIVATED';
+        references?: CategoryReferenceReport;
+        message?: string;
+      }
+    | void
+  > | void;
+  onReactivateCategory?: (categoryId: string) => Promise<{ ok: boolean; message?: string } | void> | void;
+  onUpdateSettings: (payload: Partial<PlatformSettings>) => Promise<void> | void;
   onDecideCategoryRequest: (
     requestId: string,
     decision: 'APPROVED' | 'REJECTED',
@@ -201,6 +236,14 @@ type PendingConfirm =
       name: string;
       visibleReason: string;
       internalNote: string;
+    }
+  | {
+      kind: 'RESET_FEE_EXCEPTIONS';
+    }
+  | {
+      kind: 'DELETE_CATEGORY';
+      categoryId: string;
+      categoryName: string;
     };
 
 export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
@@ -221,7 +264,12 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   onReviewKyc,
   onSetAccountStatus,
   onUpsertFeeConfig,
+  onDeleteFeeConfig,
+  onResetFeeExceptions,
+  onCreateCategory,
   onUpdateCategory,
+  onDeleteOrDeactivateCategory,
+  onReactivateCategory,
   onUpdateSettings,
   onDecideCategoryRequest,
   onDecideReclassification,
@@ -258,16 +306,31 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
     const pendingCustomers = state.customers.filter(
       (c) => (c.profileReviewStatus ?? 'APPROVED') === 'PENDING_REVIEW'
     ).length;
+    const pendingCats = isProfileReviewOnly
+      ? 0
+      : state.categoryRequests.filter((r) => r.status === 'PENDING_REVIEW').length;
+    const pendingReclasses = isProfileReviewOnly
+      ? 0
+      : state.reclassificationRequests.filter((r) => r.status === 'PENDING_REVIEW').length;
     return {
       pendingTotal:
         cloudAdminEnabled && cloudPendingCount !== null
           ? cloudPendingCount
-          : pendingProviders + pendingCustomers,
+          : pendingProviders + pendingCustomers + pendingCats + pendingReclasses,
       pendingProviders,
       pendingCustomers,
       recordedDecisions: (state.profileReviews ?? []).length,
     };
-  }, [state.providers, state.customers, state.profileReviews, cloudAdminEnabled, cloudPendingCount]);
+  }, [
+    state.providers,
+    state.customers,
+    state.profileReviews,
+    state.categoryRequests,
+    state.reclassificationRequests,
+    isProfileReviewOnly,
+    cloudAdminEnabled,
+    cloudPendingCount,
+  ]);
 
   const visibleTabs = useMemo(() => {
     if (isProfileReviewOnly) {
@@ -309,12 +372,43 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   const [acpRoleFilter, setAcpRoleFilter] = useState<'ALL' | 'CUSTOMER' | 'PROVIDER'>('ALL');
   const [acpStatusFilter, setAcpStatusFilter] = useState<'ALL' | AccountStatus>('ALL');
 
-  // Fee Config state
+  // Global Default Fees + Custom Exception Form state
+  const [defaultCustFeeInput, setDefaultCustFeeInput] = useState(
+    String(state.settings.defaultCustomerFeeEgp ?? 15)
+  );
+  const [defaultProvFeeInput, setDefaultProvFeeInput] = useState(
+    String(state.settings.defaultProviderFeeEgp ?? 25)
+  );
+  const [defaultCommFeeInput, setDefaultCommFeeInput] = useState(
+    String(state.settings.defaultCommercialFeeEgp ?? 25)
+  );
+  const [showAddExceptionForm, setShowAddExceptionForm] = useState(false);
   const [feeSide, setFeeSide] = useState<FeeSide>('CUSTOMER');
-  const [feeScope, setFeeScope] = useState<FeeResolverScope>('CATEGORY_OVERRIDE');
+  const [feeScope, setFeeScope] = useState<'CATEGORY_OVERRIDE' | 'PARENT_OVERRIDE'>('CATEGORY_OVERRIDE');
   const [feeCategoryId, setFeeCategoryId] = useState<string>('cat_plumbing');
-  const [feeActivityType, setFeeActivityType] = useState<JobActivityType>('SERVICES');
   const [feeAmount, setFeeAmount] = useState<string>('35');
+
+  // Category Hierarchy CRUD state (SUPER_ADMIN only)
+  const [showNewCatForm, setShowNewCatForm] = useState(false);
+  const [newCatNameAr, setNewCatNameAr] = useState('');
+  const [newCatNameEn, setNewCatNameEn] = useState('');
+  const [newCatParentId, setNewCatParentId] = useState<string>('');
+  const [newCatApplicability, setNewCatApplicability] = useState<ActivityType>('SERVICES');
+  const [newCatOpenWin, setNewCatOpenWin] = useState<string>('');
+  const [newCatError, setNewCatError] = useState<string | null>(null);
+  const [catCrudBusy, setCatCrudBusy] = useState(false);
+
+  const [editingCatId, setEditingCatId] = useState<string | null>(null);
+  const [editCatNameAr, setEditCatNameAr] = useState('');
+  const [editCatNameEn, setEditCatNameEn] = useState('');
+  const [editCatParentId, setEditCatParentId] = useState<string>('');
+  const [editCatApplicability, setEditCatApplicability] = useState<ActivityType>('SERVICES');
+  const [editCatOpenWin, setEditCatOpenWin] = useState<string>('');
+  const [catConflictModal, setCatConflictModal] = useState<{
+    category: ServiceCategory;
+    references: CategoryReferenceReport;
+    message?: string;
+  } | null>(null);
 
   // Platform Settings state (re-synced with authoritative global settings)
   const [openWinInput, setOpenWinInput] = useState(String(state.settings.jobOpenWindowMinutes));
@@ -359,6 +453,15 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   const [payCfgMaxTopUp, setPayCfgMaxTopUp] = useState('50000');
   const [payCfgBusy, setPayCfgBusy] = useState(false);
 
+  const authoritativeDefaultCustomerFee =
+    cloudOverview?.settings?.defaultCustomerFeeEgp ?? state.settings.defaultCustomerFeeEgp ?? 15;
+  const authoritativeDefaultProviderFee =
+    cloudOverview?.settings?.defaultProviderFeeEgp ?? state.settings.defaultProviderFeeEgp ?? 25;
+  const authoritativeDefaultCommercialFee =
+    cloudOverview?.settings?.defaultCommercialFeeEgp ??
+    state.settings.defaultCommercialFeeEgp ??
+    25;
+
   useEffect(() => {
     setOpenWinInput(
       String(cloudOverview?.settings?.jobOpenWindowMinutes ?? state.settings.jobOpenWindowMinutes)
@@ -369,7 +472,17 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
     );
     setMinTopUpInput(String(authoritativeMinTopUpEgp));
     setPayCfgMinTopUp(String(authoritativeMinTopUpEgp));
-  }, [state.settings, cloudOverview?.settings, authoritativeMinTopUpEgp]);
+    setDefaultCustFeeInput(String(authoritativeDefaultCustomerFee));
+    setDefaultProvFeeInput(String(authoritativeDefaultProviderFee));
+    setDefaultCommFeeInput(String(authoritativeDefaultCommercialFee));
+  }, [
+    state.settings,
+    cloudOverview?.settings,
+    authoritativeMinTopUpEgp,
+    authoritativeDefaultCustomerFee,
+    authoritativeDefaultProviderFee,
+    authoritativeDefaultCommercialFee,
+  ]);
 
   const [reconcileNoteByPayment, setReconcileNoteByPayment] = useState<Record<string, string>>({});
   const [reconcilingPaymentId, setReconcilingPaymentId] = useState<string | null>(null);
@@ -383,6 +496,18 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
         setCloudOverview(overviewRes);
       }
 
+      if (tab === 'profile_review') {
+        const [catReqRes, reclassRes, catRes, accRes] = await Promise.all([
+          fetchAdminCategoryRequestsFromServer(50),
+          fetchAdminReclassificationsFromServer(50),
+          fetchAdminCategoriesFromServer(),
+          fetchAdminAccountsFromServer({ limit: 100 }),
+        ]);
+        if (catReqRes.ok) setCloudCategoryRequests(catReqRes.requests);
+        if (reclassRes.ok) setCloudReclassifications(reclassRes.requests);
+        if (catRes.ok) setCloudCategories(catRes.categories);
+        if (accRes.ok) setCloudAccounts(accRes.accounts);
+      }
       if (tab === 'accounts' || tab === 'ops') {
         const accRes = await fetchAdminAccountsFromServer({ limit: 100 });
         if (accRes.ok) setCloudAccounts(accRes.accounts);
@@ -396,17 +521,13 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
         if (catRes.ok) setCloudCategories(catRes.categories);
       }
       if (tab === 'ops') {
-        const [promoRes, catReqRes, reclassRes, revRes, sfRes, payCfgRes] = await Promise.all([
+        const [promoRes, revRes, sfRes, payCfgRes] = await Promise.all([
           fetchAdminPromotionsFromServer({ limit: 50 }),
-          fetchAdminCategoryRequestsFromServer(50),
-          fetchAdminReclassificationsFromServer(50),
           fetchAdminReviewsFromServer(50),
           fetchAdminShortfallsFromServer(50),
           fetchAdminPaymentConfigFromServer(),
         ]);
         if (promoRes.ok) setCloudPromotions(promoRes.promotions);
-        if (catReqRes.ok) setCloudCategoryRequests(catReqRes.requests);
-        if (reclassRes.ok) setCloudReclassifications(reclassRes.requests);
         if (revRes.ok) setCloudReviews(revRes.reviews);
         if (sfRes.ok) setCloudShortfalls(sfRes.shortfalls);
         if (payCfgRes.ok) {
@@ -484,26 +605,12 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
     }
   }, [cloudAdminEnabled, promoUserId]);
 
-  // Admin-Initiated Reclassification form state
-  const [showProposeReclass, setShowProposeReclass] = useState(false);
-  const [proposeProviderId, setProposeProviderId] = useState<string>(state.providers[0]?.id ?? '');
-  const [proposeProvType, setProposeProvType] = useState<ProviderType>('HYBRID');
-  const [proposeActType, setProposeActType] = useState<ActivityType>('BOTH');
-  const [proposeReason, setProposeReason] = useState('');
-  const [proposeError, setProposeError] = useState<string | null>(null);
-
-  // Per-request decision notes
-  const [catDecisionNotes, setCatDecisionNotes] = useState<Record<string, string>>({});
-  const [reclassDecisionNotes, setReclassDecisionNotes] = useState<Record<string, string>>({});
-
   // Audit search
   const [auditQuery, setAuditQuery] = useState('');
 
   // Bounded client pagination limits
   const [kycPageSize, setKycPageSize] = useState(25);
   const [acpPageSize, setAcpPageSize] = useState(25);
-  const [catReqPageSize, setCatReqPageSize] = useState(25);
-  const [reclassPageSize, setReclassPageSize] = useState(25);
   const [reviewsPageSize, setReviewsPageSize] = useState(25);
   const [auditPageSize, setAuditPageSize] = useState(50);
 
@@ -512,6 +619,16 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
 
   const activeCategoriesList = isFullCloudAdmin && cloudCategories ? cloudCategories : state.categories;
   const activeFeeConfigsList = isFullCloudAdmin && cloudFeeConfigs ? cloudFeeConfigs : state.feeConfigs;
+  const customFeeExceptions = useMemo(
+    () =>
+      activeFeeConfigsList.filter((cfg) =>
+        isCustomFeeException(cfg, {
+          defaultCustomerFeeEgp: authoritativeDefaultCustomerFee,
+          defaultProviderFeeEgp: authoritativeDefaultProviderFee,
+        })
+      ),
+    [activeFeeConfigsList, authoritativeDefaultCustomerFee, authoritativeDefaultProviderFee]
+  );
   const activeCategoryRequestsList =
     isFullCloudAdmin && cloudCategoryRequests ? cloudCategoryRequests : state.categoryRequests;
   const activeReclassificationsList =
@@ -1020,29 +1137,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
     }
   };
 
-  const handleProposeReclassSubmit = () => {
-    setProposeError(null);
-    if (!proposeProviderId) {
-      setProposeError(isAr ? 'اختر مقدم الخدمة أولاً.' : 'Select a provider first.');
-      return;
-    }
-    if (proposeReason.trim().length < 3) {
-      setProposeError(
-        isAr ? 'اكتب مبرر إعادة التصنيف (3 أحرف على الأقل).' : 'Enter a reason (at least 3 characters).'
-      );
-      return;
-    }
-    onAdminInitiateReclassification({
-      providerId: proposeProviderId,
-      targetProviderType: proposeProvType,
-      targetActivityType: proposeActType,
-      reason: proposeReason.trim(),
-    });
-    setProposeReason('');
-    setShowProposeReclass(false);
-  };
-
-  const executeConfirmedAction = () => {
+  const executeConfirmedAction = async () => {
     if (!pendingConfirm) return;
     if (pendingConfirm.kind === 'KYC_DANGER') {
       onReviewKyc({
@@ -1061,6 +1156,41 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
       });
       setAcpReason('');
       setAcpInternalNote('');
+    } else if (pendingConfirm.kind === 'RESET_FEE_EXCEPTIONS') {
+      if (onResetFeeExceptions) {
+        await onResetFeeExceptions({
+          defaultCustomerFeeEgp: Number(defaultCustFeeInput),
+          defaultProviderFeeEgp: Number(defaultProvFeeInput),
+          defaultCommercialFeeEgp: Number(defaultCommFeeInput),
+        });
+        if (isFullCloudAdmin) {
+          await refreshCloudAdminData('fees');
+        }
+      }
+    } else if (pendingConfirm.kind === 'DELETE_CATEGORY') {
+      if (onDeleteOrDeactivateCategory) {
+        setCatCrudBusy(true);
+        try {
+          const res = await onDeleteOrDeactivateCategory({
+            categoryId: pendingConfirm.categoryId,
+            mode: 'delete',
+          });
+          if (res && !res.ok && res.references) {
+            const cat = activeCategoriesList.find((c) => c.id === pendingConfirm.categoryId);
+            if (cat) {
+              setCatConflictModal({
+                category: cat,
+                references: res.references,
+                message: res.message,
+              });
+            }
+          } else if (isFullCloudAdmin) {
+            await refreshCloudAdminData('fees');
+          }
+        } finally {
+          setCatCrudBusy(false);
+        }
+      }
     }
     setPendingConfirm(null);
   };
@@ -1185,7 +1315,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
         )}
       </div>
 
-      {/* TAB 0: Unified Customer & Provider Profile Review Queue */}
+      {/* TAB 0: Unified Customer, Provider, Category & Reclassification Review Queue */}
       {effectiveTab === 'profile_review' && (
         <ProfileReviewPanel
           state={state}
@@ -1197,6 +1327,23 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
           onCloudPendingCountChange={setCloudPendingCount}
           onDecideProfileReview={onDecideProfileReview}
           onAddProfileNote={onAddProfileNote}
+          canManageCategoryAndReclass={!isProfileReviewOnly}
+          categoryRequests={activeCategoryRequestsList}
+          reclassificationRequests={activeReclassificationsList}
+          categories={activeCategoriesList}
+          providersForPropose={
+            isFullCloudAdmin && cloudAccounts
+              ? cloudAccounts
+                  .filter((a) => a.role === 'PROVIDER')
+                  .map((a) => ({ id: a.uid, label: a.displayName }))
+              : state.providers.slice(0, 100).map((p) => ({
+                  id: p.id,
+                  label: isAr ? p.fullNameAr : p.fullNameEn,
+                }))
+          }
+          onDecideCategoryRequest={onDecideCategoryRequest}
+          onDecideReclassification={onDecideReclassification}
+          onAdminInitiateReclassification={onAdminInitiateReclassification}
         />
       )}
 
@@ -1730,24 +1877,213 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
         </div>
       )}
 
-      {/* TAB 3: Categories, Match Fees & Platform Settings */}
+      {/* TAB 3: Global Default Pricing, Custom Fee Exceptions & SUPER_ADMIN Category Hierarchy */}
       {!isProfileReviewOnly && effectiveTab === 'fees' && (
         <div className="space-y-6">
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            {/* Match Fee Config Form */}
-            <section className="lg:col-span-6 bg-white border border-stone-200 rounded-xl p-5 space-y-4">
+          {/* Card 1: Global Default Pricing & Platform Settings */}
+          <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <h2 className="text-base font-bold text-[#14171A]">
-                  {isAr ? 'تكوين رسوم المطابقة' : 'Match Fee Configuration'}
+                  {isAr
+                    ? 'الإعدادات الافتراضية والأسعار العامة'
+                    : 'Global Default Pricing & Platform Settings'}
                 </h2>
                 <p className="text-xs text-stone-500 mt-1">
                   {isAr
-                    ? 'الأولوية: تخصيص الفئة ← الفئة الأم ← افتراضي النشاط (يُتخطى لفئات الخدمات والمنتجات معاً) ← الافتراضي العام. يؤثر على الطلبات الجديدة فقط.'
-                    : 'Precedence: Category → Parent → Activity (skipped on combined categories) → General. Affects future jobs only.'}
+                    ? 'تُطبق هذه الأسعار الافتراضية على جميع التخصصات تلقائياً ما لم يُسجّل لها استثناء مخصص أدناه. يؤثر التعديل على الطلبات الجديدة فقط.'
+                    : 'These global defaults apply automatically to all categories unless overridden below. Changes affect future jobs only.'}
                 </p>
               </div>
+              {onResetFeeExceptions && (
+                <button
+                  type="button"
+                  data-testid="reset-fee-exceptions-btn"
+                  onClick={() => setPendingConfirm({ kind: 'RESET_FEE_EXCEPTIONS' })}
+                  className="min-h-[36px] px-3.5 py-1.5 text-xs font-semibold text-[#B91C1C] bg-red-50/70 border border-red-200 hover:bg-red-100 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>{isAr ? 'تصفير كل الاستثناءات' : 'Reset All Exceptions'}</span>
+                </button>
+              )}
+            </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {/* Top Row: 3 Side-by-Side Global Default EGP Fee Inputs */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-4 rounded-xl bg-stone-50 border border-stone-200">
+              <div>
+                <label
+                  htmlFor="default-cust-fee-input"
+                  className="block text-xs font-semibold text-stone-700 mb-1"
+                >
+                  {isAr ? 'رسوم العميل الافتراضية (ج.م)' : 'Default Customer Fee (EGP)'}
+                </label>
+                <input
+                  id="default-cust-fee-input"
+                  data-testid="default-customer-fee-input"
+                  type="number"
+                  inputMode="decimal"
+                  min={0}
+                  max={10000}
+                  value={defaultCustFeeInput}
+                  onChange={(e) => setDefaultCustFeeInput(e.target.value)}
+                  className="w-full min-h-[38px] px-3 py-2 text-sm font-mono-num bg-white border border-stone-300 rounded-lg"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="default-prov-fee-input"
+                  className="block text-xs font-semibold text-stone-700 mb-1"
+                >
+                  {isAr ? 'رسوم مقدم الخدمة الافتراضية (ج.م)' : 'Default Provider Fee (EGP)'}
+                </label>
+                <input
+                  id="default-prov-fee-input"
+                  data-testid="default-provider-fee-input"
+                  type="number"
+                  inputMode="decimal"
+                  min={0}
+                  max={10000}
+                  value={defaultProvFeeInput}
+                  onChange={(e) => setDefaultProvFeeInput(e.target.value)}
+                  className="w-full min-h-[38px] px-3 py-2 text-sm font-mono-num bg-white border border-stone-300 rounded-lg"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="default-comm-fee-input"
+                  className="block text-xs font-semibold text-stone-700 mb-1"
+                >
+                  {isAr ? 'الرسوم التجارية الافتراضية (ج.م)' : 'Default Commercial Fee (EGP)'}
+                </label>
+                <input
+                  id="default-comm-fee-input"
+                  data-testid="default-commercial-fee-input"
+                  type="number"
+                  inputMode="decimal"
+                  min={0}
+                  max={10000}
+                  value={defaultCommFeeInput}
+                  onChange={(e) => setDefaultCommFeeInput(e.target.value)}
+                  className="w-full min-h-[38px] px-3 py-2 text-sm font-mono-num bg-white border border-stone-300 rounded-lg"
+                />
+              </div>
+            </div>
+
+            {/* Operational Timing & Wallet Thresholds */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div>
+                <label htmlFor="set-open-win" className="block text-xs font-semibold text-stone-700 mb-1">
+                  {isAr ? 'نافذة فتح الطلب (دقيقة)' : 'Job Open Window (min)'}
+                </label>
+                <input
+                  id="set-open-win"
+                  type="number"
+                  inputMode="numeric"
+                  min={1}
+                  max={1440}
+                  value={openWinInput}
+                  onChange={(e) => setOpenWinInput(e.target.value)}
+                  className="w-full min-h-[38px] px-3 py-2 text-sm font-mono-num border border-stone-300 rounded-lg"
+                />
+              </div>
+              <div>
+                <label htmlFor="set-max-win" className="block text-xs font-semibold text-stone-700 mb-1">
+                  {isAr ? 'الحد الأقصى للنافذة (دقيقة)' : 'Max Open Window Cap (min)'}
+                </label>
+                <input
+                  id="set-max-win"
+                  type="number"
+                  inputMode="numeric"
+                  min={15}
+                  max={1440}
+                  value={maxWinInput}
+                  onChange={(e) => setMaxWinInput(e.target.value)}
+                  className="w-full min-h-[38px] px-3 py-2 text-sm font-mono-num border border-stone-300 rounded-lg"
+                />
+              </div>
+              <div>
+                <label htmlFor="set-comm-win" className="block text-xs font-semibold text-stone-700 mb-1">
+                  {isAr ? 'نافذة التواصل بعد المطابقة (ساعة)' : 'Communication Window (hrs)'}
+                </label>
+                <input
+                  id="set-comm-win"
+                  type="number"
+                  inputMode="numeric"
+                  min={1}
+                  max={720}
+                  value={commWinInput}
+                  onChange={(e) => setCommWinInput(e.target.value)}
+                  className="w-full min-h-[38px] px-3 py-2 text-sm font-mono-num border border-stone-300 rounded-lg"
+                />
+              </div>
+              <div>
+                <label htmlFor="set-min-topup" className="block text-xs font-semibold text-stone-700 mb-1">
+                  {isAr ? 'الحد الأدنى للشحن (ج.م)' : 'Min Wallet Top-Up (EGP)'}
+                </label>
+                <input
+                  id="set-min-topup"
+                  type="number"
+                  inputMode="decimal"
+                  min={1}
+                  value={minTopUpInput}
+                  onChange={(e) => setMinTopUpInput(e.target.value)}
+                  className="w-full min-h-[38px] px-3 py-2 text-sm font-mono-num border border-stone-300 rounded-lg"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                data-testid="save-global-settings-btn"
+                onClick={() =>
+                  void Promise.resolve(
+                    onUpdateSettings({
+                      defaultCustomerFeeEgp: Number(defaultCustFeeInput),
+                      defaultProviderFeeEgp: Number(defaultProvFeeInput),
+                      defaultCommercialFeeEgp: Number(defaultCommFeeInput),
+                      jobOpenWindowMinutes: Number(openWinInput),
+                      maxOpenWindowMinutes: Number(maxWinInput),
+                      communicationWindowHours: Number(commWinInput),
+                      minTopUpEgp: Number(minTopUpInput),
+                    })
+                  ).then(() => {
+                    if (isFullCloudAdmin) void refreshCloudAdminData('fees');
+                  })
+                }
+                className="min-h-[38px] px-5 py-2 text-xs font-semibold text-white bg-[#14171A] hover:bg-stone-800 rounded-lg whitespace-nowrap"
+              >
+                {isAr ? 'حفظ الأسعار والإعدادات الافتراضية' : 'Save Default Pricing & Settings'}
+              </button>
+            </div>
+          </section>
+
+          {/* Card 2: Custom Fee Exceptions ONLY */}
+          <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-bold text-[#14171A]">
+                  {isAr ? 'استثناءات التسعير المخصصة فقط' : 'Custom Fee Exceptions Only'}
+                </h2>
+                <p className="text-xs text-stone-500 mt-1">
+                  {isAr
+                    ? 'تظهر هنا التخصصات التي تختلف رسومها عن السعر الافتراضي العام فقط.'
+                    : 'Only categories with explicit pricing exceptions differing from the global defaults are listed here.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                data-testid="toggle-add-exception-btn"
+                onClick={() => setShowAddExceptionForm((v) => !v)}
+                className="min-h-[36px] px-3.5 py-1.5 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>{showAddExceptionForm ? (isAr ? 'إغلاق' : 'Close') : isAr ? '+ إضافة استثناء' : '+ Add Exception'}</span>
+              </button>
+            </div>
+
+            {showAddExceptionForm && (
+              <div className="p-4 rounded-xl bg-stone-50 border border-stone-200 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
                 <div>
                   <label htmlFor="fee-side-select" className="block text-xs font-semibold text-stone-700 mb-1">
                     {isAr ? 'الطرف' : 'Fee Side'}
@@ -1765,31 +2101,28 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
 
                 <div>
                   <label htmlFor="fee-scope-select" className="block text-xs font-semibold text-stone-700 mb-1">
-                    {isAr ? 'نطاق الأولوية' : 'Resolver Scope'}
+                    {isAr ? 'نطاق الاستثناء' : 'Exception Scope'}
                   </label>
                   <select
                     id="fee-scope-select"
                     value={feeScope}
-                    onChange={(e) => setFeeScope(e.target.value as FeeResolverScope)}
+                    onChange={(e) =>
+                      setFeeScope(e.target.value as 'CATEGORY_OVERRIDE' | 'PARENT_OVERRIDE')
+                    }
                     className="w-full min-h-[38px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
                   >
                     <option value="CATEGORY_OVERRIDE">
                       {labelFeeScope('CATEGORY_OVERRIDE', locale)}
                     </option>
-                    <option value="ACTIVITY_DEFAULT">
-                      {labelFeeScope('ACTIVITY_DEFAULT', locale)}
-                    </option>
-                    <option value="GENERAL_DEFAULT">
-                      {labelFeeScope('GENERAL_DEFAULT', locale)}
+                    <option value="PARENT_OVERRIDE">
+                      {labelFeeScope('PARENT_OVERRIDE', locale)}
                     </option>
                   </select>
                 </div>
-              </div>
 
-              {feeScope === 'CATEGORY_OVERRIDE' && (
-                <div>
+                <div className="lg:col-span-2">
                   <label htmlFor="fee-category-select" className="block text-xs font-semibold text-stone-700 mb-1">
-                    {isAr ? 'الفئة' : 'Target Category'}
+                    {isAr ? 'التخصص / الفئة المستهدفة' : 'Target Category'}
                   </label>
                   <select
                     id="fee-category-select"
@@ -1804,284 +2137,520 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                     ))}
                   </select>
                 </div>
-              )}
 
-              {feeScope === 'ACTIVITY_DEFAULT' && (
-                <div>
-                  <label htmlFor="fee-activity-select" className="block text-xs font-semibold text-stone-700 mb-1">
-                    {isAr ? 'نوع النشاط' : 'Activity Type'}
-                  </label>
-                  <select
-                    id="fee-activity-select"
-                    value={feeActivityType}
-                    onChange={(e) => setFeeActivityType(e.target.value as JobActivityType)}
-                    className="w-full min-h-[38px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
+                <div className="flex items-end gap-2">
+                  <div className="flex-1">
+                    <label htmlFor="fee-amount-input" className="block text-xs font-semibold text-stone-700 mb-1">
+                      {isAr ? 'الرسوم (ج.م)' : 'Amount (EGP)'}
+                    </label>
+                    <input
+                      id="fee-amount-input"
+                      type="number"
+                      inputMode="decimal"
+                      min={0}
+                      max={10000}
+                      value={feeAmount}
+                      onChange={(e) => setFeeAmount(e.target.value)}
+                      className="w-full min-h-[38px] px-3 py-2 text-sm font-mono-num bg-white border border-stone-300 rounded-lg"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="save-fee-exception-btn"
+                    onClick={() =>
+                      void Promise.resolve(
+                        onUpsertFeeConfig({
+                          side: feeSide,
+                          scope: feeScope,
+                          categoryId: feeCategoryId,
+                          activityType: null,
+                          amountEgp: Number(feeAmount),
+                        })
+                      ).then(() => {
+                        setShowAddExceptionForm(false);
+                        if (isFullCloudAdmin) void refreshCloudAdminData('fees');
+                      })
+                    }
+                    className="min-h-[38px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg whitespace-nowrap shrink-0"
                   >
-                    <option value="SERVICES">{labelActivityType('SERVICES', locale)}</option>
-                    <option value="PRODUCTS_AND_GOODS">
-                      {labelActivityType('PRODUCTS_AND_GOODS', locale)}
-                    </option>
-                  </select>
+                    {isAr ? 'حفظ' : 'Save'}
+                  </button>
                 </div>
-              )}
-
-              <div className="flex items-end gap-3">
-                <div className="flex-1">
-                  <label htmlFor="fee-amount-input" className="block text-xs font-semibold text-stone-700 mb-1">
-                    {isAr ? 'قيمة الرسوم (ج.م)' : 'Fee Amount (EGP)'}
-                  </label>
-                  <input
-                    id="fee-amount-input"
-                    type="number"
-                    inputMode="decimal"
-                    min={0}
-                    max={10000}
-                    value={feeAmount}
-                    onChange={(e) => setFeeAmount(e.target.value)}
-                    className="w-full min-h-[38px] px-3 py-2 text-sm font-mono-num border border-stone-300 rounded-lg"
-                  />
-                </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    onUpsertFeeConfig({
-                      side: feeSide,
-                      scope: feeScope,
-                      categoryId: feeScope === 'CATEGORY_OVERRIDE' ? feeCategoryId : null,
-                      activityType: feeScope === 'ACTIVITY_DEFAULT' ? feeActivityType : null,
-                      amountEgp: Number(feeAmount),
-                    })
-                  }
-                  className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg whitespace-nowrap shrink-0"
-                >
-                  {isAr ? 'حفظ قاعدة التسعير' : 'Save Fee Rule'}
-                </button>
               </div>
+            )}
 
-              <div className="pt-3 border-t border-stone-100 space-y-1.5">
-                <p className="text-xs font-semibold text-stone-600">
-                  {isAr ? 'القواعد النشطة حالياً' : 'Active Fee Rules'}
+            {customFeeExceptions.length === 0 ? (
+              <div
+                data-testid="empty-fee-exceptions-state"
+                className="py-8 px-4 text-center rounded-xl border border-dashed border-stone-300 bg-stone-50/60"
+              >
+                <p className="text-xs font-medium text-stone-600">
+                  {isAr
+                    ? 'لا توجد استثناءات تسعير مخصصة — جميع التخصصات تستخدم الأسعار الافتراضية العامة.'
+                    : 'No custom pricing exceptions configured — all categories use global default pricing.'}
                 </p>
-                <div className="divide-y divide-stone-100 text-xs">
-                  {activeFeeConfigsList.map((cfg) => {
-                    const cat = cfg.categoryId
-                      ? categoryMap.get(cfg.categoryId) ?? null
-                      : null;
-                    return (
-                      <div key={cfg.id} className="py-2 flex items-center justify-between gap-2">
-                        <span className="text-stone-700">
-                          <strong>{labelUserRole(cfg.side, locale)}</strong> ·{' '}
-                          {labelFeeScope(cfg.scope, locale)}
-                          {cat ? ` (${isAr ? cat.nameAr : cat.nameEn})` : ''}
-                          {cfg.activityType ? ` (${labelActivityType(cfg.activityType, locale)})` : ''}
-                        </span>
-                        <span className="font-mono-num font-bold text-[#14171A] shrink-0">
+              </div>
+            ) : (
+              <div className="divide-y divide-stone-100 text-xs">
+                {customFeeExceptions.map((cfg) => {
+                  const cat = cfg.categoryId ? categoryMap.get(cfg.categoryId) ?? null : null;
+                  return (
+                    <div
+                      key={cfg.id}
+                      data-testid={`fee-exception-row-${cfg.id}`}
+                      className="py-2.5 flex flex-wrap items-center justify-between gap-3"
+                    >
+                      <div className="space-y-0.5">
+                        <p className="font-semibold text-[#14171A]">
+                          {labelUserRole(cfg.side, locale)} · {labelFeeScope(cfg.scope, locale)} ·{' '}
+                          <span className="text-[#0F766E]">
+                            {cat ? (isAr ? cat.nameAr : cat.nameEn) : cfg.categoryId ?? '—'}
+                          </span>
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-3 shrink-0">
+                        <span className="font-mono-num font-bold text-[#14171A] text-sm">
                           {formatEgp(cfg.amountEgp, locale)}
                         </span>
+                        {onDeleteFeeConfig && (
+                          <button
+                            type="button"
+                            data-testid={`delete-fee-exception-${cfg.id}`}
+                            onClick={() =>
+                              void Promise.resolve(onDeleteFeeConfig(cfg.id)).then(() => {
+                                if (isFullCloudAdmin) void refreshCloudAdminData('fees');
+                              })
+                            }
+                            className="min-h-[32px] px-2.5 py-1 text-xs font-semibold text-[#B91C1C] bg-white border border-red-200 hover:bg-red-50 rounded-lg inline-flex items-center gap-1 whitespace-nowrap"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>{isAr ? 'حذف الاستثناء' : 'Delete Exception'}</span>
+                          </button>
+                        )}
                       </div>
-                    );
-                  })}
-                </div>
+                    </div>
+                  );
+                })}
               </div>
-            </section>
+            )}
+          </section>
 
-            {/* Global Platform Settings */}
-            <section className="lg:col-span-6 bg-white border border-stone-200 rounded-xl p-5 space-y-4">
+          {/* Card 3: Category Hierarchy Management (SUPER_ADMIN CRUD) */}
+          <section className="bg-white border border-stone-200 rounded-xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-stone-200 flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="text-base font-bold text-[#14171A]">
-                  {isAr ? 'إعدادات التشغيل العالمية' : 'Global Platform Settings'}
-                </h2>
-                <p className="text-xs text-stone-500 mt-1">
                   {isAr
-                    ? 'نافذة فتح الطلب الافتراضية (15 دقيقة افتراضياً)، الحد الأقصى، نافذة التواصل، والحد الأدنى للشحن.'
-                    : 'Default open window (15 min default), provisional max cap, communication window, and minimum top-up.'}
+                    ? 'إدارة شجرة التخصصات والفئات وسلوك النشاط'
+                    : 'Category Hierarchy & Behavior Management'}
+                </h2>
+                <p className="text-xs text-stone-500 mt-0.5">
+                  {isSuperAdmin
+                    ? isAr
+                      ? 'صلاحية المؤسس (SUPER_ADMIN): إضافة فئة، تعديل الاسم/السلوك، تعطيل، إعادة تفعيل، أو حذف الفئات غير المرتبطة ببيانات.'
+                      : 'SUPER_ADMIN authority: add categories, edit name/behavior/parent, deactivate, reactivate, or hard-delete unreferenced categories.'
+                    : isAr
+                    ? 'عرض للقراءة فقط — تعديل وإنشاء وحذف التخصصات مقتصر على حساب المؤسس (SUPER_ADMIN).'
+                    : 'Read-only view — creating, editing, and deleting categories requires SUPER_ADMIN role.'}
                 </p>
               </div>
+              {isSuperAdmin && onCreateCategory && (
+                <button
+                  type="button"
+                  data-testid="toggle-new-category-btn"
+                  onClick={() => {
+                    setShowNewCatForm((v) => !v);
+                    setNewCatError(null);
+                  }}
+                  className="min-h-[36px] px-3.5 py-1.5 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{showNewCatForm ? (isAr ? 'إغلاق' : 'Close') : isAr ? '+ إضافة فئة جديدة' : '+ Add Category'}</span>
+                </button>
+              )}
+            </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label htmlFor="set-open-win" className="block text-xs font-semibold text-stone-700 mb-1">
-                    {isAr ? 'نافذة فتح الطلب (دقيقة)' : 'Job Open Window (min)'}
-                  </label>
-                  <input
-                    id="set-open-win"
-                    type="number"
-                    inputMode="numeric"
-                    min={1}
-                    max={1440}
-                    value={openWinInput}
-                    onChange={(e) => setOpenWinInput(e.target.value)}
-                    className="w-full min-h-[38px] px-3 py-2 text-sm font-mono-num border border-stone-300 rounded-lg"
-                  />
+            {isSuperAdmin && showNewCatForm && onCreateCategory && (
+              <div className="p-5 bg-stone-50 border-b border-stone-200 space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+                  <div>
+                    <label htmlFor="new-cat-name-ar" className="block text-xs font-semibold text-stone-700 mb-1">
+                      {isAr ? 'الاسم بالعربية' : 'Arabic Name'} *
+                    </label>
+                    <input
+                      id="new-cat-name-ar"
+                      data-testid="new-cat-name-ar"
+                      type="text"
+                      value={newCatNameAr}
+                      onChange={(e) => setNewCatNameAr(e.target.value)}
+                      placeholder={isAr ? 'مثال: صيانة غسالات' : 'Arabic name'}
+                      className="w-full min-h-[36px] px-2.5 py-1.5 text-xs bg-white border border-stone-300 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="new-cat-name-en" className="block text-xs font-semibold text-stone-700 mb-1">
+                      {isAr ? 'الاسم بالإنجليزية' : 'English Name'}
+                    </label>
+                    <input
+                      id="new-cat-name-en"
+                      data-testid="new-cat-name-en"
+                      type="text"
+                      value={newCatNameEn}
+                      onChange={(e) => setNewCatNameEn(e.target.value)}
+                      placeholder="Appliance Repair"
+                      className="w-full min-h-[36px] px-2.5 py-1.5 text-xs bg-white border border-stone-300 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="new-cat-parent" className="block text-xs font-semibold text-stone-700 mb-1">
+                      {isAr ? 'الفئة الأم (اختياري)' : 'Parent Category'}
+                    </label>
+                    <select
+                      id="new-cat-parent"
+                      value={newCatParentId}
+                      onChange={(e) => setNewCatParentId(e.target.value)}
+                      className="w-full min-h-[36px] px-2.5 py-1.5 text-xs bg-white border border-stone-300 rounded-lg"
+                    >
+                      <option value="">{isAr ? '— فئة رئيسية (بدون أم) —' : '— Top-Level Category —'}</option>
+                      {activeCategoriesList
+                        .filter((c) => !c.parentId)
+                        .map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {isAr ? c.nameAr : c.nameEn}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="new-cat-behavior" className="block text-xs font-semibold text-stone-700 mb-1">
+                      {isAr ? 'سلوك الفئة' : 'Category Behavior'}
+                    </label>
+                    <select
+                      id="new-cat-behavior"
+                      data-testid="new-cat-behavior"
+                      value={newCatApplicability}
+                      onChange={(e) => setNewCatApplicability(e.target.value as ActivityType)}
+                      className="w-full min-h-[36px] px-2.5 py-1.5 text-xs bg-white border border-stone-300 rounded-lg"
+                    >
+                      <option value="SERVICES">{isAr ? 'خدمات فقط' : 'Service Only'}</option>
+                      <option value="PRODUCTS_AND_GOODS">
+                        {isAr ? 'منتجات وقطع غيار فقط' : 'Products Only'}
+                      </option>
+                      <option value="BOTH">{isAr ? 'خدمات ومنتجات معاً' : 'Services & Products'}</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="new-cat-win" className="block text-xs font-semibold text-stone-700 mb-1">
+                      {isAr ? 'نافذة مخصصة (دقيقة)' : 'Window Override (min)'}
+                    </label>
+                    <input
+                      id="new-cat-win"
+                      type="number"
+                      min={1}
+                      max={state.settings.maxOpenWindowMinutes}
+                      value={newCatOpenWin}
+                      onChange={(e) => setNewCatOpenWin(e.target.value)}
+                      placeholder={isAr ? 'افتراضي' : 'Default'}
+                      className="w-full min-h-[36px] px-2.5 py-1.5 text-xs font-mono-num bg-white border border-stone-300 rounded-lg"
+                    />
+                  </div>
                 </div>
-                <div>
-                  <label htmlFor="set-max-win" className="block text-xs font-semibold text-stone-700 mb-1">
-                    {isAr ? 'الحد الأقصى للنافذة (دقيقة)' : 'Max Open Window Cap (min)'}
-                  </label>
-                  <input
-                    id="set-max-win"
-                    type="number"
-                    inputMode="numeric"
-                    min={15}
-                    max={1440}
-                    value={maxWinInput}
-                    onChange={(e) => setMaxWinInput(e.target.value)}
-                    className="w-full min-h-[38px] px-3 py-2 text-sm font-mono-num border border-stone-300 rounded-lg"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="set-comm-win" className="block text-xs font-semibold text-stone-700 mb-1">
-                    {isAr ? 'نافذة التواصل بعد المطابقة (ساعة)' : 'Communication Window (hrs)'}
-                  </label>
-                  <input
-                    id="set-comm-win"
-                    type="number"
-                    inputMode="numeric"
-                    min={1}
-                    max={720}
-                    value={commWinInput}
-                    onChange={(e) => setCommWinInput(e.target.value)}
-                    className="w-full min-h-[38px] px-3 py-2 text-sm font-mono-num border border-stone-300 rounded-lg"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="set-min-topup" className="block text-xs font-semibold text-stone-700 mb-1">
-                    {isAr ? 'الحد الأدنى للشحن (ج.م)' : 'Min Wallet Top-Up (EGP)'}
-                  </label>
-                  <input
-                    id="set-min-topup"
-                    type="number"
-                    inputMode="decimal"
-                    min={1}
-                    value={minTopUpInput}
-                    onChange={(e) => setMinTopUpInput(e.target.value)}
-                    className="w-full min-h-[38px] px-3 py-2 text-sm font-mono-num border border-stone-300 rounded-lg"
-                  />
+                {newCatError && (
+                  <p className="text-xs font-semibold text-[#B91C1C]" role="alert">
+                    {newCatError}
+                  </p>
+                )}
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={catCrudBusy}
+                    onClick={async () => {
+                      if (newCatNameAr.trim().length < 2) {
+                        setNewCatError(
+                          isAr ? 'أدخل اسم التخصص بالعربية (حرفين على الأقل).' : 'Enter Arabic name (2+ chars).'
+                        );
+                        return;
+                      }
+                      setNewCatError(null);
+                      setCatCrudBusy(true);
+                      try {
+                        const res = await onCreateCategory({
+                          nameAr: newCatNameAr.trim(),
+                          nameEn: newCatNameEn.trim() || newCatNameAr.trim(),
+                          parentId: newCatParentId || null,
+                          activityApplicability: newCatApplicability,
+                          openWindowMinutes: newCatOpenWin.trim() ? Number(newCatOpenWin) : null,
+                        });
+                        if (res && res.ok === false) {
+                          setNewCatError(res.message || (isAr ? 'تعذر إضافة الفئة.' : 'Could not create category.'));
+                          return;
+                        }
+                        setNewCatNameAr('');
+                        setNewCatNameEn('');
+                        setNewCatParentId('');
+                        setNewCatOpenWin('');
+                        setShowNewCatForm(false);
+                        if (isFullCloudAdmin) await refreshCloudAdminData('fees');
+                      } finally {
+                        setCatCrudBusy(false);
+                      }
+                    }}
+                    className="min-h-[36px] px-4 py-1.5 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 whitespace-nowrap"
+                  >
+                    {isAr ? 'حفظ الفئة الجديدة' : 'Create Category'}
+                  </button>
                 </div>
               </div>
+            )}
 
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateSettings({
-                    jobOpenWindowMinutes: Number(openWinInput),
-                    maxOpenWindowMinutes: Number(maxWinInput),
-                    communicationWindowHours: Number(commWinInput),
-                    minTopUpEgp: Number(minTopUpInput),
-                  })
-                }
-                className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#14171A] hover:bg-stone-800 rounded-lg whitespace-nowrap"
-              >
-                {isAr ? 'حفظ الإعدادات العالمية' : 'Save Platform Settings'}
-              </button>
-            </section>
-          </div>
-
-          {/* Adopted Taxonomy Table with Editable Open Window */}
-          <section className="bg-white border border-stone-200 rounded-xl overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-stone-200">
-              <h2 className="text-sm font-bold text-[#14171A]">
-                {isAr
-                  ? 'شجرة الفئات المعتمدة وقابلية النشاط ومدة النافذة'
-                  : 'Adopted Category Hierarchy & Activity Applicability'}
-              </h2>
-            </div>
             <div className="overflow-x-auto">
               <table className="w-full text-xs">
                 <thead>
                   <tr className="bg-stone-50/70 border-b border-stone-200 text-stone-500">
-                    <th className="py-2.5 px-4 text-start font-semibold">{isAr ? 'الفئة' : 'Category'}</th>
-                    <th className="py-2.5 px-4 text-start font-semibold">{isAr ? 'قابلية النشاط' : 'Activity'}</th>
-                    <th className="py-2.5 px-4 text-start font-semibold">{isAr ? 'تخصيص النافذة (دقيقة)' : 'Window Override (min)'}</th>
-                    <th className="py-2.5 px-4 text-end font-semibold">{isAr ? 'الحالة' : 'State'}</th>
+                    <th className="py-2.5 px-4 text-start font-semibold">{isAr ? 'الفئة / التخصص' : 'Category'}</th>
+                    <th className="py-2.5 px-4 text-start font-semibold">{isAr ? 'سلوك الفئة' : 'Behavior'}</th>
+                    <th className="py-2.5 px-4 text-start font-semibold">{isAr ? 'نافذة الطلب (دقيقة)' : 'Window (min)'}</th>
+                    <th className="py-2.5 px-4 text-start font-semibold">{isAr ? 'الحالة' : 'Status'}</th>
+                    {isSuperAdmin && (
+                      <th className="py-2.5 px-4 text-end font-semibold">{isAr ? 'إدارة' : 'Manage'}</th>
+                    )}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-stone-100">
-                  {activeCategoriesList.map((cat) => (
-                    <tr key={cat.id} className="hover:bg-stone-50/60">
-                      <td className="py-2.5 px-4 font-semibold text-[#14171A] whitespace-nowrap">
-                        {cat.parentId ? '↳ ' : ''}
-                        {isAr ? cat.nameAr : cat.nameEn}
-                      </td>
-                      <td className="py-2.5 px-4">
-                        <select
-                          aria-label={`${cat.nameEn} activity`}
-                          value={cat.activityApplicability}
-                          onChange={(e) =>
-                            onUpdateCategory({
-                              categoryId: cat.id,
-                              activityApplicability: e.target.value as ActivityType,
-                              openWindowMinutes: cat.openWindowMinutes,
-                              isActive: cat.isActive,
-                            })
-                          }
-                          className="min-h-[32px] px-2 py-1 text-xs bg-white border border-stone-300 rounded"
-                        >
-                          <option value="SERVICES">{labelActivityType('SERVICES', locale)}</option>
-                          <option value="PRODUCTS_AND_GOODS">
-                            {labelActivityType('PRODUCTS_AND_GOODS', locale)}
-                          </option>
-                          <option value="BOTH">{labelActivityType('BOTH', locale)}</option>
-                        </select>
-                      </td>
-                      <td className="py-2.5 px-4">
-                        <div className="flex items-center gap-1.5">
-                          <input
-                            type="number"
-                            min={1}
-                            max={state.settings.maxOpenWindowMinutes}
-                            aria-label={`${cat.nameEn} open window override`}
-                            placeholder={isAr ? 'افتراضي' : 'Default'}
-                            value={cat.openWindowMinutes ?? ''}
-                            onChange={(e) => {
-                              const raw = e.target.value.trim();
-                              onUpdateCategory({
-                                categoryId: cat.id,
-                                activityApplicability: cat.activityApplicability,
-                                openWindowMinutes: raw === '' ? null : Number(raw),
-                                isActive: cat.isActive,
-                              });
-                            }}
-                            className="w-24 min-h-[30px] px-2 py-1 text-xs font-mono-num bg-white border border-stone-300 rounded"
-                          />
-                          {cat.openWindowMinutes !== null && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onUpdateCategory({
-                                  categoryId: cat.id,
-                                  activityApplicability: cat.activityApplicability,
-                                  openWindowMinutes: null,
-                                  isActive: cat.isActive,
-                                })
-                              }
-                              className="text-[11px] text-stone-500 hover:text-[#14171A] underline"
-                            >
-                              {isAr ? 'افتراضي' : 'Reset'}
-                            </button>
+                  {activeCategoriesList.map((cat) => {
+                    const isEditing = isSuperAdmin && editingCatId === cat.id;
+                    const parentCat = cat.parentId ? categoryMap.get(cat.parentId) : null;
+                    return (
+                      <tr
+                        key={cat.id}
+                        data-testid={`admin-category-row-${cat.id}`}
+                        className={`hover:bg-stone-50/60 ${!cat.isActive ? 'opacity-65 bg-stone-50/40' : ''}`}
+                      >
+                        <td className="py-2.5 px-4 font-semibold text-[#14171A]">
+                          {isEditing ? (
+                            <div className="space-y-1.5 min-w-[200px]">
+                              <input
+                                type="text"
+                                value={editCatNameAr}
+                                onChange={(e) => setEditCatNameAr(e.target.value)}
+                                placeholder={isAr ? 'الاسم بالعربية' : 'Arabic name'}
+                                className="w-full min-h-[30px] px-2 py-1 text-xs border border-stone-300 rounded"
+                              />
+                              <input
+                                type="text"
+                                value={editCatNameEn}
+                                onChange={(e) => setEditCatNameEn(e.target.value)}
+                                placeholder="English name"
+                                className="w-full min-h-[30px] px-2 py-1 text-xs border border-stone-300 rounded"
+                              />
+                              <select
+                                value={editCatParentId}
+                                onChange={(e) => setEditCatParentId(e.target.value)}
+                                className="w-full min-h-[30px] px-2 py-1 text-xs bg-white border border-stone-300 rounded"
+                              >
+                                <option value="">{isAr ? '— بدون فئة أم —' : '— Top Level —'}</option>
+                                {activeCategoriesList
+                                  .filter((c) => c.id !== cat.id && !c.parentId)
+                                  .map((c) => (
+                                    <option key={c.id} value={c.id}>
+                                      {isAr ? c.nameAr : c.nameEn}
+                                    </option>
+                                  ))}
+                              </select>
+                            </div>
+                          ) : (
+                            <div className="whitespace-nowrap">
+                              <span>
+                                {cat.parentId ? '↳ ' : ''}
+                                {isAr ? cat.nameAr : cat.nameEn}
+                              </span>
+                              {parentCat && (
+                                <span className="text-[11px] font-normal text-stone-500 ms-1.5">
+                                  ({isAr ? parentCat.nameAr : parentCat.nameEn})
+                                </span>
+                              )}
+                            </div>
                           )}
-                        </div>
-                      </td>
-                      <td className="py-2.5 px-4 text-end whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onUpdateCategory({
-                              categoryId: cat.id,
-                              activityApplicability: cat.activityApplicability,
-                              openWindowMinutes: cat.openWindowMinutes,
-                              isActive: !cat.isActive,
-                            })
-                          }
-                          className={`font-semibold ${
-                            cat.isActive ? 'text-[#15803D]' : 'text-stone-400'
-                          }`}
-                        >
-                          {cat.isActive ? (isAr ? 'نشط' : 'Active') : isAr ? 'معطل' : 'Disabled'}
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
+                        </td>
+                        <td className="py-2.5 px-4">
+                          {isEditing ? (
+                            <select
+                              aria-label={`${cat.nameEn} activity`}
+                              value={editCatApplicability}
+                              onChange={(e) => setEditCatApplicability(e.target.value as ActivityType)}
+                              className="min-h-[32px] px-2 py-1 text-xs bg-white border border-stone-300 rounded"
+                            >
+                              <option value="SERVICES">{isAr ? 'خدمات فقط' : 'Service Only'}</option>
+                              <option value="PRODUCTS_AND_GOODS">
+                                {isAr ? 'منتجات وقطع غيار فقط' : 'Products Only'}
+                              </option>
+                              <option value="BOTH">{isAr ? 'خدمات ومنتجات معاً' : 'Services & Products'}</option>
+                            </select>
+                          ) : (
+                            <span>{labelActivityType(cat.activityApplicability, locale)}</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-4 font-mono-num">
+                          {isEditing ? (
+                            <input
+                              type="number"
+                              min={1}
+                              max={state.settings.maxOpenWindowMinutes}
+                              value={editCatOpenWin}
+                              onChange={(e) => setEditCatOpenWin(e.target.value)}
+                              placeholder={isAr ? 'افتراضي' : 'Default'}
+                              className="w-24 min-h-[30px] px-2 py-1 text-xs font-mono-num bg-white border border-stone-300 rounded"
+                            />
+                          ) : (
+                            <span>
+                              {cat.openWindowMinutes !== null
+                                ? `${cat.openWindowMinutes} ${isAr ? 'د' : 'm'}`
+                                : isAr
+                                ? 'افتراضي'
+                                : 'Default'}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-4 whitespace-nowrap">
+                          <span
+                            className={`font-semibold ${
+                              cat.isActive ? 'text-[#15803D]' : 'text-stone-400'
+                            }`}
+                          >
+                            {cat.isActive ? (isAr ? 'نشط' : 'Active') : isAr ? 'معطل' : 'Inactive'}
+                          </span>
+                        </td>
+                        {isSuperAdmin && (
+                          <td className="py-2.5 px-4 text-end whitespace-nowrap">
+                            {isEditing ? (
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={catCrudBusy}
+                                  onClick={async () => {
+                                    setCatCrudBusy(true);
+                                    try {
+                                      await onUpdateCategory({
+                                        categoryId: cat.id,
+                                        nameAr: editCatNameAr.trim() || cat.nameAr,
+                                        nameEn: editCatNameEn.trim() || cat.nameEn,
+                                        parentId: editCatParentId || null,
+                                        activityApplicability: editCatApplicability,
+                                        openWindowMinutes: editCatOpenWin.trim()
+                                          ? Number(editCatOpenWin)
+                                          : null,
+                                        isActive: cat.isActive,
+                                      });
+                                      setEditingCatId(null);
+                                      if (isFullCloudAdmin) await refreshCloudAdminData('fees');
+                                    } finally {
+                                      setCatCrudBusy(false);
+                                    }
+                                  }}
+                                  className="min-h-[30px] px-2.5 py-1 text-xs font-semibold text-white bg-[#0F766E] rounded"
+                                >
+                                  {isAr ? 'حفظ' : 'Save'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingCatId(null)}
+                                  className="min-h-[30px] px-2.5 py-1 text-xs font-semibold text-stone-600 bg-white border border-stone-300 rounded"
+                                >
+                                  {isAr ? 'إلغاء' : 'Cancel'}
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="inline-flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingCatId(cat.id);
+                                    setEditCatNameAr(cat.nameAr);
+                                    setEditCatNameEn(cat.nameEn);
+                                    setEditCatParentId(cat.parentId ?? '');
+                                    setEditCatApplicability(cat.activityApplicability);
+                                    setEditCatOpenWin(
+                                      cat.openWindowMinutes !== null
+                                        ? String(cat.openWindowMinutes)
+                                        : ''
+                                    );
+                                  }}
+                                  className="text-xs font-semibold text-[#0F766E] hover:underline"
+                                >
+                                  {isAr ? 'تعديل' : 'Edit'}
+                                </button>
+                                {cat.isActive ? (
+                                  <button
+                                    type="button"
+                                    disabled={catCrudBusy}
+                                    onClick={() =>
+                                      void Promise.resolve(
+                                        onDeleteOrDeactivateCategory
+                                          ? onDeleteOrDeactivateCategory({
+                                              categoryId: cat.id,
+                                              mode: 'deactivate',
+                                            })
+                                          : onUpdateCategory({
+                                              categoryId: cat.id,
+                                              activityApplicability: cat.activityApplicability,
+                                              openWindowMinutes: cat.openWindowMinutes,
+                                              isActive: false,
+                                            })
+                                      ).then(() => {
+                                        if (isFullCloudAdmin) void refreshCloudAdminData('fees');
+                                      })
+                                    }
+                                    className="text-xs font-semibold text-[#B45309] hover:underline"
+                                  >
+                                    {isAr ? 'تعطيل' : 'Deactivate'}
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={catCrudBusy}
+                                    onClick={() =>
+                                      void Promise.resolve(
+                                        onReactivateCategory
+                                          ? onReactivateCategory(cat.id)
+                                          : onUpdateCategory({
+                                              categoryId: cat.id,
+                                              activityApplicability: cat.activityApplicability,
+                                              openWindowMinutes: cat.openWindowMinutes,
+                                              isActive: true,
+                                            })
+                                      ).then(() => {
+                                        if (isFullCloudAdmin) void refreshCloudAdminData('fees');
+                                      })
+                                    }
+                                    className="text-xs font-semibold text-[#15803D] hover:underline"
+                                  >
+                                    {isAr ? 'إعادة تفعيل' : 'Reactivate'}
+                                  </button>
+                                )}
+                                {onDeleteOrDeactivateCategory && (
+                                  <button
+                                    type="button"
+                                    data-testid={`delete-category-${cat.id}`}
+                                    disabled={catCrudBusy}
+                                    onClick={() =>
+                                      setPendingConfirm({
+                                        kind: 'DELETE_CATEGORY',
+                                        categoryId: cat.id,
+                                        categoryName: isAr ? cat.nameAr : cat.nameEn,
+                                      })
+                                    }
+                                    className="text-xs font-semibold text-[#B91C1C] hover:underline"
+                                  >
+                                    {isAr ? 'حذف' : 'Delete'}
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -2622,286 +3191,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
             </button>
           </section>
 
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* Category Change Requests */}
-            <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-3">
-              <h2 className="text-sm font-bold text-[#14171A]">
-                {isAr ? 'طلبات تعديل الفئات (رئيسية / ثانوية)' : 'Category Change Approvals'}
-              </h2>
-              {activeCategoryRequestsList.length === 0 ? (
-                <p className="text-xs text-stone-500">{isAr ? 'لا توجد طلبات.' : 'No requests.'}</p>
-              ) : (
-                <div className="divide-y divide-stone-100">
-                  {activeCategoryRequestsList.slice(0, catReqPageSize).map((req) => {
-                    const prov = providerMap.get(req.providerId);
-                    const targetCat = categoryMap.get(req.targetCategoryId);
-                    const noteVal = catDecisionNotes[req.id] ?? '';
-                    return (
-                      <div key={req.id} className="py-3 space-y-2">
-                        <div className="flex items-center justify-between text-xs gap-2">
-                          <span className="font-bold text-[#14171A]">
-                            {isAr
-                              ? prov?.fullNameAr ?? accountNameById.get(req.providerId) ?? req.providerId
-                              : prov?.fullNameEn ?? accountNameById.get(req.providerId) ?? req.providerId}
-                          </span>
-                          <span className={`font-semibold ${statusColorClass(req.status)}`}>
-                            {labelWorkflowStatus(req.status, locale)}
-                          </span>
-                        </div>
-                        <p className="text-xs text-stone-600">
-                          {labelCategoryRequestType(req.requestType, locale)} →{' '}
-                          {isAr ? targetCat?.nameAr ?? req.targetCategoryId : targetCat?.nameEn ?? req.targetCategoryId} · {req.reason}
-                        </p>
-                        {req.status === 'PENDING_REVIEW' && (
-                          <div className="space-y-2 pt-1">
-                            <input
-                              type="text"
-                              value={noteVal}
-                              onChange={(e) =>
-                                setCatDecisionNotes((prev) => ({ ...prev, [req.id]: e.target.value }))
-                              }
-                              placeholder={isAr ? 'ملاحظة القرار (اختياري)...' : 'Decision note (optional)...'}
-                              className="w-full min-h-[34px] px-2.5 py-1 text-xs border border-stone-300 rounded-lg"
-                            />
-                            <div className="flex items-center gap-2">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  onDecideCategoryRequest(
-                                    req.id,
-                                    'APPROVED',
-                                    noteVal.trim() || (isAr ? 'معتمد من العمليات' : 'Approved by operations')
-                                  )
-                                }
-                                className="min-h-[32px] px-3 py-1 text-xs font-semibold text-white bg-[#0F766E] rounded-md"
-                              >
-                                {isAr ? 'اعتماد' : 'Approve'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  onDecideCategoryRequest(
-                                    req.id,
-                                    'REJECTED',
-                                    noteVal.trim() || (isAr ? 'مرفوض لعدم استيفاء الشروط' : 'Rejected by operations')
-                                  )
-                                }
-                                className="min-h-[32px] px-3 py-1 text-xs font-semibold text-[#B91C1C] border border-red-200 rounded-md"
-                              >
-                                {isAr ? 'رفض' : 'Reject'}
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                  {activeCategoryRequestsList.length > catReqPageSize && (
-                    <div className="pt-2.5 flex justify-center">
-                      <button
-                        type="button"
-                        onClick={() => setCatReqPageSize((n) => n + 25)}
-                        className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg"
-                      >
-                        {isAr
-                          ? `عرض المزيد (${Math.min(catReqPageSize, activeCategoryRequestsList.length)} / ${activeCategoryRequestsList.length})`
-                          : `Load More (${Math.min(catReqPageSize, activeCategoryRequestsList.length)} / ${activeCategoryRequestsList.length})`}
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-            </section>
-
-            {/* Reclassification Queue + Admin Initiate Form */}
-            <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-sm font-bold text-[#14171A]">
-                  {isAr ? 'طلبات إعادة التصنيف' : 'Provider Reclassification Queue'}
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowProposeReclass((v) => !v);
-                    setProposeError(null);
-                  }}
-                  className="text-xs font-semibold text-[#0F766E] hover:underline whitespace-nowrap"
-                >
-                  {showProposeReclass
-                    ? isAr
-                      ? 'إغلاق النموذج'
-                      : 'Close Form'
-                    : isAr
-                    ? '+ اقتراح إعادة تصنيف'
-                    : '+ Propose Reclassification'}
-                </button>
-              </div>
-
-              {showProposeReclass && (
-                <div className="p-3.5 rounded-lg bg-stone-50 border border-stone-200 space-y-2.5">
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                    <select
-                      aria-label={isAr ? 'اختر مقدم الخدمة' : 'Select provider'}
-                      value={proposeProviderId}
-                      onChange={(e) => setProposeProviderId(e.target.value)}
-                      className="min-h-[34px] px-2.5 py-1 text-xs bg-white border border-stone-300 rounded-lg"
-                    >
-                      {(isFullCloudAdmin && cloudAccounts
-                        ? cloudAccounts
-                            .filter((a) => a.role === 'PROVIDER')
-                            .map((a) => ({ id: a.uid, label: a.displayName }))
-                        : state.providers.slice(0, 100).map((p) => ({
-                            id: p.id,
-                            label: isAr ? p.fullNameAr : p.fullNameEn,
-                          }))
-                      ).map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.label}
-                        </option>
-                      ))}
-                    </select>
-                    <select
-                      aria-label={isAr ? 'نوع مقدم الخدمة المستهدف' : 'Target provider type'}
-                      value={proposeProvType}
-                      onChange={(e) => setProposeProvType(e.target.value as ProviderType)}
-                      className="min-h-[34px] px-2.5 py-1 text-xs bg-white border border-stone-300 rounded-lg"
-                    >
-                      {(['CRAFTSMAN', 'SHOP_STORE', 'TRADER_MERCHANT', 'SERVICE_PROVIDER', 'HYBRID'] as ProviderType[]).map(
-                        (pt) => (
-                          <option key={pt} value={pt}>
-                            {labelProviderType(pt, locale)}
-                          </option>
-                        )
-                      )}
-                    </select>
-                    <select
-                      aria-label={isAr ? 'نوع النشاط المستهدف' : 'Target activity type'}
-                      value={proposeActType}
-                      onChange={(e) => setProposeActType(e.target.value as ActivityType)}
-                      className="min-h-[34px] px-2.5 py-1 text-xs bg-white border border-stone-300 rounded-lg"
-                    >
-                      {(['SERVICES', 'PRODUCTS_AND_GOODS', 'BOTH'] as ActivityType[]).map((at) => (
-                        <option key={at} value={at}>
-                          {labelActivityType(at, locale)}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="flex flex-col sm:flex-row gap-2">
-                    <input
-                      type="text"
-                      value={proposeReason}
-                      onChange={(e) => setProposeReason(e.target.value)}
-                      placeholder={
-                        isAr ? 'سبب مقترح إعادة التصنيف...' : 'Reason for proposed reclassification...'
-                      }
-                      className="flex-1 min-h-[34px] px-2.5 py-1 text-xs bg-white border border-stone-300 rounded-lg"
-                    />
-                    <button
-                      type="button"
-                      onClick={handleProposeReclassSubmit}
-                      className="min-h-[34px] px-3 py-1 text-xs font-semibold text-white bg-[#0F766E] rounded-lg whitespace-nowrap"
-                    >
-                      {isAr ? 'إرسال المقترح' : 'Send Proposal'}
-                    </button>
-                  </div>
-                  {proposeError && (
-                    <p className="text-xs text-[#B91C1C]" role="alert">
-                      {proposeError}
-                    </p>
-                  )}
-                </div>
-              )}
-
-              {activeReclassificationsList.length === 0 ? (
-                <p className="text-xs text-stone-500">
-                  {isAr ? 'لا توجد طلبات إعادة تصنيف حالياً.' : 'No reclassification requests yet.'}
-                </p>
-              ) : (
-                <div className="divide-y divide-stone-100">
-                  {activeReclassificationsList.slice(0, reclassPageSize).map((req) => {
-                    const prov = providerMap.get(req.providerId);
-                    const noteVal = reclassDecisionNotes[req.id] ?? '';
-                    return (
-                      <div key={req.id} className="py-3 space-y-2">
-                        <div className="flex items-center justify-between text-xs gap-2">
-                          <span className="font-bold text-[#14171A]">
-                            {isAr
-                              ? prov?.fullNameAr ?? accountNameById.get(req.providerId) ?? req.providerId
-                              : prov?.fullNameEn ?? accountNameById.get(req.providerId) ?? req.providerId}
-                          </span>
-                          <span className={`font-semibold ${statusColorClass(req.status)}`}>
-                            {labelWorkflowStatus(req.status, locale)}
-                          </span>
-                        </div>
-                        <p className="text-xs text-stone-600">
-                          {labelProviderType(req.targetProviderType, locale)} ·{' '}
-                          {labelActivityType(req.targetActivityType, locale)} — {req.reason}
-                        </p>
-                        {req.status === 'PENDING_REVIEW' && (
-                          <div className="space-y-2 pt-1">
-                            <input
-                              type="text"
-                              value={noteVal}
-                              onChange={(e) =>
-                                setReclassDecisionNotes((prev) => ({
-                                  ...prev,
-                                  [req.id]: e.target.value,
-                                }))
-                              }
-                              placeholder={isAr ? 'ملاحظة الاعتماد أو الرفض...' : 'Approval or rejection note...'}
-                              className="w-full min-h-[34px] px-2.5 py-1 text-xs border border-stone-300 rounded-lg"
-                            />
-                            <div className="flex items-center gap-2">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  onDecideReclassification(
-                                    req.id,
-                                    'APPROVE',
-                                    noteVal.trim() || (isAr ? 'تم التحقق والاعتماد' : 'Verified')
-                                  )
-                                }
-                                className="min-h-[32px] px-3 py-1 text-xs font-semibold text-white bg-[#0F766E] rounded-md"
-                              >
-                                {isAr ? 'اعتماد' : 'Approve'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  onDecideReclassification(
-                                    req.id,
-                                    'REJECT',
-                                    noteVal.trim() || (isAr ? 'المستندات غير مكتملة' : 'Missing verification evidence')
-                                  )
-                                }
-                                className="min-h-[32px] px-3 py-1 text-xs font-semibold text-[#B91C1C] border border-red-200 rounded-md"
-                              >
-                                {isAr ? 'رفض' : 'Reject'}
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                  {activeReclassificationsList.length > reclassPageSize && (
-                    <div className="pt-2.5 flex justify-center">
-                      <button
-                        type="button"
-                        onClick={() => setReclassPageSize((n) => n + 25)}
-                        className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg"
-                      >
-                        {isAr
-                          ? `عرض المزيد (${Math.min(reclassPageSize, activeReclassificationsList.length)} / ${activeReclassificationsList.length})`
-                          : `Load More (${Math.min(reclassPageSize, activeReclassificationsList.length)} / ${activeReclassificationsList.length})`}
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-            </section>
-          </div>
+          {/* Category & Reclassification Approvals are unified inside the Profile Review tab */}
 
           {/* Review Moderation */}
           <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-3">
@@ -3079,6 +3369,14 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
               : isAr
               ? 'تأكيد تعليق التوثيق'
               : 'Confirm KYC Suspension'
+            : pendingConfirm?.kind === 'RESET_FEE_EXCEPTIONS'
+            ? isAr
+              ? 'تأكيد تصفير كل الاستثناءات'
+              : 'Confirm Reset All Fee Exceptions'
+            : pendingConfirm?.kind === 'DELETE_CATEGORY'
+            ? isAr
+              ? 'تأكيد حذف التخصص'
+              : 'Confirm Category Deletion'
             : isAr
             ? 'تأكيد تعليق الحساب'
             : 'Confirm Account Suspension'
@@ -3088,6 +3386,14 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
             ? isAr
               ? 'سيتم إيقاف توفر مقدم الخدمة فوراً وإبلاغه بسبب القرار وتسجيله في سجل التدقيق.'
               : 'This will immediately disable provider availability, notify them of the reason, and record an audit entry.'
+            : pendingConfirm?.kind === 'RESET_FEE_EXCEPTIONS'
+            ? isAr
+              ? 'سيتم حذف جميع استثناءات التسعير المخصصة وإرجاع كل التخصصات للأسعار الافتراضية العامة للطلبات الجديدة.'
+              : 'This removes all custom category pricing exceptions and restores global default pricing for future jobs.'
+            : pendingConfirm?.kind === 'DELETE_CATEGORY'
+            ? isAr
+              ? 'سيتم فحص جميع السجلات المرتبطة بهذه الفئة. إذا لم توجد أي ارتباطات سيتم حذفها نهائياً، وإلا سيُعرض عليك تعطيلها بأمان.'
+              : 'All database references will be checked. Unreferenced categories are permanently deleted; referenced categories can be deactivated safely.'
             : isAr
             ? 'سيدخل هذا الحساب في وضع القراءة فقط (يُمنع النشر، الشحن، القبول، والمراسلة) مع إظهار سبب التعليق للمستخدم.'
             : 'This account will enter read-only mode (no publishing, top-ups, job acceptance, or messaging) with the reason shown to the user.'
@@ -3103,12 +3409,116 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                 `${isAr ? 'الحساب:' : 'Account:'} ${pendingConfirm.name} (${labelUserRole(pendingConfirm.targetRole, locale)})`,
                 `${isAr ? 'السبب الظاهر:' : 'Visible Reason:'} ${pendingConfirm.visibleReason}`,
               ]
+            : pendingConfirm?.kind === 'DELETE_CATEGORY'
+            ? [`${isAr ? 'التخصص:' : 'Category:'} ${pendingConfirm.categoryName}`]
             : undefined
         }
         confirmLabel={isAr ? 'تأكيد التنفيذ' : 'Confirm Action'}
         onCancel={() => setPendingConfirm(null)}
-        onConfirm={executeConfirmedAction}
+        onConfirm={() => void executeConfirmedAction()}
       />
+
+      {/* Category Reference Conflict Modal (409 CATEGORY_HAS_REFERENCES) */}
+      {catConflictModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          data-testid="category-reference-conflict-modal"
+          className="fixed inset-0 z-50 bg-stone-900/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+        >
+          <div className="bg-white border border-stone-200 rounded-xl shadow-xl max-w-md w-full p-5 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-[#14171A]">
+                  {isAr ? 'تعذر الحذف النهائي — الفئة مرتبطة بسجلات' : 'Cannot Permanently Delete — Category Has References'}
+                </h3>
+                <p className="text-xs text-stone-600 mt-1">
+                  {catConflictModal.message ||
+                    (isAr
+                      ? `الفئة «${catConflictModal.category.nameAr}» مرتبطة بسجلات حالية في المنصة. للحفاظ على البيانات والتقارير، يمكنك تعطيلها بدلاً من الحذف.`
+                      : `Category "${catConflictModal.category.nameEn}" is referenced by existing records. You can safely deactivate it instead.`)}
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label={isAr ? 'إغلاق' : 'Close'}
+                onClick={() => setCatConflictModal(null)}
+                className="p-1 text-stone-500 hover:text-stone-800 rounded"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 p-3 rounded-lg bg-stone-50 border border-stone-200 text-xs">
+              <div>
+                <span className="text-stone-500">{isAr ? 'مقدمو خدمة (رئيسي):' : 'Primary Providers:'}</span>{' '}
+                <strong className="font-mono-num">{catConflictModal.references.providersPrimary}</strong>
+              </div>
+              <div>
+                <span className="text-stone-500">{isAr ? 'مقدمو خدمة (ثانوي):' : 'Secondary Providers:'}</span>{' '}
+                <strong className="font-mono-num">{catConflictModal.references.providersSecondary}</strong>
+              </div>
+              <div>
+                <span className="text-stone-500">{isAr ? 'خدمات مسجلة:' : 'Services:'}</span>{' '}
+                <strong className="font-mono-num">{catConflictModal.references.services}</strong>
+              </div>
+              <div>
+                <span className="text-stone-500">{isAr ? 'طلبات عملاء:' : 'Jobs:'}</span>{' '}
+                <strong className="font-mono-num">{catConflictModal.references.jobs}</strong>
+              </div>
+              <div>
+                <span className="text-stone-500">{isAr ? 'مطابقات:' : 'Matches:'}</span>{' '}
+                <strong className="font-mono-num">{catConflictModal.references.matches}</strong>
+              </div>
+              <div>
+                <span className="text-stone-500">{isAr ? 'قواعد رسوم:' : 'Fee Rules:'}</span>{' '}
+                <strong className="font-mono-num">{catConflictModal.references.feeConfigs}</strong>
+              </div>
+              <div>
+                <span className="text-stone-500">{isAr ? 'طلبات تعديل:' : 'Category Requests:'}</span>{' '}
+                <strong className="font-mono-num">{catConflictModal.references.categoryRequests}</strong>
+              </div>
+              <div>
+                <span className="text-stone-500">{isAr ? 'فئات فرعية:' : 'Child Categories:'}</span>{' '}
+                <strong className="font-mono-num">{catConflictModal.references.childCategories}</strong>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-stone-100">
+              <button
+                type="button"
+                onClick={() => setCatConflictModal(null)}
+                className="min-h-[36px] px-3.5 py-1.5 text-xs font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg"
+              >
+                {isAr ? 'إلغاء' : 'Cancel'}
+              </button>
+              {onDeleteOrDeactivateCategory && (
+                <button
+                  type="button"
+                  data-testid="confirm-deactivate-category-btn"
+                  disabled={catCrudBusy}
+                  onClick={async () => {
+                    setCatCrudBusy(true);
+                    try {
+                      await onDeleteOrDeactivateCategory({
+                        categoryId: catConflictModal.category.id,
+                        mode: 'deactivate',
+                      });
+                      setCatConflictModal(null);
+                      if (isFullCloudAdmin) await refreshCloudAdminData('fees');
+                    } finally {
+                      setCatCrudBusy(false);
+                    }
+                  }}
+                  className="min-h-[36px] px-4 py-1.5 text-xs font-semibold text-white bg-[#B45309] hover:bg-amber-800 rounded-lg whitespace-nowrap"
+                >
+                  {isAr ? 'تعطيل الفئة بدلاً من الحذف' : 'Deactivate Instead'}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

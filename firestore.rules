@@ -335,7 +335,7 @@ service cloud.firestore {
         function isValidUserPrivateInfo(d) {
           return d.keys().hasAll(['uid', 'updatedAt']) &&
             d.keys().hasOnly([
-              'uid', 'email', 'phone', 'baseAddress',
+              'uid', 'email', 'phone', 'baseAddress', 'defaultAddress',
               'nationalIdFrontUrl', 'nationalIdBackUrl',
               'storefrontPhotoUrl', 'profilePhotoUrl', 'verificationDocUrl',
               'updatedAt'
@@ -344,6 +344,7 @@ service cloud.firestore {
             (!('email' in d) || (d.email is string && d.email.size() <= 200)) &&
             (!('phone' in d) || (d.phone is string && d.phone.size() <= 32)) &&
             (!('baseAddress' in d) || (d.baseAddress is string && d.baseAddress.size() <= 300)) &&
+            (!('defaultAddress' in d) || (d.defaultAddress is string && d.defaultAddress.size() <= 300)) &&
             (!('nationalIdFrontUrl' in d) || isValidOwnedMediaPath(d.nationalIdFrontUrl, 'kyc')) &&
             (!('nationalIdBackUrl' in d) || isValidOwnedMediaPath(d.nationalIdBackUrl, 'kyc')) &&
             (!('storefrontPhotoUrl' in d) || isValidOwnedMediaPath(d.storefrontPhotoUrl, 'storefront')) &&
@@ -365,7 +366,7 @@ service cloud.firestore {
           request.resource.data.uid == resource.data.uid &&
           request.resource.data.updatedAt == request.time &&
           request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'email', 'phone', 'baseAddress',
+            'email', 'phone', 'baseAddress', 'defaultAddress',
             'nationalIdFrontUrl', 'nationalIdBackUrl',
             'storefrontPhotoUrl', 'profilePhotoUrl', 'verificationDocUrl',
             'updatedAt'
@@ -384,14 +385,15 @@ service cloud.firestore {
     match /categories/{categoryId} {
       function isValidServiceCategory(d) {
         return d.keys().hasAll(['id', 'nameAr', 'nameEn', 'activityApplicability', 'isActive', 'updatedAt']) &&
-          d.keys().hasOnly(['id', 'nameAr', 'nameEn', 'parentId', 'activityApplicability', 'isActive', 'openWindowMinutes', 'updatedAt']) &&
+          d.keys().hasOnly(['id', 'slug', 'nameAr', 'nameEn', 'parentId', 'activityApplicability', 'isActive', 'openWindowMinutes', 'updatedAt']) &&
           isValidId(d.id) &&
+          (!('slug' in d) || (d.slug is string && d.slug.size() <= 128)) &&
           d.nameAr is string && d.nameAr.size() >= 1 && d.nameAr.size() <= 120 &&
           d.nameEn is string && d.nameEn.size() >= 1 && d.nameEn.size() <= 120 &&
-          (!('parentId' in d) || (d.parentId is string && d.parentId.size() <= 128)) &&
+          (!('parentId' in d) || d.parentId == null || (d.parentId is string && d.parentId.size() <= 128)) &&
           d.activityApplicability in ['SERVICES', 'PRODUCTS_AND_GOODS', 'BOTH'] &&
           d.isActive is bool &&
-          (!('openWindowMinutes' in d) || (d.openWindowMinutes is number && d.openWindowMinutes >= 1 && d.openWindowMinutes <= 1440)) &&
+          (!('openWindowMinutes' in d) || d.openWindowMinutes == null || (d.openWindowMinutes is number && d.openWindowMinutes >= 1 && d.openWindowMinutes <= 1440)) &&
           d.updatedAt is timestamp;
       }
 
@@ -403,7 +405,7 @@ service cloud.firestore {
         request.resource.data.id == resource.data.id &&
         request.resource.data.updatedAt == request.time &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'nameAr', 'nameEn', 'parentId', 'activityApplicability', 'isActive', 'openWindowMinutes', 'updatedAt'
+          'slug', 'nameAr', 'nameEn', 'parentId', 'activityApplicability', 'isActive', 'openWindowMinutes', 'updatedAt'
         ]);
       allow delete: if false;
     }
@@ -828,6 +830,11 @@ service cloud.firestore {
       );
       allow list: if isFullAdmin();
       allow create, update, delete: if false;
+    }
+
+    // Two-phase category deletion locks (strictly trusted backend Admin SDK writes only)
+    match /category_deletion_locks/{categoryId} {
+      allow read, write: if false;
     }
   }
 }

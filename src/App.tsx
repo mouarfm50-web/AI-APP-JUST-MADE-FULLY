@@ -22,8 +22,13 @@ import {
 } from 'lucide-react';
 import {
   acceptJobMatch,
+  adminCreateCategory,
   adminDecideCategoryChangeRequest,
+  adminDeleteFeeConfig,
+  adminDeleteOrDeactivateCategory,
   adminGrantPromotionCredit,
+  adminReactivateCategory,
+  adminResetFeeExceptions,
   adminReviewKyc,
   adminSetAccountStatus,
   adminToggleReviewVisibility,
@@ -46,6 +51,7 @@ import {
   topUpWallet,
   type EngineResult,
 } from './domain/engine';
+import { countCategoryReferencesInState } from './domain/categories';
 import {
   addProfileInternalReviewNote,
   assignProfileReviewAdminRole,
@@ -56,6 +62,7 @@ import {
 import { createInitialMarketplaceState } from './domain/seed';
 import type {
   AdminRole,
+  CategoryReferenceReport,
   JobRequest,
   JobStatus,
   Locale,
@@ -112,12 +119,17 @@ import {
   addProfileNoteViaServer,
   assignProfileReviewAdminViaServer,
   cancelFounderTransferViaServer,
+  createCategoryViaServer,
   decideCategoryRequestViaServer,
   decideProfileReviewViaServer,
   decideReclassificationViaServer,
+  deleteFeeConfigViaServer,
+  deleteOrDeactivateCategoryViaServer,
   executeCloudSinglePromoGrant,
   grantAdminPromotion,
   initiateReclassificationViaServer,
+  reactivateCategoryViaServer,
+  resetFeeExceptionsViaServer,
   revokeProfileReviewAdminViaServer,
   runMaintenanceViaServer,
   toggleReviewVisibilityViaServer,
@@ -433,7 +445,13 @@ export default function App() {
     [sessionRefs]
   );
 
-  // AUD-06: Hydrate public marketplace settings/fees/categories/regions on startup
+  // AUD-06: Hydrate public marketplace settings/fees/categories/regions on startup & after admin edits
+  const refreshPublicMarketplaceConfig = useCallback(async () => {
+    const res = await fetchPublicMarketplaceConfig();
+    if (!res.ok) return;
+    setState((prev) => applyPublicMarketplaceConfigIntoMarketplace(prev, res.data));
+  }, []);
+
   useEffect(() => {
     let active = true;
     void fetchPublicMarketplaceConfig().then((res) => {
@@ -1160,64 +1178,29 @@ export default function App() {
       </div>
 
       {/* Role & Persona Switcher */}
-      <div className="flex-1 overflow-y-auto p-4 space-y-6">
+      <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-5">
         {!isAccountDeletionLocked && (
-        <div className="space-y-1.5">
-          <p className="px-2 text-[11px] font-semibold text-stone-400">
-            {isAr ? 'اختر مساحة العمل' : 'Workspace Role'}
+        <div className="space-y-2">
+          <p className="px-2 text-[11px] font-semibold text-stone-500">
+            {isAr ? 'تحتاج صنايعي أو خدمة؟' : 'Looking for a craftsman or service?'}
           </p>
-          <nav aria-label={isAr ? 'التنقل بين الأدوار' : 'Role navigation'} className="space-y-1">
+          <nav aria-label={isAr ? 'التنقل الأساسي للعميل' : 'Primary Customer Navigation'} className="space-y-1.5">
             <button
               type="button"
+              data-testid="nav-customer-portal-btn"
               onClick={() => {
                 setActiveRole('CUSTOMER');
                 setMobileMenuOpen(false);
               }}
-              className={`w-full min-h-[40px] px-3 py-2 text-sm font-semibold rounded-lg flex items-center gap-2.5 whitespace-nowrap ${
+              className={`w-full min-h-[42px] px-3 py-2 text-sm font-bold rounded-lg flex items-center gap-2.5 whitespace-nowrap ${
                 activeRole === 'CUSTOMER'
-                  ? 'bg-[#0F766E] text-white'
-                  : 'text-stone-700 hover:bg-stone-100'
+                  ? 'bg-[#0F766E] text-white shadow-xs'
+                  : 'bg-teal-50/70 text-[#0F766E] border border-teal-200 hover:bg-teal-100/70'
               }`}
             >
               <UserIcon className="w-4 h-4 shrink-0" />
-              <span>{isAr ? 'بوابة العميل' : 'Customer Portal'}</span>
+              <span>{isAr ? 'أنا عميل — اطلب خدمة' : 'I am a Customer — Request Service'}</span>
             </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setActiveRole('PROVIDER');
-                setMobileMenuOpen(false);
-              }}
-              className={`w-full min-h-[40px] px-3 py-2 text-sm font-semibold rounded-lg flex items-center gap-2.5 whitespace-nowrap ${
-                activeRole === 'PROVIDER'
-                  ? 'bg-[#0F766E] text-white'
-                  : 'text-stone-700 hover:bg-stone-100'
-              }`}
-            >
-              <Briefcase className="w-4 h-4 shrink-0" />
-              <span>{isAr ? 'بوابة مقدم الخدمة' : 'Provider Portal'}</span>
-            </button>
-
-            {canAccessAdmin && (
-              <button
-                type="button"
-                data-testid="nav-admin-console-btn"
-                onClick={() => {
-                  if (!canAccessAdmin) return;
-                  setActiveRole('ADMIN');
-                  setMobileMenuOpen(false);
-                }}
-                className={`w-full min-h-[40px] px-3 py-2 text-sm font-semibold rounded-lg flex items-center gap-2.5 whitespace-nowrap ${
-                  activeRole === 'ADMIN'
-                    ? 'bg-[#0F766E] text-white'
-                    : 'text-stone-700 hover:bg-stone-100'
-                }`}
-              >
-                <Shield className="w-4 h-4 shrink-0" />
-                <span>{isAr ? 'إدارة المنصة' : 'Admin Console'}</span>
-              </button>
-            )}
           </nav>
         </div>
         )}
@@ -1342,8 +1325,53 @@ export default function App() {
           </div>
         )}
 
+        {/* Visually Separated Provider & Admin Entry Block (above Preferences & Account) */}
+        {!isAccountDeletionLocked && (
+          <div className="mt-auto pt-4 border-t border-stone-200 space-y-2">
+            <p className="px-2 text-[11px] font-medium text-stone-500 leading-snug">
+              {isAr ? 'تعمل كصنايعي أو لديك محل؟' : 'Are you a technician or shop owner?'}
+            </p>
+            <button
+              type="button"
+              data-testid="nav-provider-portal-btn"
+              onClick={() => {
+                setActiveRole('PROVIDER');
+                setMobileMenuOpen(false);
+              }}
+              className={`w-full min-h-[40px] px-3 py-2 text-xs font-semibold rounded-lg flex items-center gap-2.5 whitespace-nowrap border ${
+                activeRole === 'PROVIDER'
+                  ? 'bg-[#0F766E] text-white border-[#0F766E]'
+                  : 'bg-stone-50 text-stone-700 border-stone-200 hover:bg-stone-100'
+              }`}
+            >
+              <Briefcase className="w-4 h-4 shrink-0" />
+              <span>{isAr ? 'لو كنت مقدم خدمة / صاحب محل' : 'Provider / Shop Portal'}</span>
+            </button>
+
+            {canAccessAdmin && (
+              <button
+                type="button"
+                data-testid="nav-admin-console-btn"
+                onClick={() => {
+                  if (!canAccessAdmin) return;
+                  setActiveRole('ADMIN');
+                  setMobileMenuOpen(false);
+                }}
+                className={`w-full min-h-[38px] px-3 py-2 text-xs font-semibold rounded-lg flex items-center gap-2.5 whitespace-nowrap ${
+                  activeRole === 'ADMIN'
+                    ? 'bg-[#0F766E] text-white'
+                    : 'text-stone-700 hover:bg-stone-100'
+                }`}
+              >
+                <Shield className="w-4 h-4 shrink-0" />
+                <span>{isAr ? 'إدارة المنصة' : 'Admin Console'}</span>
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Language & Cloud Account Controls */}
-        <div className="pt-4 border-t border-stone-100 space-y-2">
+        <div className={`${isAccountDeletionLocked ? 'mt-auto ' : ''}pt-3 border-t border-stone-100 space-y-2`}>
           <p className="px-2 text-[11px] font-semibold text-stone-400">
             {isAr ? 'التفضيلات والحساب' : 'Preferences & Account'}
           </p>
@@ -1690,8 +1718,8 @@ export default function App() {
               }}
               onSignOut={handleSignOut}
               onSignInRequested={handleGoogleSignIn}
-              onCreateJob={(payload) => {
-                const runLocalCreateAndSync = () => {
+              onCreateJob={async (payload) => {
+                const runLocalCreateAndSync = (): boolean => {
                   const res = createAndOptionallyPublishJob(state, {
                     customerId: activeCustomer.id,
                     craftId: payload.craftId,
@@ -1717,11 +1745,11 @@ export default function App() {
                         : 'Job published with immutable commercial snapshot & reservation.'
                       : 'Job request saved as draft.'
                   );
+                  return res.ok;
                 };
 
                 if (!firebaseUser) {
-                  runLocalCreateAndSync();
-                  return;
+                  return runLocalCreateAndSync();
                 }
 
                 if (!firebaseUser.emailVerified) {
@@ -1731,14 +1759,14 @@ export default function App() {
                       ? 'يجب توثيق البريد الإلكتروني قبل حفظ أو نشر الطلب على الخادم.'
                       : 'Please verify your email address before saving or publishing a job.',
                   });
-                  return;
+                  return false;
                 }
 
                 const reqSessionGen = authSessionGenRef.current;
                 const reqUid = firebaseUser.uid;
 
                 if (!payload.publishImmediately) {
-                  void saveDraftJobViaServer({
+                  const srv = await saveDraftJobViaServer({
                     craftId: payload.craftId,
                     activityType: payload.activityType,
                     regionId: payload.regionId,
@@ -1748,37 +1776,35 @@ export default function App() {
                     addressDetails: payload.addressDetails,
                     lat: payload.lat,
                     lng: payload.lng,
-                  }).then((srv) => {
-                    if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
-                    if (srv.ok) {
-                      void syncCloudAccountFromServer(firebaseUser, reqSessionGen);
-                      setToast({
-                        kind: 'success',
-                        text: isAr
-                          ? 'تم حفظ مسودة الطلب على الخادم بنجاح.'
-                          : 'Draft job saved on the server.',
-                      });
-                      return;
-                    }
-                    if (
-                      canFallbackToDemoMutation({
-                        isAuthenticatedCloudUser: Boolean(firebaseUser),
-                        persistenceUnavailable: srv.persistenceUnavailable,
-                      })
-                    ) {
-                      runLocalCreateAndSync();
-                      return;
-                    }
-                    setToast({
-                      kind: 'error',
-                      text: isAr ? srv.messageAr : srv.messageEn,
-                    });
                   });
-                  return;
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return false;
+                  if (srv.ok) {
+                    void syncCloudAccountFromServer(firebaseUser, reqSessionGen);
+                    setToast({
+                      kind: 'success',
+                      text: isAr
+                        ? 'تم حفظ مسودة الطلب على الخادم بنجاح.'
+                        : 'Draft job saved on the server.',
+                    });
+                    return true;
+                  }
+                  if (
+                    canFallbackToDemoMutation({
+                      isAuthenticatedCloudUser: Boolean(firebaseUser),
+                      persistenceUnavailable: srv.persistenceUnavailable,
+                    })
+                  ) {
+                    return runLocalCreateAndSync();
+                  }
+                  setToast({
+                    kind: 'error',
+                    text: isAr ? srv.messageAr : srv.messageEn,
+                  });
+                  return false;
                 }
 
                 const idemKey = `jobpub_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-                void publishJobViaServer({
+                const srv = await publishJobViaServer({
                   craftId: payload.craftId,
                   activityType: payload.activityType,
                   regionId: payload.regionId,
@@ -1789,32 +1815,31 @@ export default function App() {
                   lat: payload.lat,
                   lng: payload.lng,
                   idempotencyKey: idemKey,
-                }).then((srv) => {
-                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
-                  if (srv.ok) {
-                    void syncCloudAccountFromServer(firebaseUser, reqSessionGen);
-                    setToast({
-                      kind: 'success',
-                      text: isAr
-                        ? 'تم نشر الطلب وحجز الرسوم وتأكيدهما عبر الخادم بنجاح.'
-                        : 'Job published and Match Fee reserved authoritatively on the server.',
-                    });
-                    return;
-                  }
-                  if (
-                    canFallbackToDemoMutation({
-                      isAuthenticatedCloudUser: Boolean(firebaseUser),
-                      persistenceUnavailable: srv.persistenceUnavailable,
-                    })
-                  ) {
-                    runLocalCreateAndSync();
-                    return;
-                  }
-                  setToast({
-                    kind: 'error',
-                    text: isAr ? srv.messageAr : srv.messageEn,
-                  });
                 });
+                if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return false;
+                if (srv.ok) {
+                  void syncCloudAccountFromServer(firebaseUser, reqSessionGen);
+                  setToast({
+                    kind: 'success',
+                    text: isAr
+                      ? 'تم نشر الطلب وحجز الرسوم وتأكيدهما عبر الخادم بنجاح.'
+                      : 'Job published and Match Fee reserved authoritatively on the server.',
+                  });
+                  return true;
+                }
+                if (
+                  canFallbackToDemoMutation({
+                    isAuthenticatedCloudUser: Boolean(firebaseUser),
+                    persistenceUnavailable: srv.persistenceUnavailable,
+                  })
+                ) {
+                  return runLocalCreateAndSync();
+                }
+                setToast({
+                  kind: 'error',
+                  text: isAr ? srv.messageAr : srv.messageEn,
+                });
+                return false;
               }}
               onPublishDraft={(jobId) => {
                 const draft = workspaceState.jobs.find((j) => j.id === jobId);
@@ -2897,6 +2922,7 @@ export default function App() {
                       const localRes = adminUpsertFeeConfig(prev, payload);
                       return localRes.ok ? localRes.state : prev;
                     });
+                    void refreshPublicMarketplaceConfig();
                     setToast({
                       kind: 'success',
                       text: isAr
@@ -2920,7 +2946,145 @@ export default function App() {
                   });
                 });
               }}
-              onUpdateCategory={(payload) => {
+              onDeleteFeeConfig={async (feeId) => {
+                if (!firebaseUser) {
+                  const res = adminDeleteFeeConfig(state, { feeId });
+                  applyResult(
+                    res,
+                    'تم حذف الاستثناء والرجوع للسعر الافتراضي.',
+                    'Fee exception deleted; global default restored.'
+                  );
+                  return;
+                }
+                if (!firebaseUser.emailVerified || !isCloudAdmin) {
+                  setToast({
+                    kind: 'error',
+                    text: isAr
+                      ? 'حذف الاستثناءات مقتصر على مسؤولي المنصة المعتمدين.'
+                      : 'Deleting fee exceptions requires an authorized platform administrator.',
+                  });
+                  return;
+                }
+                const reqSessionGen = authSessionGenRef.current;
+                const reqUid = firebaseUser.uid;
+                const srv = await deleteFeeConfigViaServer(feeId);
+                if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+                if (srv.ok) {
+                  setState((prev) => {
+                    const localRes = adminDeleteFeeConfig(prev, { feeId });
+                    return localRes.ok ? localRes.state : prev;
+                  });
+                  void refreshPublicMarketplaceConfig();
+                  setToast({
+                    kind: 'success',
+                    text: isAr
+                      ? 'تم حذف استثناء الرسوم من الخادم بنجاح.'
+                      : 'Fee exception deleted on the server.',
+                  });
+                  return;
+                }
+                setToast({ kind: 'error', text: isAr ? srv.messageAr : srv.messageEn });
+              }}
+              onResetFeeExceptions={async (payload) => {
+                if (!firebaseUser) {
+                  const res = adminResetFeeExceptions(state, payload ?? {});
+                  applyResult(
+                    res,
+                    'تم تطبيق الأسعار الافتراضية وتصفير جميع الاستثناءات بنجاح.',
+                    'Global default fees applied and all custom exceptions cleared.'
+                  );
+                  return;
+                }
+                if (!firebaseUser.emailVerified || !isCloudAdmin) {
+                  setToast({
+                    kind: 'error',
+                    text: isAr
+                      ? 'تصفير الاستثناءات مقتصر على مسؤولي المنصة المعتمدين.'
+                      : 'Resetting fee exceptions requires an authorized platform administrator.',
+                  });
+                  return;
+                }
+                const reqSessionGen = authSessionGenRef.current;
+                const reqUid = firebaseUser.uid;
+                const srv = await resetFeeExceptionsViaServer(payload ?? {});
+                if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+                if (srv.ok) {
+                  setState((prev) => {
+                    const localRes = adminResetFeeExceptions(prev, payload ?? {});
+                    return localRes.ok ? localRes.state : prev;
+                  });
+                  void refreshPublicMarketplaceConfig();
+                  setToast({
+                    kind: 'success',
+                    text: isAr
+                      ? `تم تطبيق الأسعار الافتراضية وتصفير ${srv.resetCount} استثناء على الخادم.`
+                      : `Applied default fees and cleared ${srv.resetCount} custom exceptions on the server.`,
+                  });
+                  return;
+                }
+                setToast({ kind: 'error', text: isAr ? srv.messageAr : srv.messageEn });
+              }}
+              onCreateCategory={async (payload) => {
+                if (activeAdminRole !== 'SUPER_ADMIN') {
+                  const msg = isAr
+                    ? 'إضافة الفئات والتخصصات متاحة لحساب المؤسس (SUPER_ADMIN) فقط.'
+                    : 'Creating categories is restricted to SUPER_ADMIN only.';
+                  setToast({ kind: 'error', text: msg });
+                  return { ok: false, message: msg };
+                }
+                if (!firebaseUser) {
+                  const res = adminCreateCategory(state, payload);
+                  applyResult(
+                    res,
+                    'تم إنشاء التخصص الجديد بنجاح.',
+                    'New category created successfully.'
+                  );
+                  return res.ok
+                    ? { ok: true }
+                    : { ok: false, message: isAr ? res.messageAr : res.messageEn };
+                }
+                if (!firebaseUser.emailVerified || cloudAdminRole !== 'SUPER_ADMIN') {
+                  const msg = isAr
+                    ? 'إضافة التخصصات مقتصرة على SUPER_ADMIN الموثق.'
+                    : 'Creating categories requires a verified SUPER_ADMIN.';
+                  setToast({ kind: 'error', text: msg });
+                  return { ok: false, message: msg };
+                }
+                const reqSessionGen = authSessionGenRef.current;
+                const reqUid = firebaseUser.uid;
+                const srv = await createCategoryViaServer(payload);
+                if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) {
+                  return { ok: false };
+                }
+                if (srv.ok) {
+                  setState((prev) => ({
+                    ...prev,
+                    categories: [...prev.categories.filter((c) => c.id !== srv.category.id), srv.category],
+                  }));
+                  setCloudProfileRefreshNonce((n) => n + 1);
+                  void refreshPublicMarketplaceConfig();
+                  setToast({
+                    kind: 'success',
+                    text: isAr
+                      ? 'تم إنشاء التخصص الجديد وحفظه على الخادم.'
+                      : 'Category created and saved on the server.',
+                  });
+                  return { ok: true };
+                }
+                const msg = isAr ? srv.messageAr : srv.messageEn;
+                setToast({ kind: 'error', text: msg });
+                return { ok: false, message: msg };
+              }}
+              onUpdateCategory={async (payload) => {
+                if (activeAdminRole !== 'SUPER_ADMIN') {
+                  setToast({
+                    kind: 'error',
+                    text: isAr
+                      ? 'تعديل الفئات متاح لحساب المؤسس (SUPER_ADMIN) فقط.'
+                      : 'Updating categories is restricted to SUPER_ADMIN only.',
+                  });
+                  return;
+                }
                 if (!firebaseUser) {
                   const res = adminUpdateCategoryConfig(state, payload);
                   applyResult(
@@ -2930,35 +3094,178 @@ export default function App() {
                   );
                   return;
                 }
-                if (!firebaseUser.emailVerified || !isCloudAdmin) {
+                if (!firebaseUser.emailVerified || cloudAdminRole !== 'SUPER_ADMIN') {
                   setToast({
                     kind: 'error',
                     text: isAr
-                      ? 'تعديل إعدادات الفئات مقتصر على مسؤولي المنصة المعتمدين.'
-                      : 'Updating category configuration requires an authorized platform administrator.',
+                      ? 'تعديل الفئات مقتصر على SUPER_ADMIN الموثق.'
+                      : 'Updating categories requires a verified SUPER_ADMIN.',
                   });
                   return;
                 }
                 const reqSessionGen = authSessionGenRef.current;
                 const reqUid = firebaseUser.uid;
-                void updateCategoryConfigViaServer(payload).then((srv) => {
-                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
-                  if (srv.ok) {
-                    setState((prev) => {
-                      const localRes = adminUpdateCategoryConfig(prev, payload);
-                      return localRes.ok ? localRes.state : prev;
-                    });
-                    setCloudProfileRefreshNonce((n) => n + 1);
-                    setToast({
-                      kind: 'success',
-                      text: isAr
-                        ? 'تم تحديث إعدادات الفئة على الخادم بنجاح.'
-                        : 'Category configuration updated on the server.',
-                    });
-                    return;
+                const srv = await updateCategoryConfigViaServer(payload);
+                if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+                if (srv.ok) {
+                  setState((prev) => {
+                    const localRes = adminUpdateCategoryConfig(prev, payload);
+                    return localRes.ok ? localRes.state : prev;
+                  });
+                  setCloudProfileRefreshNonce((n) => n + 1);
+                  void refreshPublicMarketplaceConfig();
+                  setToast({
+                    kind: 'success',
+                    text: isAr
+                      ? 'تم تحديث إعدادات الفئة على الخادم بنجاح.'
+                      : 'Category configuration updated on the server.',
+                  });
+                  return;
+                }
+                setToast({ kind: 'error', text: isAr ? srv.messageAr : srv.messageEn });
+              }}
+              onDeleteOrDeactivateCategory={async (payload) => {
+                if (activeAdminRole !== 'SUPER_ADMIN') {
+                  const msg = isAr
+                    ? 'حذف أو تعطيل الفئات مقتصر على SUPER_ADMIN فقط.'
+                    : 'Deleting or deactivating categories is restricted to SUPER_ADMIN only.';
+                  setToast({ kind: 'error', text: msg });
+                  return { ok: false, message: msg };
+                }
+                if (!firebaseUser) {
+                  const res = adminDeleteOrDeactivateCategory(state, payload);
+                  if (!res.ok && res.code === 'CATEGORY_HAS_REFERENCES') {
+                    const references = countCategoryReferencesInState(state, payload.categoryId);
+                    return {
+                      ok: false,
+                      references,
+                      message: isAr ? res.messageAr : res.messageEn,
+                    };
                   }
-                  setToast({ kind: 'error', text: isAr ? srv.messageAr : srv.messageEn });
+                  applyResult(
+                    res,
+                    payload.mode === 'delete'
+                      ? 'تم حذف التخصص نهائياً لعدم وجود أي ارتباطات.'
+                      : 'تم تعطيل التخصص وأرشفته مع الحفاظ على السجل التاريخي.',
+                    payload.mode === 'delete'
+                      ? 'Category permanently deleted.'
+                      : 'Category deactivated and preserved for history.'
+                  );
+                  return res.ok
+                    ? { ok: true, action: res.data.action, references: res.data.references }
+                    : { ok: false, message: isAr ? res.messageAr : res.messageEn };
+                }
+                if (!firebaseUser.emailVerified || cloudAdminRole !== 'SUPER_ADMIN') {
+                  const msg = isAr
+                    ? 'حذف أو تعطيل الفئات مقتصر على SUPER_ADMIN الموثق.'
+                    : 'Deleting or deactivating categories requires a verified SUPER_ADMIN.';
+                  setToast({ kind: 'error', text: msg });
+                  return { ok: false, message: msg };
+                }
+                const reqSessionGen = authSessionGenRef.current;
+                const reqUid = firebaseUser.uid;
+                const srv = await deleteOrDeactivateCategoryViaServer({
+                  categoryId: payload.categoryId,
+                  mode: payload.mode === 'deactivate' ? 'DEACTIVATE' : 'DELETE',
                 });
+                if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) {
+                  return { ok: false };
+                }
+                if (srv.ok) {
+                  setState((prev) => {
+                    const localRes = adminDeleteOrDeactivateCategory(prev, payload);
+                    if (localRes.ok) return localRes.state;
+                    if (srv.action === 'DELETED') {
+                      return {
+                        ...prev,
+                        categories: prev.categories.filter((c) => c.id !== payload.categoryId),
+                      };
+                    }
+                    return {
+                      ...prev,
+                      categories: prev.categories.map((c) =>
+                        c.id === payload.categoryId ? { ...c, isActive: false } : c
+                      ),
+                    };
+                  });
+                  setCloudProfileRefreshNonce((n) => n + 1);
+                  void refreshPublicMarketplaceConfig();
+                  setToast({
+                    kind: 'success',
+                    text:
+                      srv.action === 'DELETED'
+                        ? isAr
+                          ? 'تم حذف التخصص نهائياً من الخادم.'
+                          : 'Category permanently deleted on the server.'
+                        : isAr
+                        ? 'تم تعطيل التخصص على الخادم مع الحفاظ على السجلات المرتبطة.'
+                        : 'Category deactivated on the server; historical records preserved.',
+                  });
+                  return { ok: true, action: srv.action, references: srv.references };
+                }
+                const detailsObj =
+                  srv.details && typeof srv.details === 'object'
+                    ? (srv.details as { references?: CategoryReferenceReport })
+                    : null;
+                if (srv.code === 'CATEGORY_HAS_REFERENCES' && detailsObj?.references) {
+                  return {
+                    ok: false,
+                    references: detailsObj.references,
+                    message: isAr ? srv.messageAr : srv.messageEn,
+                  };
+                }
+                const msg = isAr ? srv.messageAr : srv.messageEn;
+                setToast({ kind: 'error', text: msg });
+                return { ok: false, message: msg };
+              }}
+              onReactivateCategory={async (categoryId) => {
+                if (activeAdminRole !== 'SUPER_ADMIN') {
+                  setToast({
+                    kind: 'error',
+                    text: isAr
+                      ? 'إعادة تفعيل الفئات مقتصر على SUPER_ADMIN فقط.'
+                      : 'Reactivating categories is restricted to SUPER_ADMIN only.',
+                  });
+                  return;
+                }
+                if (!firebaseUser) {
+                  const res = adminReactivateCategory(state, { categoryId });
+                  applyResult(
+                    res,
+                    'تمت إعادة تفعيل التخصص بنجاح.',
+                    'Category reactivated successfully.'
+                  );
+                  return;
+                }
+                if (!firebaseUser.emailVerified || cloudAdminRole !== 'SUPER_ADMIN') {
+                  setToast({
+                    kind: 'error',
+                    text: isAr
+                      ? 'إعادة تفعيل الفئات مقتصر على SUPER_ADMIN الموثق.'
+                      : 'Reactivating categories requires a verified SUPER_ADMIN.',
+                  });
+                  return;
+                }
+                const reqSessionGen = authSessionGenRef.current;
+                const reqUid = firebaseUser.uid;
+                const srv = await reactivateCategoryViaServer(categoryId);
+                if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+                if (srv.ok) {
+                  setState((prev) => {
+                    const localRes = adminReactivateCategory(prev, { categoryId });
+                    return localRes.ok ? localRes.state : prev;
+                  });
+                  setCloudProfileRefreshNonce((n) => n + 1);
+                  void refreshPublicMarketplaceConfig();
+                  setToast({
+                    kind: 'success',
+                    text: isAr
+                      ? 'تمت إعادة تفعيل التخصص على الخادم بنجاح.'
+                      : 'Category reactivated on the server.',
+                  });
+                  return;
+                }
+                setToast({ kind: 'error', text: isAr ? srv.messageAr : srv.messageEn });
               }}
               onUpdateSettings={(payload) => {
                 const runLocalSettings = () => {
@@ -2990,6 +3297,9 @@ export default function App() {
                   jobOpenWindowMinutes: payload.jobOpenWindowMinutes,
                   communicationWindowHours: payload.communicationWindowHours,
                   minTopUpEgp: payload.minTopUpEgp,
+                  defaultCustomerFeeEgp: payload.defaultCustomerFeeEgp,
+                  defaultProviderFeeEgp: payload.defaultProviderFeeEgp,
+                  defaultCommercialFeeEgp: payload.defaultCommercialFeeEgp,
                 }).then((srv) => {
                   if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
                   if (srv.ok) {
@@ -2997,6 +3307,7 @@ export default function App() {
                       const localRes = adminUpdatePlatformSettings(prev, payload);
                       return localRes.ok ? localRes.state : prev;
                     });
+                    void refreshPublicMarketplaceConfig();
                     setCloudProfileRefreshNonce((n) => n + 1);
                     setToast({
                       kind: 'success',

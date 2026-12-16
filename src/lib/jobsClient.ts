@@ -8,6 +8,7 @@ export interface ServerApiFailure {
   messageEn: string;
   messageAr: string;
   persistenceUnavailable: boolean;
+  details?: unknown;
 }
 
 export type ServerJobResult<T> = ({ ok: true } & T) | ServerApiFailure;
@@ -101,6 +102,7 @@ export async function parseStrictJsonResponse<T>(res: Response): Promise<ServerJ
           ? body.messageAr
           : `تعذر تنفيذ العملية على الخادم (${res.status}).`,
       persistenceUnavailable: false,
+      details: body.details,
     };
   }
 

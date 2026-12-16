@@ -25,8 +25,17 @@ import crypto from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { encodeGeohash, isValidCoordinate } from '../domain/geohash.ts';
 import { calculateDistanceMeters, isActivityCompatible } from '../domain/eligibility.ts';
+import { isJobActivityAllowedForCategory } from '../domain/categories.ts';
+import { resolveJobOpenWindow, resolveMatchFee } from '../domain/fees.ts';
+import { createInitialMarketplaceState } from '../domain/seed.ts';
 import { runWithContentionRetry } from '../lib/shardedCounters.ts';
-import type { ActivityType, JobActivityType } from '../domain/types.ts';
+import type {
+  ActivityType,
+  JobActivityType,
+  MatchFeeConfig,
+  PlatformSettings,
+  ServiceCategory,
+} from '../domain/types.ts';
 import {
   classifyFirestoreError,
   type FirestoreTimestampFactory,
@@ -79,10 +88,54 @@ const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 
 const DEFAULT_CUSTOMER_FEE_EGP = 20;
 const DEFAULT_PROVIDER_FEE_EGP = 20;
+const DEFAULT_COMMERCIAL_FEE_EGP = 25;
 const DEFAULT_OPEN_WINDOW_MINUTES = 15;
 const DEFAULT_COMM_WINDOW_HOURS = 48;
 const MIN_MATCH_RADIUS_METERS = 300;
 const MAX_MATCH_RADIUS_METERS = 5000;
+
+function resolveEffectiveCategoryFromSnap(params: {
+  categoryId: string;
+  categorySnap: { exists: boolean; data(): Record<string, unknown> | undefined } | null;
+  deletedIds: ReadonlyArray<string>;
+  seedCategories: ReadonlyArray<ServiceCategory>;
+}): ServiceCategory | null {
+  const { categoryId, categorySnap, deletedIds, seedCategories } = params;
+  if (deletedIds.includes(categoryId)) return null;
+  const seedCat = seedCategories.find((c) => c.id === categoryId);
+  const exists = Boolean(categorySnap && categorySnap.exists && categorySnap.data());
+  if (!exists && !seedCat) return null;
+
+  const cd = exists ? categorySnap!.data()! : {};
+  const rawApp = cd.activityApplicability ?? cd.activityType;
+  const activityApplicability: ActivityType =
+    rawApp === 'SERVICES' || rawApp === 'PRODUCTS_AND_GOODS' || rawApp === 'BOTH'
+      ? rawApp
+      : exists
+        ? seedCat?.activityApplicability ?? 'BOTH'
+        : seedCat!.activityApplicability;
+
+  return {
+    id: categoryId,
+    slug: typeof cd.slug === 'string' && cd.slug ? cd.slug : seedCat?.slug ?? categoryId,
+    nameAr: typeof cd.nameAr === 'string' && cd.nameAr ? cd.nameAr : seedCat?.nameAr ?? categoryId,
+    nameEn: typeof cd.nameEn === 'string' && cd.nameEn ? cd.nameEn : seedCat?.nameEn ?? categoryId,
+    parentId:
+      typeof cd.parentId === 'string'
+        ? cd.parentId
+        : cd.parentId === null
+          ? null
+          : seedCat?.parentId ?? null,
+    activityApplicability,
+    isActive: typeof cd.isActive === 'boolean' ? cd.isActive : seedCat?.isActive ?? true,
+    openWindowMinutes:
+      typeof cd.openWindowMinutes === 'number' && Number.isFinite(cd.openWindowMinutes)
+        ? Math.round(cd.openWindowMinutes)
+        : cd.openWindowMinutes === null
+          ? null
+          : seedCat?.openWindowMinutes ?? null,
+  };
+}
 
 interface CandidatePromotionSnapshot {
   id: string;
@@ -633,6 +686,8 @@ export class FirestoreJobService {
     const privateRef = this.db.doc(`users/${customerId}/private/info`);
     const walletRef = this.db.doc(`wallets/${customerId}`);
     const categoryRef = this.db.doc(`categories/${craftId}`);
+    const catLockRef = this.db.doc(`category_deletion_locks/${craftId}`);
+    const tombRef = this.db.doc('platform_settings/category_tombstones');
     const settingsRef = this.db.doc('platform_settings/global');
 
     const actKey = input.activityType.toLowerCase();
@@ -677,6 +732,8 @@ export class FirestoreJobService {
               privateSnap,
               walletSnap,
               categorySnap,
+              catLockSnap,
+              tombSnap,
               settingsSnap,
               custCatFeeSnap,
               custActFeeSnap,
@@ -692,6 +749,8 @@ export class FirestoreJobService {
               tx.get(privateRef),
               tx.get(walletRef),
               tx.get(categoryRef),
+              tx.get(catLockRef),
+              tx.get(tombRef),
               tx.get(settingsRef),
               tx.get(custCatFeeRef),
               tx.get(custActFeeRef),
@@ -810,50 +869,193 @@ export class FirestoreJobService {
               }
             }
 
+            // Validate deletion lock, category existence, active state, and activity compatibility
+            const catLockData = catLockSnap.exists ? catLockSnap.data() : undefined;
+            if (
+              catLockData &&
+              catLockData.status === 'DELETING' &&
+              Number(catLockData.expiresAtEpochMs ?? 0) > Date.now()
+            ) {
+              return {
+                ok: false as const,
+                httpStatus: 409,
+                code: 'CATEGORY_DELETION_IN_PROGRESS',
+                messageEn: `Category "${craftId}" is currently undergoing deletion verification.`,
+                messageAr: 'الفئة المختارة قيد التحقق للحذف حالياً ولا يمكن نشر طلبات عليها.',
+              };
+            }
+
+            const seedDefaults = createInitialMarketplaceState(nowIso);
+            const rawTombDeleted = tombSnap.exists ? tombSnap.data()?.deletedIds : undefined;
+            const deletedCatIds = Array.isArray(rawTombDeleted)
+              ? rawTombDeleted.filter((x: unknown): x is string => typeof x === 'string')
+              : [];
+            const resolvedCategory = resolveEffectiveCategoryFromSnap({
+              categoryId: craftId,
+              categorySnap,
+              deletedIds: deletedCatIds,
+              seedCategories: seedDefaults.categories,
+            });
+            if (!resolvedCategory) {
+              return {
+                ok: false as const,
+                httpStatus: 404,
+                code: 'CATEGORY_NOT_FOUND',
+                messageEn: `Category "${craftId}" was not found or was removed.`,
+                messageAr: 'الفئة المختارة غير موجودة أو تم حذفها.',
+              };
+            }
+            if (!resolvedCategory.isActive) {
+              return {
+                ok: false as const,
+                httpStatus: 400,
+                code: 'CATEGORY_INACTIVE',
+                messageEn: `Category "${craftId}" is currently inactive and cannot accept new jobs.`,
+                messageAr: 'هذه الفئة معطلة حالياً ولا تقبل طلبات جديدة.',
+              };
+            }
+            if (
+              !isJobActivityAllowedForCategory(
+                input.activityType,
+                resolvedCategory.activityApplicability
+              )
+            ) {
+              return {
+                ok: false as const,
+                httpStatus: 400,
+                code: 'CATEGORY_ACTIVITY_MISMATCH',
+                messageEn: `Category "${resolvedCategory.nameEn}" does not support "${input.activityType}".`,
+                messageAr: `الفئة المختارة (${resolvedCategory.nameAr}) لا تدعم نوع النشاط المطلوب.`,
+              };
+            }
+
+            // Phase 1B (still BEFORE any writes): read parent category & parent fee overrides if applicable
+            const parentId = resolvedCategory.parentId;
+            const [parentCatSnap, parentLockSnap, custParentFeeSnap, provParentFeeSnap] = parentId
+              ? await Promise.all([
+                  tx.get(this.db.doc(`categories/${parentId}`)),
+                  tx.get(this.db.doc(`category_deletion_locks/${parentId}`)),
+                  tx.get(this.db.doc(`fee_configs/fee_customer_parent_override_${parentId}_all`)),
+                  tx.get(this.db.doc(`fee_configs/fee_provider_parent_override_${parentId}_all`)),
+                ])
+              : [null, null, null, null];
+
+            const parentLockData = parentLockSnap?.exists ? parentLockSnap.data() : undefined;
+            if (
+              parentLockData &&
+              parentLockData.status === 'DELETING' &&
+              Number(parentLockData.expiresAtEpochMs ?? 0) > Date.now()
+            ) {
+              return {
+                ok: false as const,
+                httpStatus: 409,
+                code: 'CATEGORY_DELETION_IN_PROGRESS',
+                messageEn: `Parent category "${parentId}" is currently undergoing deletion verification.`,
+                messageAr: 'الفئة الأم المختارة قيد التحقق للحذف حالياً.',
+              };
+            }
+
+            const resolvedParentCategory = parentId
+              ? resolveEffectiveCategoryFromSnap({
+                  categoryId: parentId,
+                  categorySnap: parentCatSnap,
+                  deletedIds: deletedCatIds,
+                  seedCategories: seedDefaults.categories,
+                })
+              : null;
+
             // Resolve authoritative server-side fees & open window (NEVER trust client)
             const settings = settingsSnap.exists ? settingsSnap.data() ?? {} : {};
-            const category = categorySnap.exists ? categorySnap.data() ?? {} : {};
-
-            const pickFee = (
-              catSnap: { exists: boolean; data(): Record<string, unknown> | undefined },
-              actSnap: { exists: boolean; data(): Record<string, unknown> | undefined },
-              genSnap: { exists: boolean; data(): Record<string, unknown> | undefined },
-              settingsFallback: number
-            ): number => {
-              for (const s of [catSnap, actSnap, genSnap]) {
-                if (s.exists && s.data() && Number.isFinite(Number(s.data()!.amountEgp))) {
-                  const v = Number(s.data()!.amountEgp);
-                  if (v >= 0 && v <= 10_000) return v;
-                }
-              }
-              return settingsFallback;
-            };
-
             const settingsCustFee = Number.isFinite(Number(settings.defaultCustomerFeeEgp))
               ? Number(settings.defaultCustomerFeeEgp)
               : DEFAULT_CUSTOMER_FEE_EGP;
             const settingsProvFee = Number.isFinite(Number(settings.defaultProviderFeeEgp))
               ? Number(settings.defaultProviderFeeEgp)
               : DEFAULT_PROVIDER_FEE_EGP;
+            const settingsCommercialFee = Number.isFinite(Number(settings.defaultCommercialFeeEgp))
+              ? Number(settings.defaultCommercialFeeEgp)
+              : DEFAULT_COMMERCIAL_FEE_EGP;
+            const openWindowDefaultRaw = Number(
+              settings.jobOpenWindowMinutes ?? DEFAULT_OPEN_WINDOW_MINUTES
+            );
+            const resolvedPlatformSettings: PlatformSettings = {
+              ...seedDefaults.settings,
+              jobOpenWindowMinutes:
+                Number.isFinite(openWindowDefaultRaw) &&
+                openWindowDefaultRaw >= 1 &&
+                openWindowDefaultRaw <= 1440
+                  ? Math.round(openWindowDefaultRaw)
+                  : DEFAULT_OPEN_WINDOW_MINUTES,
+              defaultCustomerFeeEgp: settingsCustFee,
+              defaultProviderFeeEgp: settingsProvFee,
+              defaultCommercialFeeEgp: settingsCommercialFee,
+            };
 
-            const customerFeeCents = toCents(
-              pickFee(custCatFeeSnap, custActFeeSnap, custGenFeeSnap, settingsCustFee)
-            );
-            const providerFeeCents = toCents(
-              pickFee(provCatFeeSnap, provActFeeSnap, provGenFeeSnap, settingsProvFee)
-            );
+            const feeConfigs: MatchFeeConfig[] = [];
+            const pushFeeSnap = (
+              snap: { exists: boolean; id?: string; data(): Record<string, unknown> | undefined } | null,
+              fallbackId: string
+            ) => {
+              if (!snap || !snap.exists) return;
+              const fd = snap.data();
+              if (!fd || fd.deleted === true) return;
+              const amt = Number(fd.amountEgp);
+              if (!Number.isFinite(amt) || amt < 0 || amt > 10_000) return;
+              feeConfigs.push({
+                id: typeof fd.id === 'string' && fd.id ? fd.id : snap.id || fallbackId,
+                side: fd.side === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER',
+                scope:
+                  fd.scope === 'CATEGORY_OVERRIDE' ||
+                  fd.scope === 'PARENT_OVERRIDE' ||
+                  fd.scope === 'ACTIVITY_DEFAULT'
+                    ? fd.scope
+                    : 'GENERAL_DEFAULT',
+                categoryId: typeof fd.categoryId === 'string' ? fd.categoryId : null,
+                activityType:
+                  fd.activityType === 'SERVICES' || fd.activityType === 'PRODUCTS_AND_GOODS'
+                    ? fd.activityType
+                    : null,
+                amountEgp: amt,
+                updatedAt: nowIso,
+              });
+            };
+
+            pushFeeSnap(custCatFeeSnap, `fee_customer_category_override_${craftId}_all`);
+            pushFeeSnap(custParentFeeSnap, `fee_customer_parent_override_${parentId ?? 'none'}_all`);
+            pushFeeSnap(custActFeeSnap, `fee_customer_activity_default_all_${actKey}`);
+            pushFeeSnap(custGenFeeSnap, 'fee_customer_general_default_all_all');
+            pushFeeSnap(provCatFeeSnap, `fee_provider_category_override_${craftId}_all`);
+            pushFeeSnap(provParentFeeSnap, `fee_provider_parent_override_${parentId ?? 'none'}_all`);
+            pushFeeSnap(provActFeeSnap, `fee_provider_activity_default_all_${actKey}`);
+            pushFeeSnap(provGenFeeSnap, 'fee_provider_general_default_all_all');
+
+            const resolvedCustomerFee = resolveMatchFee({
+              side: 'CUSTOMER',
+              category: resolvedCategory,
+              parentCategory: resolvedParentCategory,
+              activityType: input.activityType,
+              feeConfigs,
+              settings: resolvedPlatformSettings,
+            });
+            const resolvedProviderFee = resolveMatchFee({
+              side: 'PROVIDER',
+              category: resolvedCategory,
+              parentCategory: resolvedParentCategory,
+              activityType: input.activityType,
+              feeConfigs,
+              settings: resolvedPlatformSettings,
+            });
+            const resolvedOpenWindow = resolveJobOpenWindow({
+              category: resolvedCategory,
+              parentCategory: resolvedParentCategory,
+              settings: resolvedPlatformSettings,
+            });
+
+            const customerFeeCents = toCents(resolvedCustomerFee.amountEgp);
+            const providerFeeCents = toCents(resolvedProviderFee.amountEgp);
             const customerGrossFee = fromCents(customerFeeCents);
             const providerGrossFee = fromCents(providerFeeCents);
-
-            const openWindowMinutesRaw = Number(
-              category.openWindowMinutes ?? settings.jobOpenWindowMinutes ?? DEFAULT_OPEN_WINDOW_MINUTES
-            );
-            const openWindowMinutes =
-              Number.isFinite(openWindowMinutesRaw) &&
-              openWindowMinutesRaw >= 1 &&
-              openWindowMinutesRaw <= 1440
-                ? Math.round(openWindowMinutesRaw)
-                : DEFAULT_OPEN_WINDOW_MINUTES;
+            const openWindowMinutes = resolvedOpenWindow.minutes;
 
             // Evaluate publish-time customer promotion & earmark (matching engine.ts publishDraftJob)
             const customerPromoCandidates: CandidatePromotionSnapshot[] = [];
@@ -2789,14 +2991,21 @@ export class FirestoreJobService {
     const userRef = this.db.doc(`users/${customerId}`);
     const privateRef = this.db.doc(`users/${customerId}/private/info`);
     const jobRef = this.db.doc(`jobs/${draftJobId}`);
+    const categoryRef = this.db.doc(`categories/${craftId}`);
+    const catLockRef = this.db.doc(`category_deletion_locks/${craftId}`);
+    const tombRef = this.db.doc('platform_settings/category_tombstones');
 
     const retryRes = await runWithContentionRetry(() =>
       this.db.runTransaction(async (tx) => {
-        const [userSnap, privateSnap, existingSnap] = await Promise.all([
-          tx.get(userRef),
-          tx.get(privateRef),
-          tx.get(jobRef),
-        ]);
+        const [userSnap, privateSnap, existingSnap, categorySnap, catLockSnap, tombSnap] =
+          await Promise.all([
+            tx.get(userRef),
+            tx.get(privateRef),
+            tx.get(jobRef),
+            tx.get(categoryRef),
+            tx.get(catLockRef),
+            tx.get(tombRef),
+          ]);
         if (!userSnap.exists || !userSnap.data()) {
           return {
             ok: false as const,
@@ -2826,6 +3035,66 @@ export class FirestoreJobService {
             'حفظ مسودات الطلبات'
           );
         }
+
+        const catLockData = catLockSnap.exists ? catLockSnap.data() : undefined;
+        if (
+          catLockData &&
+          catLockData.status === 'DELETING' &&
+          Number(catLockData.expiresAtEpochMs ?? 0) > Date.now()
+        ) {
+          return {
+            ok: false as const,
+            httpStatus: 409,
+            code: 'CATEGORY_DELETION_IN_PROGRESS',
+            messageEn: `Category "${craftId}" is currently undergoing deletion verification.`,
+            messageAr: 'الفئة المختارة قيد التحقق للحذف حالياً.',
+          };
+        }
+
+        const seedCats = createInitialMarketplaceState(nowIso).categories;
+        const rawTombDeleted = tombSnap.exists ? tombSnap.data()?.deletedIds : undefined;
+        const deletedCatIds = Array.isArray(rawTombDeleted)
+          ? rawTombDeleted.filter((x: unknown): x is string => typeof x === 'string')
+          : [];
+        const resolvedCategory = resolveEffectiveCategoryFromSnap({
+          categoryId: craftId,
+          categorySnap,
+          deletedIds: deletedCatIds,
+          seedCategories: seedCats,
+        });
+        if (!resolvedCategory) {
+          return {
+            ok: false as const,
+            httpStatus: 404,
+            code: 'CATEGORY_NOT_FOUND',
+            messageEn: `Category "${craftId}" was not found or was removed.`,
+            messageAr: 'الفئة المختارة غير موجودة أو تم حذفها.',
+          };
+        }
+        if (!resolvedCategory.isActive) {
+          return {
+            ok: false as const,
+            httpStatus: 400,
+            code: 'CATEGORY_INACTIVE',
+            messageEn: `Category "${craftId}" is currently inactive.`,
+            messageAr: 'هذه الفئة معطلة حالياً.',
+          };
+        }
+        if (
+          !isJobActivityAllowedForCategory(
+            input.activityType,
+            resolvedCategory.activityApplicability
+          )
+        ) {
+          return {
+            ok: false as const,
+            httpStatus: 400,
+            code: 'CATEGORY_ACTIVITY_MISMATCH',
+            messageEn: `Category "${resolvedCategory.nameEn}" does not support "${input.activityType}".`,
+            messageAr: `الفئة المختارة (${resolvedCategory.nameAr}) لا تدعم نوع النشاط المطلوب.`,
+          };
+        }
+
         if (existingSnap.exists && existingSnap.data()) {
           const ex = existingSnap.data()!;
           if (String(ex.customerId ?? '') !== customerId) {

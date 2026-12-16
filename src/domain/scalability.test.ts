@@ -689,6 +689,7 @@ test('firestore.indexes.json, firebase-blueprint.json, and firestore.rules stay 
   assert.ok('/profile_review_notes/{noteId}' in blueprintJson.firestore);
   assert.ok('/account_deletion_requests/{requestId}' in blueprintJson.firestore);
   assert.ok('/disputes/{disputeId}' in blueprintJson.firestore);
+  assert.ok('/category_deletion_locks/{categoryId}' in blueprintJson.firestore);
   assert.ok(rulesText.includes('match /counter_shards/{shardId}'));
   assert.ok(rulesText.includes('match /payment_transactions/{paymentId}'));
   assert.ok(rulesText.includes('match /admin_role_history/{entryId}'));
@@ -696,6 +697,7 @@ test('firestore.indexes.json, firebase-blueprint.json, and firestore.rules stay 
   assert.ok(rulesText.includes('match /profile_review_notes/{noteId}'));
   assert.ok(rulesText.includes('match /account_deletion_requests/{requestId}'));
   assert.ok(rulesText.includes('match /disputes/{disputeId}'));
+  assert.ok(rulesText.includes('match /category_deletion_locks/{categoryId}'));
   assert.ok(rulesText.includes('function isSuperAdmin()'));
   assert.ok(rulesText.includes('function isFullAdmin()'));
   assert.ok(rulesText.includes('function isProfileReviewAdmin()'));

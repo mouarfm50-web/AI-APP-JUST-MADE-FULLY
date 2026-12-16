@@ -317,7 +317,7 @@ test('P2.3: updateFeeConfig & updatePlatformSettings — durable validation, RBA
     actor: SUPER_ADMIN,
     side: 'CUSTOMER',
     scope: 'CATEGORY_OVERRIDE',
-    categoryId: 'plumbing',
+    categoryId: 'cat_plumbing',
     activityType: null,
     amountEgp: 42.5,
   });

@@ -307,9 +307,15 @@ test('P1-06A/B: Enforces craft (primary & secondary), activityType, region, vali
   // 3. Unsupported activity type -> 403 PROVIDER_ACTIVITY_MISMATCH; BOTH activity -> allowed
   {
     const db = new IndexValidatingFirestoreEngine();
-    seedMarketplace(db, { providerUser: { activityType: 'SERVICES' } });
+    seedMarketplace(db, {
+      providerUser: { activityType: 'SERVICES' },
+      providerPrivate: { secondaryCategoryIds: ['cat_electrical', 'cat_electrical_supplies'] },
+    });
     const service = new FirestoreJobService({ db });
-    const jobId = await publishStandardJob(service, { activityType: 'PRODUCTS_AND_GOODS' });
+    const jobId = await publishStandardJob(service, {
+      craftId: 'cat_electrical_supplies',
+      activityType: 'PRODUCTS_AND_GOODS',
+    });
 
     const res = await service.acceptJobForMatch({
       provider: PROVIDER_ACTOR,

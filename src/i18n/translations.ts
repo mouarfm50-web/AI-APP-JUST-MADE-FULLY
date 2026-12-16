@@ -96,30 +96,30 @@ export function labelUserRole(role: UserRole, locale: Locale): string {
 
 export function labelActivityType(type: ActivityType, locale: Locale): string {
   const map: Record<ActivityType, { ar: string; en: string }> = {
-    SERVICES: { ar: 'خدمات ومصنعية', en: 'Services' },
-    PRODUCTS_AND_GOODS: { ar: 'منتجات وبضائع', en: 'Products & Goods' },
-    BOTH: { ar: 'خدمات ومنتجات', en: 'Services & Goods' },
+    SERVICES: { ar: 'خدمة ومعاينة وإصلاح', en: 'Services' },
+    PRODUCTS_AND_GOODS: { ar: 'شراء قطع ومنتجات', en: 'Products & Goods' },
+    BOTH: { ar: 'الاثنين (صنايعية وبيع منتجات)', en: 'Services & Goods' },
   };
   return map[type][locale];
 }
 
 export function labelProviderType(type: ProviderType, locale: Locale): string {
   const map: Record<ProviderType, { ar: string; en: string }> = {
-    CRAFTSMAN: { ar: 'صنايعي / حرفي', en: 'Craftsman' },
+    CRAFTSMAN: { ar: 'صنايعي / فني', en: 'Craftsman' },
     SHOP_STORE: { ar: 'محل / متجر', en: 'Shop / Store' },
     TRADER_MERCHANT: { ar: 'تاجر / موزع', en: 'Trader / Merchant' },
     SERVICE_PROVIDER: { ar: 'مقدم خدمة', en: 'Service Provider' },
-    HYBRID: { ar: 'هجين (خدمة + تجارة)', en: 'Hybrid' },
+    HYBRID: { ar: 'محل وصنايعي مع بعض', en: 'Hybrid' },
   };
   return map[type][locale];
 }
 
 export function labelFeeScope(scope: FeeResolverScope, locale: Locale): string {
   const map: Record<FeeResolverScope, { ar: string; en: string }> = {
-    CATEGORY_OVERRIDE: { ar: 'تخصيص الفئة', en: 'Category override' },
-    PARENT_OVERRIDE: { ar: 'تخصيص الفئة الأم', en: 'Parent override' },
-    ACTIVITY_DEFAULT: { ar: 'افتراضي النشاط', en: 'Activity default' },
-    GENERAL_DEFAULT: { ar: 'الافتراضي العام', en: 'General default' },
+    CATEGORY_OVERRIDE: { ar: 'سعر خاص لتخصص محدد', en: 'Category exception' },
+    PARENT_OVERRIDE: { ar: 'سعر خاص لقسم رئيسي', en: 'Parent category exception' },
+    ACTIVITY_DEFAULT: { ar: 'سعر النشاط التجاري الافتراضي', en: 'Activity default' },
+    GENERAL_DEFAULT: { ar: 'السعر العام الافتراضي', en: 'General default' },
   };
   return map[scope][locale];
 }

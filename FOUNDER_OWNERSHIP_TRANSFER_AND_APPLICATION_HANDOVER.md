@@ -199,6 +199,11 @@ If `cancelJob`, `expireJob`, or `POST /api/admin/maintenance/run` detects missin
 - `FirestoreAccountDeletionService` enforces hard blocker `SOLE_FOUNDER_TRANSFER_REQUIRED` (`DELETION_BLOCKED`, zero PII scrubbing, zero Auth deletion) until Step 4 (`initiate` -> `accept`) completes and moves `ownerUid` to the incoming Founder.
 - See `docs/ACCOUNT_DELETION_AND_DATA_RETENTION.md` for full 30-day grace, wallet forfeiture ledger, Storage cleanup, and 7-step scheduled maintenance details.
 
+### 5.4 Dynamic Category Lifecycle & Global Match Fee Governance (`SUPER_ADMIN` Only)
+
+- **Category Catalog CRUD (`/api/admin/categories`):** Only active `SUPER_ADMIN` (authoritative Founder) can create, update, soft-deactivate, reactivate, or hard-delete marketplace categories (`SERVICES`, `PRODUCTS_AND_GOODS`, `BOTH`). Referenced categories return `HTTP 409 CATEGORY_HAS_REFERENCES` with reference counts and can be safely deactivated/reactivated instead; 0-reference deletes acquire a short-lived `category_deletion_locks/{categoryId}` lock, execute a full paginated reference scan (failing closed `503` on scan error), and record the deleted ID in `platform_settings/category_tombstones` so seeded defaults never reappear.
+- **Global Default Fees & Custom Exceptions (`/api/admin/settings`, `/api/admin/fees`):** Global Customer, Provider, and Commercial default Match Fees reside in `/platform_settings/global` (`defaultCustomerFeeEgp`, `defaultProviderFeeEgp`, `defaultCommercialFeeEgp`). Custom fee overrides can be individually deleted (`DELETE /api/admin/fees/:id`) or cleared in bulk (`POST /api/admin/fees/reset-exceptions`), while seeded default fee records are protected (`400 CANNOT_DELETE_DEFAULT_FEE`).
+
 ---
 
 ## 6. External Infrastructure & Account Handover Checklist

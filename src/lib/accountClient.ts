@@ -74,6 +74,7 @@ export interface ClientCloudAccountProfile {
   displayName: string;
   phone: string;
   regionId: string;
+  defaultAddress?: string | null;
   role: 'CUSTOMER' | 'PROVIDER';
   accountStatus: AccountStatus;
   suspensionReasonVisible: string | null;

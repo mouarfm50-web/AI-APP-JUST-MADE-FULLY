@@ -1,7 +1,12 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import {
+  adminCreateCategory,
   adminDecideCategoryChangeRequest,
+  adminDeleteFeeConfig,
+  adminDeleteOrDeactivateCategory,
   adminGrantPromotionCredit,
+  adminReactivateCategory,
+  adminResetFeeExceptions,
   adminSetAccountStatus,
   adminToggleReviewVisibility,
   adminUpdateCategoryConfig,
@@ -13,6 +18,7 @@ import {
   topUpWallet,
   type EngineResult,
 } from '../domain/engine.ts';
+import { countCategoryReferencesInState } from '../domain/categories.ts';
 import { computeWalletSummary } from '../domain/eligibility.ts';
 import {
   addProfileInternalReviewNote,
@@ -36,6 +42,7 @@ import type {
   AdminRoleAssignment,
   AdminRoleHistoryEntry,
   CategoryChangeRequest,
+  CategoryReferenceReport,
   CorrectionFieldKey,
   FeeResolverScope,
   FeeSide,
@@ -90,6 +97,7 @@ export interface AdminServiceError {
   code: string;
   messageEn: string;
   messageAr: string;
+  details?: unknown;
 }
 
 export interface AdminServiceSuccess<T> {
@@ -138,10 +146,16 @@ function mapEngineErrorToHttpStatus(code: string): number {
     case 'PROFILE_NOT_FOUND':
     case 'TARGET_ACCOUNT_NOT_FOUND':
     case 'ROLE_ASSIGNMENT_NOT_FOUND':
+    case 'CATEGORY_NOT_FOUND':
       return 404;
     case 'CONCURRENT_REVIEW_CONFLICT':
     case 'ROLE_ALREADY_ASSIGNED':
     case 'IDEMPOTENCY_KEY_CONFLICT':
+    case 'CATEGORY_HAS_REFERENCES':
+    case 'CATEGORY_ALREADY_EXISTS':
+    case 'PENDING_CATEGORY_REQUEST_EXISTS':
+    case 'PENDING_RECLASSIFICATION_EXISTS':
+    case 'REQUEST_ALREADY_DECIDED':
       return 409;
     default:
       return 400;
@@ -149,12 +163,14 @@ function mapEngineErrorToHttpStatus(code: string): number {
 }
 
 function toServiceFailure(res: Extract<EngineResult<unknown>, { ok: false }>): AdminServiceError {
+  const withDetails = res as Extract<EngineResult<unknown>, { ok: false }> & { details?: unknown };
   return {
     ok: false,
     httpStatus: mapEngineErrorToHttpStatus(res.code),
     code: res.code,
     messageEn: res.messageEn,
     messageAr: res.messageAr,
+    ...(withDetails.details !== undefined ? { details: withDetails.details } : {}),
   };
 }
 
@@ -678,6 +694,85 @@ export class ProfileReviewAdminService {
     return { ok: true, httpStatus: 200, data: { updated: true } };
   }
 
+  async deleteFeeConfig(params: {
+    actor: AdminActorIdentity | null | undefined;
+    feeId: string;
+    nowIso?: string;
+  }): Promise<AdminServiceResult<{ deleted: boolean; feeId: string }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.deleteFeeConfig({
+        actor: params.actor,
+        feeId: params.feeId,
+        nowIso: params.nowIso,
+      });
+    }
+
+    const authz = await this.authorize(params.actor, 'fees:manage');
+    if (!authz.ok) return authz;
+
+    const res = adminDeleteFeeConfig(this.state, { feeId: params.feeId });
+    if (!res.ok) return toServiceFailure(res);
+    this.state = res.state;
+    return { ok: true, httpStatus: 200, data: { deleted: true, feeId: params.feeId } };
+  }
+
+  async resetFeeExceptions(params: {
+    actor: AdminActorIdentity | null | undefined;
+    defaultCustomerFeeEgp?: number;
+    defaultProviderFeeEgp?: number;
+    defaultCommercialFeeEgp?: number;
+    nowIso?: string;
+  }): Promise<AdminServiceResult<{ resetCount: number; settings: unknown; feeConfigs: unknown }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.resetFeeExceptions({
+        actor: params.actor,
+        defaultCustomerFeeEgp: params.defaultCustomerFeeEgp,
+        defaultProviderFeeEgp: params.defaultProviderFeeEgp,
+        defaultCommercialFeeEgp: params.defaultCommercialFeeEgp,
+        nowIso: params.nowIso,
+      });
+    }
+
+    const authz = await this.authorize(params.actor, 'fees:manage');
+    if (!authz.ok) return authz;
+
+    const res = adminResetFeeExceptions(this.state, {
+      defaultCustomerFeeEgp: params.defaultCustomerFeeEgp,
+      defaultProviderFeeEgp: params.defaultProviderFeeEgp,
+      defaultCommercialFeeEgp: params.defaultCommercialFeeEgp,
+      nowIso: params.nowIso,
+    });
+    if (!res.ok) return toServiceFailure(res);
+    this.state = res.state;
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: {
+        resetCount: res.data.deletedCount,
+        settings: res.state.settings,
+        feeConfigs: res.state.feeConfigs,
+      },
+    };
+  }
+
   async updatePlatformSettings(params: {
     actor: AdminActorIdentity | null | undefined;
     jobOpenWindowMinutes?: number;
@@ -685,6 +780,7 @@ export class ProfileReviewAdminService {
     minTopUpEgp?: number;
     defaultCustomerFeeEgp?: number;
     defaultProviderFeeEgp?: number;
+    defaultCommercialFeeEgp?: number;
     nowIso?: string;
   }): Promise<AdminServiceResult<{ updated: boolean; settings?: unknown }>> {
     if (this.adminOps) {
@@ -704,6 +800,7 @@ export class ProfileReviewAdminService {
         minTopUpEgp: params.minTopUpEgp,
         defaultCustomerFeeEgp: params.defaultCustomerFeeEgp,
         defaultProviderFeeEgp: params.defaultProviderFeeEgp,
+        defaultCommercialFeeEgp: params.defaultCommercialFeeEgp,
         nowIso: params.nowIso,
       });
     }
@@ -717,11 +814,12 @@ export class ProfileReviewAdminService {
       minTopUpEgp: params.minTopUpEgp,
       defaultCustomerFeeEgp: params.defaultCustomerFeeEgp,
       defaultProviderFeeEgp: params.defaultProviderFeeEgp,
+      defaultCommercialFeeEgp: params.defaultCommercialFeeEgp,
       nowIso: params.nowIso,
     });
     if (!res.ok) return toServiceFailure(res);
     this.state = res.state;
-    return { ok: true, httpStatus: 200, data: { updated: true } };
+    return { ok: true, httpStatus: 200, data: { updated: true, settings: res.state.settings } };
   }
 
   async getPaymentConfig(params: {
@@ -1068,6 +1166,7 @@ export class ProfileReviewAdminService {
           minTopUpEgp: s.minTopUpEgp,
           defaultCustomerFeeEgp: s.defaultCustomerFeeEgp,
           defaultProviderFeeEgp: s.defaultProviderFeeEgp,
+          defaultCommercialFeeEgp: s.defaultCommercialFeeEgp,
           updatedAt: nowIso,
           updatedBy: 'local_preview',
         },
@@ -1426,9 +1525,71 @@ export class ProfileReviewAdminService {
   // AUD-05 Authoritative Admin Workflow Writes (Categories, Reclass, Reviews)
   // ---------------------------------------------------------------------------
 
+  async createCategory(params: {
+    actor: AdminActorIdentity | null | undefined;
+    id?: string;
+    nameAr: string;
+    nameEn: string;
+    parentId?: string | null;
+    activityApplicability: ActivityType;
+    openWindowMinutes?: number | null;
+    isActive?: boolean;
+    nowIso?: string;
+  }): Promise<AdminServiceResult<{ category: ServiceCategory }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.createCategory({
+        actor: params.actor,
+        id: params.id,
+        nameAr: params.nameAr,
+        nameEn: params.nameEn,
+        parentId: params.parentId,
+        activityApplicability: params.activityApplicability,
+        openWindowMinutes: params.openWindowMinutes,
+        isActive: params.isActive,
+        nowIso: params.nowIso,
+      });
+    }
+    const authz = await this.authorize(params.actor, 'settings:manage');
+    if (!authz.ok) return authz;
+    if (authz.data.role !== 'SUPER_ADMIN') {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'SUPER_ADMIN_REQUIRED',
+        messageEn: 'Only SUPER_ADMIN can create, modify, deactivate, or delete categories.',
+        messageAr: 'إنشاء وتعديل وتعطيل وحذف الفئات متاح للمؤسس (SUPER_ADMIN) فقط.',
+      };
+    }
+    const res = adminCreateCategory(this.state, {
+      nameAr: params.nameAr,
+      nameEn: params.nameEn,
+      parentId: params.parentId,
+      activityApplicability: params.activityApplicability,
+      openWindowMinutes: params.openWindowMinutes,
+      isActive: params.isActive,
+      nowIso: params.nowIso,
+    });
+    if (!res.ok) return toServiceFailure(res);
+    this.state = res.state;
+    return { ok: true, httpStatus: 201, data: { category: res.data.category } };
+  }
+
   async updateCategoryConfig(params: {
     actor: AdminActorIdentity | null | undefined;
     categoryId: string;
+    nameAr?: string;
+    nameEn?: string;
+    parentId?: string | null;
+    activityApplicability?: ActivityType;
     isActive?: boolean;
     openWindowMinutes?: number | null;
     nowIso?: string;
@@ -1446,6 +1607,10 @@ export class ProfileReviewAdminService {
       return this.adminOps.updateCategoryConfig({
         actor: params.actor,
         categoryId: params.categoryId,
+        nameAr: params.nameAr,
+        nameEn: params.nameEn,
+        parentId: params.parentId,
+        activityApplicability: params.activityApplicability,
         isActive: params.isActive,
         openWindowMinutes: params.openWindowMinutes,
         nowIso: params.nowIso,
@@ -1453,10 +1618,23 @@ export class ProfileReviewAdminService {
     }
     const authz = await this.authorize(params.actor, 'settings:manage');
     if (!authz.ok) return authz;
+    if (authz.data.role !== 'SUPER_ADMIN') {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'SUPER_ADMIN_REQUIRED',
+        messageEn: 'Only SUPER_ADMIN can modify categories.',
+        messageAr: 'تعديل الفئات متاح للمؤسس (SUPER_ADMIN) فقط.',
+      };
+    }
     const existingCat = this.state.categories.find((c) => c.id === params.categoryId);
     const res = adminUpdateCategoryConfig(this.state, {
       categoryId: params.categoryId,
-      activityApplicability: existingCat?.activityApplicability ?? 'SERVICES',
+      nameAr: params.nameAr,
+      nameEn: params.nameEn,
+      parentId: params.parentId,
+      activityApplicability:
+        params.activityApplicability ?? existingCat?.activityApplicability ?? 'SERVICES',
       isActive: params.isActive ?? existingCat?.isActive ?? true,
       openWindowMinutes:
         params.openWindowMinutes !== undefined
@@ -1468,6 +1646,153 @@ export class ProfileReviewAdminService {
     this.state = res.state;
     const cat = res.state.categories.find((c) => c.id === params.categoryId)!;
     return { ok: true, httpStatus: 200, data: { category: cat } };
+  }
+
+  async inspectCategoryReferences(params: {
+    actor: AdminActorIdentity | null | undefined;
+    categoryId: string;
+  }): Promise<AdminServiceResult<{ categoryId: string; references: CategoryReferenceReport }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.inspectCategoryReferences({
+        actor: params.actor,
+        categoryId: params.categoryId,
+      });
+    }
+    const authz = await this.authorize(params.actor, 'settings:manage');
+    if (!authz.ok) return authz;
+    if (authz.data.role !== 'SUPER_ADMIN') {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'SUPER_ADMIN_REQUIRED',
+        messageEn: 'Only SUPER_ADMIN can inspect category deletion references.',
+        messageAr: 'فحص ارتباطات الفئة قبل الحذف متاح للمؤسس (SUPER_ADMIN) فقط.',
+      };
+    }
+    const existingCat = this.state.categories.find((c) => c.id === params.categoryId);
+    if (!existingCat) {
+      return {
+        ok: false,
+        httpStatus: 404,
+        code: 'CATEGORY_NOT_FOUND',
+        messageEn: `Category "${params.categoryId}" was not found.`,
+        messageAr: 'الفئة المطلوبة غير موجودة.',
+      };
+    }
+    const references = countCategoryReferencesInState(this.state, params.categoryId);
+    return { ok: true, httpStatus: 200, data: { categoryId: params.categoryId, references } };
+  }
+
+  async deleteOrDeactivateCategory(params: {
+    actor: AdminActorIdentity | null | undefined;
+    categoryId: string;
+    mode?: 'DELETE' | 'DEACTIVATE';
+    nowIso?: string;
+  }): Promise<
+    AdminServiceResult<{
+      action: 'DELETED' | 'DEACTIVATED';
+      categoryId: string;
+      category?: ServiceCategory;
+      references: CategoryReferenceReport;
+    }>
+  > {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.deleteOrDeactivateCategory({
+        actor: params.actor,
+        categoryId: params.categoryId,
+        mode: params.mode,
+        nowIso: params.nowIso,
+      });
+    }
+    const authz = await this.authorize(params.actor, 'settings:manage');
+    if (!authz.ok) return authz;
+    if (authz.data.role !== 'SUPER_ADMIN') {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'SUPER_ADMIN_REQUIRED',
+        messageEn: 'Only SUPER_ADMIN can delete or deactivate categories.',
+        messageAr: 'حذف أو تعطيل الفئات متاح للمؤسس (SUPER_ADMIN) فقط.',
+      };
+    }
+    const res = adminDeleteOrDeactivateCategory(this.state, {
+      categoryId: params.categoryId,
+      mode: params.mode === 'DEACTIVATE' ? 'deactivate' : 'delete',
+      nowIso: params.nowIso,
+    });
+    if (!res.ok) return toServiceFailure(res);
+    this.state = res.state;
+    const updatedCategory = this.state.categories.find((c) => c.id === params.categoryId);
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: {
+        action: res.data.action,
+        categoryId: params.categoryId,
+        category: updatedCategory,
+        references: res.data.references,
+      },
+    };
+  }
+
+  async reactivateCategory(params: {
+    actor: AdminActorIdentity | null | undefined;
+    categoryId: string;
+    nowIso?: string;
+  }): Promise<AdminServiceResult<{ category: ServiceCategory }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.reactivateCategory({
+        actor: params.actor,
+        categoryId: params.categoryId,
+        nowIso: params.nowIso,
+      });
+    }
+    const authz = await this.authorize(params.actor, 'settings:manage');
+    if (!authz.ok) return authz;
+    if (authz.data.role !== 'SUPER_ADMIN') {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'SUPER_ADMIN_REQUIRED',
+        messageEn: 'Only SUPER_ADMIN can reactivate categories.',
+        messageAr: 'إعادة تفعيل الفئات متاحة للمؤسس (SUPER_ADMIN) فقط.',
+      };
+    }
+    const res = adminReactivateCategory(this.state, {
+      categoryId: params.categoryId,
+      nowIso: params.nowIso,
+    });
+    if (!res.ok) return toServiceFailure(res);
+    this.state = res.state;
+    const category = this.state.categories.find((c) => c.id === params.categoryId)!;
+    return { ok: true, httpStatus: 200, data: { category } };
   }
 
   async decideCategoryRequest(params: {
@@ -1967,6 +2292,7 @@ export function createAdminRouter(
         code: result.code,
         messageEn: result.messageEn,
         messageAr: result.messageAr,
+        ...(result.details !== undefined ? { details: result.details } : {}),
       });
       return;
     }
@@ -2314,6 +2640,42 @@ export function createAdminRouter(
     })
   );
 
+  router.delete(
+    '/fees/:feeId',
+    requirePermission('fees:manage'),
+    asyncRoute(async (req, res) => {
+      sendResult(
+        res,
+        await service.deleteFeeConfig({
+          actor: req.resolvedActor,
+          feeId: String(req.params.feeId ?? '').trim(),
+        })
+      );
+    })
+  );
+
+  router.post(
+    '/fees/reset-exceptions',
+    requirePermission('fees:manage'),
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      sendResult(
+        res,
+        await service.resetFeeExceptions({
+          actor: req.resolvedActor,
+          defaultCustomerFeeEgp:
+            typeof body.defaultCustomerFeeEgp === 'number' ? body.defaultCustomerFeeEgp : undefined,
+          defaultProviderFeeEgp:
+            typeof body.defaultProviderFeeEgp === 'number' ? body.defaultProviderFeeEgp : undefined,
+          defaultCommercialFeeEgp:
+            typeof body.defaultCommercialFeeEgp === 'number'
+              ? body.defaultCommercialFeeEgp
+              : undefined,
+        })
+      );
+    })
+  );
+
   router.post(
     '/settings',
     requirePermission('settings:manage'),
@@ -2337,6 +2699,10 @@ export function createAdminRouter(
           defaultProviderFeeEgp:
             typeof body.defaultProviderFeeEgp === 'number'
               ? body.defaultProviderFeeEgp
+              : undefined,
+          defaultCommercialFeeEgp:
+            typeof body.defaultCommercialFeeEgp === 'number'
+              ? body.defaultCommercialFeeEgp
               : undefined,
         })
       );
@@ -2538,10 +2904,16 @@ export function createAdminRouter(
   );
 
   router.post(
-    '/categories/:categoryId',
+    '/categories',
     requirePermission('settings:manage'),
     asyncRoute(async (req, res) => {
       const body = (req.body ?? {}) as Record<string, unknown>;
+      const activityApplicability =
+        body.activityApplicability === 'SERVICES' ||
+        body.activityApplicability === 'PRODUCTS_AND_GOODS' ||
+        body.activityApplicability === 'BOTH'
+          ? body.activityApplicability
+          : ('' as ActivityType);
       const openWindowMinutes =
         body.openWindowMinutes === null
           ? null
@@ -2550,11 +2922,108 @@ export function createAdminRouter(
             : undefined;
       sendResult(
         res,
-        await service.updateCategoryConfig({
+        await service.createCategory({
+          actor: req.resolvedActor,
+          id: typeof body.id === 'string' ? body.id : undefined,
+          nameAr: typeof body.nameAr === 'string' ? body.nameAr : '',
+          nameEn: typeof body.nameEn === 'string' ? body.nameEn : '',
+          parentId:
+            body.parentId === null
+              ? null
+              : typeof body.parentId === 'string'
+                ? body.parentId
+                : undefined,
+          activityApplicability,
+          openWindowMinutes,
+          isActive: typeof body.isActive === 'boolean' ? body.isActive : undefined,
+        })
+      );
+    })
+  );
+
+  router.get(
+    '/categories/:categoryId/references',
+    requirePermission('settings:manage'),
+    asyncRoute(async (req, res) => {
+      sendResult(
+        res,
+        await service.inspectCategoryReferences({
           actor: req.resolvedActor,
           categoryId: String(req.params.categoryId ?? '').trim(),
-          isActive: typeof body.isActive === 'boolean' ? body.isActive : undefined,
-          openWindowMinutes,
+        })
+      );
+    })
+  );
+
+  const handleUpdateCategoryConfig = asyncRoute(async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const openWindowMinutes =
+      body.openWindowMinutes === null
+        ? null
+        : typeof body.openWindowMinutes === 'number'
+          ? body.openWindowMinutes
+          : undefined;
+    const activityApplicability =
+      body.activityApplicability === 'SERVICES' ||
+      body.activityApplicability === 'PRODUCTS_AND_GOODS' ||
+      body.activityApplicability === 'BOTH'
+        ? body.activityApplicability
+        : undefined;
+    sendResult(
+      res,
+      await service.updateCategoryConfig({
+        actor: req.resolvedActor,
+        categoryId: String(req.params.categoryId ?? '').trim(),
+        nameAr: typeof body.nameAr === 'string' ? body.nameAr : undefined,
+        nameEn: typeof body.nameEn === 'string' ? body.nameEn : undefined,
+        parentId:
+          body.parentId === null
+            ? null
+            : typeof body.parentId === 'string'
+              ? body.parentId
+              : undefined,
+        activityApplicability,
+        isActive: typeof body.isActive === 'boolean' ? body.isActive : undefined,
+        openWindowMinutes,
+      })
+    );
+  });
+
+  router.post('/categories/:categoryId', requirePermission('settings:manage'), handleUpdateCategoryConfig);
+  router.patch('/categories/:categoryId', requirePermission('settings:manage'), handleUpdateCategoryConfig);
+
+  router.delete(
+    '/categories/:categoryId',
+    requirePermission('settings:manage'),
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const rawMode =
+        typeof req.query.mode === 'string'
+          ? req.query.mode
+          : typeof body.mode === 'string'
+            ? body.mode
+            : 'DELETE';
+      const mode = rawMode.toUpperCase() === 'DEACTIVATE' ? 'DEACTIVATE' : 'DELETE';
+      sendResult(
+        res,
+        await service.deleteOrDeactivateCategory({
+          actor: req.resolvedActor,
+          categoryId: String(req.params.categoryId ?? '').trim(),
+          mode,
+        })
+      );
+    })
+  );
+
+  router.post(
+    '/categories/:categoryId/reactivate',
+    requirePermission('settings:manage'),
+    asyncRoute(async (req, res) => {
+      sendResult(
+        res,
+        await service.reactivateCategory({
+          actor: req.resolvedActor,
+          categoryId: String(req.params.categoryId ?? '').trim(),
         })
       );
     })

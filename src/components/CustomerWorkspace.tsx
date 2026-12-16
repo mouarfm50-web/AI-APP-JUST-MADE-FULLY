@@ -1,9 +1,26 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { MessageSquare, PlusCircle, Search, ShieldAlert, Trash2, Wallet, XCircle } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CheckCircle2,
+  Crosshair,
+  Loader2,
+  MessageSquare,
+  PlusCircle,
+  Search,
+  ShieldAlert,
+  ShoppingBag,
+  Trash2,
+  Wallet,
+  Wrench,
+  XCircle,
+} from 'lucide-react';
 import {
   computeWalletSummary,
   findEligibleProvidersForJob,
 } from '../domain/eligibility';
+import {
+  filterActiveCategoriesForSelection,
+  resolveDefaultJobActivityForCategory,
+} from '../domain/categories';
 import {
   createJobCommercialSnapshot,
   getEarmarkedPromotionCreditIds,
@@ -52,7 +69,7 @@ interface CustomerWorkspaceProps {
     description: string;
     budgetText: string;
     publishImmediately: boolean;
-  }) => void;
+  }) => Promise<boolean> | boolean | void;
   onPublishDraft: (jobId: string) => void;
   onCancelOpenJob: (jobId: string) => void;
   onDeleteDraftJob: (jobId: string) => void;
@@ -98,17 +115,26 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
 }) => {
   const isAr = locale === 'ar';
   const activeCategories = useMemo(
-    () => state.categories.filter((c) => c.isActive),
+    () => filterActiveCategoriesForSelection(state.categories),
     [state.categories]
   );
 
   const [craftId, setCraftId] = useState<string>(activeCategories[0]?.id ?? 'cat_plumbing');
   const [activityType, setActivityType] = useState<JobActivityType>('SERVICES');
   const [regionId, setRegionId] = useState<string>(customer.regionId || 'reg_maadi');
+  const [contactName, setContactName] = useState<string>(
+    isAr ? customer.fullNameAr : customer.fullNameEn
+  );
+  const [contactPhone, setContactPhone] = useState<string>(customer.phone || '');
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
-  const [addressDetails, setAddressDetails] = useState('');
+  const [addressDetails, setAddressDetails] = useState(customer.defaultAddress ?? '');
   const [budgetText, setBudgetText] = useState('');
+  const [gpsCoords, setGpsCoords] = useState<{ lat: number; lng: number } | null>(null);
+  const [gpsStatus, setGpsStatus] = useState<
+    'idle' | 'loading' | 'success' | 'denied' | 'unsupported' | 'error'
+  >('idle');
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [statusFilter, setStatusFilter] = useState<'ALL' | JobStatus>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [jobsPageSize, setJobsPageSize] = useState(25);
@@ -118,6 +144,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
     | { type: 'delete'; jobId: string; title: string }
     | null
   >(null);
+  const lastCustomerIdRef = useRef<string>(customer.id);
 
   const categoryMap = useMemo(
     () => new Map(state.categories.map((c) => [c.id, c])),
@@ -140,21 +167,46 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
     [state.reservations]
   );
 
-  // Sync default region when switching active customer persona
+  // Sync customer profile auto-fill ONLY when switching active customer persona (preserves user edits on validation errors)
   useEffect(() => {
-    setRegionId(customer.regionId || 'reg_maadi');
-    setJobsPageSize(25);
-    setFormError(null);
-  }, [customer.id, customer.regionId]);
+    if (lastCustomerIdRef.current !== customer.id) {
+      lastCustomerIdRef.current = customer.id;
+      setRegionId(customer.regionId || state.regions[0]?.id || 'reg_maadi');
+      setContactName(isAr ? customer.fullNameAr : customer.fullNameEn);
+      setContactPhone(customer.phone || '');
+      setAddressDetails(customer.defaultAddress ?? '');
+      setGpsCoords(null);
+      setGpsStatus('idle');
+      setJobsPageSize(25);
+      setFormError(null);
+    }
+  }, [
+    customer.id,
+    customer.regionId,
+    customer.fullNameAr,
+    customer.fullNameEn,
+    customer.phone,
+    customer.defaultAddress,
+    state.regions,
+    isAr,
+  ]);
 
-  const selectedCategory = categoryMap.get(craftId) ?? activeCategories[0];
+  // Keep selected category pointed at an active category for new requests
+  useEffect(() => {
+    if (activeCategories.length > 0 && !activeCategories.some((c) => c.id === craftId)) {
+      setCraftId(activeCategories[0].id);
+    }
+  }, [activeCategories, craftId]);
+
+  const selectedCategory =
+    activeCategories.find((c) => c.id === craftId) ??
+    categoryMap.get(craftId) ??
+    activeCategories[0];
   const selectedRegion = regionMap.get(regionId) ?? state.regions[0];
 
   const effectiveActivity: JobActivityType =
-    selectedCategory?.activityApplicability === 'PRODUCTS_AND_GOODS'
-      ? 'PRODUCTS_AND_GOODS'
-      : selectedCategory?.activityApplicability === 'SERVICES'
-      ? 'SERVICES'
+    selectedCategory && selectedCategory.activityApplicability !== 'BOTH'
+      ? resolveDefaultJobActivityForCategory(selectedCategory.activityApplicability)
       : activityType;
 
   const nowIso = new Date(nowMs).toISOString();
@@ -238,7 +290,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
         craftId: selectedCategory.id,
         activityType: effectiveActivity,
         regionId: selectedRegion.id,
-        location: selectedRegion.center,
+        location: gpsCoords ?? selectedRegion.center,
       },
       providerGrossFeeEgp: previewSnapshot.providerGrossFeeEgp,
       providers: state.providers,
@@ -253,6 +305,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
     previewSnapshot,
     selectedCategory,
     selectedRegion,
+    gpsCoords,
     effectiveActivity,
     state.providers,
     state.ledgers,
@@ -290,7 +343,41 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
     [myJobs, jobsPageSize]
   );
 
-  const handleSubmit = (publishImmediately: boolean) => {
+  const handleDetectGps = () => {
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.geolocation ||
+      typeof navigator.geolocation.getCurrentPosition !== 'function'
+    ) {
+      setGpsStatus('unsupported');
+      return;
+    }
+    setGpsStatus('loading');
+    try {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          setGpsCoords({
+            lat: Number(pos.coords.latitude.toFixed(6)),
+            lng: Number(pos.coords.longitude.toFixed(6)),
+          });
+          setGpsStatus('success');
+        },
+        (err) => {
+          if (err && err.code === 1) {
+            setGpsStatus('denied');
+          } else {
+            setGpsStatus('error');
+          }
+        },
+        { enableHighAccuracy: true, timeout: 10_000, maximumAge: 60_000 }
+      );
+    } catch {
+      setGpsStatus('error');
+    }
+  };
+
+  const handleSubmit = async (publishImmediately: boolean) => {
+    if (isSubmitting) return;
     setFormError(null);
     if (customer.accountStatus !== 'ACTIVE') {
       setFormError(
@@ -300,10 +387,18 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
       );
       return;
     }
+    if (!selectedCategory || !selectedCategory.isActive) {
+      setFormError(
+        isAr
+          ? 'يرجى اختيار تخصص متاح حالياً للطلب.'
+          : 'Please select an active category for this request.'
+      );
+      return;
+    }
     if (title.trim().length < 3 || description.trim().length < 5 || addressDetails.trim().length < 3) {
       setFormError(
         isAr
-          ? 'يرجى استكمال عنوان الطلب (3 أحرف على الأقل) والوصف (5 أحرف) وتفاصيل الموقع.'
+          ? 'من فضلك اكتب عنوان الطلب (3 حروف على الأقل) والوصف (5 حروف) والعنوان بالتفصيل.'
           : 'Please complete the request title (3+ chars), description (5+ chars), and address details.'
       );
       return;
@@ -316,23 +411,31 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
       );
       return;
     }
-    onCreateJob({
-      craftId: selectedCategory.id,
-      activityType: effectiveActivity,
-      regionId: selectedRegion.id,
-      lat: selectedRegion.center.lat,
-      lng: selectedRegion.center.lng,
-      addressDetails,
-      title,
-      description,
-      budgetText,
-      publishImmediately,
-    });
-    setTitle('');
-    setDescription('');
-    setAddressDetails('');
-    setBudgetText('');
-    onTabChange('jobs');
+    const targetCoords = gpsCoords ?? selectedRegion.center;
+    setIsSubmitting(true);
+    try {
+      const ok = await onCreateJob({
+        craftId: selectedCategory.id,
+        activityType: effectiveActivity,
+        regionId: selectedRegion.id,
+        lat: targetCoords.lat,
+        lng: targetCoords.lng,
+        addressDetails: addressDetails.trim(),
+        title: title.trim(),
+        description: description.trim(),
+        budgetText: budgetText.trim(),
+        publishImmediately,
+      });
+      if (ok !== false) {
+        setTitle('');
+        setDescription('');
+        setAddressDetails(customer.defaultAddress ?? '');
+        setBudgetText('');
+        onTabChange('jobs');
+      }
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const isSuspended = customer.accountStatus !== 'ACTIVE';
@@ -474,28 +577,28 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
           <section className="lg:col-span-7 bg-white border border-stone-200 rounded-xl p-5 sm:p-6 space-y-5">
             <div>
               <h2 className="text-lg font-bold text-[#14171A]">
-                {isAr ? 'بطاقة طلب خدمة أو منتج' : 'Create Job Request Card'}
+                {isAr ? 'اطلب صنايعي أو قطعة غيار' : 'Create Job Request'}
               </h2>
               <p className="text-xs text-stone-500 mt-1">
                 {isAr
-                  ? 'يتم تثبيت رسوم المطابقة ونافذة الطلب عند النشر دون أي تغيير لاحق.'
-                  : 'Match fees and open-window duration are captured as an immutable snapshot on publish.'}
+                  ? 'اكتب تفاصيل اللي محتاجه وسعر المطابقة هيتثبت وقت النشر بدون أي مصاريف خفية.'
+                  : 'Match fees and open-window duration are locked cleanly at publish time.'}
               </p>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="space-y-4">
               <div>
                 <label
                   htmlFor="job-category-select"
                   className="block text-xs font-semibold text-stone-700 mb-1.5"
                 >
-                  {isAr ? 'الفئة / التخصص' : 'Service Category'}
+                  {isAr ? 'تخصص الخدمة أو المنتج' : 'Category'}
                 </label>
                 <select
                   id="job-category-select"
                   value={craftId}
                   onChange={(e) => setCraftId(e.target.value)}
-                  disabled={isSuspended}
+                  disabled={isSuspended || activeCategories.length === 0}
                   className="w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
                 >
                   {activeCategories.map((cat) => (
@@ -507,33 +610,113 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                 </select>
               </div>
 
+              {selectedCategory?.activityApplicability === 'BOTH' && (
+                <div className="space-y-2" data-testid="customer-activity-cards">
+                  <p className="text-xs font-semibold text-stone-700">
+                    {isAr ? 'محتاج إيه بالضبط في الطلب ده؟' : 'What do you need?'}
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <button
+                      type="button"
+                      data-testid="activity-card-services"
+                      aria-pressed={effectiveActivity === 'SERVICES'}
+                      disabled={isSuspended}
+                      onClick={() => setActivityType('SERVICES')}
+                      className={`text-start p-3.5 rounded-xl border transition-colors flex items-start gap-3 disabled:opacity-50 ${
+                        effectiveActivity === 'SERVICES'
+                          ? 'border-[#0F766E] bg-teal-50/70 ring-1 ring-[#0F766E]'
+                          : 'border-stone-200 bg-white hover:bg-stone-50'
+                      }`}
+                    >
+                      <Wrench
+                        className={`w-4 h-4 mt-0.5 shrink-0 ${
+                          effectiveActivity === 'SERVICES' ? 'text-[#0F766E]' : 'text-stone-400'
+                        }`}
+                      />
+                      <div className="space-y-0.5">
+                        <p className="text-xs font-bold text-[#14171A]">
+                          {isAr ? 'خدمة كاملة (معاينة وإصلاح)' : 'Full Service (Inspect & Repair)'}
+                        </p>
+                        <p className="text-[11px] text-stone-500 leading-snug">
+                          {isAr
+                            ? 'صنايعي أو فني للمعاينة والتنفيذ عندك في المكان'
+                            : 'Technician visits on-site to inspect and complete the work'}
+                        </p>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="activity-card-goods"
+                      aria-pressed={effectiveActivity === 'PRODUCTS_AND_GOODS'}
+                      disabled={isSuspended}
+                      onClick={() => setActivityType('PRODUCTS_AND_GOODS')}
+                      className={`text-start p-3.5 rounded-xl border transition-colors flex items-start gap-3 disabled:opacity-50 ${
+                        effectiveActivity === 'PRODUCTS_AND_GOODS'
+                          ? 'border-[#0F766E] bg-teal-50/70 ring-1 ring-[#0F766E]'
+                          : 'border-stone-200 bg-white hover:bg-stone-50'
+                      }`}
+                    >
+                      <ShoppingBag
+                        className={`w-4 h-4 mt-0.5 shrink-0 ${
+                          effectiveActivity === 'PRODUCTS_AND_GOODS'
+                            ? 'text-[#0F766E]'
+                            : 'text-stone-400'
+                        }`}
+                      />
+                      <div className="space-y-0.5">
+                        <p className="text-xs font-bold text-[#14171A]">
+                          {isAr ? 'شراء فقط' : 'Purchase Only'}
+                        </p>
+                        <p className="text-[11px] text-stone-500 leading-snug">
+                          {isAr
+                            ? 'شراء قطع غيار أو خامات من محل أو بياع مباشر'
+                            : 'Buy spare parts, tools, or supplies directly from a store'}
+                        </p>
+                      </div>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
                 <label
-                  htmlFor="job-activity-select"
+                  htmlFor="job-contact-name"
                   className="block text-xs font-semibold text-stone-700 mb-1.5"
                 >
-                  {isAr ? 'نوع النشاط (أحادي لكل طلب)' : 'Activity Type (Atomic)'}
+                  {isAr ? 'الاسم (من حسابك)' : 'Your Name (Prefilled)'}
                 </label>
-                <select
-                  id="job-activity-select"
-                  value={effectiveActivity}
-                  onChange={(e) => setActivityType(e.target.value as JobActivityType)}
-                  disabled={
-                    isSuspended || selectedCategory?.activityApplicability !== 'BOTH'
-                  }
+                <input
+                  id="job-contact-name"
+                  data-testid="job-contact-name-input"
+                  type="text"
+                  value={contactName}
+                  onChange={(e) => setContactName(e.target.value)}
+                  disabled={isSuspended}
                   className="w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="job-contact-phone"
+                  className="block text-xs font-semibold text-stone-700 mb-1.5"
                 >
-                  {(selectedCategory?.activityApplicability === 'SERVICES' ||
-                    selectedCategory?.activityApplicability === 'BOTH') && (
-                    <option value="SERVICES">{labelActivityType('SERVICES', locale)}</option>
-                  )}
-                  {(selectedCategory?.activityApplicability === 'PRODUCTS_AND_GOODS' ||
-                    selectedCategory?.activityApplicability === 'BOTH') && (
-                    <option value="PRODUCTS_AND_GOODS">
-                      {labelActivityType('PRODUCTS_AND_GOODS', locale)}
-                    </option>
-                  )}
-                </select>
+                  {isAr ? 'رقم الموبايل (من حسابك)' : 'Mobile Phone (Prefilled)'}
+                </label>
+                <input
+                  id="job-contact-phone"
+                  data-testid="job-contact-phone-input"
+                  type="tel"
+                  dir="ltr"
+                  value={contactPhone}
+                  onChange={(e) => setContactPhone(e.target.value)}
+                  disabled={isSuspended}
+                  placeholder="01012345678"
+                  className="w-full min-h-[40px] px-3 py-2 text-sm font-mono-num bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
+                />
               </div>
             </div>
 
@@ -543,7 +726,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                   htmlFor="job-region-select"
                   className="block text-xs font-semibold text-stone-700 mb-1.5"
                 >
-                  {isAr ? 'المنطقة الإدارية' : 'Service Region'}
+                  {isAr ? 'المنطقة / الحي' : 'Area / Region'}
                 </label>
                 <select
                   id="job-region-select"
@@ -567,7 +750,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                   htmlFor="job-budget-input"
                   className="block text-xs font-semibold text-stone-700 mb-1.5"
                 >
-                  {isAr ? 'الميزانية التقديرية (اختياري)' : 'Estimated Budget (Optional)'}
+                  {isAr ? 'الميزانية التقريبية (اختياري)' : 'Estimated Budget (Optional)'}
                 </label>
                 <input
                   id="job-budget-input"
@@ -603,15 +786,44 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
               />
             </div>
 
-            <div>
-              <label
-                htmlFor="job-address-input"
-                className="block text-xs font-semibold text-stone-700 mb-1.5"
-              >
-                {isAr ? 'تفاصيل العنوان (يُكشف كاملاً بعد المطابقة)' : 'Address Details (Revealed after Match)'}
-              </label>
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label
+                  htmlFor="job-address-input"
+                  className="block text-xs font-semibold text-stone-700"
+                >
+                  {isAr
+                    ? 'العنوان بالتفصيل (يظهر للصنايعي فقط بعد الموافقة)'
+                    : 'Address Details (Revealed after Match)'}
+                </label>
+                <button
+                  type="button"
+                  data-testid="customer-gps-detect-btn"
+                  disabled={isSuspended || gpsStatus === 'loading'}
+                  onClick={handleDetectGps}
+                  className="min-h-[32px] px-3 py-1 text-xs font-semibold text-[#0F766E] bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg inline-flex items-center gap-1.5 disabled:opacity-50 whitespace-nowrap"
+                >
+                  {gpsStatus === 'loading' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : gpsStatus === 'success' ? (
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                  ) : (
+                    <Crosshair className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {gpsStatus === 'loading'
+                      ? isAr
+                        ? 'جاري تحديد موقعك...'
+                        : 'Detecting location...'
+                      : isAr
+                      ? 'تحديد موقعي الحالي تلقائياً (GPS)'
+                      : 'Detect My Location Automatically (GPS)'}
+                  </span>
+                </button>
+              </div>
               <input
                 id="job-address-input"
+                data-testid="job-address-input"
                 type="text"
                 value={addressDetails}
                 onChange={(e) => setAddressDetails(e.target.value)}
@@ -623,6 +835,34 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                 }
                 className="w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
               />
+              {gpsStatus === 'success' && (
+                <p className="text-[11px] font-medium text-[#15803D]" data-testid="customer-gps-status">
+                  {isAr
+                    ? 'تم تحديد موقعك بدقة عبر GPS وإرساله لإيجاد أقرب مقدمي الخدمة.'
+                    : 'Current GPS location detected cleanly for nearby provider matching.'}
+                </p>
+              )}
+              {gpsStatus === 'denied' && (
+                <p className="text-[11px] text-[#B45309]" data-testid="customer-gps-status">
+                  {isAr
+                    ? 'تم رفض إذن الموقع — تقدر تختار المنطقة وتكتب العنوان يدوياً بدون مشكلة.'
+                    : 'Location permission was denied — choose your region and enter the street address manually.'}
+                </p>
+              )}
+              {gpsStatus === 'unsupported' && (
+                <p className="text-[11px] text-stone-500" data-testid="customer-gps-status">
+                  {isAr
+                    ? 'المتصفح لا يدعم تحديد الموقع التلقائي — اختار المنطقة واكتب العنوان يدوياً.'
+                    : 'Browser geolocation is not supported — select your region and enter your address manually.'}
+                </p>
+              )}
+              {gpsStatus === 'error' && (
+                <p className="text-[11px] text-[#B45309]" data-testid="customer-gps-status">
+                  {isAr
+                    ? 'تعذر قراءة الموقع من GPS — اختار المنطقة واكتب العنوان يدوياً.'
+                    : 'Could not read GPS signal — choose your region and enter the street address manually.'}
+                </p>
+              )}
             </div>
 
             <div>
@@ -630,7 +870,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                 htmlFor="job-description-input"
                 className="block text-xs font-semibold text-stone-700 mb-1.5"
               >
-                {isAr ? 'وصف المشكلة أو المواصفات المطلوبة' : 'Detailed Description'}
+                {isAr ? 'وصف المشكلة أو اللي محتاجه' : 'Detailed Description'}
               </label>
               <textarea
                 id="job-description-input"
@@ -656,20 +896,30 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
             <div className="flex flex-wrap items-center gap-3 pt-2">
               <button
                 type="button"
-                disabled={isSuspended}
-                onClick={() => handleSubmit(true)}
+                data-testid="publish-job-btn"
+                disabled={isSuspended || isSubmitting}
+                onClick={() => void handleSubmit(true)}
                 className="min-h-[42px] px-5 py-2.5 text-sm font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-2 whitespace-nowrap"
               >
                 <PlusCircle className="w-4 h-4" />
-                <span>{isAr ? 'نشر الطلب وحجز الرسوم' : 'Publish & Reserve Fee'}</span>
+                <span>
+                  {isSubmitting
+                    ? isAr
+                      ? 'جاري التنفيذ...'
+                      : 'Submitting...'
+                    : isAr
+                    ? 'انشر الطلب واحجز الرسوم'
+                    : 'Publish & Reserve Fee'}
+                </span>
               </button>
               <button
                 type="button"
-                disabled={isSuspended}
-                onClick={() => handleSubmit(false)}
+                data-testid="save-draft-job-btn"
+                disabled={isSuspended || isSubmitting}
+                onClick={() => void handleSubmit(false)}
                 className="min-h-[42px] px-4 py-2.5 text-sm font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg disabled:opacity-40 whitespace-nowrap"
               >
-                {isAr ? 'حفظ كمسودة' : 'Save as Draft'}
+                {isAr ? 'احفظه كمسودة' : 'Save as Draft'}
               </button>
             </div>
           </section>

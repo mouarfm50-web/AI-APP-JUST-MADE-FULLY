@@ -19,7 +19,9 @@ import {
   type ReviewableProfileSummary,
 } from '../domain/profileReview';
 import type {
+  ActivityType,
   AdminRole,
+  CategoryChangeRequest,
   CorrectionFieldKey,
   KycReviewTask,
   KycStatus,
@@ -29,6 +31,9 @@ import type {
   ProfileReviewNote,
   ProfileReviewRecord,
   ProfileTargetType,
+  ProviderReclassificationRequest,
+  ProviderType,
+  ServiceCategory,
 } from '../domain/types';
 import {
   listProfilesForReviewViaServer,
@@ -40,10 +45,12 @@ import {
   formatDateTime,
   labelActivityType,
   labelAdminRole,
+  labelCategoryRequestType,
   labelCorrectionField,
   labelKycStatus,
   labelProfileReviewDecision,
   labelProviderType,
+  labelWorkflowStatus,
   statusColorClass,
 } from '../i18n/translations';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -70,6 +77,27 @@ interface ProfileReviewPanelProps {
     profileType: ProfileTargetType;
     note: string;
   }) => void;
+  canManageCategoryAndReclass?: boolean;
+  categoryRequests?: CategoryChangeRequest[];
+  reclassificationRequests?: ProviderReclassificationRequest[];
+  categories?: ServiceCategory[];
+  providersForPropose?: Array<{ id: string; label: string }>;
+  onDecideCategoryRequest?: (
+    requestId: string,
+    decision: 'APPROVED' | 'REJECTED',
+    adminNote: string
+  ) => void;
+  onDecideReclassification?: (
+    requestId: string,
+    action: 'APPROVE' | 'REJECT',
+    note: string
+  ) => void;
+  onAdminInitiateReclassification?: (payload: {
+    providerId: string;
+    targetProviderType: ProviderType;
+    targetActivityType: ActivityType;
+    reason: string;
+  }) => void;
 }
 
 const PROVIDER_CORRECTION_FIELDS: CorrectionFieldKey[] = [
@@ -95,17 +123,40 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
   onCloudPendingCountChange,
   onDecideProfileReview,
   onAddProfileNote,
+  canManageCategoryAndReclass = false,
+  categoryRequests,
+  reclassificationRequests,
+  categories,
+  providersForPropose,
+  onDecideCategoryRequest,
+  onDecideReclassification,
+  onAdminInitiateReclassification,
 }) => {
   const isAr = locale === 'ar';
+  const showUnifiedQueues = Boolean(
+    canManageCategoryAndReclass && actorRole !== 'PROFILE_REVIEW_ADMIN'
+  );
 
+  const [queueSection, setQueueSection] = useState<'ALL' | 'KYC' | 'CATEGORIES' | 'RECLASS'>('ALL');
   const [typeFilter, setTypeFilter] = useState<'ALL' | ProfileTargetType>('ALL');
   const [statusFilter, setStatusFilter] = useState<'ALL' | KycStatus>('ALL');
   const [search, setSearch] = useState('');
 
   const [cloudProfiles, setCloudProfiles] = useState<ReviewableProfileSummary[] | null>(null);
+  const [cloudKycPendingCount, setCloudKycPendingCount] = useState<number>(0);
   const [cloudLoading, setCloudLoading] = useState<boolean>(false);
   const [cloudLoadError, setCloudLoadError] = useState<string | null>(null);
   const [localRefreshTick, setLocalRefreshTick] = useState<number>(0);
+  const [catNotes, setCatNotes] = useState<Record<string, string>>({});
+  const [reclassNotes, setReclassNotes] = useState<Record<string, string>>({});
+  const [showProposeReclass, setShowProposeReclass] = useState(false);
+  const [proposeProviderId, setProposeProviderId] = useState(
+    providersForPropose?.[0]?.id ?? state.providers[0]?.id ?? ''
+  );
+  const [proposeProvType, setProposeProvType] = useState<ProviderType>('HYBRID');
+  const [proposeActType, setProposeActType] = useState<ActivityType>('BOTH');
+  const [proposeReason, setProposeReason] = useState('');
+  const [proposeError, setProposeError] = useState<string | null>(null);
   const [cloudDetails, setCloudDetails] = useState<{
     profileId: string;
     decisions: ProfileReviewRecord[];
@@ -128,6 +179,7 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
   useEffect(() => {
     if (!cloudAdminEnabled) {
       setCloudProfiles(null);
+      setCloudKycPendingCount(0);
       setCloudLoadError(null);
       return;
     }
@@ -144,10 +196,11 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
       setCloudLoading(false);
       if (res.ok) {
         setCloudProfiles(res.profiles);
+        setCloudKycPendingCount(res.pendingCount);
         setCloudLoadError(null);
-        onCloudPendingCountChange?.(res.pendingCount);
       } else {
         setCloudProfiles([]);
+        setCloudKycPendingCount(0);
         setCloudLoadError(isAr ? res.messageAr : res.messageEn);
       }
     });
@@ -161,7 +214,6 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
     search,
     cloudRefreshNonce,
     localRefreshTick,
-    onCloudPendingCountChange,
     isAr,
   ]);
 
@@ -428,7 +480,70 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
     setStandaloneNote('');
   };
 
-  const pendingTotal = profiles.filter((p) => p.verificationStatus === 'PENDING_REVIEW').length;
+  const activeCatList = categories ?? state.categories;
+  const catMap = useMemo(
+    () => new Map(activeCatList.map((c) => [c.id, c])),
+    [activeCatList]
+  );
+  const providerNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of state.providers) {
+      map.set(p.id, isAr ? p.fullNameAr : p.fullNameEn);
+    }
+    for (const p of providersForPropose ?? []) {
+      map.set(p.id, p.label);
+    }
+    return map;
+  }, [state.providers, providersForPropose, isAr]);
+
+  const effectiveCatRequests = useMemo(
+    () => (showUnifiedQueues ? categoryRequests ?? state.categoryRequests : []),
+    [showUnifiedQueues, categoryRequests, state.categoryRequests]
+  );
+  const effectiveReclassRequests = useMemo(
+    () => (showUnifiedQueues ? reclassificationRequests ?? state.reclassificationRequests : []),
+    [showUnifiedQueues, reclassificationRequests, state.reclassificationRequests]
+  );
+
+  const pendingKycTotal = cloudAdminEnabled
+    ? cloudKycPendingCount
+    : profiles.filter((p) => p.verificationStatus === 'PENDING_REVIEW').length;
+  const pendingCatTotal = effectiveCatRequests.filter(
+    (r) => r.status === 'PENDING_REVIEW'
+  ).length;
+  const pendingReclassTotal = effectiveReclassRequests.filter(
+    (r) => r.status === 'PENDING_REVIEW' || r.status === 'AWAITING_PROVIDER_CONFIRMATION'
+  ).length;
+  const pendingTotal = pendingKycTotal + pendingCatTotal + pendingReclassTotal;
+
+  useEffect(() => {
+    if (cloudAdminEnabled) {
+      onCloudPendingCountChange?.(pendingTotal);
+    }
+  }, [cloudAdminEnabled, pendingTotal, onCloudPendingCountChange]);
+
+  const handleProposeReclassSubmit = () => {
+    if (!onAdminInitiateReclassification) return;
+    setProposeError(null);
+    if (!proposeProviderId) {
+      setProposeError(isAr ? 'اختر مقدم الخدمة أولاً.' : 'Select a provider first.');
+      return;
+    }
+    if (proposeReason.trim().length < 3) {
+      setProposeError(
+        isAr ? 'اكتب مبرر إعادة التصنيف (3 أحرف على الأقل).' : 'Enter a reason (at least 3 characters).'
+      );
+      return;
+    }
+    onAdminInitiateReclassification({
+      providerId: proposeProviderId,
+      targetProviderType: proposeProvType,
+      targetActivityType: proposeActType,
+      reason: proposeReason.trim(),
+    });
+    setProposeReason('');
+    setShowProposeReclass(false);
+  };
 
   return (
     <div className="space-y-4" data-testid="profile-review-panel">
@@ -453,6 +568,64 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
         </div>
       )}
 
+      {/* Unified Queue Filter Tabs for Full Admin */}
+      {showUnifiedQueues && (
+        <div
+          data-testid="unified-review-tabs"
+          className="flex flex-wrap items-center gap-1 p-1 bg-stone-200/70 rounded-lg w-fit max-w-full"
+        >
+          <button
+            type="button"
+            onClick={() => setQueueSection('ALL')}
+            className={`min-h-[34px] px-3 py-1 text-xs font-semibold rounded-md whitespace-nowrap ${
+              queueSection === 'ALL'
+                ? 'bg-white text-[#14171A] shadow-xs'
+                : 'text-stone-600 hover:text-[#14171A]'
+            }`}
+          >
+            {isAr ? 'كل المراجعات' : 'All Queues'} (
+            <span className="font-mono-num">{pendingTotal}</span>)
+          </button>
+          <button
+            type="button"
+            onClick={() => setQueueSection('KYC')}
+            className={`min-h-[34px] px-3 py-1 text-xs font-semibold rounded-md whitespace-nowrap ${
+              queueSection === 'KYC'
+                ? 'bg-white text-[#14171A] shadow-xs'
+                : 'text-stone-600 hover:text-[#14171A]'
+            }`}
+          >
+            {isAr ? 'ملفات التوثيق' : 'KYC Profiles'} (
+            <span className="font-mono-num">{pendingKycTotal}</span>)
+          </button>
+          <button
+            type="button"
+            onClick={() => setQueueSection('CATEGORIES')}
+            className={`min-h-[34px] px-3 py-1 text-xs font-semibold rounded-md whitespace-nowrap ${
+              queueSection === 'CATEGORIES'
+                ? 'bg-white text-[#14171A] shadow-xs'
+                : 'text-stone-600 hover:text-[#14171A]'
+            }`}
+          >
+            {isAr ? 'طلبات التخصصات' : 'Category Requests'} (
+            <span className="font-mono-num">{pendingCatTotal}</span>)
+          </button>
+          <button
+            type="button"
+            onClick={() => setQueueSection('RECLASS')}
+            className={`min-h-[34px] px-3 py-1 text-xs font-semibold rounded-md whitespace-nowrap ${
+              queueSection === 'RECLASS'
+                ? 'bg-white text-[#14171A] shadow-xs'
+                : 'text-stone-600 hover:text-[#14171A]'
+            }`}
+          >
+            {isAr ? 'طلبات نوع الحساب' : 'Account Type Changes'} (
+            <span className="font-mono-num">{pendingReclassTotal}</span>)
+          </button>
+        </div>
+      )}
+
+      {(!showUnifiedQueues || queueSection === 'ALL' || queueSection === 'KYC') && (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left Queue Panel */}
         <section className="lg:col-span-5 bg-white border border-stone-200 rounded-xl overflow-hidden">
@@ -546,8 +719,8 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
                     onClick={() => setSelectedProfileId(item.profileId)}
                     className={`w-full text-start p-3.5 transition-colors flex flex-col gap-1.5 ${
                       isSelected
-                        ? 'bg-teal-50/70 border-s-4 border-s-[#0F766E]'
-                        : 'hover:bg-stone-50 border-s-4 border-s-transparent'
+                        ? 'bg-teal-50/80 ring-1 ring-inset ring-[#0F766E]/35'
+                        : 'hover:bg-stone-50'
                     }`}
                   >
                     <div className="flex items-start justify-between gap-2">
@@ -1090,6 +1263,288 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
           )}
         </section>
       </div>
+      )}
+
+      {/* Unified Category Requests & Provider Reclassifications Queues (Full Admin Only) */}
+      {showUnifiedQueues && (queueSection === 'ALL' || queueSection === 'CATEGORIES' || queueSection === 'RECLASS') && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          {(queueSection === 'ALL' || queueSection === 'CATEGORIES') && (
+            <section
+              data-testid="unified-category-requests-section"
+              className={`bg-white border border-stone-200 rounded-xl p-5 space-y-3 ${
+                queueSection === 'CATEGORIES' ? 'lg:col-span-2' : ''
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-[#14171A]">
+                  {isAr ? 'طلبات تغيير وإضافة التخصصات' : 'Category Change Approvals'}
+                </h3>
+                <span className="text-xs font-mono-num text-stone-500">
+                  {pendingCatTotal} {isAr ? 'معلق' : 'pending'}
+                </span>
+              </div>
+              {effectiveCatRequests.length === 0 ? (
+                <p className="text-xs text-stone-500">{isAr ? 'لا توجد طلبات.' : 'No requests.'}</p>
+              ) : (
+                <div className="divide-y divide-stone-100">
+                  {effectiveCatRequests.slice(0, 30).map((req) => {
+                    const targetCat = catMap.get(req.targetCategoryId);
+                    const noteVal = catNotes[req.id] ?? '';
+                    return (
+                      <div key={req.id} className="py-3 space-y-2">
+                        <div className="flex items-center justify-between text-xs gap-2">
+                          <span className="font-bold text-[#14171A]">
+                            {providerNameMap.get(req.providerId) ?? req.providerId}
+                          </span>
+                          <span className={`font-semibold ${statusColorClass(req.status)}`}>
+                            {labelWorkflowStatus(req.status, locale)}
+                          </span>
+                        </div>
+                        <p className="text-xs text-stone-600">
+                          {labelCategoryRequestType(req.requestType, locale)} →{' '}
+                          {isAr
+                            ? targetCat?.nameAr ?? req.targetCategoryId
+                            : targetCat?.nameEn ?? req.targetCategoryId}{' '}
+                          · {req.reason}
+                        </p>
+                        {req.status === 'PENDING_REVIEW' && onDecideCategoryRequest && (
+                          <div className="space-y-2 pt-1">
+                            <input
+                              type="text"
+                              value={noteVal}
+                              onChange={(e) =>
+                                setCatNotes((prev) => ({ ...prev, [req.id]: e.target.value }))
+                              }
+                              placeholder={
+                                isAr ? 'ملاحظة القرار (اختياري)...' : 'Decision note (optional)...'
+                              }
+                              className="w-full min-h-[34px] px-2.5 py-1 text-xs border border-stone-300 rounded-lg"
+                            />
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onDecideCategoryRequest(
+                                    req.id,
+                                    'APPROVED',
+                                    noteVal.trim() || (isAr ? 'معتمد من الإدارة' : 'Approved')
+                                  )
+                                }
+                                className="min-h-[32px] px-3 py-1 text-xs font-semibold text-white bg-[#0F766E] rounded-md"
+                              >
+                                {isAr ? 'اعتماد' : 'Approve'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onDecideCategoryRequest(
+                                    req.id,
+                                    'REJECTED',
+                                    noteVal.trim() ||
+                                      (isAr ? 'مرفوض لعدم استيفاء الشروط' : 'Rejected')
+                                  )
+                                }
+                                className="min-h-[32px] px-3 py-1 text-xs font-semibold text-[#B91C1C] border border-red-200 rounded-md"
+                              >
+                                {isAr ? 'رفض' : 'Reject'}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          )}
+
+          {(queueSection === 'ALL' || queueSection === 'RECLASS') && (
+            <section
+              data-testid="unified-reclass-requests-section"
+              className={`bg-white border border-stone-200 rounded-xl p-5 space-y-3 ${
+                queueSection === 'RECLASS' ? 'lg:col-span-2' : ''
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-[#14171A]">
+                  {isAr ? 'طلبات تغيير نوع الحساب (صنايعي / محل / هجين)' : 'Provider Reclassification Queue'}
+                </h3>
+                {onAdminInitiateReclassification && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowProposeReclass((v) => !v);
+                      setProposeError(null);
+                    }}
+                    className="text-xs font-semibold text-[#0F766E] hover:underline whitespace-nowrap"
+                  >
+                    {showProposeReclass
+                      ? isAr
+                        ? 'إغلاق النموذج'
+                        : 'Close Form'
+                      : isAr
+                      ? '+ اقتراح تعديل نوع حساب'
+                      : '+ Propose Reclassification'}
+                  </button>
+                )}
+              </div>
+
+              {showProposeReclass && onAdminInitiateReclassification && (
+                <div className="p-3.5 rounded-lg bg-stone-50 border border-stone-200 space-y-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <select
+                      aria-label={isAr ? 'اختر مقدم الخدمة' : 'Select provider'}
+                      value={proposeProviderId}
+                      onChange={(e) => setProposeProviderId(e.target.value)}
+                      className="min-h-[34px] px-2.5 py-1 text-xs bg-white border border-stone-300 rounded-lg"
+                    >
+                      {(providersForPropose && providersForPropose.length > 0
+                        ? providersForPropose
+                        : state.providers.slice(0, 100).map((p) => ({
+                            id: p.id,
+                            label: isAr ? p.fullNameAr : p.fullNameEn,
+                          }))
+                      ).map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.label}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      aria-label={isAr ? 'نوع الحساب المستهدف' : 'Target provider type'}
+                      value={proposeProvType}
+                      onChange={(e) => setProposeProvType(e.target.value as ProviderType)}
+                      className="min-h-[34px] px-2.5 py-1 text-xs bg-white border border-stone-300 rounded-lg"
+                    >
+                      {(
+                        [
+                          'CRAFTSMAN',
+                          'SHOP_STORE',
+                          'TRADER_MERCHANT',
+                          'SERVICE_PROVIDER',
+                          'HYBRID',
+                        ] as ProviderType[]
+                      ).map((pt) => (
+                        <option key={pt} value={pt}>
+                          {labelProviderType(pt, locale)}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      aria-label={isAr ? 'نوع النشاط المستهدف' : 'Target activity type'}
+                      value={proposeActType}
+                      onChange={(e) => setProposeActType(e.target.value as ActivityType)}
+                      className="min-h-[34px] px-2.5 py-1 text-xs bg-white border border-stone-300 rounded-lg"
+                    >
+                      {(['SERVICES', 'PRODUCTS_AND_GOODS', 'BOTH'] as ActivityType[]).map((at) => (
+                        <option key={at} value={at}>
+                          {labelActivityType(at, locale)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="text"
+                      value={proposeReason}
+                      onChange={(e) => setProposeReason(e.target.value)}
+                      placeholder={
+                        isAr ? 'سبب مقترح تعديل نوع الحساب...' : 'Reason for proposed reclassification...'
+                      }
+                      className="flex-1 min-h-[34px] px-2.5 py-1 text-xs bg-white border border-stone-300 rounded-lg"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleProposeReclassSubmit}
+                      className="min-h-[34px] px-3 py-1 text-xs font-semibold text-white bg-[#0F766E] rounded-lg whitespace-nowrap"
+                    >
+                      {isAr ? 'إرسال المقترح' : 'Send Proposal'}
+                    </button>
+                  </div>
+                  {proposeError && (
+                    <p className="text-xs text-[#B91C1C]" role="alert">
+                      {proposeError}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {effectiveReclassRequests.length === 0 ? (
+                <p className="text-xs text-stone-500">
+                  {isAr ? 'لا توجد طلبات تعديل نوع حساب حالياً.' : 'No reclassification requests yet.'}
+                </p>
+              ) : (
+                <div className="divide-y divide-stone-100">
+                  {effectiveReclassRequests.slice(0, 30).map((req) => {
+                    const noteVal = reclassNotes[req.id] ?? '';
+                    return (
+                      <div key={req.id} className="py-3 space-y-2">
+                        <div className="flex items-center justify-between text-xs gap-2">
+                          <span className="font-bold text-[#14171A]">
+                            {providerNameMap.get(req.providerId) ?? req.providerId}
+                          </span>
+                          <span className={`font-semibold ${statusColorClass(req.status)}`}>
+                            {labelWorkflowStatus(req.status, locale)}
+                          </span>
+                        </div>
+                        <p className="text-xs text-stone-600">
+                          {labelProviderType(req.targetProviderType, locale)} ·{' '}
+                          {labelActivityType(req.targetActivityType, locale)} — {req.reason}
+                        </p>
+                        {req.status === 'PENDING_REVIEW' && onDecideReclassification && (
+                          <div className="space-y-2 pt-1">
+                            <input
+                              type="text"
+                              value={noteVal}
+                              onChange={(e) =>
+                                setReclassNotes((prev) => ({ ...prev, [req.id]: e.target.value }))
+                              }
+                              placeholder={
+                                isAr ? 'ملاحظة الاعتماد أو الرفض...' : 'Approval or rejection note...'
+                              }
+                              className="w-full min-h-[34px] px-2.5 py-1 text-xs border border-stone-300 rounded-lg"
+                            />
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onDecideReclassification(
+                                    req.id,
+                                    'APPROVE',
+                                    noteVal.trim() || (isAr ? 'تم التحقق والاعتماد' : 'Verified')
+                                  )
+                                }
+                                className="min-h-[32px] px-3 py-1 text-xs font-semibold text-white bg-[#0F766E] rounded-md"
+                              >
+                                {isAr ? 'اعتماد' : 'Approve'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onDecideReclassification(
+                                    req.id,
+                                    'REJECT',
+                                    noteVal.trim() ||
+                                      (isAr ? 'المستندات غير مكتملة' : 'Missing evidence')
+                                  )
+                                }
+                                className="min-h-[32px] px-3 py-1 text-xs font-semibold text-[#B91C1C] border border-red-200 rounded-md"
+                              >
+                                {isAr ? 'رفض' : 'Reject'}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          )}
+        </div>
+      )}
 
       {/* Mandatory Rejection Confirmation Modal */}
       <ConfirmDialog

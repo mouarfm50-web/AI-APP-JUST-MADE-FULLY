@@ -10,12 +10,19 @@ import {
   selectBestPromotionCredit,
 } from './fees.ts';
 import { computeGeoFields } from './geohash.ts';
+import {
+  countCategoryReferencesInState,
+  generateUniqueCategoryId,
+  isJobActivityAllowedForCategory,
+  slugifyCategoryName,
+} from './categories.ts';
 import type {
   AccountStatus,
   ActivityType,
   AdminKycAction,
   AppNotification,
   AuditLogEntry,
+  CategoryReferenceReport,
   CategoryRequestType,
   CorrectionFieldKey,
   FeeResolverScope,
@@ -30,6 +37,7 @@ import type {
   PromotionCredit,
   PromotionTargetRole,
   ProviderType,
+  ServiceCategory,
 } from './types.ts';
 
 export type EngineResult<T = undefined> =
@@ -327,12 +335,20 @@ export function publishDraftJob(
   }
 
   const category = state.categories.find((c) => c.id === job.craftId);
-  if (!category) {
+  if (!category || !category.isActive) {
     return {
       ok: false,
       code: 'INVALID_CATEGORY',
-      messageAr: 'فئة الطلب غير موجودة.',
-      messageEn: 'Job category not found.',
+      messageAr: 'فئة الطلب غير متاحة أو متوقفة حالياً.',
+      messageEn: 'Job category is missing or inactive.',
+    };
+  }
+  if (!isJobActivityAllowedForCategory(job.activityType, category.activityApplicability)) {
+    return {
+      ok: false,
+      code: 'INCOMPATIBLE_ACTIVITY',
+      messageAr: 'نوع النشاط المختار غير متوافق مع هذه الفئة.',
+      messageEn: 'Selected activity type is incompatible with this category.',
     };
   }
   const parentCategory = category.parentId
@@ -1811,15 +1827,14 @@ export function submitCategoryChangeRequest(
     (r) =>
       r.providerId === provider.id &&
       r.requestType === params.requestType &&
-      r.targetCategoryId === params.targetCategoryId &&
       r.status === 'PENDING_REVIEW'
   );
   if (duplicatePending) {
     return {
       ok: false,
       code: 'DUPLICATE_PENDING_REQUEST',
-      messageAr: 'يوجد بالفعل طلب مماثل قيد المراجعة لهذه الفئة.',
-      messageEn: 'An identical category change request is already pending review.',
+      messageAr: 'لديك طلب معلق من نفس النوع قيد المراجعة حالياً عند الإدارة.',
+      messageEn: 'You already have a pending request of this type awaiting admin review.',
     };
   }
 
@@ -2372,6 +2387,11 @@ export function adminUpsertFeeConfig(
     ...(params.scope === 'GENERAL_DEFAULT' && params.side === 'PROVIDER'
       ? { defaultProviderFeeEgp: rounded }
       : {}),
+    ...(params.scope === 'ACTIVITY_DEFAULT' &&
+    params.side === 'CUSTOMER' &&
+    params.activityType === 'PRODUCTS_AND_GOODS'
+      ? { defaultCommercialFeeEgp: rounded }
+      : {}),
   };
 
   const nextState: MarketplaceState = {
@@ -2396,10 +2416,214 @@ export function adminUpsertFeeConfig(
   return { ok: true, state: nextState, data: undefined };
 }
 
+export function adminDeleteFeeConfig(
+  state: MarketplaceState,
+  params: { feeId: string; nowIso?: string }
+): EngineResult {
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const target = state.feeConfigs.find((f) => f.id === params.feeId);
+  if (!target) {
+    return {
+      ok: false,
+      code: 'FEE_NOT_FOUND',
+      messageAr: 'الاستثناء المطلوب غير موجود.',
+      messageEn: 'Fee exception not found.',
+    };
+  }
+  if (target.scope !== 'CATEGORY_OVERRIDE' && target.scope !== 'PARENT_OVERRIDE') {
+    return {
+      ok: false,
+      code: 'CANNOT_DELETE_DEFAULT_FEE',
+      messageAr: 'لا يمكن حذف السعر الافتراضي العام؛ يمكنك تعديله من قسم الأسعار الافتراضية.',
+      messageEn: 'Global default fees cannot be deleted; edit them in Global Default Pricing.',
+    };
+  }
+  const nextState: MarketplaceState = {
+    ...state,
+    feeConfigs: state.feeConfigs.filter((f) => f.id !== target.id),
+    auditLogs: appendAudit(
+      state,
+      {
+        actorId: state.admin.id,
+        actorName: state.admin.fullNameEn,
+        action: 'FEE_EXCEPTION_DELETED',
+        targetType: target.scope,
+        targetId: target.categoryId ?? target.id,
+        summaryAr: `حذف استثناء التسعير (${target.side}) للفئة ${target.categoryId ?? target.id}`,
+        summaryEn: `Deleted fee exception (${target.side}) for ${target.categoryId ?? target.id}`,
+      },
+      nowIso
+    ),
+  };
+  return { ok: true, state: nextState, data: undefined };
+}
+
+export function adminResetFeeExceptions(
+  state: MarketplaceState,
+  params: {
+    defaultCustomerFeeEgp?: number;
+    defaultProviderFeeEgp?: number;
+    defaultCommercialFeeEgp?: number;
+    nowIso?: string;
+  } = {}
+): EngineResult<{ deletedCount: number }> {
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const safeFee = (val: number | undefined, fallback: number) => {
+    const n = typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+    return Math.max(0, Math.min(10_000, Math.round(n * 100) / 100));
+  };
+  const nextCust = safeFee(params.defaultCustomerFeeEgp, state.settings.defaultCustomerFeeEgp);
+  const nextProv = safeFee(params.defaultProviderFeeEgp, state.settings.defaultProviderFeeEgp);
+  const nextComm = safeFee(params.defaultCommercialFeeEgp, state.settings.defaultCommercialFeeEgp ?? 25);
+
+  const deletedCount = state.feeConfigs.filter(
+    (f) => f.scope === 'CATEGORY_OVERRIDE' || f.scope === 'PARENT_OVERRIDE'
+  ).length;
+
+  const baseDefaults = state.feeConfigs.filter(
+    (f) => f.scope !== 'CATEGORY_OVERRIDE' && f.scope !== 'PARENT_OVERRIDE'
+  );
+  const upsertGlobalInList = (
+    list: typeof baseDefaults,
+    id: string,
+    side: FeeSide,
+    scope: 'GENERAL_DEFAULT' | 'ACTIVITY_DEFAULT',
+    activityType: JobActivityType | null,
+    amountEgp: number
+  ) => {
+    const idx = list.findIndex(
+      (c) => c.side === side && c.scope === scope && c.activityType === activityType
+    );
+    if (idx >= 0) {
+      list[idx] = { ...list[idx], amountEgp, updatedAt: nowIso };
+    } else {
+      list.push({
+        id,
+        side,
+        scope,
+        categoryId: null,
+        activityType,
+        amountEgp,
+        updatedAt: nowIso,
+      });
+    }
+  };
+  upsertGlobalInList(baseDefaults, 'fee_gen_cust', 'CUSTOMER', 'GENERAL_DEFAULT', null, nextCust);
+  upsertGlobalInList(baseDefaults, 'fee_gen_prov', 'PROVIDER', 'GENERAL_DEFAULT', null, nextProv);
+  upsertGlobalInList(
+    baseDefaults,
+    'fee_act_goods_cust',
+    'CUSTOMER',
+    'ACTIVITY_DEFAULT',
+    'PRODUCTS_AND_GOODS',
+    nextComm
+  );
+
+  const nextState: MarketplaceState = {
+    ...state,
+    settings: {
+      ...state.settings,
+      defaultCustomerFeeEgp: nextCust,
+      defaultProviderFeeEgp: nextProv,
+      defaultCommercialFeeEgp: nextComm,
+    },
+    feeConfigs: baseDefaults,
+    auditLogs: appendAudit(
+      state,
+      {
+        actorId: state.admin.id,
+        actorName: state.admin.fullNameEn,
+        action: 'FEE_EXCEPTIONS_RESET_ALL',
+        targetType: 'SETTINGS',
+        targetId: 'global',
+        summaryAr: `تطبيق الأسعار الافتراضية (${nextCust} / ${nextProv} / ${nextComm} ج.م) وتصفير ${deletedCount} استثناء`,
+        summaryEn: `Applied global defaults (${nextCust}/${nextProv}/${nextComm} EGP) and cleared ${deletedCount} exceptions`,
+      },
+      nowIso
+    ),
+  };
+
+  return { ok: true, state: nextState, data: { deletedCount } };
+}
+
+export function adminCreateCategory(
+  state: MarketplaceState,
+  params: {
+    nameAr: string;
+    nameEn?: string;
+    parentId?: string | null;
+    activityApplicability: ActivityType;
+    openWindowMinutes?: number | null;
+    isActive?: boolean;
+    nowIso?: string;
+  }
+): EngineResult<{ category: ServiceCategory }> {
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const nameAr = params.nameAr.trim().slice(0, 120);
+  const nameEn = (params.nameEn ?? '').trim().slice(0, 120) || nameAr;
+  if (nameAr.length < 2) {
+    return {
+      ok: false,
+      code: 'INVALID_CATEGORY_NAME',
+      messageAr: 'يرجى إدخال اسم واضح للتخصص (حرفان على الأقل).',
+      messageEn: 'Category Arabic name must be at least 2 characters.',
+    };
+  }
+  const parentId = params.parentId && params.parentId.trim() ? params.parentId.trim() : null;
+  if (parentId && !state.categories.some((c) => c.id === parentId)) {
+    return {
+      ok: false,
+      code: 'INVALID_PARENT_CATEGORY',
+      messageAr: 'الفئة الأم المختارة غير موجودة.',
+      messageEn: 'Selected parent category does not exist.',
+    };
+  }
+  const existingIds = new Set(state.categories.map((c) => c.id));
+  const id = generateUniqueCategoryId(nameEn, nameAr, existingIds);
+  const slug = slugifyCategoryName(nameEn, nameAr, id);
+  const openWindowMinutes =
+    typeof params.openWindowMinutes === 'number' && Number.isFinite(params.openWindowMinutes)
+      ? Math.max(1, Math.min(state.settings.maxOpenWindowMinutes, Math.round(params.openWindowMinutes)))
+      : null;
+
+  const created: ServiceCategory = {
+    id,
+    slug,
+    nameAr,
+    nameEn,
+    parentId,
+    activityApplicability: params.activityApplicability,
+    isActive: params.isActive ?? true,
+    openWindowMinutes,
+  };
+
+  const nextState: MarketplaceState = {
+    ...state,
+    categories: [...state.categories, created],
+    auditLogs: appendAudit(
+      state,
+      {
+        actorId: state.admin.id,
+        actorName: state.admin.fullNameEn,
+        action: 'CATEGORY_CREATED',
+        targetType: 'CATEGORY',
+        targetId: id,
+        summaryAr: `إنشاء تخصص جديد: ${nameAr} (${params.activityApplicability})`,
+        summaryEn: `Created category ${nameEn} (${params.activityApplicability})`,
+      },
+      nowIso
+    ),
+  };
+  return { ok: true, state: nextState, data: { category: created } };
+}
+
 export function adminUpdateCategoryConfig(
   state: MarketplaceState,
   params: {
     categoryId: string;
+    nameAr?: string;
+    nameEn?: string;
+    parentId?: string | null;
     activityApplicability: ActivityType;
     openWindowMinutes: number | null;
     isActive: boolean;
@@ -2417,6 +2641,21 @@ export function adminUpdateCategoryConfig(
     };
   }
 
+  const nextNameAr =
+    typeof params.nameAr === 'string' && params.nameAr.trim().length >= 2
+      ? params.nameAr.trim().slice(0, 120)
+      : cat.nameAr;
+  const nextNameEn =
+    typeof params.nameEn === 'string' && params.nameEn.trim().length >= 1
+      ? params.nameEn.trim().slice(0, 120)
+      : cat.nameEn;
+  const nextParentId =
+    params.parentId === undefined
+      ? cat.parentId
+      : params.parentId && params.parentId !== cat.id
+        ? params.parentId
+        : null;
+
   const clampedWindow =
     params.openWindowMinutes !== null
       ? Math.max(1, Math.min(state.settings.maxOpenWindowMinutes, Math.round(params.openWindowMinutes)))
@@ -2428,6 +2667,9 @@ export function adminUpdateCategoryConfig(
       c.id === cat.id
         ? {
             ...c,
+            nameAr: nextNameAr,
+            nameEn: nextNameEn,
+            parentId: nextParentId,
             activityApplicability: params.activityApplicability,
             openWindowMinutes: clampedWindow,
             isActive: params.isActive,
@@ -2442,13 +2684,117 @@ export function adminUpdateCategoryConfig(
         action: 'CATEGORY_CONFIG_UPDATED',
         targetType: 'CATEGORY',
         targetId: cat.id,
-        summaryAr: `تحديث إعدادات فئة ${cat.nameAr} (النشاط: ${params.activityApplicability})`,
-        summaryEn: `Updated category ${cat.nameEn} (activity: ${params.activityApplicability})`,
+        summaryAr: `تحديث إعدادات فئة ${nextNameAr} (النشاط: ${params.activityApplicability})`,
+        summaryEn: `Updated category ${nextNameEn} (activity: ${params.activityApplicability})`,
       },
       nowIso
     ),
   };
 
+  return { ok: true, state: nextState, data: undefined };
+}
+
+export function adminDeleteOrDeactivateCategory(
+  state: MarketplaceState,
+  params: {
+    categoryId: string;
+    mode: 'delete' | 'deactivate';
+    nowIso?: string;
+  }
+): EngineResult<{ action: 'DELETED' | 'DEACTIVATED'; references: CategoryReferenceReport }> {
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const cat = state.categories.find((c) => c.id === params.categoryId);
+  if (!cat) {
+    return {
+      ok: false,
+      code: 'CATEGORY_NOT_FOUND',
+      messageAr: 'الفئة غير موجودة.',
+      messageEn: 'Category not found.',
+    };
+  }
+
+  const references = countCategoryReferencesInState(state, cat.id);
+  if (params.mode === 'delete' && references.total > 0) {
+    return {
+      ok: false,
+      code: 'CATEGORY_HAS_REFERENCES',
+      messageAr: `لا يمكن حذف هذا التخصص نهائياً لوجود ${references.total} ارتباط نشط أو تاريخي به؛ يمكنك إيقافه/أرشفته بدلاً من ذلك.`,
+      messageEn: `Cannot permanently delete category because ${references.total} references exist; deactivate/archive it instead.`,
+    };
+  }
+
+  if (params.mode === 'delete') {
+    const nextState: MarketplaceState = {
+      ...state,
+      categories: state.categories.filter((c) => c.id !== cat.id),
+      auditLogs: appendAudit(
+        state,
+        {
+          actorId: state.admin.id,
+          actorName: state.admin.fullNameEn,
+          action: 'CATEGORY_HARD_DELETED',
+          targetType: 'CATEGORY',
+          targetId: cat.id,
+          summaryAr: `حذف التخصص نهائياً: ${cat.nameAr} (بدون أي ارتباطات)`,
+          summaryEn: `Permanently deleted unreferenced category ${cat.nameEn}`,
+        },
+        nowIso
+      ),
+    };
+    return { ok: true, state: nextState, data: { action: 'DELETED', references } };
+  }
+
+  const nextState: MarketplaceState = {
+    ...state,
+    categories: state.categories.map((c) => (c.id === cat.id ? { ...c, isActive: false } : c)),
+    auditLogs: appendAudit(
+      state,
+      {
+        actorId: state.admin.id,
+        actorName: state.admin.fullNameEn,
+        action: 'CATEGORY_DEACTIVATED',
+        targetType: 'CATEGORY',
+        targetId: cat.id,
+        summaryAr: `إيقاف وأرشفة التخصص: ${cat.nameAr}`,
+        summaryEn: `Deactivated/archived category ${cat.nameEn}`,
+      },
+      nowIso
+    ),
+  };
+  return { ok: true, state: nextState, data: { action: 'DEACTIVATED', references } };
+}
+
+export function adminReactivateCategory(
+  state: MarketplaceState,
+  params: { categoryId: string; nowIso?: string }
+): EngineResult {
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const cat = state.categories.find((c) => c.id === params.categoryId);
+  if (!cat) {
+    return {
+      ok: false,
+      code: 'CATEGORY_NOT_FOUND',
+      messageAr: 'الفئة غير موجودة.',
+      messageEn: 'Category not found.',
+    };
+  }
+  const nextState: MarketplaceState = {
+    ...state,
+    categories: state.categories.map((c) => (c.id === cat.id ? { ...c, isActive: true } : c)),
+    auditLogs: appendAudit(
+      state,
+      {
+        actorId: state.admin.id,
+        actorName: state.admin.fullNameEn,
+        action: 'CATEGORY_REACTIVATED',
+        targetType: 'CATEGORY',
+        targetId: cat.id,
+        summaryAr: `إعادة تفعيل التخصص: ${cat.nameAr}`,
+        summaryEn: `Reactivated category ${cat.nameEn}`,
+      },
+      nowIso
+    ),
+  };
   return { ok: true, state: nextState, data: undefined };
 }
 
@@ -2493,6 +2839,24 @@ export function adminUpdatePlatformSettings(
     1,
     500
   );
+  const defaultCustomerFeeEgp = safeNum(
+    params.defaultCustomerFeeEgp,
+    state.settings.defaultCustomerFeeEgp,
+    0,
+    10_000
+  );
+  const defaultProviderFeeEgp = safeNum(
+    params.defaultProviderFeeEgp,
+    state.settings.defaultProviderFeeEgp,
+    0,
+    10_000
+  );
+  const defaultCommercialFeeEgp = safeNum(
+    params.defaultCommercialFeeEgp,
+    state.settings.defaultCommercialFeeEgp ?? 25,
+    0,
+    10_000
+  );
 
   const nextSettings: PlatformSettings = {
     ...state.settings,
@@ -2503,11 +2867,50 @@ export function adminUpdatePlatformSettings(
     minTopUpEgp,
     chatRateLimitPerMinute,
     broadcastFanoutLimit,
+    defaultCustomerFeeEgp,
+    defaultProviderFeeEgp,
+    defaultCommercialFeeEgp,
   };
+
+  let nextFeeConfigs = [...state.feeConfigs];
+  const syncDefaultFee = (
+    id: string,
+    side: FeeSide,
+    scope: 'GENERAL_DEFAULT' | 'ACTIVITY_DEFAULT',
+    activityType: JobActivityType | null,
+    amountEgp: number
+  ) => {
+    const idx = nextFeeConfigs.findIndex(
+      (f) => f.side === side && f.scope === scope && f.activityType === activityType
+    );
+    if (idx >= 0) {
+      nextFeeConfigs[idx] = { ...nextFeeConfigs[idx], amountEgp, updatedAt: nowIso };
+    } else {
+      nextFeeConfigs.push({
+        id,
+        side,
+        scope,
+        categoryId: null,
+        activityType,
+        amountEgp,
+        updatedAt: nowIso,
+      });
+    }
+  };
+  syncDefaultFee('fee_gen_cust', 'CUSTOMER', 'GENERAL_DEFAULT', null, defaultCustomerFeeEgp);
+  syncDefaultFee('fee_gen_prov', 'PROVIDER', 'GENERAL_DEFAULT', null, defaultProviderFeeEgp);
+  syncDefaultFee(
+    'fee_act_goods_cust',
+    'CUSTOMER',
+    'ACTIVITY_DEFAULT',
+    'PRODUCTS_AND_GOODS',
+    defaultCommercialFeeEgp
+  );
 
   const nextState: MarketplaceState = {
     ...state,
     settings: nextSettings,
+    feeConfigs: nextFeeConfigs,
     auditLogs: appendAudit(
       state,
       {

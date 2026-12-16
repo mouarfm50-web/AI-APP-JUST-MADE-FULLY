@@ -66,6 +66,14 @@ export function resolveMatchFee(params: {
     if (activityDefault) {
       return { amountEgp: activityDefault.amountEgp, scope: 'ACTIVITY_DEFAULT' };
     }
+    if (side === 'CUSTOMER' && activityType === 'PRODUCTS_AND_GOODS') {
+      const commercialDefault =
+        typeof settings.defaultCommercialFeeEgp === 'number' &&
+        Number.isFinite(settings.defaultCommercialFeeEgp)
+          ? settings.defaultCommercialFeeEgp
+          : 25;
+      return { amountEgp: commercialDefault, scope: 'ACTIVITY_DEFAULT' };
+    }
   }
 
   // 4. General default
@@ -78,6 +86,23 @@ export function resolveMatchFee(params: {
     amountEgp: side === 'CUSTOMER' ? settings.defaultCustomerFeeEgp : settings.defaultProviderFeeEgp,
     scope: 'GENERAL_DEFAULT',
   };
+}
+
+/**
+ * Returns true ONLY for genuine category/parent overrides whose amount differs from
+ * the active general default for that side, preventing default rows from leaking into
+ * the "Custom Exceptions Only" list.
+ */
+export function isCustomFeeException(
+  cfg: MatchFeeConfig,
+  settings: Pick<PlatformSettings, 'defaultCustomerFeeEgp' | 'defaultProviderFeeEgp'>
+): boolean {
+  if (cfg.scope !== 'CATEGORY_OVERRIDE' && cfg.scope !== 'PARENT_OVERRIDE') {
+    return false;
+  }
+  const activeDefault =
+    cfg.side === 'CUSTOMER' ? settings.defaultCustomerFeeEgp : settings.defaultProviderFeeEgp;
+  return Math.round(cfg.amountEgp * 100) !== Math.round(activeDefault * 100);
 }
 
 /**

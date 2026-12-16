@@ -168,6 +168,7 @@
         "email": { "type": "string", "format": "email", "maxLength": 200 },
         "phone": { "type": "string", "maxLength": 32 },
         "baseAddress": { "type": "string", "maxLength": 300 },
+        "defaultAddress": { "type": "string", "maxLength": 300 },
         "nationalIdFrontUrl": { "type": "string", "maxLength": 500 },
         "nationalIdBackUrl": { "type": "string", "maxLength": 500 },
         "storefrontPhotoUrl": { "type": "string", "maxLength": 500 },
@@ -183,12 +184,13 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "slug": { "type": "string", "maxLength": 128 },
         "nameAr": { "type": "string", "minLength": 1, "maxLength": 120 },
         "nameEn": { "type": "string", "minLength": 1, "maxLength": 120 },
-        "parentId": { "type": "string", "maxLength": 128 },
+        "parentId": { "type": ["string", "null"], "maxLength": 128 },
         "activityApplicability": { "type": "string", "enum": ["SERVICES", "PRODUCTS_AND_GOODS", "BOTH"] },
         "isActive": { "type": "boolean" },
-        "openWindowMinutes": { "type": "number" },
+        "openWindowMinutes": { "type": ["number", "null"] },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "nameAr", "nameEn", "activityApplicability", "isActive", "updatedAt"]
@@ -352,6 +354,7 @@
         "minTopUpEgp": { "type": "number" },
         "defaultCustomerFeeEgp": { "type": "number" },
         "defaultProviderFeeEgp": { "type": "number" },
+        "defaultCommercialFeeEgp": { "type": "number" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
@@ -756,6 +759,20 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "status", "createdAt"]
+    },
+    "CategoryDeletionLock": {
+      "title": "CategoryDeletionLock",
+      "description": "Server-managed two-phase category hard-deletion lock preventing concurrent TOCTOU reference creation.",
+      "type": "object",
+      "properties": {
+        "categoryId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "status": { "type": "string", "enum": ["DELETING", "RELEASED", "DELETED"] },
+        "lockToken": { "type": ["string", "null"], "maxLength": 128 },
+        "actorId": { "type": "string", "maxLength": 128 },
+        "expiresAtEpochMs": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["categoryId", "status", "expiresAtEpochMs", "updatedAt"]
     }
   },
   "firestore": {
@@ -890,6 +907,10 @@
     "/disputes/{disputeId}": {
       "schema": { "$ref": "#/entities/DisputeRecord" },
       "description": "Server-managed disputes and complaints retained for audit and deletion blocker enforcement."
+    },
+    "/category_deletion_locks/{categoryId}": {
+      "schema": { "$ref": "#/entities/CategoryDeletionLock" },
+      "description": "Server-managed exclusive locks coordinating two-phase category hard-deletion safety (backend Admin SDK only)."
     }
   }
 }

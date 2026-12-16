@@ -1,9 +1,14 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, MapPin, MessageSquare, ShieldAlert, Star } from 'lucide-react';
+import { CheckCircle2, Crosshair, Loader2, MapPin, MessageSquare, ShieldAlert, Star } from 'lucide-react';
 import {
   computeWalletSummary,
   findEligibleJobsForProvider,
 } from '../domain/eligibility';
+import {
+  filterActiveCategoriesForSelection,
+  getAllowedProviderModesForCategory,
+  requiresStorefrontForProviderType,
+} from '../domain/categories';
 import { buildGeoSpatialJobIndex } from '../domain/geohash';
 import type {
   ActivityType,
@@ -30,6 +35,7 @@ import { ImageUploadField } from './ImageUploadField';
 import { AccountDeletionPanel } from './AccountDeletionPanel';
 
 export type ProviderTab = 'feed' | 'matches' | 'profile' | 'wallet' | 'account';
+export type ProviderProfileSubTab = 'area' | 'specialties' | 'account_type';
 
 interface ProviderWorkspaceProps {
   state: MarketplaceState;
@@ -139,6 +145,8 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
   const nowIso = new Date(nowMs).toISOString();
   const isViewingSignedInProvider = Boolean(signedInUser && provider.id === signedInUser.uid);
 
+  const [profileSubTab, setProfileSubTab] = useState<ProviderProfileSubTab>('area');
+
   // Guided Correction form state (re-synced when provider changes)
   const [corrAddress, setCorrAddress] = useState(provider.baseLocationAddress);
   const [corrFrontUrl, setCorrFrontUrl] = useState(provider.nationalIdFrontUrl);
@@ -146,13 +154,17 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
   const [corrLat, setCorrLat] = useState(String(provider.baseLocation.lat));
   const [corrLng, setCorrLng] = useState(String(provider.baseLocation.lng));
 
-  // Category Change Request state
-  const [catReqType, setCatReqType] = useState<CategoryRequestType>('ADD_SECONDARY');
-  const [targetCatId, setTargetCatId] = useState<string>('');
+  // Primary Category Change state
+  const [primaryTargetCatId, setPrimaryTargetCatId] = useState<string>('');
   const [retainOldPrimary, setRetainOldPrimary] = useState<boolean>(false);
-  const [catReason, setCatReason] = useState('');
-  const [catError, setCatError] = useState<string | null>(null);
+  const [primaryReason, setPrimaryReason] = useState('');
+  const [primaryError, setPrimaryError] = useState<string | null>(null);
   const [reconcileActions, setReconcileActions] = useState<Record<string, 'REMAP' | 'WITHDRAW'>>({});
+
+  // Secondary Category Add / Remove state
+  const [addSecondaryTargetId, setAddSecondaryTargetId] = useState<string>('');
+  const [secondaryReason, setSecondaryReason] = useState('');
+  const [secondaryError, setSecondaryError] = useState<string | null>(null);
 
   // Reclassification Request state
   const [targetProvType, setTargetProvType] = useState<ProviderType>('HYBRID');
@@ -174,8 +186,10 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
   );
   const [onbRegionIds, setOnbRegionIds] = useState<string[]>([state.regions[0]?.id ?? 'reg_maadi']);
   const [onbAddress, setOnbAddress] = useState<string>('');
-  const [onbLat, setOnbLat] = useState<string>(String(state.regions[0]?.center.lat ?? 29.9602));
-  const [onbLng, setOnbLng] = useState<string>(String(state.regions[0]?.center.lng ?? 31.2569));
+  const [onbGpsCoords, setOnbGpsCoords] = useState<{ lat: number; lng: number } | null>(null);
+  const [onbGpsStatus, setOnbGpsStatus] = useState<
+    'idle' | 'loading' | 'success' | 'denied' | 'unsupported' | 'error'
+  >('idle');
   const [onbRadius, setOnbRadius] = useState<number>(3000);
   const [onbIdFront, setOnbIdFront] = useState<string>('');
   const [onbIdBack, setOnbIdBack] = useState<string>('');
@@ -183,6 +197,41 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
   const [onbBusy, setOnbBusy] = useState<boolean>(false);
   const [onbError, setOnbError] = useState<string | null>(null);
   const [isUpdatingAvailability, setIsUpdatingAvailability] = useState<boolean>(false);
+
+  const activeOnboardingCategories = useMemo(
+    () => filterActiveCategoriesForSelection(state.categories),
+    [state.categories]
+  );
+
+  useEffect(() => {
+    if (
+      activeOnboardingCategories.length > 0 &&
+      !activeOnboardingCategories.some((c) => c.id === onbPrimaryCatId)
+    ) {
+      setOnbPrimaryCatId(activeOnboardingCategories[0].id);
+    }
+  }, [activeOnboardingCategories, onbPrimaryCatId]);
+
+  const onbSelectedCat = useMemo(
+    () => state.categories.find((c) => c.id === onbPrimaryCatId),
+    [state.categories, onbPrimaryCatId]
+  );
+
+  const onbAllowedModes = useMemo(
+    () => getAllowedProviderModesForCategory(onbSelectedCat?.activityApplicability ?? 'BOTH'),
+    [onbSelectedCat?.activityApplicability]
+  );
+
+  useEffect(() => {
+    if (onbAllowedModes.length === 0) return;
+    const stillValid = onbAllowedModes.some(
+      (m) => m.providerType === onbProviderType && m.activityType === onbActivityType
+    );
+    if (!stillValid) {
+      setOnbProviderType(onbAllowedModes[0].providerType);
+      setOnbActivityType(onbAllowedModes[0].activityType);
+    }
+  }, [onbAllowedModes, onbProviderType, onbActivityType]);
 
   useEffect(() => {
     if (signedInUser?.displayName && !onbDisplayName) {
@@ -197,7 +246,8 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
     setCorrLat(String(provider.baseLocation.lat));
     setCorrLng(String(provider.baseLocation.lng));
     setStorefrontUrl(provider.storefrontPhotoUrl ?? '');
-    setCatError(null);
+    setPrimaryError(null);
+    setSecondaryError(null);
     setReclassError(null);
   }, [
     provider.id,
@@ -210,30 +260,38 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
     provider.storefrontPhotoUrl,
   ]);
 
-  const availableTargetCategories = useMemo(() => {
-    const active = state.categories.filter((c) => c.isActive);
-    if (catReqType === 'REMOVE_SECONDARY') {
-      return state.categories.filter((c) => provider.secondaryCategoryIds.includes(c.id));
-    }
-    if (catReqType === 'ADD_SECONDARY') {
-      return active.filter(
+  const availablePrimaryTargets = useMemo(
+    () =>
+      filterActiveCategoriesForSelection(state.categories).filter(
+        (c) => c.id !== provider.primaryCategoryId
+      ),
+    [state.categories, provider.primaryCategoryId]
+  );
+
+  const availableAddSecondaryTargets = useMemo(
+    () =>
+      filterActiveCategoriesForSelection(state.categories).filter(
         (c) =>
           c.id !== provider.primaryCategoryId && !provider.secondaryCategoryIds.includes(c.id)
-      );
-    }
-    // CHANGE_PRIMARY
-    return active.filter((c) => c.id !== provider.primaryCategoryId);
-  }, [state.categories, catReqType, provider.primaryCategoryId, provider.secondaryCategoryIds]);
+      ),
+    [state.categories, provider.primaryCategoryId, provider.secondaryCategoryIds]
+  );
 
   useEffect(() => {
-    if (availableTargetCategories.length === 0) {
-      setTargetCatId('');
-      return;
+    if (availablePrimaryTargets.length === 0) {
+      setPrimaryTargetCatId('');
+    } else if (!availablePrimaryTargets.some((c) => c.id === primaryTargetCatId)) {
+      setPrimaryTargetCatId(availablePrimaryTargets[0].id);
     }
-    if (!availableTargetCategories.some((c) => c.id === targetCatId)) {
-      setTargetCatId(availableTargetCategories[0].id);
+  }, [availablePrimaryTargets, primaryTargetCatId]);
+
+  useEffect(() => {
+    if (availableAddSecondaryTargets.length === 0) {
+      setAddSecondaryTargetId('');
+    } else if (!availableAddSecondaryTargets.some((c) => c.id === addSecondaryTargetId)) {
+      setAddSecondaryTargetId(availableAddSecondaryTargets[0].id);
     }
-  }, [availableTargetCategories, targetCatId]);
+  }, [availableAddSecondaryTargets, addSecondaryTargetId]);
 
   const wallet = useMemo(
     () =>
@@ -360,6 +418,40 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
   const isSuspended = provider.accountStatus !== 'ACTIVE';
   const primaryCat = categoryMap.get(provider.primaryCategoryId);
 
+  const pendingCategoryRequest = useMemo(
+    () =>
+      state.categoryRequests.find(
+        (r) => r.providerId === provider.id && r.status === 'PENDING_REVIEW'
+      ) ?? null,
+    [state.categoryRequests, provider.id]
+  );
+
+  const pendingReclassRequest = useMemo(
+    () =>
+      state.reclassificationRequests.find(
+        (r) =>
+          r.providerId === provider.id &&
+          (r.status === 'PENDING_REVIEW' || r.status === 'AWAITING_PROVIDER_CONFIRMATION')
+      ) ?? null,
+    [state.reclassificationRequests, provider.id]
+  );
+
+  const allowedReclassModes = useMemo(
+    () => getAllowedProviderModesForCategory(primaryCat?.activityApplicability ?? 'BOTH'),
+    [primaryCat?.activityApplicability]
+  );
+
+  useEffect(() => {
+    if (allowedReclassModes.length === 0) return;
+    const valid = allowedReclassModes.some(
+      (m) => m.providerType === targetProvType && m.activityType === targetActType
+    );
+    if (!valid) {
+      setTargetProvType(allowedReclassModes[0].providerType);
+      setTargetActType(allowedReclassModes[0].activityType);
+    }
+  }, [allowedReclassModes, targetProvType, targetActType]);
+
   const handleToggleRegion = (regionId: string) => {
     const has = provider.workRegionIds.includes(regionId);
     const next = has
@@ -370,59 +462,103 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
     }
   };
 
-  const handleSubmitCategory = () => {
-    setCatError(null);
-    if (!targetCatId) {
-      setCatError(
-        isAr ? 'لا توجد فئة مستهدفة متاحة لهذا الإجراء.' : 'No eligible target category for this action.'
+  const handleSubmitPrimaryChange = () => {
+    setPrimaryError(null);
+    if (pendingCategoryRequest) return;
+    if (!primaryTargetCatId) {
+      setPrimaryError(
+        isAr ? 'لا توجد فئة رئيسية متاحة للاختيار.' : 'No eligible primary category available.'
       );
       return;
     }
-    if (catReason.trim().length < 3) {
-      setCatError(
+    if (primaryReason.trim().length < 3) {
+      setPrimaryError(
         isAr
-          ? 'يرجى كتابة مبرر واضح للطلب (3 أحرف على الأقل).'
+          ? 'يرجى كتابة مبرر واضح لتغيير التخصص الرئيسي (3 أحرف على الأقل).'
           : 'Please enter a brief justification (at least 3 characters).'
       );
       return;
     }
     onSubmitCategoryRequest({
-      requestType: catReqType,
-      targetCategoryId: targetCatId,
+      requestType: 'CHANGE_PRIMARY',
+      targetCategoryId: primaryTargetCatId,
       retainOldPrimaryAsSecondary: retainOldPrimary,
-      reconciliationPlan:
-        catReqType === 'CHANGE_PRIMARY' && !retainOldPrimary
-          ? myActivePrimaryServices.map((s) => ({
-              serviceId: s.id,
-              action: reconcileActions[s.id] ?? 'REMAP',
-              newCategoryId: targetCatId,
-            }))
-          : [],
-      reason: catReason.trim(),
+      reconciliationPlan: !retainOldPrimary
+        ? myActivePrimaryServices.map((s) => ({
+            serviceId: s.id,
+            action: reconcileActions[s.id] ?? 'REMAP',
+            newCategoryId: primaryTargetCatId,
+          }))
+        : [],
+      reason: primaryReason.trim(),
     });
-    setCatReason('');
+    setPrimaryReason('');
   };
+
+  const handleSubmitAddSecondary = () => {
+    setSecondaryError(null);
+    if (pendingCategoryRequest) return;
+    if (!addSecondaryTargetId) {
+      setSecondaryError(
+        isAr ? 'لا توجد فئات ثانوية متاحة للإضافة.' : 'No eligible secondary categories to add.'
+      );
+      return;
+    }
+    if (secondaryReason.trim().length < 3) {
+      setSecondaryError(
+        isAr
+          ? 'يرجى كتابة سبب الإضافة أو الخبرة (3 أحرف على الأقل).'
+          : 'Please enter a brief reason (at least 3 characters).'
+      );
+      return;
+    }
+    onSubmitCategoryRequest({
+      requestType: 'ADD_SECONDARY',
+      targetCategoryId: addSecondaryTargetId,
+      retainOldPrimaryAsSecondary: false,
+      reconciliationPlan: [],
+      reason: secondaryReason.trim(),
+    });
+    setSecondaryReason('');
+  };
+
+  const handleSubmitRemoveSecondary = (categoryId: string) => {
+    setSecondaryError(null);
+    if (pendingCategoryRequest) return;
+    const reasonText =
+      secondaryReason.trim().length >= 3
+        ? secondaryReason.trim()
+        : isAr
+        ? 'طلب إزالة تخصص ثانوي لم يعد ضمن نطاق العمل'
+        : 'Request to remove secondary category no longer offered';
+    onSubmitCategoryRequest({
+      requestType: 'REMOVE_SECONDARY',
+      targetCategoryId: categoryId,
+      retainOldPrimaryAsSecondary: false,
+      reconciliationPlan: [],
+      reason: reasonText,
+    });
+    setSecondaryReason('');
+  };
+
+  const reclassRequiresStorefront = requiresStorefrontForProviderType(targetProvType);
 
   const handleSubmitReclass = () => {
     setReclassError(null);
+    if (pendingReclassRequest) return;
     if (reclassReason.trim().length < 3) {
       setReclassError(
         isAr
-          ? 'يرجى توضيح سبب إعادة التصنيف (3 أحرف على الأقل).'
+          ? 'يرجى توضيح سبب تعديل نوع الحساب (3 أحرف على الأقل).'
           : 'Please explain the reason for reclassification (at least 3 characters).'
       );
       return;
     }
-    if (
-      (targetProvType === 'SHOP_STORE' ||
-        targetProvType === 'TRADER_MERCHANT' ||
-        targetProvType === 'HYBRID') &&
-      storefrontUrl.trim().length < 3
-    ) {
+    if (reclassRequiresStorefront && storefrontUrl.trim().length < 3) {
       setReclassError(
         isAr
-          ? 'صورة واجهة النشاط التجاري مطلوبة لهذا النوع من مقدمي الخدمة.'
-          : 'Storefront photo evidence is required for this provider type.'
+          ? 'صورة واجهة المحل أو المعرض مطلوبة لهذا النوع من الحسابات.'
+          : 'Storefront photo evidence is required for this account type.'
       );
       return;
     }
@@ -435,10 +571,36 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
     setReclassReason('');
   };
 
-  const onbRequiresStorefront =
-    onbProviderType === 'SHOP_STORE' ||
-    onbProviderType === 'TRADER_MERCHANT' ||
-    onbProviderType === 'HYBRID';
+  const onbRequiresStorefront = requiresStorefrontForProviderType(onbProviderType);
+
+  const handleDetectOnboardingGps = () => {
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.geolocation ||
+      typeof navigator.geolocation.getCurrentPosition !== 'function'
+    ) {
+      setOnbGpsStatus('unsupported');
+      return;
+    }
+    setOnbGpsStatus('loading');
+    try {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          setOnbGpsCoords({
+            lat: Number(pos.coords.latitude.toFixed(6)),
+            lng: Number(pos.coords.longitude.toFixed(6)),
+          });
+          setOnbGpsStatus('success');
+        },
+        (err) => {
+          setOnbGpsStatus(err && err.code === 1 ? 'denied' : 'error');
+        },
+        { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 }
+      );
+    } catch {
+      setOnbGpsStatus('error');
+    }
+  };
 
   const handleToggleOnbRegion = (regionId: string) => {
     setOnbRegionIds((prev) => {
@@ -446,11 +608,6 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
         ? prev.filter((id) => id !== regionId)
         : [...prev, regionId];
       if (next.length === 0) return prev;
-      const firstReg = state.regions.find((r) => r.id === next[0]);
-      if (firstReg && !prev.includes(regionId) && prev.length === 1) {
-        setOnbLat(String(firstReg.center.lat));
-        setOnbLng(String(firstReg.center.lng));
-      }
       return next;
     });
   };
@@ -501,12 +658,10 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
       return;
     }
 
-    const latNum = Number(onbLat);
-    const lngNum = Number(onbLng);
-    if (!Number.isFinite(latNum) || !Number.isFinite(lngNum)) {
-      setOnbError(isAr ? 'إحداثيات الموقع غير صالحة.' : 'Invalid latitude/longitude coordinates.');
-      return;
-    }
+    const fallbackCenter =
+      state.regions.find((r) => r.id === onbRegionIds[0])?.center ??
+      state.regions[0]?.center ?? { lat: 29.9602, lng: 31.2569 };
+    const effectiveCoords = onbGpsCoords ?? fallbackCenter;
 
     setOnbBusy(true);
     try {
@@ -519,8 +674,8 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
         secondaryCategoryIds: [],
         workRegionIds: onbRegionIds,
         baseAddress: onbAddress.trim(),
-        lat: latNum,
-        lng: lngNum,
+        lat: effectiveCoords.lat,
+        lng: effectiveCoords.lng,
         customMatchRadiusMeters: onbRadius,
         nationalIdFrontUrl: onbIdFront.trim(),
         nationalIdBackUrl: onbIdBack.trim(),
@@ -575,7 +730,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
 
           {(showOnboardingForm || provider.id !== signedInUser.uid) && (
             <form onSubmit={(e) => void handleActivateProviderSubmit(e)} className="pt-4 border-t border-stone-200 space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 <div>
                   <label htmlFor="onb-display-name" className="block text-xs font-semibold text-stone-700 mb-1">
                     {isAr ? 'الاسم التجاري / المهني' : 'Business / Display Name'} *
@@ -615,47 +770,9 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                     onChange={(e) => setOnbPrimaryCatId(e.target.value)}
                     className="w-full min-h-[38px] px-3 py-1.5 text-xs bg-white border border-stone-300 rounded-lg"
                   >
-                    {state.categories
-                      .filter((c) => c.isActive)
-                      .map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {isAr ? c.nameAr : c.nameEn}
-                        </option>
-                      ))}
-                  </select>
-                </div>
-                <div>
-                  <label htmlFor="onb-provider-type" className="block text-xs font-semibold text-stone-700 mb-1">
-                    {isAr ? 'تصنيف مقدم الخدمة' : 'Provider Type'} *
-                  </label>
-                  <select
-                    id="onb-provider-type"
-                    value={onbProviderType}
-                    onChange={(e) => setOnbProviderType(e.target.value as ProviderType)}
-                    className="w-full min-h-[38px] px-3 py-1.5 text-xs bg-white border border-stone-300 rounded-lg"
-                  >
-                    {(['CRAFTSMAN', 'SHOP_STORE', 'TRADER_MERCHANT', 'SERVICE_PROVIDER', 'HYBRID'] as ProviderType[]).map(
-                      (pt) => (
-                        <option key={pt} value={pt}>
-                          {labelProviderType(pt, locale)}
-                        </option>
-                      )
-                    )}
-                  </select>
-                </div>
-                <div>
-                  <label htmlFor="onb-activity-type" className="block text-xs font-semibold text-stone-700 mb-1">
-                    {isAr ? 'نوع النشاط' : 'Activity Type'} *
-                  </label>
-                  <select
-                    id="onb-activity-type"
-                    value={onbActivityType}
-                    onChange={(e) => setOnbActivityType(e.target.value as ActivityType)}
-                    className="w-full min-h-[38px] px-3 py-1.5 text-xs bg-white border border-stone-300 rounded-lg"
-                  >
-                    {(['SERVICES', 'PRODUCTS_AND_GOODS', 'BOTH'] as ActivityType[]).map((at) => (
-                      <option key={at} value={at}>
-                        {labelActivityType(at, locale)}
+                    {activeOnboardingCategories.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {isAr ? c.nameAr : c.nameEn}
                       </option>
                     ))}
                   </select>
@@ -677,7 +794,45 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              {/* Dynamic Provider Mode Selection filtered by Selected Category Applicability */}
+              <div className="space-y-2">
+                <p className="text-xs font-semibold text-stone-700">
+                  {isAr ? 'اختر طريقة شغلك في هذا التخصص' : 'Choose Your Account Mode for This Specialty'} *
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  {onbAllowedModes.map((mode) => {
+                    const selected =
+                      onbProviderType === mode.providerType &&
+                      onbActivityType === mode.activityType;
+                    return (
+                      <button
+                        key={mode.providerType}
+                        type="button"
+                        data-testid={`onb-mode-${mode.providerType}`}
+                        aria-pressed={selected}
+                        onClick={() => {
+                          setOnbProviderType(mode.providerType);
+                          setOnbActivityType(mode.activityType);
+                        }}
+                        className={`text-start p-3 rounded-xl border transition-colors ${
+                          selected
+                            ? 'bg-teal-50/80 border-[#0F766E] ring-1 ring-[#0F766E]/30'
+                            : 'bg-white border-stone-200 hover:bg-stone-50'
+                        }`}
+                      >
+                        <p className="text-xs font-bold text-[#14171A]">
+                          {isAr ? mode.labelAr : mode.labelEn}
+                        </p>
+                        <p className="text-[11px] text-stone-500 mt-1 leading-relaxed">
+                          {isAr ? mode.descriptionAr : mode.descriptionEn}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
                 <div className="sm:col-span-2">
                   <label htmlFor="onb-address" className="block text-xs font-semibold text-stone-700 mb-1">
                     {isAr ? 'العنوان الأساسي التفصيلي' : 'Base Street Address'} *
@@ -692,33 +847,35 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                     className="w-full min-h-[38px] px-3 py-1.5 text-xs border border-stone-300 rounded-lg"
                   />
                 </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <div>
-                    <label htmlFor="onb-lat" className="block text-xs font-semibold text-stone-700 mb-1">
-                      Lat
-                    </label>
-                    <input
-                      id="onb-lat"
-                      type="number"
-                      step="0.0001"
-                      value={onbLat}
-                      onChange={(e) => setOnbLat(e.target.value)}
-                      className="w-full min-h-[38px] px-2.5 py-1.5 text-xs font-mono-num border border-stone-300 rounded-lg"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="onb-lng" className="block text-xs font-semibold text-stone-700 mb-1">
-                      Lng
-                    </label>
-                    <input
-                      id="onb-lng"
-                      type="number"
-                      step="0.0001"
-                      value={onbLng}
-                      onChange={(e) => setOnbLng(e.target.value)}
-                      className="w-full min-h-[38px] px-2.5 py-1.5 text-xs font-mono-num border border-stone-300 rounded-lg"
-                    />
-                  </div>
+                <div>
+                  <button
+                    type="button"
+                    data-testid="provider-onb-gps-btn"
+                    onClick={handleDetectOnboardingGps}
+                    disabled={onbGpsStatus === 'loading'}
+                    className="w-full min-h-[38px] px-3 py-1.5 text-xs font-semibold rounded-lg border border-[#0F766E]/40 bg-teal-50/70 text-[#0F766E] hover:bg-teal-100/70 inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-60"
+                  >
+                    {onbGpsStatus === 'loading' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Crosshair className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {isAr ? 'تحديد موقعي الحالي تلقائياً (GPS)' : 'Detect My Location (GPS)'}
+                    </span>
+                  </button>
+                  {onbGpsStatus === 'success' && (
+                    <p className="text-[11px] text-[#15803D] font-medium mt-1">
+                      {isAr ? 'تم تحديد موقع المحل/الورشة بدقة.' : 'Exact GPS location captured.'}
+                    </p>
+                  )}
+                  {(onbGpsStatus === 'denied' || onbGpsStatus === 'unsupported' || onbGpsStatus === 'error') && (
+                    <p className="text-[11px] text-[#B45309] mt-1">
+                      {isAr
+                        ? 'سيتم استخدام مركز المنطقة المختارة تلقائياً.'
+                        : 'Using selected work region center automatically.'}
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -1368,90 +1525,669 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
         </div>
       )}
 
-      {/* TAB 3: Operational Profile, Radius, Categories, Services & Reviews */}
+      {/* TAB 3: Operational Profile Split Into 3 Clear Sub-Tabs */}
       {activeTab === 'profile' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* Left: Radius, Work Areas & Customer Reviews */}
-          <div className="lg:col-span-5 space-y-6">
-            <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-5">
-              <div>
-                <h2 className="text-base font-bold text-[#14171A]">
-                  {isAr ? 'نطاق المطابقة ومناطق العمل' : 'Match Radius & Work Areas'}
-                </h2>
-                <p className="text-xs text-stone-500 mt-1">
-                  {isAr
-                    ? 'نطاق التغطية الجغرافي المخصص بين 300 متر و 5000 متر من موقعك الأساسي.'
-                    : 'Custom geodesic discovery radius between 300m and 5000m from your base location.'}
-                </p>
-              </div>
+        <div className="space-y-5">
+          {/* Sub-Tab Selector */}
+          <div className="flex flex-wrap items-center gap-1.5 p-1 bg-stone-100 border border-stone-200 rounded-lg w-fit max-w-full">
+            <button
+              type="button"
+              data-testid="provider-subtab-area"
+              onClick={() => setProfileSubTab('area')}
+              className={`min-h-[34px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap transition-colors ${
+                profileSubTab === 'area'
+                  ? 'bg-white text-[#14171A] shadow-xs'
+                  : 'text-stone-600 hover:text-[#14171A]'
+              }`}
+            >
+              {isAr ? 'منطقة شغلي' : 'My Work Area'}
+            </button>
+            <button
+              type="button"
+              data-testid="provider-subtab-specialties"
+              onClick={() => setProfileSubTab('specialties')}
+              className={`min-h-[34px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap transition-colors ${
+                profileSubTab === 'specialties'
+                  ? 'bg-white text-[#14171A] shadow-xs'
+                  : 'text-stone-600 hover:text-[#14171A]'
+              }`}
+            >
+              {isAr ? 'تخصصاتي' : 'My Specialties'}
+            </button>
+            <button
+              type="button"
+              data-testid="provider-subtab-account-type"
+              onClick={() => setProfileSubTab('account_type')}
+              className={`min-h-[34px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap transition-colors ${
+                profileSubTab === 'account_type'
+                  ? 'bg-white text-[#14171A] shadow-xs'
+                  : 'text-stone-600 hover:text-[#14171A]'
+              }`}
+            >
+              {isAr ? 'نوع الحساب والتوثيق' : 'Account Type & Verification'}
+            </button>
+          </div>
 
-              <div className="space-y-2">
-                <div className="flex items-center justify-between text-xs">
-                  <label htmlFor="provider-radius-slider" className="font-semibold text-stone-700">
-                    {isAr ? 'نطاق المطابقة المخصص' : 'Custom Match Radius'}
-                  </label>
-                  <span className="font-mono-num font-bold text-[#0F766E]">
-                    {provider.customMatchRadiusMeters} m
-                  </span>
-                </div>
-                <input
-                  id="provider-radius-slider"
-                  type="range"
-                  min={300}
-                  max={5000}
-                  step={100}
-                  disabled={isSuspended}
-                  value={provider.customMatchRadiusMeters}
-                  onChange={(e) =>
-                    onUpdateProfile({ customMatchRadiusMeters: Number(e.target.value) })
-                  }
-                  className="w-full accent-[#0F766E]"
-                />
-                <div className="flex justify-between text-[11px] font-mono-num text-stone-400">
-                  <span>300m</span>
-                  <span>2500m</span>
-                  <span>5000m</span>
-                </div>
-              </div>
-
-              <div className="space-y-2 pt-3 border-t border-stone-100">
-                <p className="text-xs font-semibold text-stone-700">
-                  {isAr ? 'المناطق الإدارية المعتمدة' : 'Active Work Regions'}
-                </p>
-                <div className="grid grid-cols-2 gap-2">
-                  {state.regions.map((reg) => {
-                    const checked = provider.workRegionIds.includes(reg.id);
-                    return (
-                      <label
-                        key={reg.id}
-                        className="flex items-center gap-2 text-xs text-stone-700 p-2 rounded-lg border border-stone-200 cursor-pointer hover:bg-stone-50"
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          disabled={isSuspended}
-                          onChange={() => handleToggleRegion(reg.id)}
-                          className="accent-[#0F766E]"
-                        />
-                        <span className="truncate">{isAr ? reg.nameAr : reg.nameEn}</span>
-                      </label>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="pt-3 border-t border-stone-100 text-xs text-stone-600 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <p className="font-semibold text-stone-700">
-                    {isAr ? 'مستندات التوثيق والصور' : 'KYC Documents & Photos'}
+          {/* SUB-TAB 1: منطقة شغلي (Radius, Work Areas, Reviews) */}
+          {profileSubTab === 'area' && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              <section className="lg:col-span-7 bg-white border border-stone-200 rounded-xl p-5 space-y-5">
+                <div>
+                  <h2 className="text-base font-bold text-[#14171A]">
+                    {isAr ? 'نطاق المطابقة ومناطق العمل' : 'Match Radius & Work Areas'}
+                  </h2>
+                  <p className="text-xs text-stone-500 mt-1">
+                    {isAr
+                      ? 'نطاق التغطية الجغرافي المخصص بين 300 متر و 5000 متر من موقعك الأساسي.'
+                      : 'Custom geodesic discovery radius between 300m and 5000m from your base location.'}
                   </p>
-                  <span className="font-mono-num text-[11px] text-stone-500">
-                    {isAr ? 'جولة المراجعة' : 'Review Round'}: #{provider.reviewRound}
+                </div>
+
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <label htmlFor="provider-radius-slider" className="font-semibold text-stone-700">
+                      {isAr ? 'نطاق المطابقة المخصص' : 'Custom Match Radius'}
+                    </label>
+                    <span className="font-mono-num font-bold text-[#0F766E]">
+                      {provider.customMatchRadiusMeters} m
+                    </span>
+                  </div>
+                  <input
+                    id="provider-radius-slider"
+                    type="range"
+                    min={300}
+                    max={5000}
+                    step={100}
+                    disabled={isSuspended}
+                    value={provider.customMatchRadiusMeters}
+                    onChange={(e) =>
+                      onUpdateProfile({ customMatchRadiusMeters: Number(e.target.value) })
+                    }
+                    className="w-full accent-[#0F766E]"
+                  />
+                  <div className="flex justify-between text-[11px] font-mono-num text-stone-400">
+                    <span>300m</span>
+                    <span>2500m</span>
+                    <span>5000m</span>
+                  </div>
+                </div>
+
+                <div className="space-y-2 pt-3 border-t border-stone-100">
+                  <p className="text-xs font-semibold text-stone-700">
+                    {isAr ? 'المناطق الإدارية المعتمدة' : 'Active Work Regions'}
+                  </p>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {state.regions.map((reg) => {
+                      const checked = provider.workRegionIds.includes(reg.id);
+                      return (
+                        <label
+                          key={reg.id}
+                          className={`flex items-center gap-2 text-xs p-2.5 rounded-lg border cursor-pointer transition-colors ${
+                            checked
+                              ? 'bg-teal-50/70 border-[#0F766E]/40 text-[#0F766E] font-semibold'
+                              : 'border-stone-200 text-stone-700 hover:bg-stone-50'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={isSuspended}
+                            onChange={() => handleToggleRegion(reg.id)}
+                            className="accent-[#0F766E]"
+                          />
+                          <span className="truncate">{isAr ? reg.nameAr : reg.nameEn}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="pt-3 border-t border-stone-100 text-xs text-stone-600">
+                  <span className="font-semibold text-stone-700">
+                    {isAr ? 'العنوان المسجل:' : 'Registered Base Address:'}
+                  </span>{' '}
+                  {provider.baseLocationAddress}
+                </div>
+              </section>
+
+              <section className="lg:col-span-5 bg-white border border-stone-200 rounded-xl p-5 space-y-3 h-fit">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-sm font-bold text-[#14171A]">
+                    {isAr ? 'تقييمات العملاء' : 'Customer Reviews'}
+                  </h2>
+                  <span className="text-xs font-mono-num text-[#B45309] font-semibold">
+                    ★ {provider.ratingAverage} ({myVisibleReviews.length})
                   </span>
                 </div>
-                <p>
-                  {isAr ? 'العنوان' : 'Address'}: {provider.baseLocationAddress}
-                </p>
+                {myVisibleReviews.length === 0 ? (
+                  <p className="text-xs text-stone-500 py-6 text-center">
+                    {isAr ? 'لا توجد تقييمات ظاهرة حتى الآن.' : 'No visible reviews yet.'}
+                  </p>
+                ) : (
+                  <div className="divide-y divide-stone-100">
+                    {myVisibleReviews.map((rev) => {
+                      const cust = state.customers.find((c) => c.id === rev.customerId);
+                      return (
+                        <div key={rev.id} className="py-2.5 space-y-1 text-xs">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-[#14171A]">
+                              {isAr ? cust?.fullNameAr : cust?.fullNameEn}
+                            </span>
+                            <span className="font-mono-num text-[#B45309] font-semibold">
+                              ★ {rev.rating}/5
+                            </span>
+                          </div>
+                          <p className="text-stone-600">{rev.comment || '—'}</p>
+                          <p className="text-[11px] text-stone-400 font-mono-num">
+                            {formatDateTime(rev.createdAt, locale)}
+                          </p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            </div>
+          )}
+
+          {/* SUB-TAB 2: تخصصاتي (Primary Change vs Secondary Add/Remove + Service Listings) */}
+          {profileSubTab === 'specialties' && (
+            <div className="space-y-6">
+              {/* Pending Category Request Lock Banner */}
+              {pendingCategoryRequest && (
+                <div
+                  role="status"
+                  data-testid="provider-pending-category-lock"
+                  className="bg-amber-50 border border-amber-300 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3"
+                >
+                  <div className="space-y-0.5">
+                    <p className="text-sm font-bold text-[#B45309]">
+                      {isAr
+                        ? 'طلبك قيد المراجعة حالياً عند الإدارة'
+                        : 'Your request is currently under admin review'}
+                    </p>
+                    <p className="text-xs text-stone-700">
+                      {isAr ? 'التخصص المطلوب:' : 'Requested category:'}{' '}
+                      <strong>
+                        {isAr
+                          ? categoryMap.get(pendingCategoryRequest.targetCategoryId)?.nameAr
+                          : categoryMap.get(pendingCategoryRequest.targetCategoryId)?.nameEn}
+                      </strong>{' '}
+                      · {pendingCategoryRequest.reason}
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                {/* Card A: Change Primary Specialty */}
+                <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-4">
+                  <div>
+                    <h2 className="text-base font-bold text-[#14171A]">
+                      {isAr ? 'تغيير التخصص الرئيسي' : 'Change Primary Specialty'}
+                    </h2>
+                    <p className="text-xs text-stone-500 mt-1">
+                      {isAr ? 'تخصصك الرئيسي الحالي:' : 'Current primary specialty:'}{' '}
+                      <strong className="text-[#14171A]">
+                        {isAr ? primaryCat?.nameAr : primaryCat?.nameEn}
+                      </strong>
+                    </p>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="primary-target-cat"
+                      className="block text-xs font-semibold text-stone-700 mb-1"
+                    >
+                      {isAr ? 'التخصص الرئيسي الجديد' : 'New Primary Specialty'}
+                    </label>
+                    <select
+                      id="primary-target-cat"
+                      value={primaryTargetCatId}
+                      disabled={isSuspended || Boolean(pendingCategoryRequest) || availablePrimaryTargets.length === 0}
+                      onChange={(e) => setPrimaryTargetCatId(e.target.value)}
+                      className="w-full min-h-[38px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
+                    >
+                      {availablePrimaryTargets.length === 0 ? (
+                        <option value="">
+                          {isAr ? 'لا توجد تخصصات أخرى متاحة' : 'No other active categories'}
+                        </option>
+                      ) : (
+                        availablePrimaryTargets.map((cat) => (
+                          <option key={cat.id} value={cat.id}>
+                            {isAr ? cat.nameAr : cat.nameEn}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </div>
+
+                  <div className="space-y-3 p-3.5 rounded-lg bg-stone-50 border border-stone-200">
+                    <label className="flex items-center gap-2 text-xs text-stone-700">
+                      <input
+                        type="checkbox"
+                        checked={retainOldPrimary}
+                        disabled={isSuspended || Boolean(pendingCategoryRequest)}
+                        onChange={(e) => setRetainOldPrimary(e.target.checked)}
+                        className="accent-[#0F766E]"
+                      />
+                      <span>
+                        {isAr
+                          ? 'الاحتفاظ بالتخصص الرئيسي السابق كتخصص ثانوي'
+                          : 'Retain previous primary specialty as a secondary category'}
+                      </span>
+                    </label>
+
+                    {!retainOldPrimary && myActivePrimaryServices.length > 0 && (
+                      <div className="space-y-2 pt-2 border-t border-stone-200">
+                        <p className="text-xs font-semibold text-stone-700">
+                          {isAr
+                            ? 'تسوية الخدمات النشطة في التخصص السابق:'
+                            : 'Reconcile Active Services in Old Primary:'}
+                        </p>
+                        {myActivePrimaryServices.map((srv) => (
+                          <div key={srv.id} className="flex items-center justify-between gap-2 text-xs">
+                            <span className="truncate text-stone-700">
+                              {isAr ? srv.titleAr : srv.titleEn}
+                            </span>
+                            <select
+                              aria-label={isAr ? srv.titleAr : srv.titleEn}
+                              value={reconcileActions[srv.id] ?? 'REMAP'}
+                              disabled={isSuspended || Boolean(pendingCategoryRequest)}
+                              onChange={(e) =>
+                                setReconcileActions((prev) => ({
+                                  ...prev,
+                                  [srv.id]: e.target.value as 'REMAP' | 'WITHDRAW',
+                                }))
+                              }
+                              className="px-2 py-1 text-xs bg-white border border-stone-300 rounded"
+                            >
+                              <option value="REMAP">
+                                {isAr ? 'نقل للتخصص الجديد' : 'Remap to New'}
+                              </option>
+                              <option value="WITHDRAW">
+                                {isAr ? 'سحب الخدمة' : 'Withdraw Service'}
+                              </option>
+                            </select>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {primaryError && (
+                    <p className="text-xs text-[#B91C1C]" role="alert">
+                      {primaryError}
+                    </p>
+                  )}
+
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <label htmlFor="primary-reason-input" className="sr-only">
+                      {isAr ? 'مبرر تغيير التخصص الرئيسي' : 'Reason for changing primary'}
+                    </label>
+                    <input
+                      id="primary-reason-input"
+                      type="text"
+                      value={primaryReason}
+                      disabled={isSuspended || Boolean(pendingCategoryRequest)}
+                      onChange={(e) => setPrimaryReason(e.target.value)}
+                      placeholder={
+                        isAr
+                          ? 'سبب تغيير التخصص الرئيسي أو تفاصيل الخبرة...'
+                          : 'Brief justification for primary change...'
+                      }
+                      className="flex-1 min-h-[38px] px-3 py-2 text-xs border border-stone-300 rounded-lg disabled:bg-stone-100"
+                    />
+                    <button
+                      type="button"
+                      data-testid="submit-change-primary-btn"
+                      disabled={
+                        isSuspended ||
+                        Boolean(pendingCategoryRequest) ||
+                        availablePrimaryTargets.length === 0
+                      }
+                      onClick={handleSubmitPrimaryChange}
+                      className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#14171A] hover:bg-stone-800 rounded-lg disabled:opacity-40 whitespace-nowrap shrink-0"
+                    >
+                      {isAr ? 'طلب تغيير الرئيسي' : 'Request Primary Change'}
+                    </button>
+                  </div>
+                </section>
+
+                {/* Card B: Add or Remove Secondary Specialties */}
+                <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-4">
+                  <div>
+                    <h2 className="text-base font-bold text-[#14171A]">
+                      {isAr ? 'التخصصات الثانوية الإضافية' : 'Secondary Specialties'}
+                    </h2>
+                    <p className="text-xs text-stone-500 mt-1">
+                      {isAr
+                        ? 'تستقبل طلبات من تخصصاتك الثانوية بعد اعتماد الإدارة وإيقاف أي خدمات مرتبطة قبل الإزالة.'
+                        : 'Receive requests from additional specialties once approved by Admin.'}
+                    </p>
+                  </div>
+
+                  {/* Current Secondary List with Remove Action */}
+                  <div className="space-y-2">
+                    <p className="text-xs font-semibold text-stone-700">
+                      {isAr ? 'التخصصات الثانوية الحالية:' : 'Current Secondary Specialties:'}
+                    </p>
+                    {provider.secondaryCategoryIds.length === 0 ? (
+                      <p className="text-xs text-stone-500 py-2 px-3 bg-stone-50 border border-stone-200 rounded-lg">
+                        {isAr ? 'لا توجد تخصصات ثانوية مضافة حالياً.' : 'No secondary specialties yet.'}
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        {provider.secondaryCategoryIds.map((secId) => {
+                          const secCat = categoryMap.get(secId);
+                          return (
+                            <div
+                              key={secId}
+                              className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-stone-200 bg-stone-50 text-xs"
+                            >
+                              <span className="font-semibold text-[#14171A]">
+                                {isAr ? secCat?.nameAr ?? secId : secCat?.nameEn ?? secId}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={isSuspended || Boolean(pendingCategoryRequest)}
+                                onClick={() => handleSubmitRemoveSecondary(secId)}
+                                className="min-h-[30px] px-2.5 py-1 text-[11px] font-semibold text-[#B91C1C] bg-white border border-red-200 hover:bg-red-50 rounded-md disabled:opacity-40 whitespace-nowrap"
+                              >
+                                {isAr ? 'طلب إزالة' : 'Request Removal'}
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Add New Secondary Specialty (Strictly excluding current primary & existing secondaries) */}
+                  <div className="pt-3 border-t border-stone-100 space-y-3">
+                    <div>
+                      <label
+                        htmlFor="add-secondary-cat"
+                        className="block text-xs font-semibold text-stone-700 mb-1"
+                      >
+                        {isAr ? 'إضافة تخصص ثانوي جديد' : 'Add New Secondary Specialty'}
+                      </label>
+                      <select
+                        id="add-secondary-cat"
+                        value={addSecondaryTargetId}
+                        disabled={
+                          isSuspended ||
+                          Boolean(pendingCategoryRequest) ||
+                          availableAddSecondaryTargets.length === 0
+                        }
+                        onChange={(e) => setAddSecondaryTargetId(e.target.value)}
+                        className="w-full min-h-[38px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
+                      >
+                        {availableAddSecondaryTargets.length === 0 ? (
+                          <option value="">
+                            {isAr ? 'تمت إضافة جميع التخصصات المتاحة' : 'No more active categories available'}
+                          </option>
+                        ) : (
+                          availableAddSecondaryTargets.map((cat) => (
+                            <option key={cat.id} value={cat.id}>
+                              {isAr ? cat.nameAr : cat.nameEn}
+                            </option>
+                          ))
+                        )}
+                      </select>
+                    </div>
+
+                    {secondaryError && (
+                      <p className="text-xs text-[#B91C1C]" role="alert">
+                        {secondaryError}
+                      </p>
+                    )}
+
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <label htmlFor="secondary-reason-input" className="sr-only">
+                        {isAr ? 'مبرر طلب التخصص الثانوي' : 'Secondary specialty reason'}
+                      </label>
+                      <input
+                        id="secondary-reason-input"
+                        type="text"
+                        value={secondaryReason}
+                        disabled={isSuspended || Boolean(pendingCategoryRequest)}
+                        onChange={(e) => setSecondaryReason(e.target.value)}
+                        placeholder={
+                          isAr
+                            ? 'اكتب خبرتك في التخصص المطلوب إضافته...'
+                            : 'Brief experience or reason (required)...'
+                        }
+                        className="flex-1 min-h-[38px] px-3 py-2 text-xs border border-stone-300 rounded-lg disabled:bg-stone-100"
+                      />
+                      <button
+                        type="button"
+                        data-testid="submit-add-secondary-btn"
+                        disabled={
+                          isSuspended ||
+                          Boolean(pendingCategoryRequest) ||
+                          availableAddSecondaryTargets.length === 0
+                        }
+                        onClick={handleSubmitAddSecondary}
+                        className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 whitespace-nowrap shrink-0"
+                      >
+                        {isAr ? 'طلب إضافة ثانوي' : 'Request Add Secondary'}
+                      </button>
+                    </div>
+                  </div>
+                </section>
+              </div>
+
+              {/* My Service Listings */}
+              <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-3">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h2 className="text-base font-bold text-[#14171A]">
+                      {isAr ? 'قائمة خدماتي المرتبطة بالفئات' : 'My Service Listings'}
+                    </h2>
+                    <p className="text-xs text-stone-500 mt-0.5">
+                      {isAr
+                        ? 'يجب إيقاف/سحب الخدمات النشطة التابعة لفئة ثانوية قبل إزالتها.'
+                        : 'Active services tied to a secondary category must be withdrawn before removing that category.'}
+                    </p>
+                  </div>
+                  <span className="text-xs font-mono-num text-stone-500">{myServices.length}</span>
+                </div>
+                {myServices.length === 0 ? (
+                  <p className="text-xs text-stone-500 py-3">
+                    {isAr ? 'لا توجد خدمات مسجلة.' : 'No service listings yet.'}
+                  </p>
+                ) : (
+                  <div className="divide-y divide-stone-100">
+                    {myServices.map((srv) => {
+                      const cat = state.categories.find((c) => c.id === srv.categoryId);
+                      return (
+                        <div
+                          key={srv.id}
+                          className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                        >
+                          <div>
+                            <p className="font-semibold text-[#14171A]">
+                              {isAr ? srv.titleAr : srv.titleEn}
+                            </p>
+                            <p className="text-stone-500">
+                              {isAr ? cat?.nameAr : cat?.nameEn} ·{' '}
+                              <span className={srv.isActive ? 'text-[#15803D] font-semibold' : 'text-stone-400'}>
+                                {srv.isActive ? (isAr ? 'نشطة' : 'Active') : isAr ? 'مسحوبة' : 'Withdrawn'}
+                              </span>
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={isSuspended}
+                            onClick={() => onToggleServiceListing(srv.id, !srv.isActive)}
+                            className="min-h-[32px] px-3 py-1 text-xs font-semibold rounded-lg border border-stone-300 text-stone-700 hover:bg-stone-50 disabled:opacity-40 whitespace-nowrap"
+                          >
+                            {srv.isActive
+                              ? isAr
+                                ? 'سحب الخدمة'
+                                : 'Withdraw'
+                              : isAr
+                              ? 'إعادة تفعيل'
+                              : 'Activate'}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            </div>
+          )}
+
+          {/* SUB-TAB 3: نوع الحساب والتوثيق (Mode Cards Filtered by Primary Category + KYC Docs) */}
+          {profileSubTab === 'account_type' && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              {/* Left 7 cols: Account Type & Activity Reclassification */}
+              <section className="lg:col-span-7 bg-white border border-stone-200 rounded-xl p-5 space-y-4">
+                <div>
+                  <h2 className="text-base font-bold text-[#14171A]">
+                    {isAr ? 'نوع الحساب وطريقة الشغل' : 'Account Type & Operating Mode'}
+                  </h2>
+                  <p className="text-xs text-stone-500 mt-1">
+                    {isAr ? 'الوضع الحالي:' : 'Current mode:'}{' '}
+                    <strong className="text-[#14171A]">
+                      {labelProviderType(provider.providerType, locale)}
+                    </strong>{' '}
+                    · {labelActivityType(provider.activityType, locale)}
+                  </p>
+                </div>
+
+                {pendingReclassRequest && (
+                  <div
+                    role="status"
+                    data-testid="provider-pending-reclass-lock"
+                    className="bg-amber-50 border border-amber-300 rounded-xl p-3.5 text-xs space-y-1"
+                  >
+                    <p className="font-bold text-[#B45309]">
+                      {isAr
+                        ? 'طلبك قيد المراجعة حالياً عند الإدارة'
+                        : 'Your request is currently under admin review'}
+                    </p>
+                    <p className="text-stone-700">
+                      {labelProviderType(pendingReclassRequest.targetProviderType, locale)} ·{' '}
+                      {labelActivityType(pendingReclassRequest.targetActivityType, locale)} —{' '}
+                      {pendingReclassRequest.reason}
+                    </p>
+                  </div>
+                )}
+
+                <div className="space-y-2">
+                  <p className="text-xs font-semibold text-stone-700">
+                    {isAr
+                      ? `الأوضاع المتاحة لتخصص (${primaryCat?.nameAr ?? ''}):`
+                      : `Available modes for (${primaryCat?.nameEn ?? ''}):`}
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    {allowedReclassModes.map((mode) => {
+                      const selected =
+                        targetProvType === mode.providerType && targetActType === mode.activityType;
+                      return (
+                        <button
+                          key={mode.providerType}
+                          type="button"
+                          data-testid={`reclass-mode-${mode.providerType}`}
+                          aria-pressed={selected}
+                          disabled={isSuspended || Boolean(pendingReclassRequest)}
+                          onClick={() => {
+                            setTargetProvType(mode.providerType);
+                            setTargetActType(mode.activityType);
+                          }}
+                          className={`text-start p-3 rounded-xl border transition-colors disabled:opacity-50 ${
+                            selected
+                              ? 'bg-teal-50/80 border-[#0F766E] ring-1 ring-[#0F766E]/30'
+                              : 'bg-white border-stone-200 hover:bg-stone-50'
+                          }`}
+                        >
+                          <p className="text-xs font-bold text-[#14171A]">
+                            {isAr ? mode.labelAr : mode.labelEn}
+                          </p>
+                          <p className="text-[11px] text-stone-500 mt-1 leading-relaxed">
+                            {isAr ? mode.descriptionAr : mode.descriptionEn}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <ImageUploadField
+                      id="reclass-storefront"
+                      label={`${isAr ? 'صورة واجهة المحل / الورشة' : 'Storefront Photo Evidence'}${
+                        reclassRequiresStorefront ? ' *' : isAr ? ' (اختياري)' : ' (Optional)'
+                      }`}
+                      value={storefrontUrl}
+                      onChange={setStorefrontUrl}
+                      category="storefront"
+                      docKey="storefront_photo_url"
+                      locale={locale}
+                      disabled={isSuspended || Boolean(pendingReclassRequest)}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="reclass-reason" className="block text-xs font-semibold text-stone-700 mb-1">
+                      {isAr ? 'سبب تعديل نوع الحساب (إلزامي)' : 'Reason (Required)'}
+                    </label>
+                    <input
+                      id="reclass-reason"
+                      type="text"
+                      value={reclassReason}
+                      disabled={isSuspended || Boolean(pendingReclassRequest)}
+                      onChange={(e) => setReclassReason(e.target.value)}
+                      placeholder={
+                        isAr ? 'افتتاح معرض قطع غيار...' : 'Opened hardware storefront...'
+                      }
+                      className="w-full min-h-[38px] px-3 py-2 text-xs border border-stone-300 rounded-lg disabled:bg-stone-100"
+                    />
+                  </div>
+                </div>
+
+                {reclassError && (
+                  <p className="text-xs text-[#B91C1C]" role="alert">
+                    {reclassError}
+                  </p>
+                )}
+
+                <button
+                  type="button"
+                  data-testid="submit-reclassification-btn"
+                  disabled={
+                    isSuspended ||
+                    Boolean(pendingReclassRequest) ||
+                    allowedReclassModes.length === 0
+                  }
+                  onClick={handleSubmitReclass}
+                  className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 whitespace-nowrap"
+                >
+                  {isAr ? 'تقديم طلب تعديل نوع الحساب' : 'Request Account Mode Change'}
+                </button>
+              </section>
+
+              {/* Right 5 cols: KYC Verification & Documents */}
+              <section className="lg:col-span-5 bg-white border border-stone-200 rounded-xl p-5 space-y-4 h-fit">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-base font-bold text-[#14171A]">
+                    {isAr ? 'مستندات التوثيق والبطاقة' : 'KYC Verification Documents'}
+                  </h2>
+                  <span className="font-mono-num text-[11px] text-stone-500">
+                    {isAr ? 'الجولة' : 'Round'} #{provider.reviewRound}
+                  </span>
+                </div>
+
+                <div className="text-xs text-stone-600 flex items-center gap-2">
+                  <span>{isAr ? 'حالة التوثيق:' : 'Verification Status:'}</span>
+                  <span className={`font-bold ${statusColorClass(provider.kycStatus)}`}>
+                    {labelKycStatus(provider.kycStatus, locale)}
+                  </span>
+                </div>
+
                 <ImageUploadField
                   id="provider-profile-id-front"
                   label={isAr ? 'صورة وجه البطاقة الشخصية' : 'National ID Front Photo'}
@@ -1472,368 +2208,9 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                   locale={locale}
                   disabled={isSuspended}
                 />
-              </div>
-            </section>
-
-            {/* Received Customer Reviews */}
-            <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-3">
-              <div className="flex items-center justify-between">
-                <h2 className="text-sm font-bold text-[#14171A]">
-                  {isAr ? 'تقييمات العملاء' : 'Customer Reviews'}
-                </h2>
-                <span className="text-xs font-mono-num text-[#B45309] font-semibold">
-                  ★ {provider.ratingAverage} ({myVisibleReviews.length})
-                </span>
-              </div>
-              {myVisibleReviews.length === 0 ? (
-                <p className="text-xs text-stone-500 py-4 text-center">
-                  {isAr ? 'لا توجد تقييمات ظاهرة حتى الآن.' : 'No visible reviews yet.'}
-                </p>
-              ) : (
-                <div className="divide-y divide-stone-100">
-                  {myVisibleReviews.map((rev) => {
-                    const cust = state.customers.find((c) => c.id === rev.customerId);
-                    return (
-                      <div key={rev.id} className="py-2.5 space-y-1 text-xs">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold text-[#14171A]">
-                            {isAr ? cust?.fullNameAr : cust?.fullNameEn}
-                          </span>
-                          <span className="font-mono-num text-[#B45309] font-semibold">
-                            ★ {rev.rating}/5
-                          </span>
-                        </div>
-                        <p className="text-stone-600">{rev.comment || '—'}</p>
-                        <p className="text-[11px] text-stone-400 font-mono-num">
-                          {formatDateTime(rev.createdAt, locale)}
-                        </p>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
-          </div>
-
-          {/* Right: My Service Listings + Category Management + Reclassification Workflows */}
-          <div className="lg:col-span-7 space-y-6">
-            {/* My Service Listings */}
-            <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-3">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h2 className="text-base font-bold text-[#14171A]">
-                    {isAr ? 'قائمة خدماتي المرتبطة بالفئات' : 'My Service Listings'}
-                  </h2>
-                  <p className="text-xs text-stone-500 mt-0.5">
-                    {isAr
-                      ? 'يجب إيقاف/سحب الخدمات النشطة التابعة لفئة ثانوية قبل إزالتها.'
-                      : 'Active services tied to a secondary category must be withdrawn before removing that category.'}
-                  </p>
-                </div>
-                <span className="text-xs font-mono-num text-stone-500">{myServices.length}</span>
-              </div>
-              {myServices.length === 0 ? (
-                <p className="text-xs text-stone-500 py-3">
-                  {isAr ? 'لا توجد خدمات مسجلة.' : 'No service listings yet.'}
-                </p>
-              ) : (
-                <div className="divide-y divide-stone-100">
-                  {myServices.map((srv) => {
-                    const cat = state.categories.find((c) => c.id === srv.categoryId);
-                    return (
-                      <div
-                        key={srv.id}
-                        className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
-                      >
-                        <div>
-                          <p className="font-semibold text-[#14171A]">
-                            {isAr ? srv.titleAr : srv.titleEn}
-                          </p>
-                          <p className="text-stone-500">
-                            {isAr ? cat?.nameAr : cat?.nameEn} ·{' '}
-                            <span className={srv.isActive ? 'text-[#15803D] font-semibold' : 'text-stone-400'}>
-                              {srv.isActive ? (isAr ? 'نشطة' : 'Active') : isAr ? 'مسحوبة' : 'Withdrawn'}
-                            </span>
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={isSuspended}
-                          onClick={() => onToggleServiceListing(srv.id, !srv.isActive)}
-                          className="min-h-[32px] px-3 py-1 text-xs font-semibold rounded-lg border border-stone-300 text-stone-700 hover:bg-stone-50 disabled:opacity-40 whitespace-nowrap"
-                        >
-                          {srv.isActive
-                            ? isAr
-                              ? 'سحب الخدمة'
-                              : 'Withdraw'
-                            : isAr
-                            ? 'إعادة تفعيل'
-                            : 'Activate'}
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
-
-            {/* Primary & Secondary Category Management */}
-            <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-4">
-              <div>
-                <h2 className="text-base font-bold text-[#14171A]">
-                  {isAr ? 'إدارة الفئة الرئيسية والفئات الثانوية' : 'Primary & Secondary Categories'}
-                </h2>
-                <p className="text-xs text-stone-500 mt-1">
-                  {isAr ? 'الفئة الرئيسية الحالية:' : 'Approved Primary:'}{' '}
-                  <strong className="text-[#14171A]">
-                    {isAr ? primaryCat?.nameAr : primaryCat?.nameEn}
-                  </strong>
-                  {' · '}
-                  {isAr ? 'الفئات الثانوية:' : 'Secondaries:'}{' '}
-                  {provider.secondaryCategoryIds.length === 0
-                    ? isAr
-                      ? 'لا يوجد'
-                      : 'None'
-                    : provider.secondaryCategoryIds
-                        .map((id) => {
-                          const c = state.categories.find((cat) => cat.id === id);
-                          return isAr ? c?.nameAr : c?.nameEn;
-                        })
-                        .join(' / ')}
-                </p>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label htmlFor="cat-req-type" className="block text-xs font-semibold text-stone-700 mb-1">
-                    {isAr ? 'نوع الطلب' : 'Request Type'}
-                  </label>
-                  <select
-                    id="cat-req-type"
-                    value={catReqType}
-                    onChange={(e) => {
-                      setCatReqType(e.target.value as CategoryRequestType);
-                      setCatError(null);
-                    }}
-                    className="w-full min-h-[38px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
-                  >
-                    <option value="ADD_SECONDARY">
-                      {isAr ? 'إضافة فئة ثانوية (يتطلب اعتماد)' : 'Add Secondary Category'}
-                    </option>
-                    <option value="REMOVE_SECONDARY">
-                      {isAr ? 'إزالة فئة ثانوية' : 'Remove Secondary Category'}
-                    </option>
-                    <option value="CHANGE_PRIMARY">
-                      {isAr ? 'تغيير الفئة الرئيسية' : 'Change Primary Category'}
-                    </option>
-                  </select>
-                </div>
-
-                <div>
-                  <label htmlFor="cat-target-id" className="block text-xs font-semibold text-stone-700 mb-1">
-                    {isAr ? 'الفئة المستهدفة' : 'Target Category'}
-                  </label>
-                  <select
-                    id="cat-target-id"
-                    value={targetCatId}
-                    disabled={availableTargetCategories.length === 0}
-                    onChange={(e) => setTargetCatId(e.target.value)}
-                    className="w-full min-h-[38px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
-                  >
-                    {availableTargetCategories.length === 0 ? (
-                      <option value="">
-                        {isAr ? 'لا توجد فئات متاحة لهذا الإجراء' : 'No eligible categories'}
-                      </option>
-                    ) : (
-                      availableTargetCategories.map((cat) => (
-                        <option key={cat.id} value={cat.id}>
-                          {isAr ? cat.nameAr : cat.nameEn}
-                        </option>
-                      ))
-                    )}
-                  </select>
-                </div>
-              </div>
-
-              {catReqType === 'CHANGE_PRIMARY' && (
-                <div className="space-y-3 p-3.5 rounded-lg bg-stone-50 border border-stone-200">
-                  <label className="flex items-center gap-2 text-xs text-stone-700">
-                    <input
-                      type="checkbox"
-                      checked={retainOldPrimary}
-                      onChange={(e) => setRetainOldPrimary(e.target.checked)}
-                      className="accent-[#0F766E]"
-                    />
-                    <span>
-                      {isAr
-                        ? 'أطلب الاحتفاظ بالفئة الرئيسية السابقة كفئة ثانوية'
-                        : 'Request to retain old primary category as a secondary category'}
-                    </span>
-                  </label>
-
-                  {!retainOldPrimary && myActivePrimaryServices.length > 0 && (
-                    <div className="space-y-2 pt-2 border-t border-stone-200">
-                      <p className="text-xs font-semibold text-stone-700">
-                        {isAr
-                          ? 'تسوية الخدمات النشطة في الفئة السابقة (لا يتم الحذف الصامت):'
-                          : 'Reconcile Active Services in Old Primary (No Silent Deletion):'}
-                      </p>
-                      {myActivePrimaryServices.map((srv) => (
-                        <div key={srv.id} className="flex items-center justify-between gap-2 text-xs">
-                          <span className="truncate text-stone-700">
-                            {isAr ? srv.titleAr : srv.titleEn}
-                          </span>
-                          <select
-                            aria-label={isAr ? srv.titleAr : srv.titleEn}
-                            value={reconcileActions[srv.id] ?? 'REMAP'}
-                            onChange={(e) =>
-                              setReconcileActions((prev) => ({
-                                ...prev,
-                                [srv.id]: e.target.value as 'REMAP' | 'WITHDRAW',
-                              }))
-                            }
-                            className="px-2 py-1 text-xs bg-white border border-stone-300 rounded"
-                          >
-                            <option value="REMAP">
-                              {isAr ? 'نقل للفئة الجديدة' : 'Remap to New'}
-                            </option>
-                            <option value="WITHDRAW">
-                              {isAr ? 'سحب / إيقاف الخدمة' : 'Withdraw Service'}
-                            </option>
-                          </select>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {catError && (
-                <p className="text-xs text-[#B91C1C]" role="alert">
-                  {catError}
-                </p>
-              )}
-
-              <div className="flex flex-col sm:flex-row gap-2">
-                <label htmlFor="cat-reason-input" className="sr-only">
-                  {isAr ? 'سبب الطلب' : 'Reason'}
-                </label>
-                <input
-                  id="cat-reason-input"
-                  type="text"
-                  value={catReason}
-                  onChange={(e) => setCatReason(e.target.value)}
-                  placeholder={isAr ? 'اكتب مبرر أو تفاصيل الخبرة (إلزامي)...' : 'Brief justification or experience note (required)...'}
-                  className="flex-1 min-h-[38px] px-3 py-2 text-xs border border-stone-300 rounded-lg"
-                />
-                <button
-                  type="button"
-                  disabled={isSuspended || availableTargetCategories.length === 0}
-                  onClick={handleSubmitCategory}
-                  className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#14171A] hover:bg-stone-800 rounded-lg disabled:opacity-40 whitespace-nowrap shrink-0"
-                >
-                  {isAr ? 'إرسال الطلب' : 'Submit Request'}
-                </button>
-              </div>
-            </section>
-
-            {/* Provider Reclassification Request */}
-            <section className="bg-white border border-stone-200 rounded-xl p-5 space-y-4">
-              <div>
-                <h2 className="text-base font-bold text-[#14171A]">
-                  {isAr ? 'طلب إعادة تصنيف نوع مقدم الخدمة أو النشاط' : 'Provider Reclassification Workflow'}
-                </h2>
-                <p className="text-xs text-stone-500 mt-1">
-                  {isAr
-                    ? 'التحول إلى محل أو تاجر أو هجين يتطلب إرفاق صورة واجهة النشاط التجاري وموافقة الإدارة.'
-                    : 'Changing to Shop/Store, Trader, or Hybrid requires storefront photo evidence and Admin approval.'}
-                </p>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label htmlFor="reclass-provider-type" className="block text-xs font-semibold text-stone-700 mb-1">
-                    {isAr ? 'نوع مقدم الخدمة المستهدف' : 'Target Provider Type'}
-                  </label>
-                  <select
-                    id="reclass-provider-type"
-                    value={targetProvType}
-                    onChange={(e) => setTargetProvType(e.target.value as ProviderType)}
-                    className="w-full min-h-[38px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
-                  >
-                    {(['CRAFTSMAN', 'SHOP_STORE', 'TRADER_MERCHANT', 'SERVICE_PROVIDER', 'HYBRID'] as ProviderType[]).map(
-                      (pt) => (
-                        <option key={pt} value={pt}>
-                          {labelProviderType(pt, locale)}
-                        </option>
-                      )
-                    )}
-                  </select>
-                </div>
-
-                <div>
-                  <label htmlFor="reclass-activity-type" className="block text-xs font-semibold text-stone-700 mb-1">
-                    {isAr ? 'نوع النشاط المستهدف' : 'Target Activity Type'}
-                  </label>
-                  <select
-                    id="reclass-activity-type"
-                    value={targetActType}
-                    onChange={(e) => setTargetActType(e.target.value as ActivityType)}
-                    className="w-full min-h-[38px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
-                  >
-                    {(['SERVICES', 'PRODUCTS_AND_GOODS', 'BOTH'] as ActivityType[]).map((at) => (
-                      <option key={at} value={at}>
-                        {labelActivityType(at, locale)}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <ImageUploadField
-                    id="reclass-storefront"
-                    label={isAr ? 'صورة واجهة المحل / الورشة' : 'Storefront Photo Evidence'}
-                    value={storefrontUrl}
-                    onChange={setStorefrontUrl}
-                    category="storefront"
-                    docKey="storefront_photo_url"
-                    locale={locale}
-                    disabled={isSuspended}
-                  />
-                </div>
-                <div>
-                  <label htmlFor="reclass-reason" className="block text-xs font-semibold text-stone-700 mb-1">
-                    {isAr ? 'سبب إعادة التصنيف (إلزامي)' : 'Reason (Required)'}
-                  </label>
-                  <input
-                    id="reclass-reason"
-                    type="text"
-                    value={reclassReason}
-                    onChange={(e) => setReclassReason(e.target.value)}
-                    placeholder={isAr ? 'افتتاح معرض قطع غيار...' : 'Opened hardware storefront...'}
-                    className="w-full min-h-[38px] px-3 py-2 text-xs border border-stone-300 rounded-lg"
-                  />
-                </div>
-              </div>
-
-              {reclassError && (
-                <p className="text-xs text-[#B91C1C]" role="alert">
-                  {reclassError}
-                </p>
-              )}
-
-              <button
-                type="button"
-                disabled={isSuspended}
-                onClick={handleSubmitReclass}
-                className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 whitespace-nowrap"
-              >
-                {isAr ? 'تقديم طلب إعادة التصنيف' : 'Request Reclassification'}
-              </button>
-            </section>
-          </div>
+              </section>
+            </div>
+          )}
         </div>
       )}
 

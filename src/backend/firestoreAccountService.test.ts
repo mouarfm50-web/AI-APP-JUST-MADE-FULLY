@@ -197,7 +197,7 @@ test('Provider activation enters Admin Profile Review queue, enforces approval b
     phone: '01012345678',
     providerType: 'SHOP_STORE',
     activityType: 'BOTH',
-    primaryCategoryId: 'cat_plumbing',
+    primaryCategoryId: 'cat_electrical_supplies',
     workRegionIds: ['reg_maadi'],
     baseAddress: 'Street 9, Maadi',
     lat: 29.9602,
@@ -216,7 +216,7 @@ test('Provider activation enters Admin Profile Review queue, enforces approval b
     phone: '01012345678',
     providerType: 'SHOP_STORE',
     activityType: 'BOTH',
-    primaryCategoryId: 'cat_plumbing',
+    primaryCategoryId: 'cat_electrical_supplies',
     workRegionIds: ['reg_maadi'],
     baseAddress: 'Street 9, Maadi',
     lat: 29.9602,
@@ -289,7 +289,7 @@ test('Provider activation enters Admin Profile Review queue, enforces approval b
   });
   const pubRes = await jobService.publishJob({
     actor: { uid: 'uid_dual', email: 'dual@example.com', emailVerified: true },
-    craftId: 'cat_plumbing',
+    craftId: 'cat_electrical_supplies',
     activityType: 'SERVICES',
     regionId: 'reg_maadi',
     title: 'Fix bathroom mixer',

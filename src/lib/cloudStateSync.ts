@@ -26,10 +26,7 @@ export function applyPublicMarketplaceConfigIntoMarketplace(
   return {
     ...prev,
     settings: config.settings ?? prev.settings,
-    feeConfigs:
-      Array.isArray(config.feeConfigs) && config.feeConfigs.length > 0
-        ? config.feeConfigs
-        : prev.feeConfigs,
+    feeConfigs: Array.isArray(config.feeConfigs) ? config.feeConfigs : prev.feeConfigs,
     categories:
       Array.isArray(config.categories) && config.categories.length > 0
         ? config.categories
@@ -45,6 +42,7 @@ export function buildCustomerProfileFromAuth(params: {
   displayName: string;
   phone?: string;
   regionId?: string;
+  defaultAddress?: string | null;
   accountStatus?: AccountStatus;
   suspensionReasonVisible?: string | null;
   profileReviewStatus?: CustomerProfile['profileReviewStatus'];
@@ -68,6 +66,7 @@ export function buildCustomerProfileFromAuth(params: {
     phone: params.phone || existing?.phone || '',
     email: params.email || existing?.email || '',
     regionId: params.regionId || existing?.regionId || 'reg_maadi',
+    defaultAddress: params.defaultAddress ?? existing?.defaultAddress ?? null,
     accountStatus: params.accountStatus ?? existing?.accountStatus ?? 'ACTIVE',
     suspensionReasonVisible:
       params.suspensionReasonVisible ?? existing?.suspensionReasonVisible ?? null,
@@ -161,6 +160,7 @@ export function applyCloudAccountProfileIntoMarketplace(
     displayName: account.displayName,
     phone: account.phone,
     regionId: account.regionId,
+    defaultAddress: account.defaultAddress ?? null,
     accountStatus: account.accountStatus,
     suspensionReasonVisible: account.suspensionReasonVisible,
     profileReviewStatus: account.profileReviewStatus,
@@ -199,6 +199,7 @@ export function mergeCloudAccountStateIntoMarketplace(
     displayName: account.displayName,
     phone: account.phone,
     regionId: account.regionId,
+    defaultAddress: account.defaultAddress ?? null,
     accountStatus: account.accountStatus,
     suspensionReasonVisible: account.suspensionReasonVisible,
     profileReviewStatus: account.profileReviewStatus,

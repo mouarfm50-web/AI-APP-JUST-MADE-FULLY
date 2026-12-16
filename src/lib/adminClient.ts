@@ -10,6 +10,7 @@ import type {
   AdminRoleAssignment,
   AdminRoleHistoryEntry,
   CategoryChangeRequest,
+  CategoryReferenceReport,
   CorrectionFieldKey,
   FeeResolverScope,
   FeeSide,
@@ -17,6 +18,7 @@ import type {
   KycReviewTask,
   KycStatus,
   Locale,
+  PlatformSettings,
   ProfileReviewNote,
   ProfileReviewRecord,
   ProfileTargetType,
@@ -63,7 +65,7 @@ async function getAdminHeaders(localDevActor?: AdminActorIdentity): Promise<Reco
 async function requestAdminJson<T>(
   path: string,
   options: {
-    method?: 'GET' | 'POST' | 'DELETE';
+    method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
     body?: unknown;
     idempotencyKey?: string;
     localDevActor?: AdminActorIdentity;
@@ -128,6 +130,7 @@ async function requestAdminJson<T>(
             ? parsed.messageAr
             : `تعذر تنفيذ العملية الإدارية على الخادم (${res.status}).`,
         persistenceUnavailable: false,
+        details: parsed.details,
       };
     }
     return {
@@ -368,6 +371,37 @@ export function upsertFeeConfigViaServer(
   });
 }
 
+export function deleteFeeConfigViaServer(
+  feeId: string,
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ deleted: boolean; feeId: string }>> {
+  return requestAdminJson(`/fees/${encodeURIComponent(feeId)}`, {
+    method: 'DELETE',
+    localDevActor,
+  });
+}
+
+export function resetFeeExceptionsViaServer(
+  payload: {
+    defaultCustomerFeeEgp?: number;
+    defaultProviderFeeEgp?: number;
+    defaultCommercialFeeEgp?: number;
+  },
+  localDevActor?: AdminActorIdentity
+): Promise<
+  AdminApiResult<{
+    resetCount: number;
+    settings: PlatformSettings;
+    feeConfigs: ClientAdminFeeConfig[];
+  }>
+> {
+  return requestAdminJson('/fees/reset-exceptions', {
+    method: 'POST',
+    localDevActor,
+    body: payload,
+  });
+}
+
 export function updatePlatformSettingsViaServer(
   payload: {
     jobOpenWindowMinutes?: number;
@@ -375,6 +409,7 @@ export function updatePlatformSettingsViaServer(
     minTopUpEgp?: number;
     defaultCustomerFeeEgp?: number;
     defaultProviderFeeEgp?: number;
+    defaultCommercialFeeEgp?: number;
   },
   localDevActor?: AdminActorIdentity
 ): Promise<AdminApiResult<{ settings?: Record<string, unknown> }>> {
@@ -571,6 +606,7 @@ export interface ClientAdminOverview {
     minTopUpEgp: number;
     defaultCustomerFeeEgp: number;
     defaultProviderFeeEgp: number;
+    defaultCommercialFeeEgp?: number;
     updatedAt: string;
     updatedBy: string;
   };
@@ -732,17 +768,91 @@ export function fetchAdminReviewsFromServer(
   });
 }
 
+export function createCategoryViaServer(
+  payload: {
+    id?: string;
+    nameAr: string;
+    nameEn?: string;
+    parentId?: string | null;
+    activityApplicability: ActivityType;
+    openWindowMinutes?: number | null;
+    isActive?: boolean;
+  },
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ category: ServiceCategory }>> {
+  return requestAdminJson('/categories', {
+    method: 'POST',
+    localDevActor,
+    body: payload,
+  });
+}
+
 export function updateCategoryConfigViaServer(
-  payload: { categoryId: string; isActive?: boolean; openWindowMinutes?: number | null },
+  payload: {
+    categoryId: string;
+    nameAr?: string;
+    nameEn?: string;
+    parentId?: string | null;
+    activityApplicability?: ActivityType;
+    isActive?: boolean;
+    openWindowMinutes?: number | null;
+  },
   localDevActor?: AdminActorIdentity
 ): Promise<AdminApiResult<{ category: ServiceCategory }>> {
   return requestAdminJson(`/categories/${encodeURIComponent(payload.categoryId)}`, {
-    method: 'POST',
+    method: 'PATCH',
     localDevActor,
     body: {
+      nameAr: payload.nameAr,
+      nameEn: payload.nameEn,
+      parentId: payload.parentId,
+      activityApplicability: payload.activityApplicability,
       isActive: payload.isActive,
       openWindowMinutes: payload.openWindowMinutes,
     },
+  });
+}
+
+export function inspectCategoryReferencesViaServer(
+  categoryId: string,
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ categoryId: string; references: CategoryReferenceReport }>> {
+  return requestAdminJson(`/categories/${encodeURIComponent(categoryId)}/references`, {
+    method: 'GET',
+    localDevActor,
+  });
+}
+
+export function deleteOrDeactivateCategoryViaServer(
+  payload: { categoryId: string; mode?: 'DELETE' | 'DEACTIVATE' },
+  localDevActor?: AdminActorIdentity
+): Promise<
+  AdminApiResult<{
+    action: 'DELETED' | 'DEACTIVATED';
+    categoryId: string;
+    category?: ServiceCategory;
+    references: CategoryReferenceReport;
+  }>
+> {
+  const mode = payload.mode === 'DEACTIVATE' ? 'DEACTIVATE' : 'DELETE';
+  return requestAdminJson(
+    `/categories/${encodeURIComponent(payload.categoryId)}?mode=${mode}`,
+    {
+      method: 'DELETE',
+      localDevActor,
+      body: { mode },
+    }
+  );
+}
+
+export function reactivateCategoryViaServer(
+  categoryId: string,
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ category: ServiceCategory }>> {
+  return requestAdminJson(`/categories/${encodeURIComponent(categoryId)}/reactivate`, {
+    method: 'POST',
+    localDevActor,
+    body: {},
   });
 }
 
