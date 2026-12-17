@@ -96,7 +96,13 @@ export interface PersistedWalletSummary {
 export interface PersistedWalletLedgerRecord {
   id: string;
   ownerId: string;
-  entryType: 'TOP_UP' | 'MATCH_FEE' | 'PROMOTION_COVERAGE' | 'TECHNICAL_REFUND' | 'ADMIN_ADJUSTMENT';
+  entryType:
+    | 'TOP_UP'
+    | 'MATCH_FEE'
+    | 'PROMOTION_COVERAGE'
+    | 'TECHNICAL_REFUND'
+    | 'ADMIN_ADJUSTMENT'
+    | 'ACCOUNT_DELETION_FORFEIT';
   amount: number;
   idempotencyKey?: string;
   note: string;
@@ -233,10 +239,10 @@ export function decodeFirestoreCursor(cursor: string | undefined): FirestoreCurs
 }
 
 /**
- * Serializes a PaymentTransactionRecord into the EXACT field allowlist defined by
- * `firebase-blueprint.json` (`PaymentTransaction`) and `firestore.rules`
- * (`isValidPaymentTransaction`). Non-schema runtime fields such as `checkoutUrl`
- * or `sourcePanLast4` are intentionally omitted.
+ * Serializes a PaymentTransactionRecord into the field allowlist defined by
+ * `firebase-blueprint.json` (`PaymentTransaction`). Persists `integrationIdUsed`
+ * for cross-instance webhook validation and persists `checkoutUrl` strictly while
+ * `status === 'PENDING'` (stripping it automatically upon terminal/settled updates).
  */
 export function toFirestorePaymentTransactionDoc(
   tx: PaymentTransactionRecord,
@@ -266,6 +272,14 @@ export function toFirestorePaymentTransactionDoc(
 
   const paymobTransactionId = clampString(tx.paymobTransactionId, 128);
   if (paymobTransactionId) doc.paymobTransactionId = paymobTransactionId;
+
+  const integrationIdUsed = clampString(tx.integrationIdUsed, 128);
+  if (integrationIdUsed) doc.integrationIdUsed = integrationIdUsed;
+
+  if (tx.status === 'PENDING') {
+    const checkoutUrl = clampString(tx.checkoutUrl, 1024);
+    if (checkoutUrl) doc.checkoutUrl = checkoutUrl;
+  }
 
   const ledgerEntryId = clampString(tx.ledgerEntryId, 128);
   if (ledgerEntryId) doc.ledgerEntryId = ledgerEntryId;
@@ -317,12 +331,20 @@ export function fromFirestorePaymentTransactionDoc(
     paymobOrderId: typeof data.paymobOrderId === 'string' ? data.paymobOrderId : undefined,
     paymobTransactionId:
       typeof data.paymobTransactionId === 'string' ? data.paymobTransactionId : undefined,
+    integrationIdUsed:
+      typeof data.integrationIdUsed === 'string' && data.integrationIdUsed
+        ? data.integrationIdUsed
+        : undefined,
     idempotencyKey:
       typeof data.idempotencyKey === 'string' && data.idempotencyKey
         ? data.idempotencyKey
         : `paymob_init_${docId}`,
     ledgerEntryId: typeof data.ledgerEntryId === 'string' ? data.ledgerEntryId : undefined,
     credited: Boolean(data.credited),
+    checkoutUrl:
+      status === 'PENDING' && typeof data.checkoutUrl === 'string' && data.checkoutUrl
+        ? data.checkoutUrl
+        : undefined,
     failureReason: typeof data.failureReason === 'string' ? data.failureReason : undefined,
     createdAt: toIsoString(data.createdAt, fallbackIso),
     updatedAt: toIsoString(data.updatedAt, fallbackIso),
@@ -614,14 +636,15 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
           entryTypeRaw === 'MATCH_FEE' ||
           entryTypeRaw === 'PROMOTION_COVERAGE' ||
           entryTypeRaw === 'TECHNICAL_REFUND' ||
-          entryTypeRaw === 'ADMIN_ADJUSTMENT'
+          entryTypeRaw === 'ADMIN_ADJUSTMENT' ||
+          entryTypeRaw === 'ACCOUNT_DELETION_FORFEIT'
             ? entryTypeRaw
             : 'TOP_UP';
         return {
           id: typeof raw.id === 'string' && raw.id ? raw.id : d.id,
           ownerId: typeof raw.ownerId === 'string' && raw.ownerId ? raw.ownerId : params.userId,
           entryType,
-          amount: round2(Number(raw.amount ?? 0)),
+          amount: round2(Number(raw.amount ?? raw.amountEgp ?? 0)),
           idempotencyKey:
             typeof raw.idempotencyKey === 'string' ? raw.idempotencyKey : undefined,
           note: typeof raw.note === 'string' ? raw.note : '',
@@ -635,6 +658,56 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
       hasMore,
       pageSize: safeLimit,
     };
+  }
+
+  async loadWalletLedgerEntry(params: {
+    userId: string;
+    entryId: string;
+  }): Promise<ServerWalletCreditEntry | null> {
+    if (!VALID_ID_REGEX.test(params.userId) || !VALID_ID_REGEX.test(params.entryId)) {
+      return null;
+    }
+    const snap = await this.db.doc(`wallets/${params.userId}/ledgers/${params.entryId}`).get();
+    if (!snap.exists || !snap.data()) return null;
+    const raw = snap.data()!;
+    const amountEgp = round2(Number(raw.amount ?? raw.amountEgp ?? 0));
+    const noteText = typeof raw.note === 'string' && raw.note ? raw.note : `Top-up ${amountEgp} EGP`;
+    return {
+      id: typeof raw.id === 'string' && raw.id ? raw.id : snap.id,
+      userId: typeof raw.ownerId === 'string' && raw.ownerId ? raw.ownerId : params.userId,
+      paymentId: typeof raw.paymentId === 'string' ? raw.paymentId : '',
+      paymobTransactionId:
+        typeof raw.paymobTransactionId === 'string' ? raw.paymobTransactionId : '',
+      idempotencyKey: typeof raw.idempotencyKey === 'string' ? raw.idempotencyKey : '',
+      amountEgp,
+      currency: 'EGP',
+      noteAr: typeof raw.noteAr === 'string' && raw.noteAr ? raw.noteAr : noteText,
+      noteEn: typeof raw.noteEn === 'string' && raw.noteEn ? raw.noteEn : noteText,
+      createdAt: toIsoString(raw.createdAt, new Date().toISOString()),
+    };
+  }
+
+  async listUserTopUpCredits(params: {
+    userId: string;
+    limit?: number;
+  }): Promise<ServerWalletCreditEntry[]> {
+    const page = await this.listWalletLedgers({
+      userId: params.userId,
+      entryType: 'TOP_UP',
+      pageSize: params.limit ?? 25,
+    });
+    return page.items.map((item) => ({
+      id: item.id,
+      userId: item.ownerId,
+      paymentId: '',
+      paymobTransactionId: '',
+      idempotencyKey: item.idempotencyKey ?? '',
+      amountEgp: item.amount,
+      currency: 'EGP',
+      noteAr: item.note || `شحن رصيد عبر Paymob بمبلغ ${item.amount} جنيه`,
+      noteEn: item.note || `Wallet top-up via Paymob (${item.amount} EGP)`,
+      createdAt: item.createdAt,
+    }));
   }
 
   /**

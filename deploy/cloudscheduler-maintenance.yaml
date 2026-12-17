@@ -23,7 +23,7 @@ httpTarget:
   uri: "https://${SANAYEE_APP_HOST}/api/internal/maintenance/run"
   headers:
     Content-Type: "application/json"
-  body: '{"batchLimit":100}'
+  body: '{"batchLimit":50}'
   oidcToken:
     serviceAccountEmail: "${MAINTENANCE_OIDC_SERVICE_ACCOUNT_EMAIL}"
     audience: "${MAINTENANCE_OIDC_AUDIENCE}"

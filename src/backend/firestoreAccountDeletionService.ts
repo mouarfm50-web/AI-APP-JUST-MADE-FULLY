@@ -43,7 +43,10 @@ import {
   type FirestoreDocSnapshotLike,
   type FirestoreTimestampFactory,
 } from './firestorePaymobAdapter.ts';
-import type { ProfileReviewFirestoreClient } from './firestoreProfileReviewAdapter.ts';
+import type {
+  FirestoreQueryLike,
+  ProfileReviewFirestoreClient,
+} from './firestoreProfileReviewAdapter.ts';
 import { runWithContentionRetry } from '../lib/shardedCounters.ts';
 import {
   extractValidWalletCents,
@@ -65,6 +68,41 @@ export const ACCOUNT_DELETION_CONFIRMATION_PHRASE_EN = 'DELETE MY ACCOUNT';
 export const ACCOUNT_DELETION_CONFIRMATION_PHRASE_AR = 'حذف حسابي';
 
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+
+async function paginateAllSingleQueryDocs(
+  buildBaseQuery: () => FirestoreQueryLike,
+  pageSize = 250
+): Promise<FirestoreDocSnapshotLike[]> {
+  const allDocs: FirestoreDocSnapshotLike[] = [];
+  let cursorDocId: string | null = null;
+
+  while (true) {
+    let query = buildBaseQuery();
+    if (typeof query.orderBy === 'function') {
+      query = query.orderBy('__name__', 'asc');
+    }
+    if (cursorDocId !== null) {
+      if (typeof query.startAfter !== 'function') break;
+      query = query.startAfter(cursorDocId);
+    }
+    if (typeof query.limit === 'function') {
+      query = query.limit(pageSize);
+    }
+    const snap = await query.get();
+    const docs = snap.docs ?? [];
+    if (docs.length === 0) break;
+
+    allDocs.push(...docs);
+    if (docs.length < pageSize) break;
+    const lastId = docs[docs.length - 1]?.id;
+    if (!lastId || lastId === cursorDocId || typeof query.startAfter !== 'function') {
+      break;
+    }
+    cursorDocId = lastId;
+  }
+
+  return allDocs;
+}
 
 const VALID_ACCOUNT_STATUSES = new Set<AccountStatus>([
   'ACTIVE',
@@ -583,31 +621,33 @@ export class FirestoreAccountDeletionService {
       userSnap,
       privateSnap,
       walletSnap,
-      custMatchesSnap,
-      provMatchesSnap,
-      paymentsSnap,
-      shortfallsSnap,
-      reconciliationsSnap,
-      custDisputesSnap,
-      provDisputesSnap,
-      userDisputesSnap,
+      custMatchesDocs,
+      provMatchesDocs,
+      paymentsDocs,
+      shortfallsDocs,
+      reconciliationsDocs,
+      custDisputesDocs,
+      provDisputesDocs,
+      userDisputesDocs,
     ] = await Promise.all([
       this.db.doc(FOUNDER_OWNERSHIP_DOC_PATH).get(),
       this.db.doc(`users/${uid}`).get(),
       this.db.doc(`users/${uid}/private/info`).get(),
       this.db.doc(`wallets/${uid}`).get(),
-      this.db.collection('matches').where('customerId', '==', uid).limit(50).get(),
-      this.db.collection('matches').where('providerId', '==', uid).limit(50).get(),
-      this.db.collection('payment_transactions').where('userId', '==', uid).limit(100).get(),
-      this.db.collection('reversal_shortfalls').where('userId', '==', uid).limit(50).get(),
-      this.db
-        .collection('reservation_reconciliations')
-        .where('customerId', '==', uid)
-        .limit(50)
-        .get(),
-      this.db.collection('disputes').where('customerId', '==', uid).limit(50).get(),
-      this.db.collection('disputes').where('providerId', '==', uid).limit(50).get(),
-      this.db.collection('disputes').where('userId', '==', uid).limit(50).get(),
+      paginateAllSingleQueryDocs(() => this.db.collection('matches').where('customerId', '==', uid)),
+      paginateAllSingleQueryDocs(() => this.db.collection('matches').where('providerId', '==', uid)),
+      paginateAllSingleQueryDocs(() =>
+        this.db.collection('payment_transactions').where('userId', '==', uid)
+      ),
+      paginateAllSingleQueryDocs(() =>
+        this.db.collection('reversal_shortfalls').where('userId', '==', uid)
+      ),
+      paginateAllSingleQueryDocs(() =>
+        this.db.collection('reservation_reconciliations').where('customerId', '==', uid)
+      ),
+      paginateAllSingleQueryDocs(() => this.db.collection('disputes').where('customerId', '==', uid)),
+      paginateAllSingleQueryDocs(() => this.db.collection('disputes').where('providerId', '==', uid)),
+      paginateAllSingleQueryDocs(() => this.db.collection('disputes').where('userId', '==', uid)),
     ]);
 
     // A. Sole Founder Ownership Check (NEVER bypass Founder Ownership Transfer)
@@ -630,7 +670,7 @@ export class FirestoreAccountDeletionService {
     }
 
     // B. Active Matched Obligations (Customer or Provider)
-    const allMatchDocs = [...custMatchesSnap.docs, ...provMatchesSnap.docs];
+    const allMatchDocs = [...custMatchesDocs, ...provMatchesDocs];
     const hasActiveMatch = allMatchDocs.some((doc) => {
       const md = doc.data() ?? {};
       const status = typeof md.status === 'string' ? md.status.toUpperCase() : '';
@@ -670,7 +710,7 @@ export class FirestoreAccountDeletionService {
     // C. Unsettled Paymob Transactions & Active Refunds/Settlements
     let hasPendingPaymob = false;
     let hasActiveRefundOrSettlement = false;
-    for (const doc of paymentsSnap.docs) {
+    for (const doc of paymentsDocs) {
       const pd = doc.data() ?? {};
       const status = String(pd.status ?? '').toUpperCase();
       const refundStatus = String(pd.refundStatus ?? '').toUpperCase();
@@ -703,12 +743,12 @@ export class FirestoreAccountDeletionService {
       });
     }
 
-    const hasOpenShortfall = shortfallsSnap.docs.some((doc) => {
+    const hasOpenShortfall = shortfallsDocs.some((doc) => {
       const sd = doc.data() ?? {};
       const st = String(sd.status ?? 'OPEN').toUpperCase();
       return st !== 'RECONCILED' && st !== 'RESOLVED' && st !== 'CLOSED';
     });
-    const hasOpenReconciliation = reconciliationsSnap.docs.some((doc) => {
+    const hasOpenReconciliation = reconciliationsDocs.some((doc) => {
       const rd = doc.data() ?? {};
       return String(rd.status ?? 'OPEN').toUpperCase() === 'OPEN';
     });
@@ -727,9 +767,9 @@ export class FirestoreAccountDeletionService {
 
     // D. Open Disputes, Complaints, or Security Investigations
     const allDisputeDocs = [
-      ...custDisputesSnap.docs,
-      ...provDisputesSnap.docs,
-      ...userDisputesSnap.docs,
+      ...custDisputesDocs,
+      ...provDisputesDocs,
+      ...userDisputesDocs,
     ];
     const hasOpenDispute = allDisputeDocs.some((doc) => {
       const dd = doc.data() ?? {};
@@ -949,13 +989,11 @@ export class FirestoreAccountDeletionService {
     let releasedPromotionsCount = 0;
     let expiredPromotionsCount = 0;
 
-    const jobsSnap = await this.db
-      .collection('jobs')
-      .where('customerId', '==', uid)
-      .limit(100)
-      .get();
+    const jobDocs = await paginateAllSingleQueryDocs(() =>
+      this.db.collection('jobs').where('customerId', '==', uid)
+    );
 
-    for (const jobDoc of jobsSnap.docs) {
+    for (const jobDoc of jobDocs) {
       const jd = jobDoc.data() ?? {};
       const status = String(jd.status ?? '');
       // Strictly NEVER touch MATCHED jobs or already-EXPIRED jobs

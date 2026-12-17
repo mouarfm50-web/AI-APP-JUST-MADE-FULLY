@@ -711,3 +711,108 @@ test('Overhaul UI Structural Verification: Portal Separation, Zero Manual Lat/Ln
   assert.ok(adminSrc.includes('data-testid="reset-fee-exceptions-btn"'));
   assert.ok(adminSrc.includes('data-testid="category-reference-conflict-modal"'));
 });
+
+test('Batch 2: isCustomFeeException identifies category/parent overrides regardless of amount and PATCH /api/me/profile persists customer details', async () => {
+  const { app } = buildTestHarness();
+
+  const sameAsGlobalCategoryOverride: MatchFeeConfig = {
+    id: 'fee_cat_same',
+    side: 'CUSTOMER',
+    scope: 'CATEGORY_OVERRIDE',
+    categoryId: 'cat_plumbing',
+    activityType: null,
+    amountEgp: 20,
+    updatedAt: '2026-12-15T10:00:00.000Z',
+  };
+  const globalDefaultCfg: MatchFeeConfig = {
+    id: 'fee_global_cust',
+    side: 'CUSTOMER',
+    scope: 'GENERAL_DEFAULT',
+    categoryId: null,
+    activityType: null,
+    amountEgp: 20,
+    updatedAt: '2026-12-15T10:00:00.000Z',
+  };
+  assert.equal(
+    isCustomFeeException(sameAsGlobalCategoryOverride, {
+      defaultCustomerFeeEgp: 20,
+      defaultProviderFeeEgp: 20,
+    }),
+    true
+  );
+  assert.equal(
+    isCustomFeeException(globalDefaultCfg, {
+      defaultCustomerFeeEgp: 20,
+      defaultProviderFeeEgp: 20,
+    }),
+    false
+  );
+
+  await withServer(app, async (baseUrl) => {
+    const meBeforeRes = await fetch(`${baseUrl}/api/me/state`, {
+      headers: { Authorization: 'Bearer tok-cust' },
+    });
+    assert.equal(meBeforeRes.status, 200);
+    const meBefore = (await meBeforeRes.json()) as {
+      ok: boolean;
+      data: { account: { canBootstrapFounder?: boolean } };
+    };
+    assert.equal(meBefore.data.account.canBootstrapFounder, false);
+
+    const invalidPhoneRes = await fetch(`${baseUrl}/api/me/profile`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: 'Bearer tok-cust',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        displayName: 'Nadia Updated',
+        phone: '123',
+      }),
+    });
+    assert.equal(invalidPhoneRes.status, 400);
+
+    const patchRes = await fetch(`${baseUrl}/api/me/profile`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: 'Bearer tok-cust',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        displayName: 'Nadia Updated',
+        phone: '01098765432',
+        regionId: 'reg_maadi',
+        defaultAddress: '22 Degla Street, Maadi',
+      }),
+    });
+    assert.equal(patchRes.status, 200);
+    const patchBody = (await patchRes.json()) as {
+      ok: boolean;
+      data: { displayName: string; phone: string; defaultAddress: string };
+    };
+    assert.equal(patchBody.ok, true);
+    assert.equal(patchBody.data.displayName, 'Nadia Updated');
+    assert.equal(patchBody.data.phone, '01098765432');
+    assert.equal(patchBody.data.defaultAddress, '22 Degla Street, Maadi');
+
+    const meAfterRes = await fetch(`${baseUrl}/api/me/state`, {
+      headers: { Authorization: 'Bearer tok-cust' },
+    });
+    assert.equal(meAfterRes.status, 200);
+    const meAfterJson = (await meAfterRes.json()) as {
+      ok: boolean;
+      data: {
+        account: {
+          displayName: string;
+          phone: string;
+          defaultAddress: string;
+          canBootstrapFounder: boolean;
+        };
+      };
+    };
+    assert.equal(meAfterJson.data.account.displayName, 'Nadia Updated');
+    assert.equal(meAfterJson.data.account.phone, '01098765432');
+    assert.equal(meAfterJson.data.account.defaultAddress, '22 Degla Street, Maadi');
+    assert.equal(meAfterJson.data.account.canBootstrapFounder, false);
+  });
+});

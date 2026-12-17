@@ -274,6 +274,14 @@ export interface PaymobPersistenceAdapter {
     pageSize?: number;
     cursor?: string;
   }): Promise<{ items: PaymentTransactionRecord[] }>;
+  loadWalletLedgerEntry?(params: {
+    userId: string;
+    entryId: string;
+  }): Promise<ServerWalletCreditEntry | null>;
+  listUserTopUpCredits?(params: {
+    userId: string;
+    limit?: number;
+  }): Promise<ServerWalletCreditEntry[]>;
   settleWebhookTransactionAtomic?(input: {
     paymentId: string;
     specialReference: string;
@@ -1055,8 +1063,6 @@ export class PaymobPaymentService {
   }
 
   async getTransactionAsync(paymentId: string): Promise<PaymentTransactionRecord | undefined> {
-    const inMemory = this.transactionsById.get(paymentId);
-    if (inMemory) return inMemory;
     if (this.persistence?.loadTransaction && VALID_ID_REGEX.test(paymentId)) {
       const loaded = await this.persistence.loadTransaction(paymentId);
       if (loaded) {
@@ -1067,8 +1073,9 @@ export class PaymobPaymentService {
         }
         return loaded;
       }
+      return undefined;
     }
-    return undefined;
+    return this.transactionsById.get(paymentId);
   }
 
   getTransactionBySpecialRef(specialReference: string): PaymentTransactionRecord | undefined {
@@ -1114,11 +1121,45 @@ export class PaymobPaymentService {
     return credits;
   }
 
+  async listUserCreditsAsync(userId: string, limit = 25): Promise<ServerWalletCreditEntry[]> {
+    if (this.persistence?.listUserTopUpCredits && VALID_ID_REGEX.test(userId)) {
+      return this.persistence.listUserTopUpCredits({
+        userId,
+        limit: Math.max(1, Math.min(limit, 50)),
+      });
+    }
+    return this.listUserCredits(userId).slice(0, Math.max(1, Math.min(limit, 50)));
+  }
+
   getCreditByPaymentId(paymentId: string): ServerWalletCreditEntry | undefined {
     for (const credit of this.walletCreditsByIdempotencyKey.values()) {
       if (credit.paymentId === paymentId) return credit;
     }
     return undefined;
+  }
+
+  async getCreditByPaymentIdAsync(
+    paymentId: string,
+    txHint?: PaymentTransactionRecord
+  ): Promise<ServerWalletCreditEntry | undefined> {
+    if (this.persistence?.loadWalletLedgerEntry && VALID_ID_REGEX.test(paymentId)) {
+      const tx = txHint ?? (await this.getTransactionAsync(paymentId));
+      if (tx && tx.userId && tx.ledgerEntryId) {
+        const loaded = await this.persistence.loadWalletLedgerEntry({
+          userId: tx.userId,
+          entryId: tx.ledgerEntryId,
+        });
+        if (loaded) {
+          return {
+            ...loaded,
+            paymentId: loaded.paymentId || tx.id,
+            paymobTransactionId: loaded.paymobTransactionId || tx.paymobTransactionId || '',
+          };
+        }
+      }
+      return undefined;
+    }
+    return this.getCreditByPaymentId(paymentId);
   }
 
   /**
@@ -1366,10 +1407,8 @@ export class PaymobPaymentService {
     }>
   > {
     const nowIso = params.nowIso ?? new Date().toISOString();
-    const configRes = loadWebhookPaymobConfigFromEnv(
-      this.envSource(),
-      this.resolveOperationalConfigSync()
-    );
+    const operationalConfig = await this.resolveOperationalConfigAsync();
+    const configRes = loadWebhookPaymobConfigFromEnv(this.envSource(), operationalConfig);
     if (!configRes.ok) return configRes;
     const config = configRes.data;
 

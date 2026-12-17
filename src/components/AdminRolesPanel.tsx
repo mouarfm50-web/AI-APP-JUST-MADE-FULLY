@@ -38,6 +38,7 @@ interface CloudAccountInfo {
   email: string;
   emailVerified: boolean;
   adminRole: AdminRole | null;
+  canBootstrapFounder?: boolean;
 }
 
 interface AdminRolesPanelProps {
@@ -432,7 +433,9 @@ export const AdminRolesPanel: React.FC<AdminRolesPanelProps> = ({
               </div>
             </div>
 
-            {cloudAccount.emailVerified && !cloudAccount.adminRole && (
+            {cloudAccount.emailVerified &&
+              !cloudAccount.adminRole &&
+              (founderInitialized === false || cloudAccount.canBootstrapFounder === true) && (
               <div className="flex flex-wrap items-center justify-between gap-3 bg-teal-50/70 border border-teal-200 rounded-lg p-3.5">
                 <div className="space-y-0.5 max-w-xl">
                   <p className="text-xs font-bold text-[#14171A] flex items-center gap-1.5">

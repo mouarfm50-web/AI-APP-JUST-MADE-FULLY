@@ -402,7 +402,28 @@ test('P1-06A/B: Enforces craft (primary & secondary), activityType, region, vali
     const db = new IndexValidatingFirestoreEngine();
     seedMarketplace(db);
     const service = new FirestoreJobService({ db });
-    const noCoordJobId = await publishStandardJob(service, { lat: undefined, lng: undefined });
+    const fallbackCoordJobId = await publishStandardJob(service, { lat: undefined, lng: undefined });
+    const fallbackJobDoc = db.readRaw(`jobs/${fallbackCoordJobId}`) ?? {};
+    assert.equal(typeof fallbackJobDoc.lat, 'number');
+    assert.equal(typeof fallbackJobDoc.lng, 'number');
+
+    const noCoordJobId = 'job_missing_coords_1';
+    db.seed(`jobs/${noCoordJobId}`, {
+      id: noCoordJobId,
+      customerId: 'cust_p3_1',
+      craftId: 'cat_plumbing',
+      categoryId: 'cat_plumbing',
+      activityType: 'SERVICES',
+      regionId: 'reg_maadi',
+      title: 'Missing coordinates job',
+      description: 'Valid description for matching coordinate validation.',
+      status: 'OPEN',
+      openWindowMinutes: 15,
+      matchCount: 0,
+      expiresAt: new Date(Date.parse(NOW_ISO) + 15 * 60_000).toISOString(),
+      createdAt: NOW_ISO,
+      updatedAt: NOW_ISO,
+    });
 
     const missingJobCoordRes = await service.acceptJobForMatch({
       provider: PROVIDER_ACTOR,

@@ -31,6 +31,8 @@ import type {
   AdminRole,
   CategoryChangeRequest,
   CategoryRequestType,
+  CorrectionFieldKey,
+  KycReviewTask,
   KycStatus,
   LedgerEntryType,
   MatchFeeConfig,
@@ -55,10 +57,14 @@ import {
 } from './firestoreFounderOwnership.ts';
 import {
   classifyFirestoreError,
+  type FirestoreDocSnapshotLike,
   type FirestoreTimestampFactory,
 } from './firestorePaymobAdapter.ts';
 import type { FirestoreKycMediaService } from './kycMediaService.ts';
-import type { ProfileReviewFirestoreClient } from './firestoreProfileReviewAdapter.ts';
+import type {
+  FirestoreQueryLike,
+  ProfileReviewFirestoreClient,
+} from './firestoreProfileReviewAdapter.ts';
 import { extractValidWalletCents, fromPiastresStrict } from './reservationRelease.ts';
 import {
   buildInactiveAccountRejection,
@@ -94,6 +100,41 @@ function isCategoryDeletionLockedSnap(
   if (!data || data.status !== 'DELETING') return false;
   const expiresAtEpochMs = Number(data.expiresAtEpochMs ?? 0);
   return Number.isFinite(expiresAtEpochMs) && expiresAtEpochMs > nowMs;
+}
+
+async function paginateAllSingleQueryDocs(
+  buildBaseQuery: () => FirestoreQueryLike,
+  pageSize = 250
+): Promise<FirestoreDocSnapshotLike[]> {
+  const allDocs: FirestoreDocSnapshotLike[] = [];
+  let cursorDocId: string | null = null;
+
+  while (true) {
+    let query = buildBaseQuery();
+    if (typeof query.orderBy === 'function') {
+      query = query.orderBy('__name__', 'asc');
+    }
+    if (cursorDocId !== null) {
+      if (typeof query.startAfter !== 'function') break;
+      query = query.startAfter(cursorDocId);
+    }
+    if (typeof query.limit === 'function') {
+      query = query.limit(pageSize);
+    }
+    const snap = await query.get();
+    const docs = snap.docs ?? [];
+    if (docs.length === 0) break;
+
+    allDocs.push(...docs);
+    if (docs.length < pageSize) break;
+    const lastId = docs[docs.length - 1]?.id;
+    if (!lastId || lastId === cursorDocId || typeof query.startAfter !== 'function') {
+      break;
+    }
+    cursorDocId = lastId;
+  }
+
+  return allDocs;
 }
 
 export interface CloudProviderProfileSnapshot {
@@ -138,6 +179,7 @@ export interface CloudAccountProfileSnapshot {
   customerEnabled: boolean;
   providerEnabled: boolean;
   adminRole: AdminRole | null;
+  canBootstrapFounder: boolean;
   createdAt: string;
   updatedAt: string;
   providerProfile: CloudProviderProfileSnapshot | null;
@@ -180,6 +222,7 @@ export interface CloudAccountStateSnapshot {
   reclassificationRequests: ProviderReclassificationRequest[];
   providerServices: ProviderServiceListing[];
   reviews: Array<Record<string, unknown> & { id: string }>;
+  kycTasks: KycReviewTask[];
 }
 
 export interface ActivateProviderInput {
@@ -257,6 +300,7 @@ function parseProviderType(raw: unknown): ProviderType {
     raw === 'CRAFTSMAN' ||
     raw === 'SHOP_STORE' ||
     raw === 'TRADER_MERCHANT' ||
+    raw === 'SERVICE_PROVIDER' ||
     raw === 'HYBRID'
   ) {
     return raw;
@@ -277,7 +321,8 @@ function parseLedgerEntryType(raw: unknown): LedgerEntryType {
     raw === 'MATCH_FEE' ||
     raw === 'PROMOTION_COVERAGE' ||
     raw === 'TECHNICAL_REFUND' ||
-    raw === 'ADMIN_ADJUSTMENT'
+    raw === 'ADMIN_ADJUSTMENT' ||
+    raw === 'ACCOUNT_DELETION_FORFEIT'
   ) {
     return raw;
   }
@@ -345,6 +390,7 @@ export class FirestoreAccountService {
     privateData: Record<string, unknown>;
     walletData: Record<string, unknown> | undefined;
     adminRole: AdminRole | null;
+    canBootstrapFounder?: boolean;
     fallbackEmail: string;
     fallbackDisplayName: string;
     nowIso: string;
@@ -355,6 +401,7 @@ export class FirestoreAccountService {
       privateData,
       walletData,
       adminRole,
+      canBootstrapFounder = false,
       fallbackEmail,
       fallbackDisplayName,
       nowIso,
@@ -385,7 +432,10 @@ export class FirestoreAccountService {
       walletCheck && walletCheck.ok ? fromPiastresStrict(walletCheck.availableCents) : 0;
 
     const workRegionIds = clampStringArray(privateData.workRegionIds, 20);
-    const regionId = workRegionIds[0] || 'reg_maadi';
+    const regionId =
+      typeof privateData.regionId === 'string' && privateData.regionId.trim()
+        ? privateData.regionId.trim()
+        : workRegionIds[0] || 'reg_maadi';
     const customerEnabled = privateData.customerEnabled !== false;
     const providerEnabled = role === 'PROVIDER' || privateData.providerEnabled === true;
 
@@ -461,6 +511,7 @@ export class FirestoreAccountService {
       customerEnabled,
       providerEnabled,
       adminRole,
+      canBootstrapFounder: Boolean(canBootstrapFounder),
       createdAt: toIsoString(userData.createdAt, nowIso),
       updatedAt: toIsoString(userData.updatedAt, nowIso),
       providerProfile,
@@ -631,18 +682,220 @@ export class FirestoreAccountService {
           },
         });
 
+        const canBootstrapFounder =
+          !founderSnap.exists &&
+          Boolean(actor.emailVerified) &&
+          !inDeletionLifecycle &&
+          normalizeAccountStatus(userData.accountStatus) === 'ACTIVE';
+
         const snapshot = this.buildAccountSnapshot({
           uid: actor.uid,
           userData,
           privateData,
           walletData,
           adminRole: authRoleRes.ok ? authRoleRes.data.role : null,
+          canBootstrapFounder,
           fallbackEmail: normalizedEmail,
           fallbackDisplayName: fallbackName,
           nowIso,
         });
 
         return { ok: true, httpStatus: 200, data: snapshot };
+      })
+    );
+    return retryRes.value;
+  }
+
+  /**
+   * Updates editable Customer contact & preference fields (`displayName`, `phone`, `regionId`,
+   * `defaultAddress`) on `/users/{uid}` and `/users/{uid}/private/info`.
+   */
+  async updateCustomerProfile(params: {
+    actor: AccountActorIdentity | null | undefined;
+    displayName?: string;
+    phone?: string;
+    regionId?: string;
+    defaultAddress?: string | null;
+    nowIso?: string;
+  }): Promise<AccountServiceResult<CloudAccountProfileSnapshot>> {
+    const actorRes = this.validateActor(params.actor);
+    if (!actorRes.ok) return actorRes;
+    const actor = actorRes.data;
+
+    if (!actor.emailVerified) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'EMAIL_VERIFICATION_REQUIRED',
+        messageEn: 'Please verify your email address before updating your profile.',
+        messageAr: 'يجب توثيق البريد الإلكتروني قبل حفظ بيانات الحساب.',
+      };
+    }
+
+    let cleanDisplayName: string | undefined;
+    if (params.displayName !== undefined) {
+      const trimmed = String(params.displayName ?? '').trim().slice(0, 120);
+      if (trimmed.length < 2) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: 'INVALID_DISPLAY_NAME',
+          messageEn: 'Display name must be at least 2 characters.',
+          messageAr: 'يجب أن يكون الاسم حرفين على الأقل.',
+        };
+      }
+      cleanDisplayName = trimmed;
+    }
+
+    let cleanPhone: string | undefined;
+    if (params.phone !== undefined) {
+      const rawPhone = String(params.phone ?? '').trim().slice(0, 32);
+      const compactPhone = rawPhone.replace(/[\s\-().]/g, '');
+      const isValidEgyptOrIntl =
+        /^(\+?20|0)?1[0125][0-9]{8}$/.test(compactPhone) ||
+        /^\+?[0-9]{8,15}$/.test(compactPhone);
+      if (!rawPhone || !isValidEgyptOrIntl) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: 'INVALID_PHONE',
+          messageEn: 'Enter a valid mobile phone number.',
+          messageAr: 'يرجى إدخال رقم هاتف محمول صحيح.',
+        };
+      }
+      cleanPhone = rawPhone;
+    }
+
+    let cleanRegionId: string | undefined;
+    if (params.regionId !== undefined) {
+      const trimmedRegion = String(params.regionId ?? '').trim().slice(0, 80);
+      if (!trimmedRegion || !VALID_ID_REGEX.test(trimmedRegion)) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: 'INVALID_REGION_ID',
+          messageEn: 'Invalid region selection.',
+          messageAr: 'المنطقة المختارة غير صالحة.',
+        };
+      }
+      cleanRegionId = trimmedRegion;
+    }
+
+    let cleanDefaultAddress: string | null | undefined;
+    if (params.defaultAddress !== undefined) {
+      cleanDefaultAddress =
+        params.defaultAddress === null
+          ? null
+          : String(params.defaultAddress).trim().slice(0, 240) || null;
+    }
+
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const nowTs = this.toTimestamp(nowIso);
+    const normalizedEmail = normalizeEmail(actor.email);
+
+    const userRef = this.db.doc(`users/${actor.uid}`);
+    const privateRef = this.db.doc(`users/${actor.uid}/private/info`);
+    const walletRef = this.db.doc(`wallets/${actor.uid}`);
+    const adminRef = this.db.doc(`admins/${actor.uid}`);
+    const founderRef = this.db.doc(FOUNDER_OWNERSHIP_DOC_PATH);
+
+    const retryRes = await runWithContentionRetry(() =>
+      this.db.runTransaction<AccountServiceResult<CloudAccountProfileSnapshot>>(async (tx) => {
+        const [userSnap, privateSnap, walletSnap, adminSnap, founderSnap] = await Promise.all([
+          tx.get(userRef),
+          tx.get(privateRef),
+          tx.get(walletRef),
+          tx.get(adminRef),
+          tx.get(founderRef),
+        ]);
+
+        const userData: Record<string, unknown> =
+          userSnap.exists && userSnap.data()
+            ? { ...userSnap.data()! }
+            : {
+                uid: actor.uid,
+                displayName: cleanDisplayName ?? actor.displayName ?? normalizedEmail.split('@')[0] ?? 'مستخدم',
+                role: 'CUSTOMER',
+                accountStatus: 'ACTIVE',
+                profileReviewStatus: 'APPROVED',
+                reviewRound: 1,
+                reviewVersion: 1,
+                createdAt: nowTs,
+              };
+
+        if (normalizeAccountStatus(userData.accountStatus) !== 'ACTIVE') {
+          return buildInactiveAccountRejection(
+            userData.accountStatus,
+            'update your profile',
+            'تعديل بيانات الحساب'
+          );
+        }
+
+        const privateData: Record<string, unknown> =
+          privateSnap.exists && privateSnap.data()
+            ? { ...privateSnap.data()! }
+            : {
+                uid: actor.uid,
+                email: normalizedEmail,
+                customerEnabled: true,
+              };
+
+        if (cleanDisplayName !== undefined) {
+          userData.displayName = cleanDisplayName;
+        }
+        if (cleanPhone !== undefined) {
+          privateData.phone = cleanPhone;
+        }
+        if (cleanRegionId !== undefined) {
+          privateData.regionId = cleanRegionId;
+        }
+        if (cleanDefaultAddress !== undefined) {
+          privateData.defaultAddress = cleanDefaultAddress;
+        }
+
+        userData.updatedAt = nowTs;
+        privateData.updatedAt = nowTs;
+
+        tx.set(userRef, userData, { merge: true });
+        tx.set(privateRef, privateData, { merge: true });
+
+        const walletData = walletSnap.exists ? walletSnap.data() ?? {} : {};
+        const authRoleRes = resolveAuthoritativeAdminRoleFromSnapshots({
+          actor: {
+            uid: actor.uid,
+            email: normalizedEmail,
+            displayName: String(userData.displayName ?? ''),
+            emailVerified: actor.emailVerified,
+          },
+          ownershipSnap: founderSnap,
+          actorAdminSnap: adminSnap,
+          actorUserSnap: {
+            exists: true,
+            id: actor.uid,
+            data: () => userData,
+          },
+        });
+
+        const canBootstrapFounder =
+          !founderSnap.exists &&
+          Boolean(actor.emailVerified) &&
+          normalizeAccountStatus(userData.accountStatus) === 'ACTIVE';
+
+        return {
+          ok: true,
+          httpStatus: 200,
+          data: this.buildAccountSnapshot({
+            uid: actor.uid,
+            userData,
+            privateData,
+            walletData,
+            adminRole: authRoleRes.ok ? authRoleRes.data.role : null,
+            canBootstrapFounder,
+            fallbackEmail: normalizedEmail,
+            fallbackDisplayName: String(userData.displayName ?? actor.uid),
+            nowIso,
+          }),
+        };
       })
     );
     return retryRes.value;
@@ -656,11 +909,11 @@ export class FirestoreAccountService {
     const refNow = nowIso ?? new Date().toISOString();
     const defaults = createInitialMarketplaceState();
 
-    const [settingsSnap, feesSnap, categoriesSnap, regionsSnap, tombSnap] = await Promise.all([
+    const [settingsSnap, feesDocs, categoriesDocs, regionsDocs, tombSnap] = await Promise.all([
       this.db.doc('platform_settings/global').get(),
-      this.db.collection('fee_configs').limit(100).get(),
-      this.db.collection('categories').limit(100).get(),
-      this.db.collection('regions').limit(100).get(),
+      paginateAllSingleQueryDocs(() => this.db.collection('fee_configs')),
+      paginateAllSingleQueryDocs(() => this.db.collection('categories')),
+      paginateAllSingleQueryDocs(() => this.db.collection('regions')),
       this.db.doc('platform_settings/category_tombstones').get(),
     ]);
 
@@ -705,9 +958,9 @@ export class FirestoreAccountService {
           : defaults.settings.defaultCommercialFeeEgp,
     };
 
-    const activeFeeDocs = feesSnap.docs.filter((d) => Boolean(d.data()) && !d.data()!.deleted);
+    const activeFeeDocs = feesDocs.filter((d) => Boolean(d.data()) && !d.data()!.deleted);
     const feeConfigs: MatchFeeConfig[] =
-      feesSnap.docs.length === 0 && !settingsSnap.exists
+      feesDocs.length === 0 && !settingsSnap.exists
         ? defaults.feeConfigs
         : activeFeeDocs.map((d) => {
             const fd = d.data()!;
@@ -743,7 +996,7 @@ export class FirestoreAccountService {
         categoryMap.set(defCat.id, { ...defCat });
       }
     }
-    for (const doc of categoriesSnap.docs) {
+    for (const doc of categoriesDocs) {
       const cd = doc.data();
       if (!cd || deletedCategoryIds.has(doc.id)) continue;
       const base = categoryMap.get(doc.id);
@@ -779,7 +1032,7 @@ export class FirestoreAccountService {
     for (const defReg of defaults.regions) {
       regionMap.set(defReg.id, { ...defReg });
     }
-    for (const doc of regionsSnap.docs) {
+    for (const doc of regionsDocs) {
       const rd = doc.data();
       if (!rd) continue;
       const base = regionMap.get(doc.id);
@@ -850,60 +1103,58 @@ export class FirestoreAccountService {
     const nowMs = Date.parse(nowIso);
 
     const [
-      ledgersSnap,
-      reservationsSnap,
-      jobsSnap,
-      customerMatchesSnap,
-      providerMatchesSnap,
-      promotionsSnap,
+      ledgerDocs,
+      reservationDocs,
+      jobDocs,
+      customerMatchDocs,
+      providerMatchDocs,
+      promotionDocs,
       founderSnap,
       marketplaceConfig,
-      catReqsSnap,
-      reclassReqsSnap,
-      servicesSnap,
-      customerReviewsSnap,
-      providerReviewsSnap,
+      catReqDocs,
+      reclassReqDocs,
+      serviceDocs,
+      customerReviewDocs,
+      providerReviewDocs,
+      profileReviewDocs,
     ] = await Promise.all([
-      this.db
-        .collection(`wallets/${uid}/ledgers`)
-        .orderBy('createdAt', 'desc')
-        .limit(40)
-        .get(),
-      this.db.collection('job_reservations').where('customerId', '==', uid).limit(40).get(),
-      this.db
-        .collection('jobs')
-        .where('customerId', '==', uid)
-        .orderBy('createdAt', 'desc')
-        .orderBy('__name__', 'desc')
-        .limit(40)
-        .get(),
-      this.db
-        .collection('matches')
-        .where('customerId', '==', uid)
-        .orderBy('createdAt', 'desc')
-        .orderBy('__name__', 'desc')
-        .limit(40)
-        .get(),
-      this.db
-        .collection('matches')
-        .where('providerId', '==', uid)
-        .orderBy('createdAt', 'desc')
-        .orderBy('__name__', 'desc')
-        .limit(40)
-        .get(),
+      paginateAllSingleQueryDocs(() => this.db.collection(`wallets/${uid}/ledgers`)),
+      paginateAllSingleQueryDocs(() =>
+        this.db.collection('job_reservations').where('customerId', '==', uid)
+      ),
+      paginateAllSingleQueryDocs(() =>
+        this.db.collection('jobs').where('customerId', '==', uid)
+      ),
+      paginateAllSingleQueryDocs(() =>
+        this.db.collection('matches').where('customerId', '==', uid)
+      ),
+      paginateAllSingleQueryDocs(() =>
+        this.db.collection('matches').where('providerId', '==', uid)
+      ),
       // Single-field equality query returns ACTIVE, USED, and EXPIRED history without extra composite index
-      this.db
-        .collection('promotions')
-        .where('targetUserId', '==', uid)
-        .limit(50)
-        .get(),
+      paginateAllSingleQueryDocs(() =>
+        this.db.collection('promotions').where('targetUserId', '==', uid)
+      ),
       this.db.doc(FOUNDER_OWNERSHIP_DOC_PATH).get(),
       this.getPublicMarketplaceConfig(nowIso),
-      this.db.collection('category_requests').where('providerId', '==', uid).limit(30).get(),
-      this.db.collection('reclassification_requests').where('providerId', '==', uid).limit(30).get(),
-      this.db.collection('provider_services').where('providerId', '==', uid).limit(30).get(),
-      this.db.collection('reviews').where('customerId', '==', uid).limit(30).get(),
-      this.db.collection('reviews').where('providerId', '==', uid).limit(30).get(),
+      paginateAllSingleQueryDocs(() =>
+        this.db.collection('category_requests').where('providerId', '==', uid)
+      ),
+      paginateAllSingleQueryDocs(() =>
+        this.db.collection('reclassification_requests').where('providerId', '==', uid)
+      ),
+      paginateAllSingleQueryDocs(() =>
+        this.db.collection('provider_services').where('providerId', '==', uid)
+      ),
+      paginateAllSingleQueryDocs(() =>
+        this.db.collection('reviews').where('customerId', '==', uid)
+      ),
+      paginateAllSingleQueryDocs(() =>
+        this.db.collection('reviews').where('providerId', '==', uid)
+      ),
+      paginateAllSingleQueryDocs(() =>
+        this.db.collection('profile_reviews').where('profileOwnerId', '==', uid)
+      ),
     ]);
 
     let incomingFounderTransfer: FounderTransferRecord | null = null;
@@ -946,7 +1197,7 @@ export class FirestoreAccountService {
       }
     }
 
-    const ledgers: CloudAccountLedgerItem[] = ledgersSnap.docs
+    const ledgers: CloudAccountLedgerItem[] = ledgerDocs
       .filter((d) => Boolean(d.data()))
       .map((d) => {
         const data = d.data()!;
@@ -969,9 +1220,10 @@ export class FirestoreAccountService {
             typeof data.idempotencyKey === 'string' ? data.idempotencyKey : undefined,
           createdAt: toIsoString(data.createdAt, nowIso),
         };
-      });
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
-    const reservations = reservationsSnap.docs
+    const reservations = reservationDocs
       .filter((d) => Boolean(d.data()))
       .map((d) => {
         const data = d.data()!;
@@ -984,7 +1236,7 @@ export class FirestoreAccountService {
       });
 
     const jobsById = new Map<string, Record<string, unknown> & { id: string }>();
-    for (const d of jobsSnap.docs) {
+    for (const d of jobDocs) {
       const data = d.data();
       if (!data || data.status === 'DELETED') continue;
       jobsById.set(d.id, {
@@ -997,8 +1249,8 @@ export class FirestoreAccountService {
     }
 
     const matchMap = new Map<string, Record<string, unknown> & { id: string }>();
-    for (const snap of [customerMatchesSnap, providerMatchesSnap]) {
-      for (const d of snap.docs) {
+    for (const docs of [customerMatchDocs, providerMatchDocs]) {
+      for (const d of docs) {
         const data = d.data();
         if (!data) continue;
         const createdAtIso = toIsoString(data.createdAt, nowIso);
@@ -1178,7 +1430,7 @@ export class FirestoreAccountService {
       }
     }
 
-    const promotions = promotionsSnap.docs
+    const promotions = promotionDocs
       .filter((d) => {
         const data = d.data();
         return Boolean(data) && (data!.discountType === 'FREE_MATCH' || !data!.discountType);
@@ -1219,7 +1471,7 @@ export class FirestoreAccountService {
       })
       .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
 
-    const categoryRequests: CategoryChangeRequest[] = catReqsSnap.docs
+    const categoryRequests: CategoryChangeRequest[] = catReqDocs
       .filter((d) => Boolean(d.data()))
       .map((d) => {
         const r = d.data()!;
@@ -1252,7 +1504,7 @@ export class FirestoreAccountService {
       })
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
-    const reclassificationRequests: ProviderReclassificationRequest[] = reclassReqsSnap.docs
+    const reclassificationRequests: ProviderReclassificationRequest[] = reclassReqDocs
       .filter((d) => Boolean(d.data()))
       .map((d) => {
         const r = d.data()!;
@@ -1279,7 +1531,7 @@ export class FirestoreAccountService {
       })
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
-    const providerServices: ProviderServiceListing[] = servicesSnap.docs
+    const providerServices: ProviderServiceListing[] = serviceDocs
       .filter((d) => Boolean(d.data()))
       .map((d) => {
         const s = d.data()!;
@@ -1295,8 +1547,8 @@ export class FirestoreAccountService {
       });
 
     const reviewMap = new Map<string, Record<string, unknown> & { id: string }>();
-    for (const snap of [customerReviewsSnap, providerReviewsSnap]) {
-      for (const d of snap.docs) {
+    for (const docs of [customerReviewDocs, providerReviewDocs]) {
+      for (const d of docs) {
         const r = d.data();
         if (!r) continue;
         reviewMap.set(d.id, {
@@ -1314,6 +1566,48 @@ export class FirestoreAccountService {
       }
     }
 
+    const sortedProfileReviews = profileReviewDocs
+      .filter((d) => Boolean(d.data()))
+      .map((d) => {
+        const pr = d.data()!;
+        return {
+          id: d.id,
+          decisionType: String(pr.decisionType ?? ''),
+          reviewRound: Math.max(1, Math.round(Number(pr.reviewRound ?? 1))),
+          reason: typeof pr.reason === 'string' ? pr.reason : '',
+          requestedFields:
+            pr.requestedFields && typeof pr.requestedFields === 'object' && !Array.isArray(pr.requestedFields)
+              ? (pr.requestedFields as Partial<Record<CorrectionFieldKey, string>>)
+              : {},
+          createdAt: toIsoString(pr.createdAt, nowIso),
+        };
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    const kycTasks: KycReviewTask[] = sortedProfileReviews
+      .map((rec, idx) => {
+        if (rec.decisionType !== 'CHANGES_REQUESTED') return null;
+        const isOpen =
+          idx === 0 &&
+          (bootRes.data.kycStatus === 'PENDING_REVIEW' ||
+            bootRes.data.profileReviewStatus === 'PENDING_REVIEW');
+        return {
+          id: rec.id,
+          providerId: uid,
+          reviewRound: rec.reviewRound,
+          status: isOpen ? ('OPEN' as const) : ('RESOLVED' as const),
+          requestedFields: rec.requestedFields,
+          adminNote: rec.reason,
+          createdAt: rec.createdAt,
+          resolvedAt: isOpen ? null : sortedProfileReviews[idx - 1]?.createdAt ?? bootRes.data.updatedAt,
+        };
+      })
+      .filter((t): t is KycReviewTask => Boolean(t));
+
+    const sortedJobs = Array.from(jobsById.values()).sort((a, b) =>
+      String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? ''))
+    );
+
     return {
       ok: true,
       httpStatus: 200,
@@ -1321,7 +1615,7 @@ export class FirestoreAccountService {
         account: bootRes.data,
         ledgers,
         reservations,
-        jobs: Array.from(jobsById.values()),
+        jobs: sortedJobs,
         matches: enrichedMatches,
         chatMessages,
         promotions,
@@ -1331,6 +1625,7 @@ export class FirestoreAccountService {
         reclassificationRequests,
         providerServices,
         reviews: Array.from(reviewMap.values()),
+        kycTasks,
       },
     };
   }
@@ -1730,12 +2025,18 @@ export class FirestoreAccountService {
           },
         });
 
+        const canBootstrapFounder =
+          !founderSnap.exists &&
+          Boolean(actor.emailVerified) &&
+          normalizeAccountStatus(nextUserData.accountStatus) === 'ACTIVE';
+
         const snapshot = this.buildAccountSnapshot({
           uid: actor.uid,
           userData: nextUserData,
           privateData: nextPrivateData,
           walletData,
           adminRole: authRoleRes.ok ? authRoleRes.data.role : null,
+          canBootstrapFounder,
           fallbackEmail: normalizedEmail,
           fallbackDisplayName: displayName,
           nowIso,
@@ -1868,6 +2169,20 @@ export class FirestoreAccountService {
           privateData.baseAddress = input.baseAddress.trim().slice(0, 240);
         }
 
+        const prevFront =
+          typeof privateData.nationalIdFrontUrl === 'string'
+            ? privateData.nationalIdFrontUrl.trim()
+            : '';
+        const prevBack =
+          typeof privateData.nationalIdBackUrl === 'string'
+            ? privateData.nationalIdBackUrl.trim()
+            : '';
+        const prevStorefront =
+          typeof privateData.storefrontPhotoUrl === 'string'
+            ? privateData.storefrontPhotoUrl.trim()
+            : '';
+        let anyKycDocumentChanged = false;
+
         if (typeof input.nationalIdFrontUrl === 'string' && input.nationalIdFrontUrl.trim().length > 0) {
           const check = validateSubmittedKycObjectPath({
             rawValue: input.nationalIdFrontUrl,
@@ -1882,6 +2197,9 @@ export class FirestoreAccountService {
               messageEn: check.messageEn,
               messageAr: check.messageAr,
             };
+          }
+          if (check.objectPath !== prevFront) {
+            anyKycDocumentChanged = true;
           }
           privateData.nationalIdFrontUrl = check.objectPath;
         }
@@ -1901,6 +2219,9 @@ export class FirestoreAccountService {
               messageAr: check.messageAr,
             };
           }
+          if (check.objectPath !== prevBack) {
+            anyKycDocumentChanged = true;
+          }
           privateData.nationalIdBackUrl = check.objectPath;
         }
 
@@ -1919,10 +2240,29 @@ export class FirestoreAccountService {
               messageAr: check.messageAr,
             };
           }
+          if (check.objectPath !== prevStorefront) {
+            anyKycDocumentChanged = true;
+          }
           privateData.storefrontPhotoUrl = check.objectPath;
         }
 
-        if (input.resubmitForReview) {
+        if (
+          existingUserData.kycStatus === 'APPROVED' &&
+          anyKycDocumentChanged &&
+          input.resubmitForReview !== true
+        ) {
+          return {
+            ok: false,
+            httpStatus: 403,
+            code: 'KYC_DOCUMENT_CHANGE_REQUIRES_RESUBMIT',
+            messageEn:
+              'Changing identity or storefront verification documents requires explicit resubmission for admin review.',
+            messageAr:
+              'تغيير مستندات التوثيق أو صورة الواجهة يتطلب إعادة إرسال الملف للمراجعة الإدارية.',
+          };
+        }
+
+        if (anyKycDocumentChanged || input.resubmitForReview) {
           const prevRound = Math.max(1, Math.round(Number(userData.reviewRound ?? 1)));
           const prevVersion = Math.max(1, Math.round(Number(userData.reviewVersion ?? 1)));
           userData.kycStatus = 'PENDING_REVIEW';
@@ -1930,6 +2270,20 @@ export class FirestoreAccountService {
           userData.isAvailable = false;
           userData.reviewRound = prevRound + 1;
           userData.reviewVersion = prevVersion + 1;
+          const auditId = `aud_kycresub_${crypto
+            .createHash('sha256')
+            .update(`${actor.uid}:${nowIso}:${userData.reviewVersion}`)
+            .digest('hex')
+            .slice(0, 24)}`;
+          tx.set(this.db.doc(`audit_logs/${auditId}`), {
+            id: auditId,
+            actorId: actor.uid,
+            action: 'PROVIDER_KYC_RESUBMITTED',
+            targetType: 'PROVIDER',
+            targetId: actor.uid,
+            summary: `Provider ${actor.uid} ${anyKycDocumentChanged ? 'updated KYC documents and ' : ''}resubmitted for review (round ${userData.reviewRound}, version ${userData.reviewVersion}).`,
+            createdAt: nowTs,
+          });
         }
 
         userData.updatedAt = nowTs;
@@ -1954,6 +2308,11 @@ export class FirestoreAccountService {
           },
         });
 
+        const canBootstrapFounder =
+          !founderSnap.exists &&
+          Boolean(actor.emailVerified) &&
+          normalizeAccountStatus(userData.accountStatus) === 'ACTIVE';
+
         return {
           ok: true,
           httpStatus: 200,
@@ -1963,6 +2322,7 @@ export class FirestoreAccountService {
             privateData,
             walletData,
             adminRole: authRoleRes.ok ? authRoleRes.data.role : null,
+            canBootstrapFounder,
             fallbackEmail: normalizedEmail,
             fallbackDisplayName: String(userData.displayName ?? actor.uid),
             nowIso,
@@ -2023,12 +2383,10 @@ export class FirestoreAccountService {
     const tombRef = this.db.doc('platform_settings/category_tombstones');
     const seedCategories = createInitialMarketplaceState(nowIso).categories;
 
-    const existingReqsSnap = await this.db
-      .collection('category_requests')
-      .where('providerId', '==', actor.uid)
-      .limit(30)
-      .get();
-    const candidatePendingRefs = existingReqsSnap.docs
+    const existingReqsDocs = await paginateAllSingleQueryDocs(() =>
+      this.db.collection('category_requests').where('providerId', '==', actor.uid)
+    );
+    const candidatePendingRefs = existingReqsDocs
       .filter((d) => d.data()?.status === 'PENDING_REVIEW')
       .map((d) => this.db.doc(`category_requests/${d.id}`));
 
@@ -2099,6 +2457,9 @@ export class FirestoreAccountService {
         }
 
         const currentPrimary = typeof p.primaryCategoryId === 'string' ? p.primaryCategoryId : '';
+        const currentSecondaries = Array.isArray(p.secondaryCategoryIds)
+          ? p.secondaryCategoryIds.filter((x): x is string => typeof x === 'string')
+          : [];
         if (params.requestType === 'CHANGE_PRIMARY' && targetCategoryId === currentPrimary) {
           return {
             ok: false,
@@ -2116,6 +2477,42 @@ export class FirestoreAccountService {
             messageEn: 'Target category is already your primary category.',
             messageAr: 'الفئة المختارة هي تخصصك الأساسي بالفعل ولا يمكن إضافتها كفرعية.',
           };
+        }
+        if (params.requestType === 'ADD_SECONDARY' && currentSecondaries.includes(targetCategoryId)) {
+          return {
+            ok: false,
+            httpStatus: 409,
+            code: 'CATEGORY_ALREADY_SECONDARY',
+            messageEn: 'Target category is already in your secondary categories.',
+            messageAr: 'الفئة المختارة مضافة بالفعل كتخصص فرعي لديك.',
+          };
+        }
+        if (params.requestType === 'REMOVE_SECONDARY' && !currentSecondaries.includes(targetCategoryId)) {
+          return {
+            ok: false,
+            httpStatus: 400,
+            code: 'CATEGORY_NOT_IN_SECONDARIES',
+            messageEn: 'Target category is not in your secondary categories.',
+            messageAr: 'الفئة المختارة ليست ضمن تخصصاتك الفرعية الحالية.',
+          };
+        }
+        if (params.requestType === 'ADD_SECONDARY' || params.requestType === 'CHANGE_PRIMARY') {
+          const rawCatApp = catData.activityApplicability ?? catData.activityType;
+          const catApp: ActivityType =
+            rawCatApp === 'SERVICES' || rawCatApp === 'PRODUCTS_AND_GOODS' || rawCatApp === 'BOTH'
+              ? rawCatApp
+              : seedCat?.activityApplicability ?? 'BOTH';
+          const providerType = parseProviderType(u.providerType);
+          const activityType = parseActivityType(u.activityType);
+          if (!isProviderModeCompatibleWithCategory(providerType, activityType, catApp)) {
+            return {
+              ok: false,
+              httpStatus: 400,
+              code: 'PROVIDER_MODE_CATEGORY_MISMATCH',
+              messageEn: `Target category (${catApp}) is incompatible with your account classification (${providerType}/${activityType}).`,
+              messageAr: 'الفئة المختارة غير متوافقة مع نوع حسابك ونشاطك الحالي.',
+            };
+          }
         }
 
         for (const pSnap of pendingSnaps) {
@@ -2369,12 +2766,10 @@ export class FirestoreAccountService {
     const tombRef = this.db.doc('platform_settings/category_tombstones');
     const seedCategories = createInitialMarketplaceState(nowIso).categories;
 
-    const existingReclassSnap = await this.db
-      .collection('reclassification_requests')
-      .where('providerId', '==', actor.uid)
-      .limit(30)
-      .get();
-    const openReclassRefs = existingReclassSnap.docs
+    const existingReclassDocs = await paginateAllSingleQueryDocs(() =>
+      this.db.collection('reclassification_requests').where('providerId', '==', actor.uid)
+    );
+    const openReclassRefs = existingReclassDocs
       .filter((d) => {
         const st = d.data()?.status;
         return (
@@ -2428,6 +2823,21 @@ export class FirestoreAccountService {
                 messageAr: 'لديك طلب تعديل نوع حساب قيد المراجعة حالياً عند الإدارة.',
               };
             }
+          }
+
+          const currentProviderType = parseProviderType(u.providerType);
+          const currentActivityType = parseActivityType(u.activityType);
+          if (
+            targetProviderType === currentProviderType &&
+            targetActivityType === currentActivityType
+          ) {
+            return {
+              ok: false,
+              httpStatus: 400,
+              code: 'NO_RECLASSIFICATION_CHANGE',
+              messageEn: 'Target provider type and activity type match your current classification.',
+              messageAr: 'نوع الحساب والنشاط المطلوب مطابق لتصنيفك الحالي بالفعل.',
+            };
           }
 
           const primaryCategoryId =
@@ -2563,13 +2973,22 @@ export class FirestoreAccountService {
     const userRef = this.db.doc(`users/${actor.uid}`);
     const privRef = this.db.doc(`users/${actor.uid}/private/info`);
 
+    const serviceDocs = await paginateAllSingleQueryDocs(() =>
+      this.db.collection('provider_services').where('providerId', '==', actor.uid)
+    );
+    const serviceEntries = serviceDocs.map((d) => ({
+      id: d.id,
+      ref: this.db.doc(`provider_services/${d.id}`),
+    }));
+
     const retryRes = await runWithContentionRetry(() =>
       this.db.runTransaction<AccountServiceResult<{ request: ProviderReclassificationRequest }>>(
         async (tx) => {
-          const [reqSnap, userSnap, privSnap] = await Promise.all([
+          const [reqSnap, userSnap, privSnap, ...serviceSnaps] = await Promise.all([
             tx.get(reqRef),
             tx.get(userRef),
             tx.get(privRef),
+            ...serviceEntries.map((entry) => tx.get(entry.ref)),
           ]);
           if (!reqSnap.exists || !reqSnap.data()) {
             return {
@@ -2652,6 +3071,24 @@ export class FirestoreAccountService {
                 { storefrontPhotoUrl: storefrontObjectPath, updatedAt: nowTs },
                 { merge: true }
               );
+            }
+            if (targetActivityType !== 'BOTH') {
+              for (let i = 0; i < serviceEntries.length; i += 1) {
+                const sSnap = serviceSnaps[i];
+                const sd = sSnap?.exists ? sSnap.data() : undefined;
+                if (
+                  sd &&
+                  sd.providerId === actor.uid &&
+                  sd.isActive !== false &&
+                  sd.activityType !== targetActivityType
+                ) {
+                  tx.set(
+                    serviceEntries[i].ref,
+                    { isActive: false, updatedAt: nowTs },
+                    { merge: true }
+                  );
+                }
+              }
             }
           }
 
@@ -2785,6 +3222,26 @@ export function createMeRouter(
       sendResult(res, result);
     })
   );
+
+  const handleCustomerProfileUpdate = asyncRoute(async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const result = await service.updateCustomerProfile({
+      actor: req.resolvedActor,
+      displayName: typeof body.displayName === 'string' ? body.displayName : undefined,
+      phone: typeof body.phone === 'string' ? body.phone : undefined,
+      regionId: typeof body.regionId === 'string' ? body.regionId : undefined,
+      defaultAddress:
+        body.defaultAddress === null
+          ? null
+          : typeof body.defaultAddress === 'string'
+            ? body.defaultAddress
+            : undefined,
+    });
+    sendResult(res, result);
+  });
+
+  router.patch('/profile', handleCustomerProfileUpdate);
+  router.post('/profile', handleCustomerProfileUpdate);
 
   router.post(
     '/provider/activate',

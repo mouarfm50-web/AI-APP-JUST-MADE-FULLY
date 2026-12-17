@@ -134,23 +134,32 @@ function decodeBase64UrlJson(segment: string): Record<string, unknown> | null {
   }
 }
 
+const JWKS_FETCH_TIMEOUT_MS = 5_000;
+
 async function defaultJwksFetcher(jwksUri: string): Promise<GoogleOidcJwksResponse> {
-  const res = await fetch(jwksUri, {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-  });
-  if (!res.ok) {
-    throw new Error(`JWKS HTTP ${res.status}`);
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), JWKS_FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetch(jwksUri, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`JWKS HTTP ${res.status}`);
+    }
+    const json = (await res.json()) as unknown;
+    if (
+      !json ||
+      typeof json !== 'object' ||
+      !Array.isArray((json as { keys?: unknown }).keys)
+    ) {
+      throw new Error('Malformed JWKS payload');
+    }
+    return json as GoogleOidcJwksResponse;
+  } finally {
+    clearTimeout(timeoutId);
   }
-  const json = (await res.json()) as unknown;
-  if (
-    !json ||
-    typeof json !== 'object' ||
-    !Array.isArray((json as { keys?: unknown }).keys)
-  ) {
-    throw new Error('Malformed JWKS payload');
-  }
-  return json as GoogleOidcJwksResponse;
 }
 
 async function resolveJwkByKid(params: {

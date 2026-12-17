@@ -6,6 +6,7 @@ import type {
   AdminRole,
   CategoryChangeRequest,
   CategoryRequestType,
+  KycReviewTask,
   KycStatus,
   LedgerEntryType,
   MatchFeeConfig,
@@ -86,6 +87,7 @@ export interface ClientCloudAccountProfile {
   customerEnabled: boolean;
   providerEnabled: boolean;
   adminRole: AdminRole | null;
+  canBootstrapFounder?: boolean;
   createdAt: string;
   updatedAt: string;
   providerProfile: ClientCloudProviderProfile | null;
@@ -121,6 +123,7 @@ export interface ClientCloudAccountState {
   reclassificationRequests?: ProviderReclassificationRequest[];
   providerServices?: ProviderServiceListing[];
   reviews?: Array<Record<string, unknown> & { id: string }>;
+  kycTasks?: KycReviewTask[];
 }
 
 async function getBearerHeaders(): Promise<Record<string, string>> {
@@ -230,6 +233,18 @@ export function bootstrapMeViaServer(
 
 export function fetchMeStateFromServer(): Promise<AccountApiResult<ClientCloudAccountState>> {
   return requestMeJson('/state', { method: 'GET' });
+}
+
+export function updateCustomerProfileViaServer(payload: {
+  displayName?: string;
+  phone?: string;
+  regionId?: string;
+  defaultAddress?: string | null;
+}): Promise<AccountApiResult<ClientCloudAccountProfile>> {
+  return requestMeJson('/profile', {
+    method: 'PATCH',
+    body: payload,
+  });
 }
 
 export function activateProviderViaServer(payload: {

@@ -31,7 +31,16 @@ gcloud projects add-iam-policy-binding scenic-slate-d4cnq \
 
 gcloud projects add-iam-policy-binding scenic-slate-d4cnq \
   --member="serviceAccount:sanayee-app-backend@scenic-slate-d4cnq.iam.gserviceaccount.com" \
-  --role="roles/firebaseauth.viewer"
+  --role="roles/firebaseauth.admin"
+
+gcloud projects add-iam-policy-binding scenic-slate-d4cnq \
+  --member="serviceAccount:sanayee-app-backend@scenic-slate-d4cnq.iam.gserviceaccount.com" \
+  --role="roles/storage.objectAdmin"
+
+gcloud iam service-accounts add-iam-policy-binding \
+  "sanayee-app-backend@scenic-slate-d4cnq.iam.gserviceaccount.com" \
+  --member="serviceAccount:sanayee-app-backend@scenic-slate-d4cnq.iam.gserviceaccount.com" \
+  --role="roles/iam.serviceAccountTokenCreator"
 
 # 2) Isolated Paymob webhook listener service account
 gcloud iam service-accounts create sanayee-paymob-webhook \

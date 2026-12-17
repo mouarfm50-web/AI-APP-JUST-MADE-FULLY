@@ -34,6 +34,8 @@ import type {
 } from '../domain/types.ts';
 import {
   generateUniqueCategoryId,
+  isProviderModeCompatibleWithCategory,
+  requiresStorefrontForProviderType,
   slugifyCategoryName,
 } from '../domain/categories.ts';
 import { createInitialMarketplaceState } from '../domain/seed.ts';
@@ -223,6 +225,8 @@ export interface AdminOverviewSummary {
     openShortfalls: number;
     pendingCategoryRequests: number;
     pendingReclassifications: number;
+    completedMatches: number;
+    suspendedAccounts: number;
   };
 }
 
@@ -441,7 +445,14 @@ export interface FirestoreAdminOperationsBackend {
     status?: string;
     search?: string;
     limit?: number;
-  }): Promise<AdminOpResult<{ accounts: AdminAccountSummaryRecord[] }>>;
+    cursor?: string;
+  }): Promise<
+    AdminOpResult<{
+      accounts: AdminAccountSummaryRecord[];
+      nextCursor?: string | null;
+      hasMore?: boolean;
+    }>
+  >;
 
   listFeeConfigs(params: {
     actor: AdminActorIdentity;
@@ -681,6 +692,22 @@ async function paginateAllCollectionDocs(
   return allDocs;
 }
 
+async function countQueryDocs(buildQuery: () => FirestoreQueryLike): Promise<number> {
+  const base = buildQuery();
+  const maybeAgg = base as FirestoreQueryLike & {
+    count?: () => { get: () => Promise<{ data?: () => { count?: number } }> };
+  };
+  if (typeof maybeAgg.count === 'function') {
+    const aggSnap = await maybeAgg.count().get();
+    const rawCount = aggSnap?.data?.()?.count;
+    if (typeof rawCount === 'number' && Number.isFinite(rawCount)) {
+      return Math.max(0, Math.round(rawCount));
+    }
+  }
+  const docs = await paginateAllCollectionDocs(buildQuery);
+  return docs.length;
+}
+
 async function readDocSnapshotsChunked(
   db: ProfileReviewFirestoreClient,
   refs: ReadonlyArray<FirestoreDocRefLike>,
@@ -737,26 +764,37 @@ const FORBIDDEN_SECRET_KEYS = new Set([
   'password',
 ]);
 
+export interface AdminAuthRevocationClient {
+  revokeRefreshTokens(uid: string): Promise<unknown>;
+}
+
 export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperationsBackend {
   private readonly db: ProfileReviewFirestoreClient;
   private readonly toTimestamp: FirestoreTimestampFactory;
   private readonly envSource: () => Record<string, string | undefined>;
   private accountDeletionService?: FirestoreAccountDeletionService;
+  private authClient?: AdminAuthRevocationClient;
 
   constructor(options: {
     db: ProfileReviewFirestoreClient;
     toTimestamp?: FirestoreTimestampFactory;
     envSource?: () => Record<string, string | undefined>;
     accountDeletionService?: FirestoreAccountDeletionService;
+    authClient?: AdminAuthRevocationClient;
   }) {
     this.db = options.db;
     this.toTimestamp = options.toTimestamp ?? ((iso) => new Date(iso));
     this.envSource = options.envSource ?? (() => process.env);
     this.accountDeletionService = options.accountDeletionService;
+    this.authClient = options.authClient;
   }
 
   setAccountDeletionService(service: FirestoreAccountDeletionService): void {
     this.accountDeletionService = service;
+  }
+
+  setAuthClient(client: AdminAuthRevocationClient): void {
+    this.authClient = client;
   }
 
   /**
@@ -1340,8 +1378,7 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     }
 
     const seed = createInitialMarketplaceState();
-    const feeSnapList = await this.db.collection('fee_configs').limit(100).get();
-    const matchedDoc = feeSnapList.docs.find((d) => d.id === feeId);
+    const feeProbeSnap = await this.db.collection('fee_configs').limit(1).get();
 
     const retryRes = await runWithContentionRetry(() =>
       this.db.runTransaction(async (tx) => {
@@ -1364,7 +1401,7 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
 
         const scope = raw?.scope ?? seedMatch?.scope;
         if (scope !== 'CATEGORY_OVERRIDE' && scope !== 'PARENT_OVERRIDE') {
-          if (!snap.exists && !matchedDoc && !seedMatch) {
+          if (!snap.exists && !seedMatch) {
             return {
               ok: false as const,
               httpStatus: 404,
@@ -1384,7 +1421,7 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
 
         const nowTs = this.toTimestamp(nowIso);
         // Materialize global defaults in fee_configs if collection was empty so seed override does not resurrect
-        if (feeSnapList.docs.length === 0) {
+        if (feeProbeSnap.docs.length === 0) {
           const custGenRef = this.db.doc('fee_configs/fee_customer_general_default_all_all');
           const provGenRef = this.db.doc('fee_configs/fee_provider_general_default_all_all');
           const commRef = this.db.doc('fee_configs/fee_customer_activity_default_all_products_and_goods');
@@ -1500,8 +1537,8 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
       };
     }
 
-    const allFeeDocs = await this.db.collection('fee_configs').limit(150).get();
-    const overrideIds = allFeeDocs.docs
+    const allFeeDocs = await paginateAllCollectionDocs(() => this.db.collection('fee_configs'));
+    const overrideIds = allFeeDocs
       .filter((d) => {
         const data = d.data();
         return (
@@ -2262,19 +2299,36 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             };
           }
 
+          const nowTs = this.toTimestamp(nowIso);
           const updatedUser: Record<string, unknown> = {
             ...userData,
             accountStatus: params.nextStatus,
-            updatedAt: this.toTimestamp(nowIso),
+            updatedAt: nowTs,
           };
+          // Never write or retain suspensionReason on public users/{userId}
+          delete updatedUser.suspensionReason;
           if (params.nextStatus === 'SUSPENDED') {
             updatedUser.isAvailable = false;
-            updatedUser.suspensionReason = visibleReason;
-          } else {
-            delete updatedUser.suspensionReason;
           }
 
           tx.set(userRef, updatedUser, { merge: false });
+
+          const existingPrivate = targetPrivateSnap.exists ? targetPrivateSnap.data() ?? {} : {};
+          tx.set(
+            targetPrivateRef,
+            {
+              ...existingPrivate,
+              uid:
+                typeof existingPrivate.uid === 'string' && existingPrivate.uid
+                  ? existingPrivate.uid
+                  : userId,
+              suspensionReasonVisible: params.nextStatus === 'SUSPENDED' ? visibleReason : null,
+              suspensionNoteInternal:
+                params.nextStatus === 'SUSPENDED' ? internalNote || null : null,
+              updatedAt: nowTs,
+            },
+            { merge: true }
+          );
 
           tx.set(auditRef, {
             id: auditId,
@@ -2286,7 +2340,7 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             targetType: 'USER',
             targetId: userId,
             summary: `Changed ${actualRole} ${userId} accountStatus ${String(userData.accountStatus ?? 'ACTIVE')} -> ${params.nextStatus}. Visible: ${visibleReason || 'n/a'}. Internal: ${internalNote || 'n/a'}.`,
-            createdAt: this.toTimestamp(nowIso),
+            createdAt: nowTs,
           });
 
           return {
@@ -2297,6 +2351,18 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
         }),
       { maxAttempts: 5, baseDelayMs: 25, maxDelayMs: 600 }
     );
+
+    if (retryRes.value.ok && params.nextStatus === 'SUSPENDED' && this.authClient) {
+      try {
+        await this.authClient.revokeRefreshTokens(userId);
+      } catch (err) {
+        console.warn(
+          `[admin-ops] Failed to revoke refresh tokens for suspended user ${userId}: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+      }
+    }
 
     return retryRes.value;
   }
@@ -3634,21 +3700,43 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     const [
       settingsSnap,
       payCfgSnap,
-      usersSnap,
-      openJobsSnap,
-      promosSnap,
-      shortfallsSnap,
-      catReqsSnap,
-      reclassSnap,
+      accountsCount,
+      openJobsCount,
+      activePromoDocs,
+      shortfallDocs,
+      pendingCategoryRequestsCount,
+      pendingReclassReviewCount,
+      pendingReclassConfirmCount,
+      pendingReclassConsentCount,
+      completedMatchesCount,
+      suspendedAccountsCount,
     ] = await Promise.all([
       this.db.doc('platform_settings/global').get(),
-      this.db.doc('payment_gateway_config/paymob').get(),
-      this.db.collection('users').limit(50).get(),
-      this.db.collection('jobs').where('status', '==', 'OPEN').limit(50).get(),
-      this.db.collection('promotions').where('status', '==', 'ACTIVE').limit(50).get(),
-      this.db.collection('payment_reversal_shortfalls').limit(50).get(),
-      this.db.collection('category_requests').limit(50).get(),
-      this.db.collection('reclassification_requests').limit(50).get(),
+      this.db.doc('platform_settings/payment_config').get(),
+      countQueryDocs(() => this.db.collection('users')),
+      countQueryDocs(() => this.db.collection('jobs').where('status', '==', 'OPEN')),
+      paginateAllCollectionDocs(() =>
+        this.db.collection('promotions').where('status', '==', 'ACTIVE')
+      ),
+      paginateAllCollectionDocs(() => this.db.collection('reversal_shortfalls')),
+      countQueryDocs(() =>
+        this.db.collection('category_requests').where('status', '==', 'PENDING_REVIEW')
+      ),
+      countQueryDocs(() =>
+        this.db.collection('reclassification_requests').where('status', '==', 'PENDING_REVIEW')
+      ),
+      countQueryDocs(() =>
+        this.db
+          .collection('reclassification_requests')
+          .where('status', '==', 'AWAITING_PROVIDER_CONFIRMATION')
+      ),
+      countQueryDocs(() =>
+        this.db
+          .collection('reclassification_requests')
+          .where('status', '==', 'AWAITING_PROVIDER_CONSENT')
+      ),
+      countQueryDocs(() => this.db.collection('matches')),
+      countQueryDocs(() => this.db.collection('users').where('accountStatus', '==', 'SUSPENDED')),
     ]);
 
     const sd = settingsSnap.exists ? settingsSnap.data() ?? {} : {};
@@ -3683,7 +3771,7 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
         typeof pd.walletEnabled === 'boolean'
           ? pd.walletEnabled
           : DEFAULT_PAYMENT_GATEWAY_CONFIG.walletEnabled,
-      minTopUpEgp: Number(pd.minTopUpEgp ?? settings.minTopUpEgp ?? DEFAULT_MIN_TOPUP_EGP),
+      minTopUpEgp: Number(settings.minTopUpEgp ?? pd.minTopUpEgp ?? DEFAULT_MIN_TOPUP_EGP),
       maxTopUpEgp: Number(pd.maxTopUpEgp ?? DEFAULT_MAX_TOPUP_EGP),
       sandboxNoticeEn:
         typeof pd.sandboxNoticeEn === 'string' && pd.sandboxNoticeEn.trim()
@@ -3697,17 +3785,13 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
       updatedBy: typeof pd.updatedBy === 'string' ? pd.updatedBy : 'system',
     };
 
-    const openShortfalls = shortfallsSnap.docs.filter((d) => {
+    const openShortfalls = shortfallDocs.filter((d) => {
       const st = d.data()?.status;
       return st === 'OPEN_SHORTFALL' || st === 'PARTIALLY_RECOVERED';
     }).length;
-    const pendingCategoryRequests = catReqsSnap.docs.filter(
-      (d) => d.data()?.status === 'PENDING_REVIEW'
+    const activePromotions = activePromoDocs.filter(
+      (d) => d.data()?.discountType === 'FREE_MATCH'
     ).length;
-    const pendingReclassifications = reclassSnap.docs.filter((d) => {
-      const st = d.data()?.status;
-      return st === 'PENDING_REVIEW' || st === 'AWAITING_PROVIDER_CONFIRMATION';
-    }).length;
 
     return {
       ok: true,
@@ -3715,15 +3799,20 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
       data: {
         settings,
         paymentConfig,
-        paymentRuntimeStatus: getPublicPaymobConfigStatus(this.envSource()),
+        paymentRuntimeStatus: getPublicPaymobConfigStatus(this.envSource(), {
+          ...paymentConfig,
+          minTopUpEgp: settings.minTopUpEgp,
+        }),
         counts: {
-          accounts: usersSnap.docs.length,
-          openJobs: openJobsSnap.docs.length,
-          activePromotions: promosSnap.docs.filter((d) => d.data()?.discountType === 'FREE_MATCH')
-            .length,
+          accounts: accountsCount,
+          openJobs: openJobsCount,
+          activePromotions,
           openShortfalls,
-          pendingCategoryRequests,
-          pendingReclassifications,
+          pendingCategoryRequests: pendingCategoryRequestsCount,
+          pendingReclassifications:
+            pendingReclassReviewCount + pendingReclassConfirmCount + pendingReclassConsentCount,
+          completedMatches: completedMatchesCount,
+          suspendedAccounts: suspendedAccountsCount,
         },
       },
     };
@@ -3735,79 +3824,150 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     status?: string;
     search?: string;
     limit?: number;
-  }): Promise<AdminOpResult<{ accounts: AdminAccountSummaryRecord[] }>> {
+    cursor?: string;
+  }): Promise<
+    AdminOpResult<{
+      accounts: AdminAccountSummaryRecord[];
+      nextCursor?: string | null;
+      hasMore?: boolean;
+    }>
+  > {
     const authz = await this.verifyActorForRead(params.actor, 'accounts:manage');
     if (!authz.ok) return authz;
     const fallbackIso = new Date().toISOString();
-    const safeLimit = Math.min(50, Math.max(1, Math.floor(Number(params.limit ?? 50) || 50)));
-    const usersSnap = await this.db.collection('users').limit(safeLimit).get();
-    const userDocs = usersSnap.docs.filter((d) => Boolean(d.data()));
-
-    const [privSnaps, walletSnaps] = await Promise.all([
-      Promise.all(userDocs.map((d) => this.db.doc(`users/${d.id}/private/info`).get())),
-      Promise.all(userDocs.map((d) => this.db.doc(`wallets/${d.id}`).get())),
-    ]);
-
+    const safeLimit = Math.min(200, Math.max(1, Math.floor(Number(params.limit ?? 50) || 50)));
     const searchQ = (params.search ?? '').trim().toLowerCase();
     const roleFilter = (params.role ?? '').trim().toUpperCase();
     const statusFilter = (params.status ?? '').trim().toUpperCase();
+    const hasRoleFilter = Boolean(roleFilter && roleFilter !== 'ALL');
+    const hasStatusFilter = Boolean(statusFilter && statusFilter !== 'ALL');
+    const rawCursor = clampString(params.cursor, 128);
+    let cursorDocId: string | null = rawCursor && VALID_ID_REGEX.test(rawCursor) ? rawCursor : null;
+
+    const buildUserScanQuery = () => {
+      let q: FirestoreQueryLike = this.db.collection('users');
+      if (hasRoleFilter && !hasStatusFilter) {
+        q = q.where('role', '==', roleFilter);
+      } else if (hasStatusFilter && !hasRoleFilter) {
+        q = q.where('accountStatus', '==', statusFilter);
+      }
+      if (typeof q.orderBy === 'function') {
+        q = q.orderBy('__name__', 'asc');
+      }
+      return q;
+    };
 
     const accounts: AdminAccountSummaryRecord[] = [];
-    userDocs.forEach((doc, idx) => {
-      const ud = doc.data()!;
-      const pd = privSnaps[idx]?.exists ? privSnaps[idx].data() ?? {} : {};
-      const wd = walletSnaps[idx]?.exists ? walletSnaps[idx].data() ?? {} : {};
-      const role: 'CUSTOMER' | 'PROVIDER' | 'ADMIN' =
-        ud.role === 'PROVIDER' ? 'PROVIDER' : ud.role === 'ADMIN' ? 'ADMIN' : 'CUSTOMER';
-      const accountStatus: AccountStatus = normalizeAccountStatus(ud.accountStatus);
-      const wCheck = extractValidWalletCents(wd);
-      const item: AdminAccountSummaryRecord = {
-        uid: doc.id,
-        displayName: String(ud.displayName ?? doc.id),
-        email: typeof pd.email === 'string' ? pd.email : '',
-        phone: typeof pd.phone === 'string' ? pd.phone : '',
-        role,
-        accountStatus,
-        kycStatus: typeof ud.kycStatus === 'string' ? ud.kycStatus : 'DRAFT',
-        profileReviewStatus:
-          typeof ud.profileReviewStatus === 'string' ? ud.profileReviewStatus : 'APPROVED',
-        suspensionReasonVisible:
-          typeof pd.suspensionReasonVisible === 'string' ? pd.suspensionReasonVisible : null,
-        providerType:
-          typeof ud.providerType === 'string' ? (ud.providerType as ProviderType) : undefined,
-        activityType:
-          typeof ud.activityType === 'string' ? (ud.activityType as ActivityType) : undefined,
-        primaryCategoryId:
-          typeof pd.primaryCategoryId === 'string' ? pd.primaryCategoryId : undefined,
-        secondaryCategoryIds: Array.isArray(pd.secondaryCategoryIds)
-          ? pd.secondaryCategoryIds.filter((x): x is string => typeof x === 'string')
-          : undefined,
-        workRegionIds: Array.isArray(pd.workRegionIds)
-          ? pd.workRegionIds.filter((x): x is string => typeof x === 'string')
-          : undefined,
-        isAvailable: typeof ud.isAvailable === 'boolean' ? ud.isAvailable : undefined,
-        wallet: wCheck.ok
-          ? wCheck.snapshot
-          : { bookBalance: 0, reservedBalance: 0, availableBalance: 0 },
-        createdAt: toIsoString(ud.createdAt, fallbackIso),
-        updatedAt: toIsoString(ud.updatedAt, fallbackIso),
-      };
+    let hasMore = false;
+    let lastAcceptedUid: string | null = null;
+    const batchSize = hasRoleFilter || hasStatusFilter || Boolean(searchQ) ? 100 : safeLimit + 1;
+    const MAX_SCAN_PAGES = 20;
 
-      if (roleFilter && roleFilter !== 'ALL' && item.role !== roleFilter) return;
-      if (statusFilter && statusFilter !== 'ALL' && item.accountStatus !== statusFilter) return;
-      if (
-        searchQ &&
-        !item.uid.toLowerCase().includes(searchQ) &&
-        !item.displayName.toLowerCase().includes(searchQ) &&
-        !item.email.toLowerCase().includes(searchQ) &&
-        !item.phone.toLowerCase().includes(searchQ)
-      ) {
-        return;
+    for (let page = 0; page < MAX_SCAN_PAGES; page += 1) {
+      let q = buildUserScanQuery();
+      if (cursorDocId !== null && typeof q.startAfter === 'function') {
+        q = q.startAfter(cursorDocId);
       }
-      accounts.push(item);
-    });
+      if (typeof q.limit === 'function') {
+        q = q.limit(batchSize);
+      }
+      const snap = await q.get();
+      const userDocs = snap.docs.filter((d) => Boolean(d.data()));
+      if (userDocs.length === 0) break;
 
-    return { ok: true, httpStatus: 200, data: { accounts } };
+      const [privSnaps, walletSnaps] = await Promise.all([
+        readDocSnapshotsChunked(
+          this.db,
+          userDocs.map((d) => this.db.doc(`users/${d.id}/private/info`)),
+          100
+        ),
+        readDocSnapshotsChunked(
+          this.db,
+          userDocs.map((d) => this.db.doc(`wallets/${d.id}`)),
+          100
+        ),
+      ]);
+
+      for (let idx = 0; idx < userDocs.length; idx += 1) {
+        const doc = userDocs[idx];
+        const ud = doc.data()!;
+        const pd = privSnaps[idx]?.exists ? privSnaps[idx].data() ?? {} : {};
+        const wd = walletSnaps[idx]?.exists ? walletSnaps[idx].data() ?? {} : {};
+        const role: 'CUSTOMER' | 'PROVIDER' | 'ADMIN' =
+          ud.role === 'PROVIDER' ? 'PROVIDER' : ud.role === 'ADMIN' ? 'ADMIN' : 'CUSTOMER';
+        const accountStatus: AccountStatus = normalizeAccountStatus(ud.accountStatus);
+        const wCheck = extractValidWalletCents(wd);
+        const item: AdminAccountSummaryRecord = {
+          uid: doc.id,
+          displayName: String(ud.displayName ?? doc.id),
+          email: typeof pd.email === 'string' ? pd.email : '',
+          phone: typeof pd.phone === 'string' ? pd.phone : '',
+          role,
+          accountStatus,
+          kycStatus: typeof ud.kycStatus === 'string' ? ud.kycStatus : 'DRAFT',
+          profileReviewStatus:
+            typeof ud.profileReviewStatus === 'string' ? ud.profileReviewStatus : 'APPROVED',
+          suspensionReasonVisible:
+            typeof pd.suspensionReasonVisible === 'string' ? pd.suspensionReasonVisible : null,
+          providerType:
+            typeof ud.providerType === 'string' ? (ud.providerType as ProviderType) : undefined,
+          activityType:
+            typeof ud.activityType === 'string' ? (ud.activityType as ActivityType) : undefined,
+          primaryCategoryId:
+            typeof pd.primaryCategoryId === 'string' ? pd.primaryCategoryId : undefined,
+          secondaryCategoryIds: Array.isArray(pd.secondaryCategoryIds)
+            ? pd.secondaryCategoryIds.filter((x): x is string => typeof x === 'string')
+            : undefined,
+          workRegionIds: Array.isArray(pd.workRegionIds)
+            ? pd.workRegionIds.filter((x): x is string => typeof x === 'string')
+            : undefined,
+          isAvailable: typeof ud.isAvailable === 'boolean' ? ud.isAvailable : undefined,
+          wallet: wCheck.ok
+            ? wCheck.snapshot
+            : { bookBalance: 0, reservedBalance: 0, availableBalance: 0 },
+          createdAt: toIsoString(ud.createdAt, fallbackIso),
+          updatedAt: toIsoString(ud.updatedAt, fallbackIso),
+        };
+
+        if (hasRoleFilter && item.role !== roleFilter) continue;
+        if (hasStatusFilter && item.accountStatus !== statusFilter) continue;
+        if (
+          searchQ &&
+          !item.uid.toLowerCase().includes(searchQ) &&
+          !item.displayName.toLowerCase().includes(searchQ) &&
+          !item.email.toLowerCase().includes(searchQ) &&
+          !item.phone.toLowerCase().includes(searchQ)
+        ) {
+          continue;
+        }
+
+        if (accounts.length >= safeLimit) {
+          hasMore = true;
+          break;
+        }
+        accounts.push(item);
+        lastAcceptedUid = item.uid;
+      }
+
+      if (hasMore || snap.docs.length < batchSize) {
+        break;
+      }
+      const lastRawId = snap.docs[snap.docs.length - 1]?.id;
+      if (!lastRawId || lastRawId === cursorDocId || typeof q.startAfter !== 'function') {
+        break;
+      }
+      cursorDocId = lastRawId;
+    }
+
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: {
+        accounts,
+        nextCursor: hasMore && lastAcceptedUid ? lastAcceptedUid : null,
+        hasMore,
+      },
+    };
   }
 
   async listFeeConfigs(params: {
@@ -3816,13 +3976,13 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     const authz = await this.verifyActorForRead(params.actor, 'fees:manage');
     if (!authz.ok) return authz;
     const fallbackIso = new Date().toISOString();
-    const [snap, settingsSnap] = await Promise.all([
-      this.db.collection('fee_configs').limit(150).get(),
+    const [feeDocs, settingsSnap] = await Promise.all([
+      paginateAllCollectionDocs(() => this.db.collection('fee_configs')),
       this.db.doc('platform_settings/global').get(),
     ]);
     const map = new Map<string, PersistedFeeConfigRecord>();
-    const activeDocs = snap.docs.filter((d) => Boolean(d.data()) && !d.data()!.deleted);
-    if (snap.docs.length === 0 && !settingsSnap.exists) {
+    const activeDocs = feeDocs.filter((d) => Boolean(d.data()) && !d.data()!.deleted);
+    if (feeDocs.length === 0 && !settingsSnap.exists) {
       const seed = createInitialMarketplaceState();
       for (const fc of seed.feeConfigs) {
         const docId = buildFeeConfigDocId({
@@ -3939,9 +4099,9 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     const authz = await this.verifyActorForRead(params.actor, 'wallet:manage');
     if (!authz.ok) return authz;
     const fallbackIso = new Date().toISOString();
-    const safeLimit = Math.min(50, Math.max(1, Math.floor(Number(params.limit ?? 50) || 50)));
-    const snap = await this.db.collection('payment_reversal_shortfalls').limit(safeLimit).get();
-    const shortfalls: AdminShortfallRecord[] = snap.docs
+    const safeLimit = Math.min(200, Math.max(1, Math.floor(Number(params.limit ?? 50) || 50)));
+    const docs = await paginateAllCollectionDocs(() => this.db.collection('reversal_shortfalls'));
+    const shortfalls: AdminShortfallRecord[] = docs
       .filter((d) => Boolean(d.data()))
       .map((d) => {
         const data = d.data()!;
@@ -3964,7 +4124,8 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
           closedAt: data.closedAt ? toIsoString(data.closedAt, fallbackIso) : null,
         };
       })
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, safeLimit);
     return { ok: true, httpStatus: 200, data: { shortfalls } };
   }
 
@@ -4555,6 +4716,51 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     const tombRef = this.db.doc('platform_settings/category_tombstones');
     const parentIdTrimmed =
       typeof params.parentId === 'string' && params.parentId.trim() ? params.parentId.trim() : '';
+
+    if (parentIdTrimmed) {
+      const [allCatDocs, preTombSnap] = await Promise.all([
+        paginateAllCollectionDocs(() => this.db.collection('categories')),
+        tombRef.get(),
+      ]);
+      const preRawDeleted = preTombSnap.exists ? preTombSnap.data()?.deletedIds : undefined;
+      const preDeletedIds = new Set<string>(
+        Array.isArray(preRawDeleted)
+          ? preRawDeleted.filter((x: unknown): x is string => typeof x === 'string')
+          : []
+      );
+      const parentLookup = new Map<string, string | null>();
+      for (const sc of createInitialMarketplaceState().categories) {
+        if (!preDeletedIds.has(sc.id)) {
+          parentLookup.set(sc.id, sc.parentId ?? null);
+        }
+      }
+      for (const doc of allCatDocs) {
+        if (preDeletedIds.has(doc.id)) continue;
+        const d = doc.data();
+        if (!d) continue;
+        parentLookup.set(doc.id, typeof d.parentId === 'string' ? d.parentId : null);
+      }
+      parentLookup.set(categoryId, parentIdTrimmed);
+
+      const visited = new Set<string>([categoryId]);
+      let curr: string | null = parentIdTrimmed;
+      let steps = 0;
+      while (curr && steps <= parentLookup.size + 2) {
+        if (visited.has(curr)) {
+          return {
+            ok: false,
+            httpStatus: 400,
+            code: 'CATEGORY_PARENT_CYCLE',
+            messageEn: 'Setting this parent would create a category hierarchy cycle.',
+            messageAr: 'لا يمكن اختيار هذه الفئة الأم لأنها تؤدي إلى حلقة دائرية في التصنيفات.',
+          };
+        }
+        visited.add(curr);
+        curr = parentLookup.get(curr) ?? null;
+        steps += 1;
+      }
+    }
+
     const parentRef = parentIdTrimmed ? this.db.doc(`categories/${parentIdTrimmed}`) : null;
     const parentLockRef = parentIdTrimmed
       ? this.db.doc(`category_deletion_locks/${parentIdTrimmed}`)
@@ -4626,6 +4832,20 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
               code: 'PARENT_CATEGORY_NOT_FOUND',
               messageEn: 'Selected parent category does not exist.',
               messageAr: 'الفئة الأم المختارة غير موجودة.',
+            };
+          }
+          const pData = pSnap && pSnap.exists ? pSnap.data() : undefined;
+          const parentParentId =
+            pData && typeof pData.parentId === 'string'
+              ? pData.parentId
+              : seedParent?.parentId ?? null;
+          if (parentParentId === categoryId) {
+            return {
+              ok: false as const,
+              httpStatus: 400,
+              code: 'CATEGORY_PARENT_CYCLE',
+              messageEn: 'Setting this parent would create a category hierarchy cycle.',
+              messageAr: 'لا يمكن اختيار هذه الفئة الأم لأنها تؤدي إلى حلقة دائرية في التصنيفات.',
             };
           }
         }
@@ -5136,6 +5356,22 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     const auditId = `aud_catreq_${shortSha256(`${requestId}:${params.approve}:${nowIso}`, 24)}`;
     const auditRef = this.db.doc(`audit_logs/${auditId}`);
 
+    const preReqSnap = await reqRef.get();
+    const preProviderId =
+      preReqSnap.exists && typeof preReqSnap.data()?.providerId === 'string'
+        ? String(preReqSnap.data()!.providerId)
+        : '';
+    const preServiceDocs =
+      preProviderId && VALID_ID_REGEX.test(preProviderId)
+        ? await paginateAllCollectionDocs(() =>
+            this.db.collection('provider_services').where('providerId', '==', preProviderId)
+          )
+        : [];
+    const preServiceEntries = preServiceDocs.map((d) => ({
+      id: d.id,
+      ref: this.db.doc(`provider_services/${d.id}`),
+    }));
+
     const retryRes = await runWithContentionRetry(() =>
       this.db.runTransaction(async (tx) => {
         const authz = await this.verifyActorInTx(tx, params.actor, 'accounts:manage');
@@ -5163,20 +5399,26 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
 
         const providerId = String(rd.providerId ?? '');
         const targetCat = String(rd.targetCategoryId ?? '').trim();
+        const userRef = this.db.doc(`users/${providerId}`);
         const privRef = this.db.doc(`users/${providerId}/private/info`);
         const needsTargetCategoryCheck =
           params.approve &&
           Boolean(targetCat) &&
           (rd.requestType === 'ADD_SECONDARY' || rd.requestType === 'CHANGE_PRIMARY');
 
-        const [privSnap, targetCatSnap, targetLockSnap, tombSnap] = await Promise.all([
-          tx.get(privRef),
-          needsTargetCategoryCheck ? tx.get(this.db.doc(`categories/${targetCat}`)) : Promise.resolve(null),
-          needsTargetCategoryCheck
-            ? tx.get(this.db.doc(`category_deletion_locks/${targetCat}`))
-            : Promise.resolve(null),
-          needsTargetCategoryCheck ? tx.get(tombRef) : Promise.resolve(null),
-        ]);
+        const [userSnap, privSnap, targetCatSnap, targetLockSnap, tombSnap, ...serviceSnaps] =
+          await Promise.all([
+            tx.get(userRef),
+            tx.get(privRef),
+            needsTargetCategoryCheck
+              ? tx.get(this.db.doc(`categories/${targetCat}`))
+              : Promise.resolve(null),
+            needsTargetCategoryCheck
+              ? tx.get(this.db.doc(`category_deletion_locks/${targetCat}`))
+              : Promise.resolve(null),
+            needsTargetCategoryCheck ? tx.get(tombRef) : Promise.resolve(null),
+            ...preServiceEntries.map((entry) => tx.get(entry.ref)),
+          ]);
 
         if (needsTargetCategoryCheck) {
           if (isCategoryDeletionLocked(targetLockSnap)) {
@@ -5217,6 +5459,37 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
               messageAr: 'الفئة المستهدفة معطلة حالياً.',
             };
           }
+          const ud = userSnap.exists ? userSnap.data() ?? {} : {};
+          const rawProviderType = typeof ud.providerType === 'string' ? ud.providerType : '';
+          const providerType: ProviderType =
+            rawProviderType === 'CRAFTSMAN' ||
+            rawProviderType === 'SHOP_STORE' ||
+            rawProviderType === 'TRADER_MERCHANT' ||
+            rawProviderType === 'SERVICE_PROVIDER' ||
+            rawProviderType === 'HYBRID'
+              ? rawProviderType
+              : 'CRAFTSMAN';
+          const activityType = (
+            ud.activityType === 'SERVICES' ||
+            ud.activityType === 'PRODUCTS_AND_GOODS' ||
+            ud.activityType === 'BOTH'
+              ? ud.activityType
+              : 'SERVICES'
+          ) as ActivityType;
+          const rawCatApp = catData.activityApplicability ?? catData.activityType;
+          const catApp: ActivityType =
+            rawCatApp === 'SERVICES' || rawCatApp === 'PRODUCTS_AND_GOODS' || rawCatApp === 'BOTH'
+              ? rawCatApp
+              : seedCat?.activityApplicability ?? 'BOTH';
+          if (!isProviderModeCompatibleWithCategory(providerType, activityType, catApp)) {
+            return {
+              ok: false as const,
+              httpStatus: 400,
+              code: 'PROVIDER_MODE_CATEGORY_MISMATCH',
+              messageEn: `Target category (${catApp}) is incompatible with provider mode (${providerType}/${activityType}).`,
+              messageAr: 'الفئة المستهدفة غير متوافقة مع نوع حساب ونشاط مقدم الخدمة.',
+            };
+          }
         }
 
         const nowTs = this.toTimestamp(nowIso);
@@ -5228,16 +5501,20 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
           let secondaries = Array.isArray(pd.secondaryCategoryIds)
             ? pd.secondaryCategoryIds.filter((x): x is string => typeof x === 'string')
             : [];
+          const removedCategoryIds = new Set<string>();
           if (rd.requestType === 'ADD_SECONDARY' && targetCat && targetCat !== primary) {
             if (!secondaries.includes(targetCat)) secondaries = [...secondaries, targetCat];
           } else if (rd.requestType === 'REMOVE_SECONDARY') {
             secondaries = secondaries.filter((id) => id !== targetCat);
+            if (targetCat) removedCategoryIds.add(targetCat);
           } else if (rd.requestType === 'CHANGE_PRIMARY' && targetCat) {
             const oldPrimary = primary;
             primary = targetCat;
             secondaries = secondaries.filter((id) => id !== targetCat);
             if (rd.retainOldPrimaryAsSecondary && oldPrimary && oldPrimary !== targetCat) {
               secondaries = [...secondaries, oldPrimary];
+            } else if (oldPrimary && oldPrimary !== targetCat) {
+              removedCategoryIds.add(oldPrimary);
             }
           }
           tx.set(
@@ -5249,6 +5526,53 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             },
             { merge: true }
           );
+
+          const planByServiceId = new Map<
+            string,
+            { action: 'REMAP' | 'WITHDRAW'; newCategoryId?: string }
+          >();
+          if (Array.isArray(rd.reconciliationPlan)) {
+            for (const item of rd.reconciliationPlan) {
+              if (!item || typeof item !== 'object') continue;
+              const rec = item as Record<string, unknown>;
+              const sId = typeof rec.serviceId === 'string' ? rec.serviceId.trim() : '';
+              const action = rec.action === 'REMAP' ? 'REMAP' : rec.action === 'WITHDRAW' ? 'WITHDRAW' : null;
+              if (!sId || !action) continue;
+              const newCatId =
+                typeof rec.newCategoryId === 'string' && VALID_ID_REGEX.test(rec.newCategoryId.trim())
+                  ? rec.newCategoryId.trim()
+                  : undefined;
+              planByServiceId.set(sId, { action, newCategoryId: newCatId });
+            }
+          }
+
+          for (let i = 0; i < preServiceEntries.length; i += 1) {
+            const sSnap = serviceSnaps[i];
+            const sd = sSnap?.exists ? sSnap.data() : undefined;
+            if (!sd || sd.providerId !== providerId) continue;
+            const serviceCategoryId = String(sd.categoryId ?? '');
+            const planItem = planByServiceId.get(preServiceEntries[i].id);
+            if (
+              planItem?.action === 'REMAP' &&
+              planItem.newCategoryId &&
+              !removedCategoryIds.has(planItem.newCategoryId)
+            ) {
+              tx.set(
+                preServiceEntries[i].ref,
+                { categoryId: planItem.newCategoryId, updatedAt: nowTs },
+                { merge: true }
+              );
+            } else if (
+              planItem?.action === 'WITHDRAW' ||
+              (sd.isActive !== false && removedCategoryIds.has(serviceCategoryId))
+            ) {
+              tx.set(
+                preServiceEntries[i].ref,
+                { isActive: false, updatedAt: nowTs },
+                { merge: true }
+              );
+            }
+          }
         }
 
         tx.set(
@@ -5331,6 +5655,9 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     const reqId = `reclass_${shortSha256(`${providerId}:${nowIso}:${params.targetProviderType}`, 20)}`;
     const reqRef = this.db.doc(`reclassification_requests/${reqId}`);
     const providerRef = this.db.doc(`users/${providerId}`);
+    const privRef = this.db.doc(`users/${providerId}/private/info`);
+    const tombRef = this.db.doc('platform_settings/category_tombstones');
+    const seedCategories = createInitialMarketplaceState(nowIso).categories;
     const auditId = `aud_${reqId}`;
     const auditRef = this.db.doc(`audit_logs/${auditId}`);
 
@@ -5338,7 +5665,11 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
       this.db.runTransaction(async (tx) => {
         const authz = await this.verifyActorInTx(tx, params.actor, 'accounts:manage');
         if (!authz.ok) return authz;
-        const provSnap = await tx.get(providerRef);
+        const [provSnap, privSnap, tombSnap] = await Promise.all([
+          tx.get(providerRef),
+          tx.get(privRef),
+          tx.get(tombRef),
+        ]);
         if (!provSnap.exists || !provSnap.data()) {
           return {
             ok: false as const,
@@ -5347,6 +5678,43 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             messageEn: 'Target provider was not found.',
             messageAr: 'مقدم الخدمة المستهدف غير موجود.',
           };
+        }
+
+        const pd = privSnap.exists ? privSnap.data() ?? {} : {};
+        const primaryCategoryId =
+          typeof pd.primaryCategoryId === 'string' && pd.primaryCategoryId.trim()
+            ? pd.primaryCategoryId.trim()
+            : '';
+        if (primaryCategoryId && VALID_ID_REGEX.test(primaryCategoryId)) {
+          const primaryCatSnap = await tx.get(this.db.doc(`categories/${primaryCategoryId}`));
+          const rawTombDeleted = tombSnap.exists ? tombSnap.data()?.deletedIds : undefined;
+          const deletedIds = Array.isArray(rawTombDeleted)
+            ? rawTombDeleted.filter((x: unknown): x is string => typeof x === 'string')
+            : [];
+          const seedCat = seedCategories.find((c) => c.id === primaryCategoryId);
+          if (!deletedIds.includes(primaryCategoryId) && (primaryCatSnap.exists || seedCat)) {
+            const catData = primaryCatSnap.exists ? primaryCatSnap.data() ?? {} : {};
+            const rawCatApp = catData.activityApplicability ?? catData.activityType;
+            const catApp: ActivityType =
+              rawCatApp === 'SERVICES' || rawCatApp === 'PRODUCTS_AND_GOODS' || rawCatApp === 'BOTH'
+                ? rawCatApp
+                : seedCat?.activityApplicability ?? 'BOTH';
+            if (
+              !isProviderModeCompatibleWithCategory(
+                params.targetProviderType,
+                params.targetActivityType,
+                catApp
+              )
+            ) {
+              return {
+                ok: false as const,
+                httpStatus: 400,
+                code: 'PROVIDER_MODE_CATEGORY_MISMATCH',
+                messageEn: `Target classification (${params.targetProviderType}/${params.targetActivityType}) is incompatible with provider's primary category (${catApp}).`,
+                messageAr: 'نوع الحساب المطلوب غير متوافق مع التخصص الأساسي الحالي لمقدم الخدمة.',
+              };
+            }
+          }
         }
 
         const nowTs = this.toTimestamp(nowIso);
@@ -5420,9 +5788,27 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     }
 
     const reqRef = this.db.doc(`reclassification_requests/${requestId}`);
+    const tombRef = this.db.doc('platform_settings/category_tombstones');
+    const seedCategories = createInitialMarketplaceState(nowIso).categories;
     const adminNote = clampString(params.adminNote, 400) || null;
     const auditId = `aud_recldec_${shortSha256(`${requestId}:${params.approve}:${nowIso}`, 24)}`;
     const auditRef = this.db.doc(`audit_logs/${auditId}`);
+
+    const preReqSnap = await reqRef.get();
+    const preProviderId =
+      preReqSnap.exists && typeof preReqSnap.data()?.providerId === 'string'
+        ? String(preReqSnap.data()!.providerId)
+        : '';
+    const preServiceDocs =
+      preProviderId && VALID_ID_REGEX.test(preProviderId)
+        ? await paginateAllCollectionDocs(() =>
+            this.db.collection('provider_services').where('providerId', '==', preProviderId)
+          )
+        : [];
+    const preServiceEntries = preServiceDocs.map((d) => ({
+      id: d.id,
+      ref: this.db.doc(`provider_services/${d.id}`),
+    }));
 
     const retryRes = await runWithContentionRetry(() =>
       this.db.runTransaction(async (tx) => {
@@ -5452,7 +5838,68 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
         const providerId = String(rd.providerId ?? '');
         const userRef = this.db.doc(`users/${providerId}`);
         const privRef = this.db.doc(`users/${providerId}/private/info`);
-        const [userSnap, privSnap] = await Promise.all([tx.get(userRef), tx.get(privRef)]);
+        const [userSnap, privSnap, tombSnap, ...serviceSnaps] = await Promise.all([
+          tx.get(userRef),
+          tx.get(privRef),
+          tx.get(tombRef),
+          ...preServiceEntries.map((entry) => tx.get(entry.ref)),
+        ]);
+
+        const targetProviderType = rd.targetProviderType as ProviderType;
+        const targetActivityType = rd.targetActivityType as ActivityType;
+        const pd = privSnap.exists ? privSnap.data() ?? {} : {};
+        const finalStorefront =
+          (typeof rd.storefrontPhotoUrl === 'string' && rd.storefrontPhotoUrl.trim()) ||
+          (typeof pd.storefrontPhotoUrl === 'string' && pd.storefrontPhotoUrl.trim()) ||
+          '';
+
+        if (params.approve) {
+          if (requiresStorefrontForProviderType(targetProviderType) && !finalStorefront) {
+            return {
+              ok: false as const,
+              httpStatus: 400,
+              code: 'STOREFRONT_PHOTO_REQUIRED',
+              messageEn: 'Storefront photo is required before approving this provider classification.',
+              messageAr: 'صورة واجهة المحل مطلوبة قبل اعتماد هذا التصنيف.',
+            };
+          }
+          const primaryCategoryId =
+            typeof pd.primaryCategoryId === 'string' && pd.primaryCategoryId.trim()
+              ? pd.primaryCategoryId.trim()
+              : '';
+          if (primaryCategoryId && VALID_ID_REGEX.test(primaryCategoryId)) {
+            const primaryCatSnap = await tx.get(this.db.doc(`categories/${primaryCategoryId}`));
+            const rawTombDeleted = tombSnap.exists ? tombSnap.data()?.deletedIds : undefined;
+            const deletedIds = Array.isArray(rawTombDeleted)
+              ? rawTombDeleted.filter((x: unknown): x is string => typeof x === 'string')
+              : [];
+            const seedCat = seedCategories.find((c) => c.id === primaryCategoryId);
+            if (!deletedIds.includes(primaryCategoryId) && (primaryCatSnap.exists || seedCat)) {
+              const catData = primaryCatSnap.exists ? primaryCatSnap.data() ?? {} : {};
+              const rawCatApp = catData.activityApplicability ?? catData.activityType;
+              const catApp: ActivityType =
+                rawCatApp === 'SERVICES' || rawCatApp === 'PRODUCTS_AND_GOODS' || rawCatApp === 'BOTH'
+                  ? rawCatApp
+                  : seedCat?.activityApplicability ?? 'BOTH';
+              if (
+                !isProviderModeCompatibleWithCategory(
+                  targetProviderType,
+                  targetActivityType,
+                  catApp
+                )
+              ) {
+                return {
+                  ok: false as const,
+                  httpStatus: 400,
+                  code: 'PROVIDER_MODE_CATEGORY_MISMATCH',
+                  messageEn: `Target classification (${targetProviderType}/${targetActivityType}) is incompatible with primary category (${catApp}).`,
+                  messageAr: 'نوع الحساب المطلوب غير متوافق مع التخصص الأساسي الحالي لمقدم الخدمة.',
+                };
+              }
+            }
+          }
+        }
+
         const nowTs = this.toTimestamp(nowIso);
         const nextStatus: 'APPROVED' | 'REJECTED' = params.approve ? 'APPROVED' : 'REJECTED';
 
@@ -5479,6 +5926,24 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
               },
               { merge: true }
             );
+          }
+          if (targetActivityType !== 'BOTH') {
+            for (let i = 0; i < preServiceEntries.length; i += 1) {
+              const sSnap = serviceSnaps[i];
+              const sd = sSnap?.exists ? sSnap.data() : undefined;
+              if (
+                sd &&
+                sd.providerId === providerId &&
+                sd.isActive !== false &&
+                sd.activityType !== targetActivityType
+              ) {
+                tx.set(
+                  preServiceEntries[i].ref,
+                  { isActive: false, updatedAt: nowTs },
+                  { merge: true }
+                );
+              }
+            }
           }
         }
 
@@ -5511,8 +5976,8 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
               id: requestId,
               providerId,
               initiatedBy: (rd.initiatedBy === 'ADMIN' ? 'ADMIN' : 'PROVIDER') as 'ADMIN' | 'PROVIDER',
-              targetProviderType: rd.targetProviderType as ProviderType,
-              targetActivityType: rd.targetActivityType as ActivityType,
+              targetProviderType,
+              targetActivityType,
               storefrontPhotoUrl:
                 typeof rd.storefrontPhotoUrl === 'string' ? rd.storefrontPhotoUrl : null,
               status: nextStatus,

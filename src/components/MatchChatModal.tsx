@@ -12,8 +12,8 @@ interface MatchChatModalProps {
   locale: Locale;
   nowMs: number;
   onClose: () => void;
-  onSendMessage: (matchId: string, body: string) => void;
-  onSubmitReview?: (matchId: string, rating: number, comment: string) => void;
+  onSendMessage: (matchId: string, body: string) => Promise<boolean | void> | boolean | void;
+  onSubmitReview?: (matchId: string, rating: number, comment: string) => Promise<boolean | void> | boolean | void;
 }
 
 export const MatchChatModal: React.FC<MatchChatModalProps> = ({
@@ -30,9 +30,11 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
 }) => {
   const isAr = locale === 'ar';
   const [messageBody, setMessageBody] = useState('');
+  const [isSendingMessage, setIsSendingMessage] = useState(false);
   const [rating, setRating] = useState<number>(5);
   const [comment, setComment] = useState('');
   const [reviewError, setReviewError] = useState<string | null>(null);
+  const [isSubmittingReview, setIsSubmittingReview] = useState(false);
 
   useEffect(() => {
     const prevOverflow = document.body.style.overflow;
@@ -72,16 +74,23 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
     (viewerRole === 'CUSTOMER' ? match.providerPhoneRevealed : match.customerPhoneRevealed) ||
     (isAr ? 'غير متوفر' : 'Unavailable');
 
-  const handleSend = (e: React.FormEvent) => {
+  const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!messageBody.trim()) return;
-    onSendMessage(match.id, messageBody);
-    setMessageBody('');
+    if (isSendingMessage || !canSend || !messageBody.trim()) return;
+    setIsSendingMessage(true);
+    try {
+      const result = await onSendMessage(match.id, messageBody);
+      if (result !== false) {
+        setMessageBody('');
+      }
+    } finally {
+      setIsSendingMessage(false);
+    }
   };
 
-  const handleReview = (e: React.FormEvent) => {
+  const handleReview = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!onSubmitReview) return;
+    if (!onSubmitReview || isSubmittingReview) return;
     if (comment.trim().length > 600) {
       setReviewError(
         isAr ? 'الحد الأقصى للتعليق هو 600 حرف.' : 'Review comment must be 600 characters or less.'
@@ -89,8 +98,15 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
       return;
     }
     setReviewError(null);
-    onSubmitReview(match.id, rating, comment.trim());
-    setComment('');
+    setIsSubmittingReview(true);
+    try {
+      const result = await onSubmitReview(match.id, rating, comment.trim());
+      if (result !== false) {
+        setComment('');
+      }
+    } finally {
+      setIsSubmittingReview(false);
+    }
   };
 
   return (
@@ -240,7 +256,7 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
 
         {/* Chat Composer */}
         <form
-          onSubmit={handleSend}
+          onSubmit={(e) => void handleSend(e)}
           className={`px-5 py-3 border-t border-stone-200 bg-white space-y-2 ${
             viewerRole === 'CUSTOMER' && onSubmitReview
               ? ''
@@ -267,7 +283,7 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
               type="text"
               value={messageBody}
               onChange={(e) => setMessageBody(e.target.value)}
-              disabled={!canSend}
+              disabled={!canSend || isSendingMessage}
               placeholder={
                 isAr ? 'اكتب رسالة للطرف الآخر...' : 'Write a message to coordinate...'
               }
@@ -275,11 +291,20 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
             />
             <button
               type="submit"
-              disabled={!canSend || !messageBody.trim()}
+              data-testid="match-chat-send-btn"
+              disabled={!canSend || !messageBody.trim() || isSendingMessage}
               className="min-h-[40px] px-4 py-2 text-sm font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <Send className="w-4 h-4" />
-              <span>{isAr ? 'إرسال' : 'Send'}</span>
+              <span>
+                {isSendingMessage
+                  ? isAr
+                    ? 'جاري الإرسال...'
+                    : 'Sending...'
+                  : isAr
+                  ? 'إرسال'
+                  : 'Send'}
+              </span>
             </button>
           </div>
         </form>
@@ -310,7 +335,7 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
                   : 'Account suspended — submitting new reviews is disabled.'}
               </p>
             ) : (
-              <form onSubmit={handleReview} className="space-y-2.5">
+              <form onSubmit={(e) => void handleReview(e)} className="space-y-2.5">
                 <div className="flex items-center gap-2">
                   <span className="text-xs text-stone-600">
                     {isAr ? 'التقييم:' : 'Rating:'}
@@ -320,6 +345,7 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
                       <button
                         key={star}
                         type="button"
+                        disabled={isSubmittingReview}
                         aria-label={`${star} ${isAr ? 'نجوم' : 'stars'}`}
                         onClick={() => setRating(star)}
                         className={`p-1.5 rounded ${
@@ -346,17 +372,26 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
                     id="review-comment-input"
                     type="text"
                     value={comment}
+                    disabled={isSubmittingReview}
                     onChange={(e) => setComment(e.target.value)}
                     placeholder={
                       isAr ? 'اكتب تقييمك لجودة الخدمة والالتزام...' : 'Share feedback on quality and punctuality...'
                     }
-                    className="flex-1 min-h-[38px] px-3 py-1.5 text-xs bg-white border border-stone-300 rounded-lg"
+                    className="flex-1 min-h-[38px] px-3 py-1.5 text-xs bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
                   />
                   <button
                     type="submit"
-                    className="min-h-[38px] px-3.5 py-1.5 text-xs font-semibold text-white bg-[#14171A] hover:bg-stone-800 rounded-lg whitespace-nowrap shrink-0"
+                    data-testid="match-review-submit-btn"
+                    disabled={isSubmittingReview}
+                    className="min-h-[38px] px-3.5 py-1.5 text-xs font-semibold text-white bg-[#14171A] hover:bg-stone-800 rounded-lg whitespace-nowrap shrink-0 disabled:opacity-40"
                   >
-                    {isAr ? 'إرسال التقييم' : 'Submit Review'}
+                    {isSubmittingReview
+                      ? isAr
+                        ? 'جاري الإرسال...'
+                        : 'Submitting...'
+                      : isAr
+                      ? 'إرسال التقييم'
+                      : 'Submit Review'}
                   </button>
                 </div>
               </form>

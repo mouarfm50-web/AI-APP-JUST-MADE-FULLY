@@ -186,6 +186,15 @@ export function createPaymobRouter(
       if (requireAuth) {
         const actor = await requireAuthenticatedActor(req, res);
         if (!actor) return;
+        if (!actor.emailVerified) {
+          res.status(403).json({
+            ok: false,
+            code: 'EMAIL_NOT_VERIFIED',
+            messageEn: 'A verified email address is required before topping up your wallet.',
+            messageAr: 'يجب توثيق البريد الإلكتروني أولاً قبل شحن المحفظة.',
+          });
+          return;
+        }
         if (userId && userId !== actor.uid) {
           res.status(403).json({
             ok: false,
@@ -361,7 +370,7 @@ export function createPaymobRouter(
         }
       }
 
-      const credit = service.getCreditByPaymentId(paymentId);
+      const credit = await service.getCreditByPaymentIdAsync(paymentId, tx);
       res.json({
         ok: true,
         transaction: {
@@ -436,7 +445,7 @@ export function createPaymobRouter(
         updatedAt: tx.updatedAt,
       }));
 
-      const credits = service.listUserCredits(userId);
+      const credits = await service.listUserCreditsAsync(userId, 25);
       res.json({ ok: true, transactions, credits });
     })
   );
@@ -1140,8 +1149,10 @@ async function startServer(): Promise<void> {
     let accountDeletionService:
       | InstanceType<typeof FirestoreAccountDeletionService>
       | undefined;
+    let authLifecycleClient:
+      | Awaited<ReturnType<typeof createFirebaseAdminAuthLifecycleClient>>
+      | undefined;
     if (profileReviewPersistence) {
-      let authLifecycleClient;
       let storageDeletionClient;
       if (adminConfig.target?.projectId) {
         try {
@@ -1188,6 +1199,9 @@ async function startServer(): Promise<void> {
     const adminOpsAdapter = profileReviewPersistence?.getAdminOperationsAdapter();
     if (adminOpsAdapter && accountDeletionService) {
       adminOpsAdapter.setAccountDeletionService(accountDeletionService);
+    }
+    if (adminOpsAdapter && authLifecycleClient) {
+      adminOpsAdapter.setAuthClient(authLifecycleClient);
     }
     const internalMaintenanceHandler = adminOpsAdapter
       ? createScheduledMaintenanceHandler({

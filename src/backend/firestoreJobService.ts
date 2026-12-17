@@ -27,7 +27,7 @@ import { encodeGeohash, isValidCoordinate } from '../domain/geohash.ts';
 import { calculateDistanceMeters, isActivityCompatible } from '../domain/eligibility.ts';
 import { isJobActivityAllowedForCategory } from '../domain/categories.ts';
 import { resolveJobOpenWindow, resolveMatchFee } from '../domain/fees.ts';
-import { createInitialMarketplaceState } from '../domain/seed.ts';
+import { ADOPTED_REGIONS, createInitialMarketplaceState } from '../domain/seed.ts';
 import { runWithContentionRetry } from '../lib/shardedCounters.ts';
 import type {
   ActivityType,
@@ -469,18 +469,38 @@ export class FirestoreJobService {
    */
   private async loadActiveCustomerReservationIds(customerId: string): Promise<string[]> {
     if (!customerId || !VALID_ID_REGEX.test(customerId)) return [];
-    const snap = await this.db
-      .collection('job_reservations')
-      .where('customerId', '==', customerId)
-      .limit(100)
-      .get();
+    const PAGE_SIZE = 250;
     const ids: string[] = [];
-    for (const d of snap.docs) {
-      const data = d.data();
-      if (data && data.status === 'ACTIVE' && VALID_ID_REGEX.test(d.id)) {
-        ids.push(d.id);
+    let cursorDocId: string | null = null;
+
+    while (true) {
+      let query = this.db
+        .collection('job_reservations')
+        .where('customerId', '==', customerId)
+        .orderBy('__name__', 'asc');
+      if (cursorDocId !== null) {
+        if (typeof query.startAfter !== 'function') break;
+        query = query.startAfter(cursorDocId);
       }
+      query = query.limit(PAGE_SIZE);
+      const snap = await query.get();
+      const docs = snap.docs ?? [];
+      if (docs.length === 0) break;
+
+      for (const d of docs) {
+        const data = d.data();
+        if (data && data.status === 'ACTIVE' && VALID_ID_REGEX.test(d.id)) {
+          ids.push(d.id);
+        }
+      }
+      if (docs.length < PAGE_SIZE) break;
+      const lastId = docs[docs.length - 1]?.id;
+      if (!lastId || lastId === cursorDocId || typeof query.startAfter !== 'function') {
+        break;
+      }
+      cursorDocId = lastId;
     }
+
     return ids;
   }
 
@@ -648,6 +668,44 @@ export class FirestoreJobService {
       lng = input.lng;
       geohash5 = encodeGeohash(lat, lng, 5);
       geohash6 = encodeGeohash(lat, lng, 6);
+    } else {
+      const regionSnap = await this.db.doc(`regions/${regionId}`).get();
+      const rd = regionSnap.exists ? regionSnap.data() : undefined;
+      const centerObj =
+        rd?.center && typeof rd.center === 'object'
+          ? (rd.center as Record<string, unknown>)
+          : null;
+      const docLat =
+        typeof centerObj?.lat === 'number'
+          ? centerObj.lat
+          : typeof rd?.centerLat === 'number'
+            ? rd.centerLat
+            : undefined;
+      const docLng =
+        typeof centerObj?.lng === 'number'
+          ? centerObj.lng
+          : typeof rd?.centerLng === 'number'
+            ? rd.centerLng
+            : undefined;
+      const fallbackSeedRegion = ADOPTED_REGIONS.find((r) => r.id === regionId);
+      const fallbackLat =
+        docLat !== undefined && Number.isFinite(docLat)
+          ? docLat
+          : fallbackSeedRegion?.center.lat;
+      const fallbackLng =
+        docLng !== undefined && Number.isFinite(docLng)
+          ? docLng
+          : fallbackSeedRegion?.center.lng;
+      if (
+        typeof fallbackLat === 'number' &&
+        typeof fallbackLng === 'number' &&
+        isValidCoordinate({ lat: fallbackLat, lng: fallbackLng })
+      ) {
+        lat = fallbackLat;
+        lng = fallbackLng;
+        geohash5 = encodeGeohash(lat, lng, 5);
+        geohash6 = encodeGeohash(lat, lng, 6);
+      }
     }
 
     const draftJobIdRaw = clampString(input.draftJobId, 128);
@@ -673,6 +731,7 @@ export class FirestoreJobService {
         regionId,
         title,
         description,
+        addressDetails: addressDetails ?? null,
         budgetText: budgetText ?? null,
         lat: lat ?? null,
         lng: lng ?? null,
@@ -3577,6 +3636,7 @@ export class FirestoreJobService {
           continue;
         }
         const job = this.deserializeJob(d.id, raw, nowIso);
+        delete job.addressDetails;
         const deserializedExpiryMs = Date.parse(job.expiresAt);
         if (!Number.isFinite(deserializedExpiryMs) || deserializedExpiryMs <= nowMs) {
           continue;

@@ -803,7 +803,7 @@ test('AUD-02..AUD-05: RBAC admin READs, nominee Founder Transfer pending visibil
 
     const reclassInit = await call('founder', 'POST', '/api/admin/reclassifications/initiate', {
       providerId: 'prov_aud_1',
-      targetProviderType: 'WORKSHOP',
+      targetProviderType: 'SERVICE_PROVIDER',
       targetActivityType: 'SERVICES',
       reason: 'Operates a physical workshop location.',
     });

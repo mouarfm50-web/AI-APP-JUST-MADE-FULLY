@@ -54,6 +54,10 @@ function labelPaymobStatus(status: ClientPaymobStatus, locale: Locale): string {
       return isAr ? 'ملغي' : 'Voided';
     case 'REFUNDED':
       return isAr ? 'مسترد' : 'Refunded';
+    case 'CANCELLED':
+      return isAr ? 'ملغي' : 'Cancelled';
+    case 'EXPIRED':
+      return isAr ? 'منتهي الصلاحية' : 'Expired';
   }
 }
 
@@ -63,9 +67,12 @@ function paymobStatusColor(status: ClientPaymobStatus): string {
       return 'text-[#15803D]';
     case 'PENDING':
       return 'text-[#B45309]';
+    case 'CANCELLED':
+      return 'text-stone-600';
     case 'FAILED':
     case 'VOIDED':
     case 'REFUNDED':
+    case 'EXPIRED':
       return 'text-[#B91C1C]';
   }
 }
@@ -94,6 +101,9 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
   const [paymentRail, setPaymentRail] = useState<'PAYMOB_SANDBOX' | 'LOCAL_SIM'>('PAYMOB_SANDBOX');
   const [formError, setFormError] = useState<string | null>(null);
   const [paymobConfig, setPaymobConfig] = useState<ClientPaymobConfig | null>(null);
+  const isLiveMode = paymobConfig
+    ? paymobConfig.mode === 'LIVE' || paymobConfig.sandboxMode === false
+    : false;
   const [paymobBusy, setPaymobBusy] = useState(false);
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [activeCheckout, setActiveCheckout] = useState<{
@@ -388,8 +398,8 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
               <p className="text-xs text-stone-500 mt-1 leading-relaxed">
                 {paymentRail === 'PAYMOB_SANDBOX'
                   ? isAr
-                    ? `بوابة Paymob مصر (وضع التجربة · الحد الأدنى ${state.settings.minTopUpEgp} ج.م). يُعتمد الشحن بعد التحقق من توقيع Webhook.`
-                    : `Paymob Egypt Intention API (Sandbox · min ${state.settings.minTopUpEgp} EGP). Credited strictly after HMAC-SHA512 webhook confirmation.`
+                    ? `بوابة Paymob مصر (${isLiveMode ? 'الوضع المباشر' : 'وضع التجربة'} · الحد الأدنى ${state.settings.minTopUpEgp} ج.م). يُعتمد الشحن بعد التحقق من توقيع Webhook.`
+                    : `Paymob Egypt Intention API (${isLiveMode ? 'Live' : 'Sandbox'} · min ${state.settings.minTopUpEgp} EGP). Credited strictly after HMAC-SHA512 webhook confirmation.`
                   : isAr
                   ? `محاكاة شحن محلي بمفتاح منع التكرار (الحد الأدنى ${state.settings.minTopUpEgp} ج.م) لاختبار تدفق المطابقات.`
                   : `Local simulated top-up with idempotency key (min ${state.settings.minTopUpEgp} EGP) for offline workflow testing.`}
@@ -414,7 +424,15 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
                 }`}
               >
                 <CreditCard className="w-3.5 h-3.5 text-[#0F766E] shrink-0" />
-                <span>{isAr ? 'Paymob (تجريبي)' : 'Paymob (Sandbox)'}</span>
+                <span>
+                  {isLiveMode
+                    ? isAr
+                      ? 'Paymob (مباشر)'
+                      : 'Paymob (Live)'
+                    : isAr
+                    ? 'Paymob (تجريبي)'
+                    : 'Paymob (Sandbox)'}
+                </span>
               </button>
               <button
                 type="button"
@@ -503,7 +521,11 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
             {paymentRail === 'PAYMOB_SANDBOX' && paymobConfig && !paymobConfig.configured && (
               <p className="text-xs text-[#B45309] bg-amber-50/80 border border-amber-200 rounded-lg px-3 py-2">
                 {isAr
-                  ? 'لم يتم ضبط مفاتيح Paymob التجريبية في أسرار الخادم بعد. أضف PAYMOB_SECRET_KEY و PAYMOB_PUBLIC_KEY و PAYMOB_HMAC_SECRET و PAYMOB_INTEGRATION_ID لتفعيل الدفع التجريبي، أو استخدم الشحن المحلي.'
+                  ? isLiveMode
+                    ? 'لم يتم ضبط مفاتيح Paymob المباشرة في أسرار الخادم بعد. أضف PAYMOB_SECRET_KEY و PAYMOB_PUBLIC_KEY و PAYMOB_HMAC_SECRET و PAYMOB_INTEGRATION_ID لتفعيل الدفع المباشر، أو استخدم الشحن المحلي.'
+                    : 'لم يتم ضبط مفاتيح Paymob التجريبية في أسرار الخادم بعد. أضف PAYMOB_SECRET_KEY و PAYMOB_PUBLIC_KEY و PAYMOB_HMAC_SECRET و PAYMOB_INTEGRATION_ID لتفعيل الدفع التجريبي، أو استخدم الشحن المحلي.'
+                  : isLiveMode
+                  ? 'Paymob Live credentials are not set in server secrets yet. Configure PAYMOB_SECRET_KEY, PAYMOB_PUBLIC_KEY, PAYMOB_HMAC_SECRET, and PAYMOB_INTEGRATION_ID, or switch to Local Demo Top-Up.'
                   : 'Paymob Sandbox credentials are not set in server secrets yet. Configure PAYMOB_SECRET_KEY, PAYMOB_PUBLIC_KEY, PAYMOB_HMAC_SECRET, and PAYMOB_INTEGRATION_ID, or switch to Local Demo Top-Up.'}
               </p>
             )}
@@ -543,7 +565,11 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
                   ? 'جاري تجهيز صفحة Paymob...'
                   : 'Preparing Paymob Checkout...'
                 : paymentRail === 'PAYMOB_SANDBOX'
-                ? isAr
+                ? isLiveMode
+                  ? isAr
+                    ? 'المتابعة للدفع عبر Paymob'
+                    : 'Proceed to Paymob Checkout'
+                  : isAr
                   ? 'المتابعة للدفع عبر Paymob (تجريبي)'
                   : 'Proceed to Paymob Checkout (Sandbox)'
                 : isAr

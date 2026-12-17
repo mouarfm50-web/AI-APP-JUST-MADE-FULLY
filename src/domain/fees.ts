@@ -89,20 +89,15 @@ export function resolveMatchFee(params: {
 }
 
 /**
- * Returns true ONLY for genuine category/parent overrides whose amount differs from
- * the active general default for that side, preventing default rows from leaking into
- * the "Custom Exceptions Only" list.
+ * Returns true ONLY for explicit category/parent fee override records, ensuring every
+ * configured custom exception remains visible and manageable even if its amount
+ * temporarily matches the current global default.
  */
 export function isCustomFeeException(
   cfg: MatchFeeConfig,
-  settings: Pick<PlatformSettings, 'defaultCustomerFeeEgp' | 'defaultProviderFeeEgp'>
+  _settings?: Pick<PlatformSettings, 'defaultCustomerFeeEgp' | 'defaultProviderFeeEgp'>
 ): boolean {
-  if (cfg.scope !== 'CATEGORY_OVERRIDE' && cfg.scope !== 'PARENT_OVERRIDE') {
-    return false;
-  }
-  const activeDefault =
-    cfg.side === 'CUSTOMER' ? settings.defaultCustomerFeeEgp : settings.defaultProviderFeeEgp;
-  return Math.round(cfg.amountEgp * 100) !== Math.round(activeDefault * 100);
+  return cfg.scope === 'CATEGORY_OVERRIDE' || cfg.scope === 'PARENT_OVERRIDE';
 }
 
 /**

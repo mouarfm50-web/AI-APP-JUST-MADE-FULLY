@@ -338,6 +338,7 @@ service cloud.firestore {
               'uid', 'email', 'phone', 'baseAddress', 'defaultAddress',
               'nationalIdFrontUrl', 'nationalIdBackUrl',
               'storefrontPhotoUrl', 'profilePhotoUrl', 'verificationDocUrl',
+              'suspensionReasonVisible', 'suspensionNoteInternal',
               'updatedAt'
             ]) &&
             isValidId(d.uid) &&
@@ -350,27 +351,44 @@ service cloud.firestore {
             (!('storefrontPhotoUrl' in d) || isValidOwnedMediaPath(d.storefrontPhotoUrl, 'storefront')) &&
             (!('profilePhotoUrl' in d) || isValidOwnedMediaPath(d.profilePhotoUrl, 'profile')) &&
             (!('verificationDocUrl' in d) || isValidOwnedMediaPath(d.verificationDocUrl, '(kyc|profile)')) &&
+            (!('suspensionReasonVisible' in d) || d.suspensionReasonVisible == null || (d.suspensionReasonVisible is string && d.suspensionReasonVisible.size() <= 300)) &&
+            (!('suspensionNoteInternal' in d) || d.suspensionNoteInternal == null || (d.suspensionNoteInternal is string && d.suspensionNoteInternal.size() <= 500)) &&
             d.updatedAt is timestamp;
         }
 
         allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || canReviewProfiles());
         allow list: if false;
         allow create: if isValidId(userId) && isValidId(docId) && isVerified() &&
-          ((isOwner(userId) && isActiveAccount()) || isFullAdmin()) &&
+          (
+            (isOwner(userId) && isActiveAccount() &&
+              !('suspensionReasonVisible' in request.resource.data) &&
+              !('suspensionNoteInternal' in request.resource.data)) ||
+            isFullAdmin()
+          ) &&
           isValidUserPrivateInfo(request.resource.data) &&
           request.resource.data.uid == userId &&
           request.resource.data.updatedAt == request.time;
         allow update: if isValidId(userId) && isValidId(docId) && isVerified() &&
-          ((isOwner(userId) && isActiveAccount()) || isFullAdmin()) &&
           isValidUserPrivateInfo(request.resource.data) &&
           request.resource.data.uid == resource.data.uid &&
           request.resource.data.updatedAt == request.time &&
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'email', 'phone', 'baseAddress', 'defaultAddress',
-            'nationalIdFrontUrl', 'nationalIdBackUrl',
-            'storefrontPhotoUrl', 'profilePhotoUrl', 'verificationDocUrl',
-            'updatedAt'
-          ]);
+          (
+            (isOwner(userId) && isActiveAccount() &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'email', 'phone', 'baseAddress', 'defaultAddress',
+                'nationalIdFrontUrl', 'nationalIdBackUrl',
+                'storefrontPhotoUrl', 'profilePhotoUrl', 'verificationDocUrl',
+                'updatedAt'
+              ])) ||
+            (isFullAdmin() &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'email', 'phone', 'baseAddress', 'defaultAddress',
+                'nationalIdFrontUrl', 'nationalIdBackUrl',
+                'storefrontPhotoUrl', 'profilePhotoUrl', 'verificationDocUrl',
+                'suspensionReasonVisible', 'suspensionNoteInternal',
+                'updatedAt'
+              ]))
+          );
         allow delete: if false;
       }
 
@@ -446,24 +464,15 @@ service cloud.firestore {
           d.updatedAt is timestamp;
       }
 
-      function isOpenJobUnexpired(d) {
-        return d.status == 'OPEN' &&
-          'expiresAt' in d &&
-          d.expiresAt is timestamp &&
-          d.expiresAt > request.time;
-      }
-
-      // SECURITY (P1-04): Direct OPEN job reads are restricted to the job owner,
-      // active KYC-approved providers (only for strictly unexpired OPEN jobs),
-      // or fully authorized platform administrators.
+      // SECURITY (MED-02): Direct job reads are restricted exclusively to the job owner
+      // or fully authorized platform administrators. Providers discover sanitized OPEN jobs
+      // strictly through trusted backend `GET /api/jobs/open` (without private addressDetails).
       allow get: if isValidId(jobId) && isSignedIn() && (
         resource.data.customerId == request.auth.uid ||
-        (isOpenJobUnexpired(resource.data) && isActiveApprovedProvider()) ||
         isFullAdmin()
       );
       allow list: if isSignedIn() && (
         resource.data.customerId == request.auth.uid ||
-        (isOpenJobUnexpired(resource.data) && isActiveApprovedProvider()) ||
         isFullAdmin()
       );
       // SECURITY: Clients may ONLY create DRAFT jobs with zero fees.

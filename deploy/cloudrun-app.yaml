@@ -76,6 +76,11 @@ spec:
             # Controls strict CORS allowlist and HSTS emission; never use '*' or an unreplaced placeholder.
             - name: APP_URL
               value: "<PUBLIC_APP_URL>"
+            # Required for Cloud Scheduler -> /api/internal/maintenance/run OIDC verification:
+            - name: MAINTENANCE_OIDC_AUDIENCE
+              value: "<MAINTENANCE_OIDC_AUDIENCE>"
+            - name: MAINTENANCE_OIDC_SERVICE_ACCOUNT_EMAIL
+              value: "<MAINTENANCE_OIDC_SERVICE_ACCOUNT_EMAIL>"
             # Optional: comma-separated additional trusted HTTPS origins for CORS (never '*').
             # - name: CORS_ALLOWED_ORIGINS
             #   value: "https://<secondary-domain>"

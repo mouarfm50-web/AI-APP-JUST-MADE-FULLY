@@ -86,6 +86,12 @@ interface CustomerWorkspaceProps {
   onRefreshCloudState?: () => Promise<void> | void;
   onSignOut?: () => Promise<void> | void;
   onSignInRequested?: () => Promise<void> | void;
+  onSaveContactProfile?: (payload: {
+    displayName: string;
+    phone: string;
+    regionId?: string;
+    defaultAddress?: string | null;
+  }) => Promise<boolean> | boolean | void;
   onTopUp: (amountEgp: number, idempotencyKey: string) => void;
   onOpenMatch: (match: MatchRecord) => void;
 }
@@ -110,10 +116,12 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
   onRefreshCloudState,
   onSignOut,
   onSignInRequested,
+  onSaveContactProfile,
   onTopUp,
   onOpenMatch,
 }) => {
   const isAr = locale === 'ar';
+  const isViewingSignedInCustomer = Boolean(signedInUid && customer.id === signedInUid);
   const activeCategories = useMemo(
     () => filterActiveCategoriesForSelection(state.categories),
     [state.categories]
@@ -135,6 +143,8 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
     'idle' | 'loading' | 'success' | 'denied' | 'unsupported' | 'error'
   >('idle');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isSavingContact, setIsSavingContact] = useState(false);
+  const [contactNotice, setContactNotice] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<'ALL' | JobStatus>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [jobsPageSize, setJobsPageSize] = useState(25);
@@ -145,6 +155,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
     | null
   >(null);
   const lastCustomerIdRef = useRef<string>(customer.id);
+  const contactDirtyRef = useRef<boolean>(false);
 
   const categoryMap = useMemo(
     () => new Map(state.categories.map((c) => [c.id, c])),
@@ -167,10 +178,12 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
     [state.reservations]
   );
 
-  // Sync customer profile auto-fill ONLY when switching active customer persona (preserves user edits on validation errors)
+  // Sync customer profile auto-fill when switching persona OR when cloud hydration fills empty fields cleanly
   useEffect(() => {
-    if (lastCustomerIdRef.current !== customer.id) {
+    const switchedCustomer = lastCustomerIdRef.current !== customer.id;
+    if (switchedCustomer) {
       lastCustomerIdRef.current = customer.id;
+      contactDirtyRef.current = false;
       setRegionId(customer.regionId || state.regions[0]?.id || 'reg_maadi');
       setContactName(isAr ? customer.fullNameAr : customer.fullNameEn);
       setContactPhone(customer.phone || '');
@@ -179,6 +192,15 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
       setGpsStatus('idle');
       setJobsPageSize(25);
       setFormError(null);
+      setContactNotice(null);
+      return;
+    }
+    if (!contactDirtyRef.current) {
+      setContactName(isAr ? customer.fullNameAr : customer.fullNameEn);
+      setContactPhone(customer.phone || '');
+      if (!addressDetails && customer.defaultAddress) {
+        setAddressDetails(customer.defaultAddress);
+      }
     }
   }, [
     customer.id,
@@ -189,6 +211,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
     customer.defaultAddress,
     state.regions,
     isAr,
+    addressDetails,
   ]);
 
   // Keep selected category pointed at an active category for new requests
@@ -222,6 +245,18 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
       }),
     [customer.id, state.ledgers, state.reservations, state.promotionCredits, nowIso]
   );
+
+  const effectiveWallet = useMemo(() => {
+    if (isViewingSignedInCustomer && cloudWalletBalance) {
+      return {
+        ...wallet,
+        availableBalanceEgp: cloudWalletBalance.availableBalance,
+        reservedBalanceEgp: cloudWalletBalance.reservedBalance,
+        bookBalanceEgp: cloudWalletBalance.bookBalance,
+      };
+    }
+    return wallet;
+  }, [wallet, isViewingSignedInCustomer, cloudWalletBalance]);
 
   const previewSnapshot = useMemo(() => {
     if (!selectedCategory) return null;
@@ -376,6 +411,50 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
     }
   };
 
+  const isValidContactPhone = (rawPhone: string): boolean => {
+    const compact = rawPhone.trim().replace(/[\s\-().]/g, '');
+    return /^(\+?20|0)?1[0125][0-9]{8}$/.test(compact) || /^\+?[0-9]{8,15}$/.test(compact);
+  };
+
+  const handleSaveContactDetails = async (): Promise<boolean> => {
+    if (!onSaveContactProfile || isSavingContact) return true;
+    const cleanName = contactName.trim();
+    const cleanPhone = contactPhone.trim();
+    if (cleanName.length < 2) {
+      setFormError(
+        isAr ? 'يجب كتابة الاسم (حرفين على الأقل).' : 'Please enter your name (at least 2 characters).'
+      );
+      return false;
+    }
+    if (!isValidContactPhone(cleanPhone)) {
+      setFormError(
+        isAr
+          ? 'يرجى إدخال رقم موبايل صحيح (مثل 01012345678).'
+          : 'Please enter a valid mobile phone number (e.g. 01012345678).'
+      );
+      return false;
+    }
+    setFormError(null);
+    setContactNotice(null);
+    setIsSavingContact(true);
+    try {
+      const ok = await onSaveContactProfile({
+        displayName: cleanName,
+        phone: cleanPhone,
+        regionId,
+        defaultAddress: addressDetails.trim() || null,
+      });
+      if (ok !== false) {
+        contactDirtyRef.current = false;
+        setContactNotice(isAr ? 'تم حفظ بيانات التواصل.' : 'Contact details saved.');
+        return true;
+      }
+      return false;
+    } finally {
+      setIsSavingContact(false);
+    }
+  };
+
   const handleSubmit = async (publishImmediately: boolean) => {
     if (isSubmitting) return;
     setFormError(null);
@@ -395,6 +474,14 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
       );
       return;
     }
+    if (contactName.trim().length < 2 || !isValidContactPhone(contactPhone)) {
+      setFormError(
+        isAr
+          ? 'يرجى إدخال الاسم ورقم موبايل صحيح ليظهر لمقدم الخدمة عند المطابقة.'
+          : 'Please enter your name and a valid mobile phone number for post-match contact.'
+      );
+      return;
+    }
     if (title.trim().length < 3 || description.trim().length < 5 || addressDetails.trim().length < 3) {
       setFormError(
         isAr
@@ -403,13 +490,22 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
       );
       return;
     }
-    if (publishImmediately && wallet.availableBalanceEgp < promoPreview.netDueEgp) {
+    if (publishImmediately && effectiveWallet.availableBalanceEgp < promoPreview.netDueEgp) {
       setFormError(
         isAr
           ? 'الرصيد المتاح لا يكفي لحجز رسوم النشر. يمكنك حفظ الطلب كمسودة أو شحن المحفظة أولاً.'
           : 'Available balance is too low to reserve the publish fee. Save as draft or top up your wallet first.'
       );
       return;
+    }
+    const currentServerName = isAr ? customer.fullNameAr : customer.fullNameEn;
+    const contactChanged =
+      contactDirtyRef.current ||
+      contactPhone.trim() !== (customer.phone || '').trim() ||
+      contactName.trim() !== currentServerName.trim();
+    if (contactChanged && onSaveContactProfile) {
+      const saved = await handleSaveContactDetails();
+      if (!saved) return;
     }
     const targetCoords = gpsCoords ?? selectedRegion.center;
     setIsSubmitting(true);
@@ -548,14 +644,14 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
           <span>
             {isAr ? 'الرصيد المتاح' : 'Available'}:{' '}
             <strong className="font-mono-num text-[#14171A]">
-              {formatEgp(wallet.availableBalanceEgp, locale)}
+              {formatEgp(effectiveWallet.availableBalanceEgp, locale)}
             </strong>
           </span>
           <span aria-hidden="true">·</span>
           <span>
             {isAr ? 'المحجوز' : 'Reserved'}:{' '}
             <strong className="font-mono-num text-[#B45309]">
-              {formatEgp(wallet.reservedBalanceEgp, locale)}
+              {formatEgp(effectiveWallet.reservedBalanceEgp, locale)}
             </strong>
           </span>
           {activeCustomerGifts.length > 0 && (
@@ -680,44 +776,82 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
               )}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label
-                  htmlFor="job-contact-name"
-                  className="block text-xs font-semibold text-stone-700 mb-1.5"
-                >
-                  {isAr ? 'الاسم (من حسابك)' : 'Your Name (Prefilled)'}
-                </label>
-                <input
-                  id="job-contact-name"
-                  data-testid="job-contact-name-input"
-                  type="text"
-                  value={contactName}
-                  onChange={(e) => setContactName(e.target.value)}
-                  disabled={isSuspended}
-                  className="w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
-                />
-              </div>
+            <div className="space-y-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label
+                    htmlFor="job-contact-name"
+                    className="block text-xs font-semibold text-stone-700 mb-1.5"
+                  >
+                    {isAr ? 'الاسم (من حسابك)' : 'Your Name (Prefilled)'}
+                  </label>
+                  <input
+                    id="job-contact-name"
+                    data-testid="job-contact-name-input"
+                    type="text"
+                    value={contactName}
+                    onChange={(e) => {
+                      contactDirtyRef.current = true;
+                      setContactNotice(null);
+                      setContactName(e.target.value);
+                    }}
+                    disabled={isSuspended}
+                    className="w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
+                  />
+                </div>
 
-              <div>
-                <label
-                  htmlFor="job-contact-phone"
-                  className="block text-xs font-semibold text-stone-700 mb-1.5"
-                >
-                  {isAr ? 'رقم الموبايل (من حسابك)' : 'Mobile Phone (Prefilled)'}
-                </label>
-                <input
-                  id="job-contact-phone"
-                  data-testid="job-contact-phone-input"
-                  type="tel"
-                  dir="ltr"
-                  value={contactPhone}
-                  onChange={(e) => setContactPhone(e.target.value)}
-                  disabled={isSuspended}
-                  placeholder="01012345678"
-                  className="w-full min-h-[40px] px-3 py-2 text-sm font-mono-num bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
-                />
+                <div>
+                  <label
+                    htmlFor="job-contact-phone"
+                    className="block text-xs font-semibold text-stone-700 mb-1.5"
+                  >
+                    {isAr ? 'رقم الموبايل (من حسابك)' : 'Mobile Phone (Prefilled)'}
+                  </label>
+                  <input
+                    id="job-contact-phone"
+                    data-testid="job-contact-phone-input"
+                    type="tel"
+                    dir="ltr"
+                    value={contactPhone}
+                    onChange={(e) => {
+                      contactDirtyRef.current = true;
+                      setContactNotice(null);
+                      setContactPhone(e.target.value);
+                    }}
+                    disabled={isSuspended}
+                    placeholder="01012345678"
+                    className="w-full min-h-[40px] px-3 py-2 text-sm font-mono-num bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
+                  />
+                </div>
               </div>
+              {onSaveContactProfile && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-stone-500">
+                    {contactNotice ? (
+                      <span className="text-[#15803D] font-semibold">{contactNotice}</span>
+                    ) : isAr ? (
+                      'يُستخدم هذا الرقم لإتمام التواصل بعد المطابقة.'
+                    ) : (
+                      'Used to coordinate after a provider accepts your job.'
+                    )}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="save-contact-profile-btn"
+                    disabled={isSuspended || isSavingContact}
+                    onClick={() => void handleSaveContactDetails()}
+                    className="min-h-[30px] px-2.5 py-1 text-[11px] font-semibold text-[#0F766E] bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg disabled:opacity-50"
+                  >
+                    {isSavingContact
+                      ? isAr
+                        ? 'جاري الحفظ...'
+                        : 'Saving...'
+                      : isAr
+                        ? 'حفظ بيانات التواصل'
+                        : 'Save Contact Info'}
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -973,31 +1107,44 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                     {previewSnapshot.openWindowMinutes} {isAr ? 'دقيقة' : 'min'}
                   </dd>
                 </div>
-                <div className="py-2.5 flex items-center justify-between gap-2">
-                  <dt className="text-stone-600">
-                    {isAr ? 'مقدمو الخدمة المؤهلون الآن' : 'Eligible Providers Nearby'}
-                  </dt>
-                  <dd
-                    data-testid="preview-eligible-count"
-                    className={`font-mono-num font-bold ${
-                      eligibleProvidersPreview.length > 0 ? 'text-[#15803D]' : 'text-[#B45309]'
-                    }`}
-                  >
-                    {eligibleProvidersPreview.length}
-                  </dd>
-                </div>
+                {!isViewingSignedInCustomer && (
+                  <div className="py-2.5 flex items-center justify-between gap-2">
+                    <dt className="text-stone-600">
+                      {isAr ? 'مقدمو الخدمة المؤهلون الآن' : 'Eligible Providers Nearby'}
+                    </dt>
+                    <dd
+                      data-testid="preview-eligible-count"
+                      className={`font-mono-num font-bold ${
+                        eligibleProvidersPreview.length > 0 ? 'text-[#15803D]' : 'text-[#B45309]'
+                      }`}
+                    >
+                      {eligibleProvidersPreview.length}
+                    </dd>
+                  </div>
+                )}
               </dl>
             )}
 
-            {eligibleProvidersPreview.length === 0 && (
-              <div className="p-3.5 rounded-lg bg-amber-50/70 border border-amber-200 text-xs text-stone-700 leading-relaxed">
+            {isViewingSignedInCustomer ? (
+              <div
+                data-testid="cloud-matching-notice"
+                className="p-3.5 rounded-lg bg-stone-50 border border-stone-200 text-xs text-stone-700 leading-relaxed"
+              >
                 {isAr
-                  ? 'تنبيه: لا يوجد حالياً مقدمو خدمة متاحون ومؤهلون في هذه الفئة والمنطقة. عند النشر سينتهي الطلب تلقائياً ويُعاد فك الحجز المالي فوراً بدون أي خصم.'
-                  : 'Notice: Zero eligible providers currently match this category & region. Publishing will immediately expire the request and release your reservation at 0 EGP cost.'}
+                  ? 'عند النشر يقوم الخادم بالتحقق الفوري من مقدمي الخدمة المتاحين والقريبين وإشعارهم بطلبك. في حال عدم توفر مقدم خدمة مؤهل يُفك الحجز المالي تلقائياً بدون أي خصم.'
+                  : 'Upon publishing, the server queries live verified providers near your pinned location and notifies matches immediately. If none are eligible, your fee reservation is released at 0 EGP cost.'}
               </div>
+            ) : (
+              eligibleProvidersPreview.length === 0 && (
+                <div className="p-3.5 rounded-lg bg-amber-50/70 border border-amber-200 text-xs text-stone-700 leading-relaxed">
+                  {isAr
+                    ? 'تنبيه: لا يوجد حالياً مقدمو خدمة متاحون ومؤهلون في هذه الفئة والمنطقة. عند النشر سينتهي الطلب تلقائياً ويُعاد فك الحجز المالي فوراً بدون أي خصم.'
+                    : 'Notice: Zero eligible providers currently match this category & region. Publishing will immediately expire the request and release your reservation at 0 EGP cost.'}
+                </div>
+              )
             )}
 
-            {wallet.availableBalanceEgp < promoPreview.netDueEgp && (
+            {effectiveWallet.availableBalanceEgp < promoPreview.netDueEgp && (
               <div className="p-3.5 rounded-lg bg-red-50/70 border border-red-200 space-y-2.5">
                 <p className="text-xs text-[#B91C1C]">
                   {isAr

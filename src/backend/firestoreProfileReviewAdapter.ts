@@ -745,6 +745,7 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
     bootstrapPolicy?: FounderBootstrapPolicy;
     lookupTargetAuthUser?: TargetAuthStatusLookup;
     lookupTargetByEmail?: TargetEmailToUidLookup;
+    authClient?: { revokeRefreshTokens(uid: string): Promise<unknown> };
   }) {
     this.db = options.db;
     this.toTimestamp = options.toTimestamp ?? ((iso) => new Date(iso));
@@ -753,6 +754,7 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
     this.adminOpsAdapter = new FirestoreAdminOperationsAdapter({
       db: this.db,
       toTimestamp: this.toTimestamp,
+      authClient: options.authClient,
     });
     this.founderOwnershipService = new FirestoreFounderOwnershipService({
       db: this.db,
@@ -760,7 +762,7 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
     });
   }
 
-  getAdminOperationsAdapter(): FirestoreAdminOperationsBackend {
+  getAdminOperationsAdapter(): FirestoreAdminOperationsAdapter {
     return this.adminOpsAdapter;
   }
 

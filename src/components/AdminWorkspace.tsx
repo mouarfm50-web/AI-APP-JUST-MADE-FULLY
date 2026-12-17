@@ -102,6 +102,7 @@ interface AdminWorkspaceProps {
     email: string;
     emailVerified: boolean;
     adminRole: AdminRole | null;
+    canBootstrapFounder?: boolean;
   } | null;
   cloudProfileRefreshNonce?: number;
   onRefreshCloudRole?: () => Promise<void> | void;
@@ -374,13 +375,13 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
 
   // Global Default Fees + Custom Exception Form state
   const [defaultCustFeeInput, setDefaultCustFeeInput] = useState(
-    String(state.settings.defaultCustomerFeeEgp ?? 15)
+    String(state.settings.defaultCustomerFeeEgp ?? 20)
   );
   const [defaultProvFeeInput, setDefaultProvFeeInput] = useState(
-    String(state.settings.defaultProviderFeeEgp ?? 25)
+    String(state.settings.defaultProviderFeeEgp ?? 20)
   );
   const [defaultCommFeeInput, setDefaultCommFeeInput] = useState(
-    String(state.settings.defaultCommercialFeeEgp ?? 25)
+    String(state.settings.defaultCommercialFeeEgp ?? 20)
   );
   const [showAddExceptionForm, setShowAddExceptionForm] = useState(false);
   const [feeSide, setFeeSide] = useState<FeeSide>('CUSTOMER');
@@ -454,13 +455,13 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   const [payCfgBusy, setPayCfgBusy] = useState(false);
 
   const authoritativeDefaultCustomerFee =
-    cloudOverview?.settings?.defaultCustomerFeeEgp ?? state.settings.defaultCustomerFeeEgp ?? 15;
+    cloudOverview?.settings?.defaultCustomerFeeEgp ?? state.settings.defaultCustomerFeeEgp ?? 20;
   const authoritativeDefaultProviderFee =
-    cloudOverview?.settings?.defaultProviderFeeEgp ?? state.settings.defaultProviderFeeEgp ?? 25;
+    cloudOverview?.settings?.defaultProviderFeeEgp ?? state.settings.defaultProviderFeeEgp ?? 20;
   const authoritativeDefaultCommercialFee =
     cloudOverview?.settings?.defaultCommercialFeeEgp ??
     state.settings.defaultCommercialFeeEgp ??
-    25;
+    20;
 
   useEffect(() => {
     setOpenWinInput(
@@ -780,12 +781,14 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
 
   const kpis = useMemo(() => {
     if (isFullCloudAdmin && cloudOverview) {
-      const suspendedCount = cloudAccounts
-        ? cloudAccounts.filter((a) => a.accountStatus === 'SUSPENDED').length
-        : 0;
+      const suspendedCount =
+        cloudOverview.counts.suspendedAccounts ??
+        (cloudAccounts
+          ? cloudAccounts.filter((a) => a.accountStatus === 'SUSPENDED').length
+          : 0);
       return {
         openJobs: cloudOverview.counts.openJobs,
-        matchedJobs: cloudOverview.counts.accounts,
+        matchedJobs: cloudOverview.counts.completedMatches ?? 0,
         pendingKyc: cloudPendingCount ?? 0,
         suspendedAccounts: suspendedCount,
       };
@@ -1348,7 +1351,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
       )}
 
       {/* Quick prompt when Google user is signed in on cloud but Founder role is not initialized yet */}
-      {cloudAccount?.emailVerified && !cloudAccount.adminRole && effectiveTab !== 'roles' && isSuperAdmin && (
+      {cloudAccount?.emailVerified && !cloudAccount.adminRole && cloudAccount.canBootstrapFounder === true && effectiveTab !== 'roles' && isSuperAdmin && (
         <div className="bg-teal-50/70 border border-teal-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
           <p className="text-xs text-[#14171A] font-medium">
             {isAr
@@ -1979,7 +1982,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                   id="set-open-win"
                   type="number"
                   inputMode="numeric"
-                  min={1}
+                  min={5}
                   max={1440}
                   value={openWinInput}
                   onChange={(e) => setOpenWinInput(e.target.value)}

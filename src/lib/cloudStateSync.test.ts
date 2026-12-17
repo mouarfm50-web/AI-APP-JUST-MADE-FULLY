@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createInitialMarketplaceState } from '../domain/seed.ts';
 import {
   applyCloudAccountProfileIntoMarketplace,
+  buildCustomerProfileFromAuth,
   mergeCloudAccountStateIntoMarketplace,
   upsertSignedInUserInState,
 } from './cloudStateSync.ts';
@@ -202,5 +203,94 @@ test('applyCloudAccountProfileIntoMarketplace immediately updates provider isAva
     },
   });
   assert.equal(offlineState.providers.find((p) => p.id === uid)?.isAvailable, false);
+});
+
+test('mergeCloudAccountStateIntoMarketplace hydrates kycTasks and buildCustomerProfileFromAuth respects preferServerDisplayName', () => {
+  const initial = createInitialMarketplaceState();
+  const uid = 'firebase_uid_kyc_tasks';
+
+  const merged = mergeCloudAccountStateIntoMarketplace(initial, {
+    account: {
+      uid,
+      email: 'prov@sanayee.app',
+      displayName: 'Saved Server Name',
+      phone: '01012345678',
+      regionId: 'reg_maadi',
+      role: 'PROVIDER',
+      accountStatus: 'ACTIVE',
+      suspensionReasonVisible: null,
+      profileReviewStatus: 'APPROVED',
+      kycStatus: 'PENDING_REVIEW',
+      kycRejectionReason: 'Please re-upload National ID back',
+      reviewRound: 2,
+      reviewVersion: 3,
+      customerEnabled: true,
+      providerEnabled: true,
+      adminRole: null,
+      createdAt: '2026-12-14T10:00:00.000Z',
+      updatedAt: '2026-12-14T10:05:00.000Z',
+      providerProfile: {
+        id: uid,
+        displayName: 'Saved Server Name',
+        phone: '01012345678',
+        providerType: 'CRAFTSMAN',
+        activityType: 'SERVICES',
+        primaryCategoryId: 'cat_plumbing',
+        secondaryCategoryIds: [],
+        workRegionIds: ['reg_maadi'],
+        baseAddress: 'Maadi',
+        lat: 29.96,
+        lng: 31.25,
+        customMatchRadiusMeters: 2500,
+        isAvailable: false,
+        kycStatus: 'PENDING_REVIEW',
+        kycRejectionReason: 'Please re-upload National ID back',
+        reviewRound: 2,
+        reviewVersion: 3,
+        nationalIdFrontUrl: 'users/test/kyc/front.jpg',
+        nationalIdBackUrl: 'users/test/kyc/back.jpg',
+        storefrontPhotoUrl: null,
+      },
+      wallet: {
+        bookBalance: 0,
+        reservedBalance: 0,
+        availableBalance: 0,
+      },
+    },
+    ledgers: [],
+    reservations: [],
+    jobs: [],
+    matches: [],
+    promotions: [],
+    kycTasks: [
+      {
+        id: 'kyc_task_cloud_1',
+        providerId: uid,
+        reviewRound: 2,
+        status: 'OPEN',
+        requestedFields: {
+          national_id_back_url: 'National ID back is blurry',
+        },
+        adminNote: 'Please re-upload clearly',
+        createdAt: '2026-12-14T10:05:00.000Z',
+        resolvedAt: null,
+      },
+    ],
+  });
+
+  assert.ok(merged.kycTasks.some((t) => t.id === 'kyc_task_cloud_1' && t.providerId === uid));
+
+  const existingCust = merged.customers.find((c) => c.id === uid);
+  const preservedServerName = buildCustomerProfileFromAuth({
+    uid,
+    email: 'prov@sanayee.app',
+    displayName: 'Saved Server Name',
+    existing: existingCust
+      ? { ...existingCust, fullNameAr: 'Old Auth Name', fullNameEn: 'Old Auth Name' }
+      : undefined,
+    preferServerDisplayName: true,
+  });
+  assert.equal(preservedServerName.fullNameEn, 'Saved Server Name');
+  assert.equal(preservedServerName.fullNameAr, 'Saved Server Name');
 });
 

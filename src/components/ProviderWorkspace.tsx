@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, Crosshair, Loader2, MapPin, MessageSquare, ShieldAlert, Star } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { CheckCircle2, Crosshair, Loader2, MapPin, MessageSquare, RefreshCw, ShieldAlert, Star } from 'lucide-react';
 import {
   computeWalletSummary,
   findEligibleJobsForProvider,
@@ -52,6 +52,7 @@ interface ProviderWorkspaceProps {
     nationalIdFrontUrl?: string;
     nationalIdBackUrl?: string;
     storefrontPhotoUrl?: string;
+    resubmitForReview?: boolean;
   }) => Promise<boolean | void> | void;
   onHandleCorrection: (
     mode: 'SAVE' | 'RESUBMIT',
@@ -60,8 +61,9 @@ interface ProviderWorkspaceProps {
       baseLocation?: { lat: number; lng: number };
       nationalIdFrontUrl?: string;
       nationalIdBackUrl?: string;
+      storefrontPhotoUrl?: string;
     }
-  ) => void;
+  ) => Promise<boolean | void> | void;
   onSubmitCategoryRequest: (payload: {
     requestType: CategoryRequestType;
     targetCategoryId: string;
@@ -147,12 +149,25 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
 
   const [profileSubTab, setProfileSubTab] = useState<ProviderProfileSubTab>('area');
 
-  // Guided Correction form state (re-synced when provider changes)
+  // Guided Correction & Rejected KYC Re-submission state (re-synced when provider changes)
   const [corrAddress, setCorrAddress] = useState(provider.baseLocationAddress);
   const [corrFrontUrl, setCorrFrontUrl] = useState(provider.nationalIdFrontUrl);
   const [corrBackUrl, setCorrBackUrl] = useState(provider.nationalIdBackUrl);
+  const [corrStorefrontUrl, setCorrStorefrontUrl] = useState(provider.storefrontPhotoUrl ?? '');
   const [corrLat, setCorrLat] = useState(String(provider.baseLocation.lat));
   const [corrLng, setCorrLng] = useState(String(provider.baseLocation.lng));
+  const [isCorrectionBusy, setIsCorrectionBusy] = useState(false);
+  const [corrError, setCorrError] = useState<string | null>(null);
+
+  // Staged radius slider + approved KYC doc re-verification mode
+  const [draftRadius, setDraftRadius] = useState<number>(provider.customMatchRadiusMeters);
+  const [kycDocEditMode, setKycDocEditMode] = useState<boolean>(false);
+  const [stagedFrontUrl, setStagedFrontUrl] = useState<string>(provider.nationalIdFrontUrl);
+  const [stagedBackUrl, setStagedBackUrl] = useState<string>(provider.nationalIdBackUrl);
+  const [stagedStorefrontUrl, setStagedStorefrontUrl] = useState<string>(provider.storefrontPhotoUrl ?? '');
+  const [isSubmittingKycDocs, setIsSubmittingKycDocs] = useState<boolean>(false);
+  const [reclassStorefrontByReq, setReclassStorefrontByReq] = useState<Record<string, string>>({});
+  const [isRefreshingFeed, setIsRefreshingFeed] = useState<boolean>(false);
 
   // Primary Category Change state
   const [primaryTargetCatId, setPrimaryTargetCatId] = useState<string>('');
@@ -243,8 +258,15 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
     setCorrAddress(provider.baseLocationAddress);
     setCorrFrontUrl(provider.nationalIdFrontUrl);
     setCorrBackUrl(provider.nationalIdBackUrl);
+    setCorrStorefrontUrl(provider.storefrontPhotoUrl ?? '');
     setCorrLat(String(provider.baseLocation.lat));
     setCorrLng(String(provider.baseLocation.lng));
+    setCorrError(null);
+    setDraftRadius(provider.customMatchRadiusMeters);
+    setStagedFrontUrl(provider.nationalIdFrontUrl);
+    setStagedBackUrl(provider.nationalIdBackUrl);
+    setStagedStorefrontUrl(provider.storefrontPhotoUrl ?? '');
+    setKycDocEditMode(false);
     setStorefrontUrl(provider.storefrontPhotoUrl ?? '');
     setPrimaryError(null);
     setSecondaryError(null);
@@ -252,12 +274,14 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
   }, [
     provider.id,
     provider.reviewRound,
+    provider.kycStatus,
     provider.baseLocationAddress,
     provider.nationalIdFrontUrl,
     provider.nationalIdBackUrl,
     provider.baseLocation.lat,
     provider.baseLocation.lng,
     provider.storefrontPhotoUrl,
+    provider.customMatchRadiusMeters,
   ]);
 
   const availablePrimaryTargets = useMemo(
@@ -305,6 +329,18 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
     [provider.id, state.ledgers, state.reservations, state.promotionCredits, nowIso]
   );
 
+  const effectiveWallet = useMemo(() => {
+    if (isViewingSignedInProvider && cloudWalletBalance) {
+      return {
+        ...wallet,
+        bookBalanceEgp: cloudWalletBalance.bookBalance,
+        reservedBalanceEgp: cloudWalletBalance.reservedBalance,
+        availableBalanceEgp: cloudWalletBalance.availableBalance,
+      };
+    }
+    return wallet;
+  }, [isViewingSignedInProvider, cloudWalletBalance, wallet]);
+
   const activeProviderGifts = useMemo(() => {
     return state.promotionCredits
       .filter((c) => {
@@ -343,7 +379,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
 
   const geoJobIndex = useMemo(() => buildGeoSpatialJobIndex(state.jobs), [state.jobs]);
 
-  // Spatial-partitioned O(local_cells) Live Broadcast Discovery Feed reusing computed wallet
+  // Spatial-partitioned O(local_cells) Live Broadcast Discovery Feed reusing effective wallet
   const feedItems = useMemo(
     () =>
       findEligibleJobsForProvider({
@@ -354,11 +390,46 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
         promotionCredits: state.promotionCredits,
         nowIso,
         nowMs,
-        walletSummary: wallet,
+        walletSummary: effectiveWallet,
         geoJobIndex,
       }),
-    [provider, state.jobs, state.ledgers, state.reservations, state.promotionCredits, nowIso, nowMs, wallet, geoJobIndex]
+    [provider, state.jobs, state.ledgers, state.reservations, state.promotionCredits, nowIso, nowMs, effectiveWallet, geoJobIndex]
   );
+
+  const handleRefreshFeed = useCallback(async () => {
+    if (!onRefreshCloudState || isRefreshingFeed) return;
+    setIsRefreshingFeed(true);
+    try {
+      await onRefreshCloudState();
+    } finally {
+      setIsRefreshingFeed(false);
+    }
+  }, [onRefreshCloudState, isRefreshingFeed]);
+
+  // Periodic visibility-gated 30s auto-refresh ONLY while viewing Live Job Feed as an APPROVED, AVAILABLE signed-in provider
+  useEffect(() => {
+    if (
+      activeTab !== 'feed' ||
+      !isViewingSignedInProvider ||
+      provider.kycStatus !== 'APPROVED' ||
+      !provider.isAvailable ||
+      !onRefreshCloudState
+    ) {
+      return;
+    }
+    const intervalId = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        void onRefreshCloudState();
+      }
+    }, 30_000);
+    return () => window.clearInterval(intervalId);
+  }, [
+    activeTab,
+    isViewingSignedInProvider,
+    provider.kycStatus,
+    provider.isAvailable,
+    onRefreshCloudState,
+  ]);
 
   const visibleFeedItems = useMemo(
     () => feedItems.slice(0, feedPageSize),
@@ -982,7 +1053,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
       )}
 
       {/* Guided KYC Correction Banner */}
-      {openCorrectionTask && (
+      {openCorrectionTask ? (
         <section
           data-testid="provider-correction-panel"
           className="bg-amber-50/80 border border-amber-300 rounded-xl p-5 space-y-4"
@@ -1032,7 +1103,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                       category="kyc"
                       docKey="national_id_front_url"
                       locale={locale}
-                      disabled={isSuspended}
+                      disabled={isSuspended || isCorrectionBusy}
                     />
                   )}
                   {fieldKey === 'national_id_back_url' && (
@@ -1044,7 +1115,19 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                       category="kyc"
                       docKey="national_id_back_url"
                       locale={locale}
-                      disabled={isSuspended}
+                      disabled={isSuspended || isCorrectionBusy}
+                    />
+                  )}
+                  {fieldKey === 'storefront_photo_url' && (
+                    <ImageUploadField
+                      id={`corr-${fieldKey}`}
+                      label={isAr ? 'صورة واجهة المحل / الورشة' : 'Storefront Photo'}
+                      value={corrStorefrontUrl}
+                      onChange={setCorrStorefrontUrl}
+                      category="storefront"
+                      docKey="storefront_photo_url"
+                      locale={locale}
+                      disabled={isSuspended || isCorrectionBusy}
                     />
                   )}
                   {fieldKey === 'base_location' && (
@@ -1085,71 +1168,309 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
           <div className="flex flex-wrap items-center gap-3">
             <button
               type="button"
-              onClick={() =>
-                onHandleCorrection('SAVE', {
-                  baseLocationAddress: corrAddress,
-                  baseLocation: { lat: Number(corrLat), lng: Number(corrLng) },
-                  nationalIdFrontUrl: corrFrontUrl,
-                  nationalIdBackUrl: corrBackUrl,
-                })
-              }
-              className="min-h-[38px] px-4 py-2 text-xs font-semibold text-stone-800 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg whitespace-nowrap"
+              disabled={isSuspended || isCorrectionBusy}
+              onClick={async () => {
+                if (isCorrectionBusy) return;
+                setIsCorrectionBusy(true);
+                try {
+                  await onHandleCorrection('SAVE', {
+                    baseLocationAddress: corrAddress,
+                    baseLocation: { lat: Number(corrLat), lng: Number(corrLng) },
+                    nationalIdFrontUrl: corrFrontUrl,
+                    nationalIdBackUrl: corrBackUrl,
+                    ...(corrStorefrontUrl ? { storefrontPhotoUrl: corrStorefrontUrl } : {}),
+                  });
+                } finally {
+                  setIsCorrectionBusy(false);
+                }
+              }}
+              className="min-h-[38px] px-4 py-2 text-xs font-semibold text-stone-800 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg disabled:opacity-40 whitespace-nowrap"
             >
               {isAr ? 'حفظ التعديلات كمسودة' : 'Save Correction Draft'}
             </button>
             <button
               type="button"
-              onClick={() =>
-                onHandleCorrection('RESUBMIT', {
-                  baseLocationAddress: corrAddress,
-                  baseLocation: { lat: Number(corrLat), lng: Number(corrLng) },
-                  nationalIdFrontUrl: corrFrontUrl,
-                  nationalIdBackUrl: corrBackUrl,
-                })
-              }
-              className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg whitespace-nowrap"
+              disabled={isSuspended || isCorrectionBusy}
+              onClick={async () => {
+                if (isCorrectionBusy) return;
+                setIsCorrectionBusy(true);
+                try {
+                  await onHandleCorrection('RESUBMIT', {
+                    baseLocationAddress: corrAddress,
+                    baseLocation: { lat: Number(corrLat), lng: Number(corrLng) },
+                    nationalIdFrontUrl: corrFrontUrl,
+                    nationalIdBackUrl: corrBackUrl,
+                    ...(corrStorefrontUrl ? { storefrontPhotoUrl: corrStorefrontUrl } : {}),
+                  });
+                } finally {
+                  setIsCorrectionBusy(false);
+                }
+              }}
+              className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 whitespace-nowrap"
             >
-              {isAr ? 'إعادة الإرسال للمراجعة' : 'Resubmit for Review'}
+              {isCorrectionBusy
+                ? isAr
+                  ? 'جاري الإرسال...'
+                  : 'Submitting...'
+                : isAr
+                ? 'إعادة الإرسال للمراجعة'
+                : 'Resubmit for Review'}
             </button>
           </div>
         </section>
-      )}
-
-      {/* Admin-Initiated Reclassification Confirmation Banner */}
-      {awaitingReclassRequests.map((req) => (
+      ) : provider.kycStatus === 'REJECTED' ? (
         <section
-          key={req.id}
-          className="bg-stone-50 border border-stone-300 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          data-testid="provider-rejected-kyc-panel"
+          className="bg-red-50/70 border border-red-200 rounded-xl p-5 space-y-4"
         >
           <div className="space-y-1">
-            <h3 className="text-sm font-bold text-[#14171A]">
+            <p className="text-xs font-mono-num text-[#B91C1C] font-semibold">
               {isAr
-                ? 'طلب إعادة تصنيف مقترح من إدارة المنصة'
-                : 'Admin-Initiated Reclassification Awaiting Confirmation'}
-            </h3>
-            <p className="text-xs text-stone-600">
-              {labelProviderType(req.targetProviderType, locale)} ·{' '}
-              {labelActivityType(req.targetActivityType, locale)} — {req.reason}
+                ? `ملف التوثيق مرفوض · الجولة ${provider.reviewRound}`
+                : `KYC Verification Rejected · Review Round ${provider.reviewRound}`}
             </p>
+            <h2 className="text-base font-bold text-[#14171A]">
+              {isAr
+                ? 'حدّث بياناتك ومستنداتك ثم أعد إرسال الطلب للمراجعة'
+                : 'Update Your Details & Documents, Then Resubmit for Review'}
+            </h2>
+            {provider.kycRejectionReason && (
+              <p className="text-xs text-[#B91C1C]">
+                {isAr ? 'سبب الرفض:' : 'Rejection reason:'} {provider.kycRejectionReason}
+              </p>
+            )}
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="bg-white border border-red-200 rounded-lg p-3.5 space-y-2 md:col-span-2">
+              <label htmlFor="rej-base-address" className="block text-xs font-bold text-[#14171A]">
+                {isAr ? 'العنوان الأساسي التفصيلي' : 'Base Street Address'}
+              </label>
+              <input
+                id="rej-base-address"
+                type="text"
+                value={corrAddress}
+                disabled={isSuspended || isCorrectionBusy}
+                onChange={(e) => {
+                  setCorrAddress(e.target.value);
+                  setCorrError(null);
+                }}
+                className="w-full min-h-[38px] px-3 py-1.5 text-sm border border-stone-300 rounded-lg"
+              />
+            </div>
+
+            <div className="bg-white border border-red-200 rounded-lg p-3.5">
+              <ImageUploadField
+                id="rej-id-front"
+                label={`${isAr ? 'صورة وجه البطاقة الشخصية' : 'National ID Front'} *`}
+                value={corrFrontUrl}
+                onChange={(val) => {
+                  setCorrFrontUrl(val);
+                  setCorrError(null);
+                }}
+                category="kyc"
+                docKey="national_id_front_url"
+                locale={locale}
+                disabled={isSuspended || isCorrectionBusy}
+              />
+            </div>
+
+            <div className="bg-white border border-red-200 rounded-lg p-3.5">
+              <ImageUploadField
+                id="rej-id-back"
+                label={`${isAr ? 'صورة ظهر البطاقة الشخصية' : 'National ID Back'} *`}
+                value={corrBackUrl}
+                onChange={(val) => {
+                  setCorrBackUrl(val);
+                  setCorrError(null);
+                }}
+                category="kyc"
+                docKey="national_id_back_url"
+                locale={locale}
+                disabled={isSuspended || isCorrectionBusy}
+              />
+            </div>
+
+            {requiresStorefrontForProviderType(provider.providerType) && (
+              <div className="bg-white border border-red-200 rounded-lg p-3.5 md:col-span-2">
+                <ImageUploadField
+                  id="rej-storefront"
+                  label={`${isAr ? 'صورة واجهة المحل / الورشة' : 'Storefront Photo'} *`}
+                  value={corrStorefrontUrl}
+                  onChange={(val) => {
+                    setCorrStorefrontUrl(val);
+                    setCorrError(null);
+                  }}
+                  category="storefront"
+                  docKey="storefront_photo_url"
+                  locale={locale}
+                  disabled={isSuspended || isCorrectionBusy}
+                />
+              </div>
+            )}
+          </div>
+
+          {corrError && (
+            <p className="text-xs font-semibold text-[#B91C1C]" role="alert">
+              {corrError}
+            </p>
+          )}
+
+          <div className="flex flex-wrap items-center justify-end gap-3">
             <button
               type="button"
-              onClick={() => onRespondReclassification(req.id, 'CONFIRM', storefrontUrl)}
-              className="min-h-[36px] px-3.5 py-1.5 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg whitespace-nowrap"
+              data-testid="provider-rejected-resubmit-btn"
+              disabled={isSuspended || isCorrectionBusy}
+              onClick={async () => {
+                if (isCorrectionBusy) return;
+                setCorrError(null);
+                if (corrAddress.trim().length < 3) {
+                  setCorrError(
+                    isAr ? 'أدخل العنوان التفصيلي (3 أحرف على الأقل).' : 'Enter base address (3+ chars).'
+                  );
+                  return;
+                }
+                if (!corrFrontUrl.trim() || !corrBackUrl.trim()) {
+                  setCorrError(
+                    isAr
+                      ? 'صورتا وجه وظهر البطاقة مطلوبتان لإعادة الإرسال.'
+                      : 'Both National ID front and back photos are required.'
+                  );
+                  return;
+                }
+                if (
+                  requiresStorefrontForProviderType(provider.providerType) &&
+                  corrStorefrontUrl.trim().length < 3
+                ) {
+                  setCorrError(
+                    isAr
+                      ? 'صورة واجهة المحل مطلوبة لهذا النوع من الحسابات.'
+                      : 'Storefront photo is required for this account type.'
+                  );
+                  return;
+                }
+                if (
+                  isViewingSignedInProvider &&
+                  (corrFrontUrl.startsWith('data:image/') ||
+                    corrBackUrl.startsWith('data:image/') ||
+                    corrStorefrontUrl.startsWith('data:image/'))
+                ) {
+                  setCorrError(
+                    isAr
+                      ? 'يرجى رفع الصور إلى التخزين السحابي قبل إعادة الإرسال.'
+                      : 'Please upload photos to cloud storage before resubmitting.'
+                  );
+                  return;
+                }
+                setIsCorrectionBusy(true);
+                try {
+                  await onHandleCorrection('RESUBMIT', {
+                    baseLocationAddress: corrAddress.trim(),
+                    nationalIdFrontUrl: corrFrontUrl.trim(),
+                    nationalIdBackUrl: corrBackUrl.trim(),
+                    ...(corrStorefrontUrl.trim()
+                      ? { storefrontPhotoUrl: corrStorefrontUrl.trim() }
+                      : {}),
+                  });
+                } finally {
+                  setIsCorrectionBusy(false);
+                }
+              }}
+              className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 whitespace-nowrap"
             >
-              {isAr ? 'تأكيد وإرسال للاعتماد' : 'Confirm'}
-            </button>
-            <button
-              type="button"
-              onClick={() => onRespondReclassification(req.id, 'DECLINE')}
-              className="min-h-[36px] px-3.5 py-1.5 text-xs font-semibold text-[#B91C1C] bg-white border border-red-200 hover:bg-red-50 rounded-lg whitespace-nowrap"
-            >
-              {isAr ? 'رفض' : 'Decline'}
+              {isCorrectionBusy
+                ? isAr
+                  ? 'جاري الإرسال...'
+                  : 'Resubmitting...'
+                : isAr
+                ? 'إعادة الإرسال للمراجعة'
+                : 'Resubmit for Review'}
             </button>
           </div>
         </section>
-      ))}
+      ) : null}
+
+      {/* Admin-Initiated Reclassification Confirmation Banner */}
+      {awaitingReclassRequests.map((req) => {
+        const reqNeedsStorefront = requiresStorefrontForProviderType(req.targetProviderType);
+        const effectiveReclassStorefront = (
+          reclassStorefrontByReq[req.id] ??
+          provider.storefrontPhotoUrl ??
+          ''
+        ).trim();
+        const missingRequiredStorefront = reqNeedsStorefront && effectiveReclassStorefront.length < 3;
+        return (
+          <section
+            key={req.id}
+            data-testid={`awaiting-reclass-banner-${req.id}`}
+            className="bg-stone-50 border border-stone-300 rounded-xl p-4 space-y-3"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1">
+                <h3 className="text-sm font-bold text-[#14171A]">
+                  {isAr
+                    ? 'طلب إعادة تصنيف مقترح من إدارة المنصة'
+                    : 'Admin-Initiated Reclassification Awaiting Confirmation'}
+                </h3>
+                <p className="text-xs text-stone-600">
+                  {labelProviderType(req.targetProviderType, locale)} ·{' '}
+                  {labelActivityType(req.targetActivityType, locale)} — {req.reason}
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={missingRequiredStorefront}
+                  onClick={() =>
+                    onRespondReclassification(
+                      req.id,
+                      'CONFIRM',
+                      effectiveReclassStorefront || undefined
+                    )
+                  }
+                  className="min-h-[36px] px-3.5 py-1.5 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg whitespace-nowrap disabled:opacity-40"
+                >
+                  {isAr ? 'تأكيد وإرسال للاعتماد' : 'Confirm'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onRespondReclassification(req.id, 'DECLINE')}
+                  className="min-h-[36px] px-3.5 py-1.5 text-xs font-semibold text-[#B91C1C] bg-white border border-red-200 hover:bg-red-50 rounded-lg whitespace-nowrap"
+                >
+                  {isAr ? 'رفض' : 'Decline'}
+                </button>
+              </div>
+            </div>
+
+            {reqNeedsStorefront && (
+              <div className="bg-white border border-stone-200 rounded-lg p-3 space-y-2">
+                <ImageUploadField
+                  id={`awaiting-reclass-storefront-${req.id}`}
+                  label={`${isAr ? 'صورة واجهة المحل / المعرض' : 'Storefront Photo Evidence'} *`}
+                  value={effectiveReclassStorefront}
+                  onChange={(nextUrl) =>
+                    setReclassStorefrontByReq((prev) => ({
+                      ...prev,
+                      [req.id]: nextUrl,
+                    }))
+                  }
+                  category="storefront"
+                  docKey="storefront_photo_url"
+                  locale={locale}
+                  disabled={isSuspended}
+                />
+                {missingRequiredStorefront && (
+                  <p className="text-[11px] text-[#B45309]">
+                    {isAr
+                      ? 'يجب إرفاق صورة واجهة المحل قبل تأكيد التحويل إلى هذا النوع.'
+                      : 'Storefront photo evidence is required before confirming this account type.'}
+                  </p>
+                )}
+              </div>
+            )}
+          </section>
+        );
+      })}
 
       {/* Provider Free-Match Gift Banner */}
       {!isSuspended && activeProviderGifts.length > 0 && (
@@ -1337,6 +1658,29 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
       {/* TAB 1: Live Broadcast Discovery Feed */}
       {activeTab === 'feed' && (
         <div className="space-y-4">
+          {isViewingSignedInProvider && onRefreshCloudState && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs text-stone-500">
+                {provider.kycStatus === 'APPROVED' && provider.isAvailable
+                  ? isAr
+                    ? 'يتم تحديث الطلبات المتاحة تلقائياً كل 30 ثانية أثناء بقاء الصفحة مفتوحة.'
+                    : 'Available jobs refresh automatically every 30s while this tab is visible.'
+                  : isAr
+                  ? 'يمكنك تحديث حالة الطلبات يدوياً في أي وقت.'
+                  : 'Refresh live cloud jobs anytime.'}
+              </p>
+              <button
+                type="button"
+                data-testid="provider-refresh-feed-btn"
+                disabled={isRefreshingFeed}
+                onClick={() => void handleRefreshFeed()}
+                className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-[#0F766E] bg-white border border-stone-300 hover:bg-stone-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingFeed ? 'animate-spin' : ''}`} />
+                <span>{isAr ? 'تحديث الطلبات' : 'Refresh Jobs'}</span>
+              </button>
+            </div>
+          )}
           {feedItems.length === 0 ? (
             <div className="bg-white border border-stone-200 rounded-xl p-10 text-center space-y-2">
               <p className="text-sm font-semibold text-[#14171A]">
@@ -1589,7 +1933,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                       {isAr ? 'نطاق المطابقة المخصص' : 'Custom Match Radius'}
                     </label>
                     <span className="font-mono-num font-bold text-[#0F766E]">
-                      {provider.customMatchRadiusMeters} m
+                      {draftRadius} m
                     </span>
                   </div>
                   <input
@@ -1599,10 +1943,28 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                     max={5000}
                     step={100}
                     disabled={isSuspended}
-                    value={provider.customMatchRadiusMeters}
-                    onChange={(e) =>
-                      onUpdateProfile({ customMatchRadiusMeters: Number(e.target.value) })
-                    }
+                    value={draftRadius}
+                    onChange={(e) => setDraftRadius(Number(e.target.value))}
+                    onMouseUp={() => {
+                      if (draftRadius !== provider.customMatchRadiusMeters) {
+                        void onUpdateProfile({ customMatchRadiusMeters: draftRadius });
+                      }
+                    }}
+                    onTouchEnd={() => {
+                      if (draftRadius !== provider.customMatchRadiusMeters) {
+                        void onUpdateProfile({ customMatchRadiusMeters: draftRadius });
+                      }
+                    }}
+                    onKeyUp={() => {
+                      if (draftRadius !== provider.customMatchRadiusMeters) {
+                        void onUpdateProfile({ customMatchRadiusMeters: draftRadius });
+                      }
+                    }}
+                    onBlur={() => {
+                      if (draftRadius !== provider.customMatchRadiusMeters) {
+                        void onUpdateProfile({ customMatchRadiusMeters: draftRadius });
+                      }
+                    }}
                     className="w-full accent-[#0F766E]"
                   />
                   <div className="flex justify-between text-[11px] font-mono-num text-stone-400">
@@ -2181,33 +2543,175 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                   </span>
                 </div>
 
-                <div className="text-xs text-stone-600 flex items-center gap-2">
-                  <span>{isAr ? 'حالة التوثيق:' : 'Verification Status:'}</span>
-                  <span className={`font-bold ${statusColorClass(provider.kycStatus)}`}>
-                    {labelKycStatus(provider.kycStatus, locale)}
-                  </span>
+                <div className="text-xs text-stone-600 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span>{isAr ? 'حالة التوثيق:' : 'Verification Status:'}</span>
+                    <span className={`font-bold ${statusColorClass(provider.kycStatus)}`}>
+                      {labelKycStatus(provider.kycStatus, locale)}
+                    </span>
+                  </div>
+                  {provider.kycStatus === 'APPROVED' && !kycDocEditMode && (
+                    <button
+                      type="button"
+                      data-testid="toggle-kyc-doc-edit-btn"
+                      disabled={isSuspended}
+                      onClick={() => {
+                        setStagedFrontUrl(provider.nationalIdFrontUrl);
+                        setStagedBackUrl(provider.nationalIdBackUrl);
+                        setStagedStorefrontUrl(provider.storefrontPhotoUrl ?? '');
+                        setKycDocEditMode(true);
+                      }}
+                      className="min-h-[30px] px-2.5 py-1 text-[11px] font-semibold text-[#0F766E] bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-md disabled:opacity-40 whitespace-nowrap"
+                    >
+                      {isAr ? 'تحديث المستندات وإعادة التوثيق' : 'Update Docs & Re-Verify'}
+                    </button>
+                  )}
                 </div>
+
+                {provider.kycStatus === 'APPROVED' && kycDocEditMode && (
+                  <div
+                    role="status"
+                    className="bg-amber-50 border border-amber-300 rounded-lg p-3 text-[11px] text-[#B45309] leading-relaxed"
+                  >
+                    {isAr
+                      ? 'تنبيه: إرسال مستندات جديدة سيعيد حالة التوثيق إلى «قيد المراجعة» ويوقف استقبال الطلبات مؤقتاً لحين موافقة الإدارة.'
+                      : 'Notice: Submitting updated KYC documents resets verification status to PENDING_REVIEW and pauses job availability until Admin re-approves.'}
+                  </div>
+                )}
 
                 <ImageUploadField
                   id="provider-profile-id-front"
                   label={isAr ? 'صورة وجه البطاقة الشخصية' : 'National ID Front Photo'}
-                  value={provider.nationalIdFrontUrl}
-                  onChange={(nextUrl) => onUpdateProfile({ nationalIdFrontUrl: nextUrl })}
+                  value={
+                    provider.kycStatus === 'APPROVED'
+                      ? kycDocEditMode
+                        ? stagedFrontUrl
+                        : provider.nationalIdFrontUrl
+                      : provider.nationalIdFrontUrl
+                  }
+                  onChange={(nextUrl) => {
+                    if (provider.kycStatus === 'APPROVED') {
+                      setStagedFrontUrl(nextUrl);
+                    } else {
+                      void onUpdateProfile({ nationalIdFrontUrl: nextUrl });
+                    }
+                  }}
                   category="kyc"
                   docKey="national_id_front_url"
                   locale={locale}
-                  disabled={isSuspended}
+                  disabled={
+                    isSuspended ||
+                    isSubmittingKycDocs ||
+                    (provider.kycStatus === 'APPROVED' && !kycDocEditMode)
+                  }
                 />
                 <ImageUploadField
                   id="provider-profile-id-back"
                   label={isAr ? 'صورة ظهر البطاقة الشخصية' : 'National ID Back Photo'}
-                  value={provider.nationalIdBackUrl}
-                  onChange={(nextUrl) => onUpdateProfile({ nationalIdBackUrl: nextUrl })}
+                  value={
+                    provider.kycStatus === 'APPROVED'
+                      ? kycDocEditMode
+                        ? stagedBackUrl
+                        : provider.nationalIdBackUrl
+                      : provider.nationalIdBackUrl
+                  }
+                  onChange={(nextUrl) => {
+                    if (provider.kycStatus === 'APPROVED') {
+                      setStagedBackUrl(nextUrl);
+                    } else {
+                      void onUpdateProfile({ nationalIdBackUrl: nextUrl });
+                    }
+                  }}
                   category="kyc"
                   docKey="national_id_back_url"
                   locale={locale}
-                  disabled={isSuspended}
+                  disabled={
+                    isSuspended ||
+                    isSubmittingKycDocs ||
+                    (provider.kycStatus === 'APPROVED' && !kycDocEditMode)
+                  }
                 />
+
+                {(requiresStorefrontForProviderType(provider.providerType) ||
+                  Boolean(provider.storefrontPhotoUrl)) && (
+                  <ImageUploadField
+                    id="provider-profile-storefront"
+                    label={isAr ? 'صورة واجهة المحل / الورشة' : 'Storefront Photo'}
+                    value={
+                      provider.kycStatus === 'APPROVED'
+                        ? kycDocEditMode
+                          ? stagedStorefrontUrl
+                          : provider.storefrontPhotoUrl ?? ''
+                        : provider.storefrontPhotoUrl ?? ''
+                    }
+                    onChange={(nextUrl) => {
+                      if (provider.kycStatus === 'APPROVED') {
+                        setStagedStorefrontUrl(nextUrl);
+                      } else {
+                        void onUpdateProfile({ storefrontPhotoUrl: nextUrl });
+                      }
+                    }}
+                    category="storefront"
+                    docKey="storefront_photo_url"
+                    locale={locale}
+                    disabled={
+                      isSuspended ||
+                      isSubmittingKycDocs ||
+                      (provider.kycStatus === 'APPROVED' && !kycDocEditMode)
+                    }
+                  />
+                )}
+
+                {provider.kycStatus === 'APPROVED' && kycDocEditMode && (
+                  <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-stone-100">
+                    <button
+                      type="button"
+                      disabled={isSubmittingKycDocs}
+                      onClick={() => {
+                        setStagedFrontUrl(provider.nationalIdFrontUrl);
+                        setStagedBackUrl(provider.nationalIdBackUrl);
+                        setStagedStorefrontUrl(provider.storefrontPhotoUrl ?? '');
+                        setKycDocEditMode(false);
+                      }}
+                      className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-stone-700 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg"
+                    >
+                      {isAr ? 'إلغاء' : 'Cancel'}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="submit-updated-kyc-docs-btn"
+                      disabled={isSuspended || isSubmittingKycDocs}
+                      onClick={async () => {
+                        if (isSubmittingKycDocs) return;
+                        setIsSubmittingKycDocs(true);
+                        try {
+                          const ok = await onUpdateProfile({
+                            nationalIdFrontUrl: stagedFrontUrl,
+                            nationalIdBackUrl: stagedBackUrl,
+                            ...(stagedStorefrontUrl
+                              ? { storefrontPhotoUrl: stagedStorefrontUrl }
+                              : {}),
+                            resubmitForReview: true,
+                          });
+                          if (ok !== false) {
+                            setKycDocEditMode(false);
+                          }
+                        } finally {
+                          setIsSubmittingKycDocs(false);
+                        }
+                      }}
+                      className="min-h-[34px] px-3.5 py-1.5 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 whitespace-nowrap"
+                    >
+                      {isSubmittingKycDocs
+                        ? isAr
+                          ? 'جاري الإرسال...'
+                          : 'Submitting...'
+                        : isAr
+                        ? 'إرسال المستندات للمراجعة'
+                        : 'Submit Updated Docs for Review'}
+                    </button>
+                  </div>
+                )}
               </section>
             </div>
           )}

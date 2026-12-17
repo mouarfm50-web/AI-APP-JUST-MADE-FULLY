@@ -49,6 +49,7 @@ export function buildCustomerProfileFromAuth(params: {
   reviewRound?: number;
   reviewVersion?: number;
   createdAt?: string;
+  preferServerDisplayName?: boolean;
   existing?: CustomerProfile | null;
 }): CustomerProfile {
   const existing = params.existing ?? null;
@@ -61,7 +62,7 @@ export function buildCustomerProfileFromAuth(params: {
   return {
     id: params.uid,
     role: 'CUSTOMER',
-    fullNameAr: existing?.fullNameAr || cleanName,
+    fullNameAr: params.preferServerDisplayName ? cleanName : existing?.fullNameAr || cleanName,
     fullNameEn: cleanName,
     phone: params.phone || existing?.phone || '',
     email: params.email || existing?.email || '',
@@ -167,6 +168,7 @@ export function applyCloudAccountProfileIntoMarketplace(
     reviewRound: account.reviewRound,
     reviewVersion: account.reviewVersion,
     createdAt: account.createdAt,
+    preferServerDisplayName: Boolean(account.displayName && account.displayName.trim()),
     existing: existingCust,
   });
 
@@ -206,6 +208,7 @@ export function mergeCloudAccountStateIntoMarketplace(
     reviewRound: account.reviewRound,
     reviewVersion: account.reviewVersion,
     createdAt: account.createdAt,
+    preferServerDisplayName: Boolean(account.displayName && account.displayName.trim()),
     existing: existingCust,
   });
 
@@ -472,6 +475,13 @@ export function mergeCloudAccountStateIntoMarketplace(
         ]
       : prev.reviews;
 
+  const nextKycTasks = Array.isArray(cloud.kycTasks)
+    ? [
+        ...cloud.kycTasks,
+        ...prev.kycTasks.filter((t) => t.providerId !== uid),
+      ]
+    : prev.kycTasks;
+
   const baseState = cloud.marketplaceConfig
     ? applyPublicMarketplaceConfigIntoMarketplace(prev, cloud.marketplaceConfig)
     : prev;
@@ -490,5 +500,6 @@ export function mergeCloudAccountStateIntoMarketplace(
     reclassificationRequests: nextReclassifications,
     providerServices: nextServices,
     reviews: nextReviews,
+    kycTasks: nextKycTasks,
   };
 }

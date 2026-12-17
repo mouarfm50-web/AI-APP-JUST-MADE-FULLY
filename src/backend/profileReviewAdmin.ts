@@ -1192,6 +1192,10 @@ export class ProfileReviewAdminService {
           pendingReclassifications: this.state.reclassificationRequests.filter(
             (r) => r.status === 'PENDING_REVIEW'
           ).length,
+          completedMatches: this.state.matches.length,
+          suspendedAccounts:
+            this.state.customers.filter((c) => c.accountStatus === 'SUSPENDED').length +
+            this.state.providers.filter((p) => p.accountStatus === 'SUSPENDED').length,
         },
       },
     };
@@ -1203,7 +1207,14 @@ export class ProfileReviewAdminService {
     status?: string;
     search?: string;
     limit?: number;
-  }): Promise<AdminServiceResult<{ accounts: AdminAccountSummaryRecord[] }>> {
+    cursor?: string;
+  }): Promise<
+    AdminServiceResult<{
+      accounts: AdminAccountSummaryRecord[];
+      nextCursor?: string | null;
+      hasMore?: boolean;
+    }>
+  > {
     if (this.adminOps) {
       if (!params.actor) {
         return {
@@ -1220,6 +1231,7 @@ export class ProfileReviewAdminService {
         status: params.status,
         search: params.search,
         limit: params.limit,
+        cursor: params.cursor,
       });
     }
     const authz = await this.authorize(params.actor, 'accounts:manage');
@@ -2835,6 +2847,7 @@ export function createAdminRouter(
           status: typeof req.query.status === 'string' ? req.query.status : undefined,
           search: typeof req.query.search === 'string' ? req.query.search : undefined,
           limit: typeof rawLimit === 'number' && Number.isFinite(rawLimit) ? rawLimit : undefined,
+          cursor: typeof req.query.cursor === 'string' ? req.query.cursor : undefined,
         })
       );
     })

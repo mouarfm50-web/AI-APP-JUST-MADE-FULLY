@@ -615,6 +615,8 @@ export interface ClientAdminOverview {
   counts: {
     accounts: number;
     openJobs: number;
+    completedMatches: number;
+    suspendedAccounts: number;
     activePromotions: number;
     openShortfalls: number;
     pendingCategoryRequests: number;

@@ -231,9 +231,10 @@ test('Stateless Cloud Run settlement: Instance A creates PENDING intention in Fi
   assert.ok(storedPending);
   assert.equal(storedPending.status, 'PENDING');
   assert.equal(storedPending.credited, false);
-  // Ensure non-blueprint fields (checkoutUrl, integrationIdUsed) are NOT written to Firestore
-  assert.equal('checkoutUrl' in storedPending, false);
-  assert.equal('integrationIdUsed' in storedPending, false);
+  // PENDING transactions persist checkoutUrl & integrationIdUsed for multi-instance recovery
+  assert.equal(typeof storedPending.checkoutUrl, 'string');
+  assert.ok(String(storedPending.checkoutUrl).includes('unifiedcheckout'));
+  assert.equal(storedPending.integrationIdUsed, '5900404');
 
   // Instance B (separate stateless Cloud Run WEBHOOK_ONLY_MODE container with empty RAM)
   const adapterB = new FirestorePaymobPersistenceAdapter({ db: mockDb });
@@ -290,6 +291,8 @@ test('Stateless Cloud Run settlement: Instance A creates PENDING intention in Fi
     assert.equal(settledTx.credited, true);
     assert.equal(settledTx.ledgerEntryId, 'led_paymob_593990001');
     assert.equal(settledTx.paymobTransactionId, '593990001');
+    assert.equal('checkoutUrl' in settledTx, false);
+    assert.equal(settledTx.integrationIdUsed, '5900404');
 
     const custWallet = mockDb.readRaw('wallets/cust_nour')!;
     assert.equal(custWallet.bookBalance, 230);
@@ -524,8 +527,8 @@ test('Firestore serialization strictly matches firebase-blueprint.json allowlist
     intentionId: 'pi_test_1',
     paymobOrderId: '676001',
     paymobTransactionId: '593001',
-    integrationIdUsed: '5900404', // runtime-only -> must be stripped
-    checkoutUrl: 'https://accept.paymob.com/unifiedcheckout/?secret=x', // runtime-only -> must be stripped
+    integrationIdUsed: '5900404', // blueprint field preserved
+    checkoutUrl: 'https://accept.paymob.com/unifiedcheckout/?secret=x', // stripped on PAID
     sourcePanLast4: '2346', // runtime-only -> must be stripped
     idempotencyKey: 'paymob_tx_593001',
     ledgerEntryId: 'led_paymob_593001',
@@ -534,6 +537,8 @@ test('Firestore serialization strictly matches firebase-blueprint.json allowlist
     updatedAt: '2026-12-13T00:01:00.000Z',
   });
 
+  assert.equal(serialized.integrationIdUsed, '5900404');
+  assert.equal('checkoutUrl' in serialized, false);
   for (const req of requiredKeys) {
     assert.ok(req in serialized, `Missing required blueprint field: ${req}`);
   }

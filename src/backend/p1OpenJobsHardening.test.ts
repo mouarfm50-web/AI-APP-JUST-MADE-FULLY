@@ -434,7 +434,7 @@ test('P1-04: GET /api/jobs/open enforces HTTP 401/403/200 and excludes expired j
 // P1-04: Firestore Rules Static Audit for /jobs/{jobId}
 // =============================================================================
 
-test('P1-04: firestore.rules restricts direct OPEN job get/list to job owner, isActiveApprovedProvider(), or isFullAdmin() with no overlapping broadening rule', () => {
+test('P1-04 / MED-02: firestore.rules restricts direct /jobs/{jobId} get/list strictly to job owner or isFullAdmin() with no overlapping broadening rule', () => {
   const rulesPath = path.resolve(process.cwd(), 'firestore.rules');
   const rules = fs.readFileSync(rulesPath, 'utf8');
 
@@ -472,20 +472,17 @@ test('P1-04: firestore.rules restricts direct OPEN job get/list to job owner, is
   assert.ok(closeBraceIdx > openBraceIdx, 'Unbalanced braces in match /jobs/{jobId}');
   const jobsBlock = rules.slice(openBraceIdx + 1, closeBraceIdx);
 
-  // Must NOT allow arbitrary isSignedIn() && resource.data.status == 'OPEN'
+  // Must NOT allow arbitrary isSignedIn() && resource.data.status == 'OPEN' or direct provider reads
   assert.equal(
-    /allow\s+(?:get|list)\s*:[^;]*resource\.data\.status\s*==\s*'OPEN'\s*\|\|/.test(jobsBlock),
+    /allow\s+(?:get|list)\s*:[^;]*resource\.data\.status\s*==\s*'OPEN'/.test(jobsBlock),
     false,
-    'OPEN job reads must never be granted to arbitrary signed-in users'
+    'OPEN job reads must never be granted directly via Firestore client rules'
   );
-  // Must NOT allow approved providers to read expired OPEN jobs (must check isOpenJobUnexpired)
-  const unexpiredHelperMatch = jobsBlock.match(/function\s+isOpenJobUnexpired\(d\)\s*\{([\s\S]*?)\}/);
-  assert.ok(unexpiredHelperMatch, 'match /jobs/{jobId} must define isOpenJobUnexpired(d)');
-  const unexpiredBody = unexpiredHelperMatch[1];
-  assert.ok(unexpiredBody.includes("d.status == 'OPEN'"));
-  assert.ok(unexpiredBody.includes("'expiresAt' in d"));
-  assert.ok(unexpiredBody.includes('d.expiresAt is timestamp'));
-  assert.ok(unexpiredBody.includes('d.expiresAt > request.time'));
+  assert.equal(
+    /allow\s+(?:get|list)\s*:[^;]*isActiveApprovedProvider/.test(jobsBlock),
+    false,
+    'Direct /jobs reads must not bypass GET /api/jobs/open addressDetails sanitization'
+  );
 
   const allowGetMatch = jobsBlock.match(/allow\s+get\s*:([\s\S]*?);/);
   const allowListMatch = jobsBlock.match(/allow\s+list\s*:([\s\S]*?);/);
@@ -496,10 +493,6 @@ test('P1-04: firestore.rules restricts direct OPEN job get/list to job owner, is
     ['allow get', allowGetMatch[1]],
     ['allow list', allowListMatch[1]],
   ] as const) {
-    assert.ok(
-      body.includes('(isOpenJobUnexpired(resource.data) && isActiveApprovedProvider())'),
-      `${label} must restrict provider OPEN job reads to strictly unexpired jobs`
-    );
     assert.ok(
       body.includes('resource.data.customerId == request.auth.uid'),
       `${label} must preserve job owner read access`

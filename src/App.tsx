@@ -103,6 +103,7 @@ import {
   submitCategoryRequestViaServer,
   submitReclassificationViaServer,
   toggleServiceListingViaServer,
+  updateCustomerProfileViaServer,
   updateProviderAvailabilityViaServer,
   updateProviderProfileViaServer,
   type ClientCloudAccountProfile,
@@ -118,6 +119,7 @@ import {
   acceptFounderTransferViaServer,
   addProfileNoteViaServer,
   assignProfileReviewAdminViaServer,
+  bootstrapFounderViaServer,
   cancelFounderTransferViaServer,
   createCategoryViaServer,
   decideCategoryRequestViaServer,
@@ -234,11 +236,27 @@ export default function App() {
   const [incomingFounderTransfer, setIncomingFounderTransfer] =
     useState<ClientIncomingFounderTransfer | null>(null);
   const [founderTransferBusy, setFounderTransferBusy] = useState<boolean>(false);
+  const [founderBootstrapBusy, setFounderBootstrapBusy] = useState<boolean>(false);
   const [cloudProfileRefreshNonce, setCloudProfileRefreshNonce] = useState<number>(0);
+  const [pendingPaymobCallback, setPendingPaymobCallback] = useState<{
+    paymentId: string;
+    hmacValid: boolean;
+    redirectStatus: string;
+  } | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('payment_provider') !== 'paymob') return null;
+    return {
+      paymentId: params.get('payment_id') ?? '',
+      hmacValid: params.get('hmac_valid') === 'true',
+      redirectStatus: params.get('payment_status') ?? '',
+    };
+  });
   const authSessionGenRef = useRef<number>(0);
   const activeAuthUidRef = useRef<string | null>(null);
   const firebaseUserRef = useRef<User | null>(null);
   const cloudSyncSeqRef = useRef<number>(0);
+  const serverAuthRoleResolvedRef = useRef<string | null>(null);
   const hadAuthenticatedUserRef = useRef<boolean>(false);
   const sessionRefs = useMemo(
     () => ({ authSessionGenRef, cloudSyncSeqRef, activeAuthUidRef }),
@@ -246,6 +264,16 @@ export default function App() {
   );
 
   const isAr = locale === 'ar';
+  const localeRef = useRef<Locale>(locale);
+  const matchesRef = useRef<MatchRecord[]>(state.matches);
+
+  useEffect(() => {
+    localeRef.current = locale;
+  }, [locale]);
+
+  useEffect(() => {
+    matchesRef.current = state.matches;
+  }, [state.matches]);
 
   // Sync HTML dir/lang with active locale and persist non-sensitive language preference
   useEffect(() => {
@@ -301,9 +329,11 @@ export default function App() {
   const performSignOutCleanup = useCallback(() => {
     hadAuthenticatedUserRef.current = false;
     firebaseUserRef.current = null;
+    serverAuthRoleResolvedRef.current = null;
     setDeletedAccountNotice(false);
     setIncomingFounderTransfer(null);
     setFounderTransferBusy(false);
+    setFounderBootstrapBusy(false);
     executeUnifiedSignOutCleanup({
       authSessionGenRef,
       activeAuthUidRef,
@@ -366,6 +396,7 @@ export default function App() {
           acc.adminRole === 'PROFILE_REVIEW_ADMIN')
           ? acc.adminRole
           : null;
+      serverAuthRoleResolvedRef.current = `${expectedUid}:${sessionGen}`;
       setCloudAdminRole(authoritativeAdminRole);
       setIsCloudAdmin(
         authoritativeAdminRole === 'SUPER_ADMIN' || authoritativeAdminRole === 'ADMIN'
@@ -478,6 +509,7 @@ export default function App() {
         setFirebaseUser(user);
 
         if (isNewSession) {
+          serverAuthRoleResolvedRef.current = null;
           if (hadAuthenticatedUserRef.current) {
             marketplaceListenerManager.cleanupAll();
             setOpenMatchId(null);
@@ -514,15 +546,17 @@ export default function App() {
         setActiveCustomerId(user.uid);
         setActiveProviderId(user.uid);
 
-        // P1-03A: Guard parallel admin checks against sessionGen (NOT cloudSyncSeqRef),
-        // so syncCloudAccountFromServer does NOT cancel legitimate sign-in role checks,
-        // while sign-out or switching to Session B invalidates them immediately.
+        // P1-03A + AUD-03B: Guard parallel client admin probes against sessionGen AND never
+        // overwrite an authoritative adminRole already resolved from /api/me/state for this session.
+        const sessionTag = `${user.uid}:${sessionGen}`;
         void checkIsVerifiedAdmin(user).then((isAdm) => {
           if (!isSessionActiveFor(sessionRefs, sessionGen, user.uid)) return;
+          if (serverAuthRoleResolvedRef.current === sessionTag) return;
           setIsCloudAdmin(isAdm);
         });
         void resolveVerifiedAdminRole(user).then((role) => {
           if (!isSessionActiveFor(sessionRefs, sessionGen, user.uid)) return;
+          if (serverAuthRoleResolvedRef.current === sessionTag) return;
           setCloudAdminRole(role);
         });
         void syncCloudAccountFromServer(user, sessionGen);
@@ -559,22 +593,27 @@ export default function App() {
     return () => window.clearTimeout(t);
   }, [toast]);
 
-  // Handle Paymob redirect return strictly by verifying server-side payment status
-  // (NEVER trusting browser query parameters alone to credit wallet balance)
+  // Strip Paymob return query params immediately from browser address bar on mount
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('payment_provider') !== 'paymob') return;
+    if (!pendingPaymobCallback) return;
+    if (typeof window !== 'undefined' && window.location.search) {
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+  }, [pendingPaymobCallback]);
 
-    const paymentId = params.get('payment_id') ?? '';
-    const hmacValid = params.get('hmac_valid') === 'true';
-    const redirectStatus = params.get('payment_status') ?? '';
+  // Handle Paymob redirect return strictly AFTER auth hydration resolves so Bearer verification
+  // succeeds against `/api/payments/paymob/status/:paymentId` (never trusting URL query params alone).
+  useEffect(() => {
+    if (!authResolved || !pendingPaymobCallback) return;
 
-    window.history.replaceState({}, '', window.location.pathname);
+    const { paymentId, hmacValid, redirectStatus } = pendingPaymobCallback;
+    setPendingPaymobCallback(null);
+    const ar = localeRef.current === 'ar';
 
     if (!hmacValid) {
       setToast({
         kind: 'error',
-        text: isAr
+        text: ar
           ? 'فشل التحقق من توقيع عودة الدفع من Paymob.'
           : 'Paymob payment callback signature verification failed.',
       });
@@ -586,10 +625,10 @@ export default function App() {
         kind: redirectStatus === 'PAID' ? 'success' : 'error',
         text:
           redirectStatus === 'PAID'
-            ? isAr
+            ? ar
               ? 'تمت عملية الدفع بنجاح بانتظار تأكيد إشعار الخادم.'
               : 'Payment submitted — awaiting server webhook confirmation.'
-            : isAr
+            : ar
             ? 'لم تكتمل عملية الدفع عبر Paymob.'
             : 'Paymob payment was not completed.',
       });
@@ -606,10 +645,11 @@ export default function App() {
       if (sessionChanged) {
         return;
       }
+      const curAr = localeRef.current === 'ar';
       if (!res.ok || !res.transaction) {
         setToast({
           kind: 'error',
-          text: isAr
+          text: curAr
             ? 'تعذر التحقق من سجل الدفع على الخادم.'
             : 'Could not verify payment record on the server.',
         });
@@ -634,27 +674,42 @@ export default function App() {
         }
         setToast({
           kind: 'success',
-          text: isAr
+          text: curAr
             ? `تم تأكيد شحن المحفظة عبر Paymob بمبلغ ${tx.amountEgp} ج.م.`
             : `Paymob wallet top-up of ${tx.amountEgp} EGP verified and credited.`,
         });
-      } else if (tx.status === 'PENDING') {
+      } else if (tx.status === 'PAID' || tx.status === 'PENDING') {
+        if (currentUid !== null && firebaseUserRef.current) {
+          void syncCloudAccountFromServer(firebaseUserRef.current, authSessionGenRef.current);
+        }
         setToast({
           kind: 'success',
-          text: isAr
+          text: curAr
             ? 'عملية Paymob قيد المعالجة — سيُضاف الرصيد فور وصول تأكيد الخادم.'
             : 'Paymob payment is pending server webhook confirmation.',
+        });
+      } else if (tx.status === 'CANCELLED' || tx.status === 'EXPIRED') {
+        setToast({
+          kind: 'error',
+          text:
+            tx.status === 'CANCELLED'
+              ? curAr
+                ? 'تم إلغاء عملية الدفع عبر Paymob.'
+                : 'Paymob payment was cancelled.'
+              : curAr
+              ? 'انتهت صلاحية جلسة الدفع عبر Paymob.'
+              : 'Paymob payment session expired.',
         });
       } else {
         setToast({
           kind: 'error',
-          text: isAr
+          text: curAr
             ? 'لم تكتمل عملية الدفع عبر Paymob.'
             : 'Paymob payment did not succeed.',
         });
       }
     });
-  }, [syncCloudAccountFromServer, sessionRefs]);
+  }, [authResolved, pendingPaymobCallback, syncCloudAccountFromServer, sessionRefs]);
 
   // P1-01A: Always pass sanitized MarketplaceState to EVERY child workspace when signed in
   // so synthetic Demo personas & seeded Demo operational records NEVER reach child components.
@@ -953,7 +1008,7 @@ export default function App() {
           return;
         }
         const nowIso = new Date().toISOString();
-        const matchObj = workspaceState.matches.find((m) => m.id === openMatchId);
+        const matchObj = matchesRef.current.find((m) => m.id === openMatchId);
         const mapped = docs.map((d) => {
           const senderId = String(d.senderId ?? '');
           const senderRole: 'CUSTOMER' | 'PROVIDER' =
@@ -1367,6 +1422,58 @@ export default function App() {
                 <span>{isAr ? 'إدارة المنصة' : 'Admin Console'}</span>
               </button>
             )}
+
+            {!canAccessAdmin &&
+              firebaseUser?.emailVerified &&
+              cloudAccount?.canBootstrapFounder === true && (
+                <button
+                  type="button"
+                  disabled={founderBootstrapBusy}
+                  data-testid="founder-bootstrap-btn"
+                  onClick={async () => {
+                    if (!firebaseUser) return;
+                    const reqSessionGen = authSessionGenRef.current;
+                    const reqUid = firebaseUser.uid;
+                    setFounderBootstrapBusy(true);
+                    try {
+                      const srv = await bootstrapFounderViaServer();
+                      if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+                      if (srv.ok) {
+                        await syncCloudAccountFromServer(firebaseUser, reqSessionGen);
+                        if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+                        setActiveRole('ADMIN');
+                        setAdminTab('roles');
+                        setMobileMenuOpen(false);
+                        setToast({
+                          kind: 'success',
+                          text: isAr
+                            ? 'تمت تهيئة ملكية المؤسس (SUPER_ADMIN) بنجاح وأُغلقت التهيئة الأولية نهائياً.'
+                            : 'Founder (SUPER_ADMIN) ownership initialized and bootstrap permanently locked.',
+                        });
+                      } else {
+                        setToast({
+                          kind: 'error',
+                          text: isAr ? srv.messageAr : srv.messageEn,
+                        });
+                      }
+                    } finally {
+                      setFounderBootstrapBusy(false);
+                    }
+                  }}
+                  className="w-full min-h-[38px] px-3 py-2 text-xs font-semibold rounded-lg flex items-center gap-2.5 whitespace-nowrap border border-amber-300 bg-amber-50 text-amber-950 hover:bg-amber-100 disabled:opacity-50"
+                >
+                  <Shield className="w-4 h-4 shrink-0 text-amber-700" />
+                  <span>
+                    {founderBootstrapBusy
+                      ? isAr
+                        ? 'جاري التفعيل...'
+                        : 'Initializing...'
+                      : isAr
+                        ? 'تهيئة المؤسس الأول'
+                        : 'Initialize Founder'}
+                  </span>
+                </button>
+              )}
           </div>
         )}
 
@@ -1553,6 +1660,30 @@ export default function App() {
 
         {/* Active Workspace Viewport */}
         <main className="flex-1 p-4 lg:p-8 max-w-6xl w-full mx-auto">
+          {authResolved && !firebaseUser && (
+            <div
+              data-testid="guest-demo-banner"
+              className="mb-5 bg-white border border-stone-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+            >
+              <p className="text-xs text-stone-700 leading-relaxed">
+                <strong className="text-[#14171A] me-1.5">
+                  {isAr ? 'معاينة تجريبية:' : 'Demo Preview:'}
+                </strong>
+                {isAr
+                  ? 'أنت تتصفح بيانات تجريبية محلية. سجّل الدخول بحساب Google لحفظ طلباتك ومحفظتك الحقيقية.'
+                  : 'You are exploring local demo data. Sign in with Google to save real requests and wallet balances.'}
+              </p>
+              <button
+                type="button"
+                data-testid="guest-google-signin-btn"
+                onClick={() => void handleGoogleSignIn()}
+                className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                <span>{isAr ? 'تسجيل الدخول بحساب Google' : 'Sign in with Google'}</span>
+              </button>
+            </div>
+          )}
           {/* AUD-04: Global Incoming Founder Transfer Nominee Banner for ANY signed-in user */}
           {firebaseUser && incomingFounderTransfer && incomingFounderTransfer.status === 'PENDING' && (
             <div
@@ -1718,6 +1849,69 @@ export default function App() {
               }}
               onSignOut={handleSignOut}
               onSignInRequested={handleGoogleSignIn}
+              onSaveContactProfile={async (profilePayload) => {
+                if (!firebaseUser) {
+                  setState((prev) => ({
+                    ...prev,
+                    customers: prev.customers.map((c) =>
+                      c.id === activeCustomer.id
+                        ? {
+                            ...c,
+                            fullNameAr: profilePayload.displayName.trim() || c.fullNameAr,
+                            fullNameEn: profilePayload.displayName.trim() || c.fullNameEn,
+                            phone: profilePayload.phone.trim(),
+                            regionId: profilePayload.regionId ?? c.regionId,
+                            defaultAddress:
+                              profilePayload.defaultAddress !== undefined
+                                ? profilePayload.defaultAddress
+                                : c.defaultAddress,
+                          }
+                        : c
+                    ),
+                  }));
+                  setToast({
+                    kind: 'success',
+                    text: isAr
+                      ? 'تم حفظ بيانات التواصل في المعاينة التجريبية.'
+                      : 'Contact profile saved in demo preview.',
+                  });
+                  return true;
+                }
+                if (!firebaseUser.emailVerified) {
+                  setToast({
+                    kind: 'error',
+                    text: isAr
+                      ? 'يجب توثيق البريد الإلكتروني قبل حفظ بيانات التواصل.'
+                      : 'Please verify your email address before saving contact details.',
+                  });
+                  return false;
+                }
+                const reqSessionGen = authSessionGenRef.current;
+                const reqUid = firebaseUser.uid;
+                const srv = await updateCustomerProfileViaServer(profilePayload);
+                if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return false;
+                if (srv.ok) {
+                  setCloudAccount(srv.data);
+                  setState((prev) =>
+                    sanitizeMarketplaceStateForAuthenticatedUser(
+                      applyCloudAccountProfileIntoMarketplace(prev, srv.data),
+                      reqUid
+                    )
+                  );
+                  setToast({
+                    kind: 'success',
+                    text: isAr
+                      ? 'تم حفظ بيانات التواصل على الخادم بنجاح.'
+                      : 'Contact details saved on the server.',
+                  });
+                  return true;
+                }
+                setToast({
+                  kind: 'error',
+                  text: isAr ? srv.messageAr : srv.messageEn,
+                });
+                return false;
+              }}
               onCreateJob={async (payload) => {
                 const runLocalCreateAndSync = (): boolean => {
                   const res = createAndOptionallyPublishJob(state, {
@@ -2265,8 +2459,8 @@ export default function App() {
 
                 return runLocalUpdate();
               }}
-              onHandleCorrection={(mode, updates) => {
-                const runLocalCorrection = () => {
+              onHandleCorrection={async (mode, updates) => {
+                const runLocalCorrection = (): boolean => {
                   const res = providerHandleCorrection(state, {
                     providerId: activeProvider.id,
                     mode,
@@ -2281,54 +2475,55 @@ export default function App() {
                       ? 'Correction draft saved.'
                       : 'Corrections resubmitted for Admin review.'
                   );
+                  return res.ok;
                 };
 
                 if (firebaseUser) {
                   const reqSessionGen = authSessionGenRef.current;
                   const reqUid = firebaseUser.uid;
-                  void updateProviderProfileViaServer({
+                  const srv = await updateProviderProfileViaServer({
                     baseAddress: updates.baseLocationAddress,
                     lat: updates.baseLocation?.lat,
                     lng: updates.baseLocation?.lng,
                     nationalIdFrontUrl: updates.nationalIdFrontUrl,
                     nationalIdBackUrl: updates.nationalIdBackUrl,
+                    storefrontPhotoUrl: updates.storefrontPhotoUrl,
                     resubmitForReview: mode === 'RESUBMIT',
-                  }).then((srv) => {
-                    if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
-                    if (srv.ok) {
-                      void syncCloudAccountFromServer(firebaseUser, reqSessionGen);
-                      setCloudProfileRefreshNonce((n) => n + 1);
-                      setToast({
-                        kind: 'success',
-                        text:
-                          mode === 'RESUBMIT'
-                            ? isAr
-                              ? 'تمت إعادة إرسال الملف للمراجعة الإدارية على الخادم بنجاح.'
-                              : 'Corrections resubmitted for Admin review on the server.'
-                            : isAr
-                            ? 'تم حفظ التعديلات على الخادم بنجاح.'
-                            : 'Correction updates saved on the server.',
-                      });
-                      return;
-                    }
-                    if (
-                      canFallbackToDemoMutation({
-                        isAuthenticatedCloudUser: Boolean(firebaseUser),
-                        persistenceUnavailable: srv.persistenceUnavailable,
-                      })
-                    ) {
-                      runLocalCorrection();
-                      return;
-                    }
-                    setToast({
-                      kind: 'error',
-                      text: isAr ? srv.messageAr : srv.messageEn,
-                    });
                   });
-                  return;
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return false;
+                  if (srv.ok) {
+                    setCloudAccount(srv.data);
+                    await syncCloudAccountFromServer(firebaseUser, reqSessionGen);
+                    setCloudProfileRefreshNonce((n) => n + 1);
+                    setToast({
+                      kind: 'success',
+                      text:
+                        mode === 'RESUBMIT'
+                          ? isAr
+                            ? 'تمت إعادة إرسال الملف للمراجعة الإدارية على الخادم بنجاح.'
+                            : 'Corrections resubmitted for Admin review on the server.'
+                          : isAr
+                          ? 'تم حفظ التعديلات على الخادم بنجاح.'
+                          : 'Correction updates saved on the server.',
+                    });
+                    return true;
+                  }
+                  if (
+                    canFallbackToDemoMutation({
+                      isAuthenticatedCloudUser: Boolean(firebaseUser),
+                      persistenceUnavailable: srv.persistenceUnavailable,
+                    })
+                  ) {
+                    return runLocalCorrection();
+                  }
+                  setToast({
+                    kind: 'error',
+                    text: isAr ? srv.messageAr : srv.messageEn,
+                  });
+                  return false;
                 }
 
-                runLocalCorrection();
+                return runLocalCorrection();
               }}
               onSubmitCategoryRequest={(payload) => {
                 if (!firebaseUser) {
@@ -2491,6 +2686,7 @@ export default function App() {
                       email: firebaseUser.email ?? '',
                       emailVerified: Boolean(firebaseUser.emailVerified),
                       adminRole: cloudAdminRole,
+                      canBootstrapFounder: cloudAccount?.canBootstrapFounder === true,
                     }
                   : null
               }
@@ -3669,19 +3865,19 @@ export default function App() {
             locale={locale}
             nowMs={nowMs}
             onClose={() => setOpenMatchId(null)}
-            onSendMessage={(matchId, body) => {
-              const runLocalSend = () => {
+            onSendMessage={async (matchId, body) => {
+              const runLocalSend = (): boolean => {
                 const res = sendMatchChatMessage(state, {
                   matchId,
                   senderId: activeRole === 'CUSTOMER' ? activeCustomer.id : activeProvider.id,
                   body,
                 });
-                applyResult(res, 'تم إرسال الرسالة.', 'Message sent.');
+                const ok = applyResult(res, 'تم إرسال الرسالة.', 'Message sent.') !== null;
+                return ok;
               };
 
               if (!firebaseUser) {
-                runLocalSend();
-                return;
+                return runLocalSend();
               }
               if (!firebaseUser.emailVerified) {
                 setToast({
@@ -3690,58 +3886,57 @@ export default function App() {
                     ? 'يجب توثيق البريد الإلكتروني لإرسال الرسائل.'
                     : 'Please verify your email address before sending messages.',
                 });
-                return;
+                return false;
               }
 
               const reqSessionGen = authSessionGenRef.current;
               const reqUid = firebaseUser.uid;
-              void sendMatchMessageViaServer(matchId, body).then((srv) => {
-                if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
-                if (srv.ok) {
-                  setState((prev) => {
-                    const exists = prev.chatMessages.some((m) => m.id === srv.message.id);
-                    const nextMessages = exists
-                      ? prev.chatMessages
-                      : [...prev.chatMessages, srv.message].sort((a, b) =>
-                          a.createdAt.localeCompare(b.createdAt)
-                        );
-                    const nextMatches = srv.communicationExpiresAt
-                      ? prev.matches.map((m) =>
-                          m.id === matchId
-                            ? { ...m, communicationWindowUntil: srv.communicationExpiresAt! }
-                            : m
-                        )
-                      : prev.matches;
-                    return {
-                      ...prev,
-                      matches: nextMatches,
-                      chatMessages: nextMessages,
-                    };
-                  });
-                  setToast({
-                    kind: 'success',
-                    text: isAr ? 'تم إرسال الرسالة.' : 'Message sent.',
-                  });
-                  return;
-                }
-                if (
-                  canFallbackToDemoMutation({
-                    isAuthenticatedCloudUser: Boolean(firebaseUser),
-                    persistenceUnavailable: srv.persistenceUnavailable,
-                  })
-                ) {
-                  runLocalSend();
-                  return;
-                }
-                setToast({
-                  kind: 'error',
-                  text: isAr ? srv.messageAr : srv.messageEn,
+              const srv = await sendMatchMessageViaServer(matchId, body);
+              if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return false;
+              if (srv.ok) {
+                setState((prev) => {
+                  const exists = prev.chatMessages.some((m) => m.id === srv.message.id);
+                  const nextMessages = exists
+                    ? prev.chatMessages
+                    : [...prev.chatMessages, srv.message].sort((a, b) =>
+                        a.createdAt.localeCompare(b.createdAt)
+                      );
+                  const nextMatches = srv.communicationExpiresAt
+                    ? prev.matches.map((m) =>
+                        m.id === matchId
+                          ? { ...m, communicationWindowUntil: srv.communicationExpiresAt! }
+                          : m
+                      )
+                    : prev.matches;
+                  return {
+                    ...prev,
+                    matches: nextMatches,
+                    chatMessages: nextMessages,
+                  };
                 });
+                setToast({
+                  kind: 'success',
+                  text: isAr ? 'تم إرسال الرسالة.' : 'Message sent.',
+                });
+                return true;
+              }
+              if (
+                canFallbackToDemoMutation({
+                  isAuthenticatedCloudUser: Boolean(firebaseUser),
+                  persistenceUnavailable: srv.persistenceUnavailable,
+                })
+              ) {
+                return runLocalSend();
+              }
+              setToast({
+                kind: 'error',
+                text: isAr ? srv.messageAr : srv.messageEn,
               });
+              return false;
             }}
             onSubmitReview={
               activeRole === 'CUSTOMER'
-                ? (matchId, rating, comment) => {
+                ? async (matchId, rating, comment) => {
                     if (!firebaseUser) {
                       const res = submitMatchReview(state, {
                         matchId,
@@ -3749,8 +3944,7 @@ export default function App() {
                         rating,
                         comment,
                       });
-                      applyResult(res, 'تم إرسال التقييم بنجاح.', 'Review submitted.');
-                      return;
+                      return applyResult(res, 'تم إرسال التقييم بنجاح.', 'Review submitted.') !== null;
                     }
                     if (!firebaseUser.emailVerified) {
                       setToast({
@@ -3759,47 +3953,47 @@ export default function App() {
                           ? 'يجب توثيق البريد الإلكتروني لإرسال التقييم.'
                           : 'Please verify your email address before submitting a review.',
                       });
-                      return;
+                      return false;
                     }
                     const reqSessionGen = authSessionGenRef.current;
                     const reqUid = firebaseUser.uid;
-                    void submitMatchReviewViaServer({ matchId, rating, comment }).then((srv) => {
-                      if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
-                      if (srv.ok) {
-                        setState((prev) => {
-                          if (prev.reviews.some((r) => r.matchId === srv.review.matchId)) {
-                            return prev;
-                          }
-                          return {
-                            ...prev,
-                            reviews: [
-                              {
-                                id: srv.review.id,
-                                matchId: srv.review.matchId,
-                                jobId: srv.review.jobId,
-                                customerId: srv.review.customerId,
-                                providerId: srv.review.providerId,
-                                rating: srv.review.rating,
-                                comment: srv.review.comment,
-                                isHidden: srv.review.isHidden,
-                                moderationNote: null,
-                                createdAt: srv.review.createdAt,
-                              },
-                              ...prev.reviews,
-                            ],
-                          };
-                        });
-                        void syncCloudAccountFromServer(firebaseUser, reqSessionGen);
-                        setToast({
-                          kind: 'success',
-                          text: isAr
-                            ? 'تم حفظ التقييم على الخادم بنجاح.'
-                            : 'Review submitted on the server.',
-                        });
-                        return;
-                      }
-                      setToast({ kind: 'error', text: isAr ? srv.messageAr : srv.messageEn });
-                    });
+                    const srv = await submitMatchReviewViaServer({ matchId, rating, comment });
+                    if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return false;
+                    if (srv.ok) {
+                      setState((prev) => {
+                        if (prev.reviews.some((r) => r.matchId === srv.review.matchId)) {
+                          return prev;
+                        }
+                        return {
+                          ...prev,
+                          reviews: [
+                            {
+                              id: srv.review.id,
+                              matchId: srv.review.matchId,
+                              jobId: srv.review.jobId,
+                              customerId: srv.review.customerId,
+                              providerId: srv.review.providerId,
+                              rating: srv.review.rating,
+                              comment: srv.review.comment,
+                              isHidden: srv.review.isHidden,
+                              moderationNote: null,
+                              createdAt: srv.review.createdAt,
+                            },
+                            ...prev.reviews,
+                          ],
+                        };
+                      });
+                      void syncCloudAccountFromServer(firebaseUser, reqSessionGen);
+                      setToast({
+                        kind: 'success',
+                        text: isAr
+                          ? 'تم حفظ التقييم على الخادم بنجاح.'
+                          : 'Review submitted on the server.',
+                      });
+                      return true;
+                    }
+                    setToast({ kind: 'error', text: isAr ? srv.messageAr : srv.messageEn });
+                    return false;
                   }
                 : undefined
             }

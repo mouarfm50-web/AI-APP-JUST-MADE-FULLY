@@ -6,7 +6,14 @@ import { auth } from './firebase';
  * Zero Paymob secrets ever touch the browser.
  */
 
-export type ClientPaymobStatus = 'PENDING' | 'PAID' | 'FAILED' | 'VOIDED' | 'REFUNDED';
+export type ClientPaymobStatus =
+  | 'PENDING'
+  | 'PAID'
+  | 'FAILED'
+  | 'VOIDED'
+  | 'REFUNDED'
+  | 'CANCELLED'
+  | 'EXPIRED';
 
 export interface ClientPaymobConfig {
   configured: boolean;
