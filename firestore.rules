@@ -362,7 +362,11 @@ service cloud.firestore {
           (
             (isOwner(userId) && isActiveAccount() &&
               !('suspensionReasonVisible' in request.resource.data) &&
-              !('suspensionNoteInternal' in request.resource.data)) ||
+              !('suspensionNoteInternal' in request.resource.data) &&
+              !('nationalIdFrontUrl' in request.resource.data) &&
+              !('nationalIdBackUrl' in request.resource.data) &&
+              !('storefrontPhotoUrl' in request.resource.data) &&
+              !('verificationDocUrl' in request.resource.data)) ||
             isFullAdmin()
           ) &&
           isValidUserPrivateInfo(request.resource.data) &&
@@ -376,8 +380,7 @@ service cloud.firestore {
             (isOwner(userId) && isActiveAccount() &&
               request.resource.data.diff(resource.data).affectedKeys().hasOnly([
                 'email', 'phone', 'baseAddress', 'defaultAddress',
-                'nationalIdFrontUrl', 'nationalIdBackUrl',
-                'storefrontPhotoUrl', 'profilePhotoUrl', 'verificationDocUrl',
+                'profilePhotoUrl',
                 'updatedAt'
               ])) ||
             (isFullAdmin() &&
