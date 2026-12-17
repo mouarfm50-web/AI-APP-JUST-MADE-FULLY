@@ -186,6 +186,29 @@ const NotificationsPanel = lazy(() =>
 );
 
 const STORAGE_KEY = DEMO_STATE_STORAGE_KEY;
+const ACTIVE_ROLE_SESSION_KEY = 'sanayee_active_role';
+
+function loadPersistedActiveRole(): UserRole {
+  if (typeof window === 'undefined') return 'CUSTOMER';
+  try {
+    const raw = window.sessionStorage.getItem(ACTIVE_ROLE_SESSION_KEY);
+    if (raw === 'CUSTOMER' || raw === 'PROVIDER' || raw === 'ADMIN') {
+      return raw;
+    }
+  } catch {
+    // Ignore unavailable or restricted sessionStorage
+  }
+  return 'CUSTOMER';
+}
+
+function savePersistedActiveRole(role: UserRole): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(ACTIVE_ROLE_SESSION_KEY, role);
+  } catch {
+    // Ignore unavailable or restricted sessionStorage
+  }
+}
 
 interface ToastMessage {
   kind: 'success' | 'error';
@@ -212,7 +235,7 @@ export default function App() {
   const [locale, setLocale] = useState<Locale>(() =>
     loadSavedLocalePreference(typeof window !== 'undefined' ? window.localStorage : null)
   );
-  const [activeRole, setActiveRole] = useState<UserRole>('CUSTOMER');
+  const [activeRole, setActiveRole] = useState<UserRole>(() => loadPersistedActiveRole());
   const [activeCustomerId, setActiveCustomerId] = useState<string>('cust_nour');
   const [activeProviderId, setActiveProviderId] = useState<string>('prov_hassan');
   const [activeAdminActorId, setActiveAdminActorId] = useState<string>('admin_ops');
@@ -229,6 +252,7 @@ export default function App() {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authResolved, setAuthResolved] = useState<boolean>(false);
+  const [roleValidationResolved, setRoleValidationResolved] = useState<boolean>(false);
   const [isCloudAdmin, setIsCloudAdmin] = useState<boolean>(false);
   const [cloudAdminRole, setCloudAdminRole] = useState<AdminRole | null>(null);
   const [cloudAccount, setCloudAccount] = useState<ClientCloudAccountProfile | null>(null);
@@ -330,10 +354,12 @@ export default function App() {
     hadAuthenticatedUserRef.current = false;
     firebaseUserRef.current = null;
     serverAuthRoleResolvedRef.current = null;
+    setRoleValidationResolved(true);
     setDeletedAccountNotice(false);
     setIncomingFounderTransfer(null);
     setFounderTransferBusy(false);
     setFounderBootstrapBusy(false);
+    savePersistedActiveRole('CUSTOMER');
     executeUnifiedSignOutCleanup({
       authSessionGenRef,
       activeAuthUidRef,
@@ -364,113 +390,120 @@ export default function App() {
         isSessionActiveFor(sessionRefs, sessionGen, expectedUid) &&
         syncSeq === cloudSyncSeqRef.current;
 
-      const bootstrapRes = await bootstrapMeViaServer(user.displayName ?? undefined);
-      if (!isSyncStillValid()) return;
-      if (!bootstrapRes.ok && bootstrapRes.code === 'ACCOUNT_DELETED') {
-        setDeletedAccountNotice(true);
-        setCloudAccount(null);
-        setIsCloudAdmin(false);
-        setCloudAdminRole(null);
-        return;
-      }
-      const meRes = await fetchMeStateFromServer();
-      if (!isSyncStillValid()) return;
-      if (!meRes.ok) {
-        if (meRes.code === 'ACCOUNT_DELETED') {
+      try {
+        const bootstrapRes = await bootstrapMeViaServer(user.displayName ?? undefined);
+        if (!isSyncStillValid()) return;
+        if (!bootstrapRes.ok && bootstrapRes.code === 'ACCOUNT_DELETED') {
           setDeletedAccountNotice(true);
           setCloudAccount(null);
           setIsCloudAdmin(false);
           setCloudAdminRole(null);
+          return;
         }
-        return;
-      }
-
-      const acc = meRes.data.account;
-      setDeletedAccountNotice(acc.accountStatus === 'DELETED');
-      setCloudAccount(acc);
-      setIncomingFounderTransfer(meRes.data.incomingFounderTransfer ?? null);
-      const authoritativeAdminRole: AdminRole | null =
-        user.emailVerified &&
-        (acc.adminRole === 'SUPER_ADMIN' ||
-          acc.adminRole === 'ADMIN' ||
-          acc.adminRole === 'PROFILE_REVIEW_ADMIN')
-          ? acc.adminRole
-          : null;
-      serverAuthRoleResolvedRef.current = `${expectedUid}:${sessionGen}`;
-      setCloudAdminRole(authoritativeAdminRole);
-      setIsCloudAdmin(
-        authoritativeAdminRole === 'SUPER_ADMIN' || authoritativeAdminRole === 'ADMIN'
-      );
-
-      let openServerJobs: Array<Record<string, unknown> & { id: string }> = [];
-      if (acc.providerProfile?.kycStatus === 'APPROVED') {
-        const openRes = await fetchOpenJobsFromServer({ limit: 50 });
+        const meRes = await fetchMeStateFromServer();
         if (!isSyncStillValid()) return;
-        if (openRes.ok && Array.isArray(openRes.jobs)) {
-          openServerJobs = openRes.jobs;
-        }
-      }
-
-      if (!isSyncStillValid()) return;
-
-      setState((prev) => {
-        const cleanPrev = sanitizeMarketplaceStateForAuthenticatedUser(prev, expectedUid);
-        let next = mergeCloudAccountStateIntoMarketplace(cleanPrev, meRes.data);
-        if (openServerJobs.length > 0) {
-          const mergedJobsMap = new Map<string, JobRequest>(next.jobs.map((j) => [j.id, j]));
-          for (const rawJob of openServerJobs) {
-            const lat = typeof rawJob.lat === 'number' ? rawJob.lat : 29.9602;
-            const lng = typeof rawJob.lng === 'number' ? rawJob.lng : 31.2569;
-            const geo = computeGeoFields({ lat, lng });
-            const createdAt = typeof rawJob.createdAt === 'string' ? rawJob.createdAt : acc.createdAt;
-            const expiresAt = typeof rawJob.expiresAt === 'string' ? rawJob.expiresAt : acc.createdAt;
-            const status: JobStatus =
-              rawJob.status === 'MATCHED' || rawJob.status === 'EXPIRED' || rawJob.status === 'DRAFT'
-                ? rawJob.status
-                : 'OPEN';
-            mergedJobsMap.set(rawJob.id, {
-              id: rawJob.id,
-              customerId: typeof rawJob.customerId === 'string' ? rawJob.customerId : '',
-              craftId: typeof rawJob.craftId === 'string' ? rawJob.craftId : 'cat_plumbing',
-              activityType:
-                rawJob.activityType === 'PRODUCTS_AND_GOODS' ? 'PRODUCTS_AND_GOODS' : 'SERVICES',
-              regionId: typeof rawJob.regionId === 'string' ? rawJob.regionId : 'reg_maadi',
-              location: { lat, lng },
-              geohash5: typeof rawJob.geohash5 === 'string' ? rawJob.geohash5 : geo.geohash5,
-              geohash6: typeof rawJob.geohash6 === 'string' ? rawJob.geohash6 : geo.geohash6,
-              addressDetails: typeof rawJob.addressDetails === 'string' ? rawJob.addressDetails : '',
-              title: typeof rawJob.title === 'string' ? rawJob.title : '',
-              description: typeof rawJob.description === 'string' ? rawJob.description : '',
-              budgetText: typeof rawJob.budgetText === 'string' ? rawJob.budgetText : '',
-              status,
-              expiredReason: typeof rawJob.expiredReason === 'string' ? rawJob.expiredReason : null,
-              eligibleProviderCountAtPublish: Number(rawJob.eligibleProviderCountAtPublish ?? 0),
-              snapshot: {
-                jobId: rawJob.id,
-                currency: 'EGP',
-                customerGrossFeeEgp: Number(rawJob.customerGrossFee ?? 20),
-                providerGrossFeeEgp: Number(rawJob.providerGrossFee ?? 20),
-                customerResolverScope: 'GENERAL_DEFAULT',
-                providerResolverScope: 'GENERAL_DEFAULT',
-                openWindowMinutes: Number(rawJob.openWindowMinutes ?? 15),
-                openWindowSource: 'GLOBAL_DEFAULT',
-                capturedAt: createdAt,
-              },
-              publishedAt: createdAt,
-              expiresAt,
-              createdAt,
-              updatedAt: typeof rawJob.updatedAt === 'string' ? rawJob.updatedAt : createdAt,
-            });
+        if (!meRes.ok) {
+          if (meRes.code === 'ACCOUNT_DELETED') {
+            setDeletedAccountNotice(true);
+            setCloudAccount(null);
+            setIsCloudAdmin(false);
+            setCloudAdminRole(null);
           }
-          next = { ...next, jobs: Array.from(mergedJobsMap.values()) };
+          return;
         }
-        return sanitizeMarketplaceStateForAuthenticatedUser(next, expectedUid);
-      });
 
-      if (acc.providerProfile) {
-        setActiveProviderId((prevId) =>
-          prevId === 'prov_hassan' || prevId === expectedUid ? expectedUid : prevId
+        const acc = meRes.data.account;
+        setDeletedAccountNotice(acc.accountStatus === 'DELETED');
+        setCloudAccount(acc);
+        setIncomingFounderTransfer(meRes.data.incomingFounderTransfer ?? null);
+        const authoritativeAdminRole: AdminRole | null =
+          user.emailVerified &&
+          (acc.adminRole === 'SUPER_ADMIN' ||
+            acc.adminRole === 'ADMIN' ||
+            acc.adminRole === 'PROFILE_REVIEW_ADMIN')
+            ? acc.adminRole
+            : null;
+        serverAuthRoleResolvedRef.current = `${expectedUid}:${sessionGen}`;
+        setCloudAdminRole(authoritativeAdminRole);
+        setIsCloudAdmin(
+          authoritativeAdminRole === 'SUPER_ADMIN' || authoritativeAdminRole === 'ADMIN'
         );
+        setRoleValidationResolved(true);
+
+        let openServerJobs: Array<Record<string, unknown> & { id: string }> = [];
+        if (acc.providerProfile?.kycStatus === 'APPROVED') {
+          const openRes = await fetchOpenJobsFromServer({ limit: 50 });
+          if (!isSyncStillValid()) return;
+          if (openRes.ok && Array.isArray(openRes.jobs)) {
+            openServerJobs = openRes.jobs;
+          }
+        }
+
+        if (!isSyncStillValid()) return;
+
+        setState((prev) => {
+          const cleanPrev = sanitizeMarketplaceStateForAuthenticatedUser(prev, expectedUid);
+          let next = mergeCloudAccountStateIntoMarketplace(cleanPrev, meRes.data);
+          if (openServerJobs.length > 0) {
+            const mergedJobsMap = new Map<string, JobRequest>(next.jobs.map((j) => [j.id, j]));
+            for (const rawJob of openServerJobs) {
+              const lat = typeof rawJob.lat === 'number' ? rawJob.lat : 29.9602;
+              const lng = typeof rawJob.lng === 'number' ? rawJob.lng : 31.2569;
+              const geo = computeGeoFields({ lat, lng });
+              const createdAt = typeof rawJob.createdAt === 'string' ? rawJob.createdAt : acc.createdAt;
+              const expiresAt = typeof rawJob.expiresAt === 'string' ? rawJob.expiresAt : acc.createdAt;
+              const status: JobStatus =
+                rawJob.status === 'MATCHED' || rawJob.status === 'EXPIRED' || rawJob.status === 'DRAFT'
+                  ? rawJob.status
+                  : 'OPEN';
+              mergedJobsMap.set(rawJob.id, {
+                id: rawJob.id,
+                customerId: typeof rawJob.customerId === 'string' ? rawJob.customerId : '',
+                craftId: typeof rawJob.craftId === 'string' ? rawJob.craftId : 'cat_plumbing',
+                activityType:
+                  rawJob.activityType === 'PRODUCTS_AND_GOODS' ? 'PRODUCTS_AND_GOODS' : 'SERVICES',
+                regionId: typeof rawJob.regionId === 'string' ? rawJob.regionId : 'reg_maadi',
+                location: { lat, lng },
+                geohash5: typeof rawJob.geohash5 === 'string' ? rawJob.geohash5 : geo.geohash5,
+                geohash6: typeof rawJob.geohash6 === 'string' ? rawJob.geohash6 : geo.geohash6,
+                addressDetails: typeof rawJob.addressDetails === 'string' ? rawJob.addressDetails : '',
+                title: typeof rawJob.title === 'string' ? rawJob.title : '',
+                description: typeof rawJob.description === 'string' ? rawJob.description : '',
+                budgetText: typeof rawJob.budgetText === 'string' ? rawJob.budgetText : '',
+                status,
+                expiredReason: typeof rawJob.expiredReason === 'string' ? rawJob.expiredReason : null,
+                eligibleProviderCountAtPublish: Number(rawJob.eligibleProviderCountAtPublish ?? 0),
+                snapshot: {
+                  jobId: rawJob.id,
+                  currency: 'EGP',
+                  customerGrossFeeEgp: Number(rawJob.customerGrossFee ?? 20),
+                  providerGrossFeeEgp: Number(rawJob.providerGrossFee ?? 20),
+                  customerResolverScope: 'GENERAL_DEFAULT',
+                  providerResolverScope: 'GENERAL_DEFAULT',
+                  openWindowMinutes: Number(rawJob.openWindowMinutes ?? 15),
+                  openWindowSource: 'GLOBAL_DEFAULT',
+                  capturedAt: createdAt,
+                },
+                publishedAt: createdAt,
+                expiresAt,
+                createdAt,
+                updatedAt: typeof rawJob.updatedAt === 'string' ? rawJob.updatedAt : createdAt,
+              });
+            }
+            next = { ...next, jobs: Array.from(mergedJobsMap.values()) };
+          }
+          return sanitizeMarketplaceStateForAuthenticatedUser(next, expectedUid);
+        });
+
+        if (acc.providerProfile) {
+          setActiveProviderId((prevId) =>
+            prevId === 'prov_hassan' || prevId === expectedUid ? expectedUid : prevId
+          );
+        }
+      } finally {
+        if (isSyncStillValid()) {
+          setRoleValidationResolved(true);
+        }
       }
     },
     [sessionRefs]
@@ -510,6 +543,7 @@ export default function App() {
 
         if (isNewSession) {
           serverAuthRoleResolvedRef.current = null;
+          setRoleValidationResolved(false);
           if (hadAuthenticatedUserRef.current) {
             marketplaceListenerManager.cleanupAll();
             setOpenMatchId(null);
@@ -566,6 +600,7 @@ export default function App() {
           performSignOutCleanup();
         } else {
           activeAuthUidRef.current = null;
+          setRoleValidationResolved(true);
           setFirebaseUser(null);
           setDeletedAccountNotice(false);
           setCloudAccount(null);
@@ -881,12 +916,29 @@ export default function App() {
   const activeAdminRole: AdminRole =
     canAccessAdmin && cloudAdminRole ? cloudAdminRole : 'PROFILE_REVIEW_ADMIN';
 
+  const isRoleAuthorizationReady =
+    authResolved && (!firebaseUser || roleValidationResolved);
+
+  const displayRole: UserRole = !isRoleAuthorizationReady
+    ? 'CUSTOMER'
+    : activeRole === 'ADMIN' && !canAccessAdmin
+    ? 'CUSTOMER'
+    : activeRole;
+
+  // Persist activeRole UI preference strictly after authentication & authoritative role resolution
+  useEffect(() => {
+    if (!isRoleAuthorizationReady) return;
+    if (activeRole === 'ADMIN' && !canAccessAdmin) return;
+    savePersistedActiveRole(activeRole);
+  }, [isRoleAuthorizationReady, activeRole, canAccessAdmin]);
+
   // Immediately exit ADMIN workspace if the user signs out, is unverified, or lacks/loses an admin role
   useEffect(() => {
+    if (!isRoleAuthorizationReady) return;
     if (activeRole === 'ADMIN' && !canAccessAdmin) {
       setActiveRole('CUSTOMER');
     }
-  }, [activeRole, canAccessAdmin]);
+  }, [isRoleAuthorizationReady, activeRole, canAccessAdmin]);
 
   // Immediately lock restricted admin tabs whenever switching to PROFILE_REVIEW_ADMIN
   useEffect(() => {
@@ -899,9 +951,9 @@ export default function App() {
   }, [canAccessAdmin, activeAdminRole, adminTab]);
 
   const activeActorId =
-    activeRole === 'CUSTOMER'
+    displayRole === 'CUSTOMER'
       ? activeCustomer.id
-      : activeRole === 'PROVIDER'
+      : displayRole === 'PROVIDER'
       ? activeProvider.id
       : activeAdminSelection.uid;
 
@@ -1152,11 +1204,15 @@ export default function App() {
     ? isAr
       ? 'حالة حذف الحساب'
       : 'Account Deletion Status'
-    : activeRole === 'PROVIDER'
+    : !isRoleAuthorizationReady && activeRole !== 'CUSTOMER'
+    ? isAr
+      ? 'جاري التحقق من الجلسة...'
+      : 'Verifying workspace...'
+    : displayRole === 'PROVIDER'
     ? isAr
       ? 'بوابة مقدم الخدمة'
       : 'Provider Workspace'
-    : activeRole === 'ADMIN' && canAccessAdmin
+    : displayRole === 'ADMIN' && canAccessAdmin
     ? activeAdminRole === 'PROFILE_REVIEW_ADMIN'
       ? isAr
         ? 'بوابة مراجعة الملفات'
@@ -1172,14 +1228,17 @@ export default function App() {
     if (isAccountDeletionLocked) {
       return isAr ? 'حساب مقفل خلال إجراءات الحذف' : 'Deletion Lifecycle Lock';
     }
-    if (activeRole === 'PROVIDER') {
+    if (!isRoleAuthorizationReady && activeRole !== 'CUSTOMER') {
+      return isAr ? 'استعادة مساحة العمل' : 'Restoring Workspace';
+    }
+    if (displayRole === 'PROVIDER') {
       if (providerTab === 'feed') return isAr ? 'الطلبات المتاحة' : 'Live Job Feed';
       if (providerTab === 'matches') return isAr ? 'مطابقاتي والمحادثات' : 'Matches & Chat';
       if (providerTab === 'profile') return isAr ? 'النطاق والفئات والخدمات' : 'Radius & Services';
       if (providerTab === 'account') return isAr ? 'إدارة وحذف الحساب' : 'Account & Deletion';
       return isAr ? 'المحفظة التشغيلية' : 'Operational Wallet';
     }
-    if (activeRole === 'ADMIN' && canAccessAdmin) {
+    if (displayRole === 'ADMIN' && canAccessAdmin) {
       if (adminTab === 'profile_review') return isAr ? 'مراجعة الملفات' : 'Profile Review';
       if (adminTab === 'roles') return isAr ? 'مشرفو المراجعة' : 'Review Admins';
       if (adminTab === 'kyc') return isAr ? 'مراجعة التوثيق' : 'KYC Review Queue';
@@ -1192,14 +1251,14 @@ export default function App() {
     if (customerTab === 'jobs') return isAr ? 'طلباتي والمطابقات' : 'My Jobs & Matches';
     if (customerTab === 'account') return isAr ? 'إدارة وحذف الحساب' : 'Account & Deletion';
     return isAr ? 'المحفظة التشغيلية' : 'Operational Wallet';
-  }, [isAccountDeletionLocked, activeRole, canAccessAdmin, customerTab, providerTab, adminTab, isAr]);
+  }, [isAccountDeletionLocked, isRoleAuthorizationReady, activeRole, displayRole, canAccessAdmin, customerTab, providerTab, adminTab, isAr]);
 
   const activeActorDisplayName =
-    activeRole === 'PROVIDER'
+    displayRole === 'PROVIDER'
       ? isAr
         ? activeProvider.fullNameAr
         : activeProvider.fullNameEn
-      : activeRole === 'ADMIN' && canAccessAdmin
+      : displayRole === 'ADMIN' && canAccessAdmin
       ? `${isAr ? activeAdminSelection.fullNameAr : activeAdminSelection.fullNameEn} · ${labelAdminRole(
           activeAdminRole,
           locale
@@ -1248,7 +1307,7 @@ export default function App() {
                 setMobileMenuOpen(false);
               }}
               className={`w-full min-h-[42px] px-3 py-2 text-sm font-bold rounded-lg flex items-center gap-2.5 whitespace-nowrap ${
-                activeRole === 'CUSTOMER'
+                displayRole === 'CUSTOMER'
                   ? 'bg-[#0F766E] text-white shadow-xs'
                   : 'bg-teal-50/70 text-[#0F766E] border border-teal-200 hover:bg-teal-100/70'
               }`}
@@ -1261,7 +1320,7 @@ export default function App() {
         )}
 
         {/* Active Account Selector */}
-        {!isAccountDeletionLocked && activeRole === 'CUSTOMER' && (
+        {!isAccountDeletionLocked && displayRole === 'CUSTOMER' && (
           <div className="space-y-1.5 pt-4 border-t border-stone-100">
             <label
               htmlFor="active-customer-select"
@@ -1298,7 +1357,7 @@ export default function App() {
           </div>
         )}
 
-        {!isAccountDeletionLocked && activeRole === 'PROVIDER' && (
+        {!isAccountDeletionLocked && displayRole === 'PROVIDER' && (
           <div className="space-y-1.5 pt-4 border-t border-stone-100">
             <label
               htmlFor="active-provider-select"
@@ -1338,7 +1397,7 @@ export default function App() {
           </div>
         )}
 
-        {activeRole === 'ADMIN' && canAccessAdmin && (
+        {displayRole === 'ADMIN' && canAccessAdmin && (
           <div className="pt-4 border-t border-stone-100 space-y-1.5">
             <label
               htmlFor="active-admin-select"
@@ -1394,7 +1453,7 @@ export default function App() {
                 setMobileMenuOpen(false);
               }}
               className={`w-full min-h-[40px] px-3 py-2 text-xs font-semibold rounded-lg flex items-center gap-2.5 whitespace-nowrap border ${
-                activeRole === 'PROVIDER'
+                displayRole === 'PROVIDER'
                   ? 'bg-[#0F766E] text-white border-[#0F766E]'
                   : 'bg-stone-50 text-stone-700 border-stone-200 hover:bg-stone-100'
               }`}
@@ -1413,7 +1472,7 @@ export default function App() {
                   setMobileMenuOpen(false);
                 }}
                 className={`w-full min-h-[38px] px-3 py-2 text-xs font-semibold rounded-lg flex items-center gap-2.5 whitespace-nowrap ${
-                  activeRole === 'ADMIN'
+                  displayRole === 'ADMIN'
                     ? 'bg-[#0F766E] text-white'
                     : 'text-stone-700 hover:bg-stone-100'
                 }`}
@@ -1824,9 +1883,18 @@ export default function App() {
               }}
               onSignOut={handleSignOut}
             />
+          ) : !isRoleAuthorizationReady && activeRole !== 'CUSTOMER' ? (
+            <div
+              data-testid="workspace-restoring-card"
+              className="bg-white border border-stone-200 rounded-xl p-8 text-center text-xs text-stone-500"
+            >
+              {isAr
+                ? 'جاري استعادة مساحة العمل بعد التحقق من الجلسة...'
+                : 'Verifying session and restoring workspace...'}
+            </div>
           ) : (
           <>
-          {activeRole === 'CUSTOMER' && (
+          {displayRole === 'CUSTOMER' && (
             <CustomerWorkspace
               state={workspaceState}
               customer={activeCustomer}
@@ -2230,7 +2298,7 @@ export default function App() {
             />
           )}
 
-          {activeRole === 'PROVIDER' && (
+          {displayRole === 'PROVIDER' && (
             <ProviderWorkspace
               state={workspaceState}
               provider={activeProvider}
@@ -2671,6 +2739,8 @@ export default function App() {
             />
           )}
 
+          {isRoleAuthorizationReady && (
+            <>
           {activeRole === 'ADMIN' && canAccessAdmin && (
             <AdminWorkspace
               state={workspaceState}
@@ -3843,6 +3913,8 @@ export default function App() {
               }}
             />
           )}
+            </>
+          )}
           </>
           )}
           </Suspense>
@@ -3851,14 +3923,14 @@ export default function App() {
 
       {/* Match Chat & Post-Match Review Drawer */}
       <Suspense fallback={null}>
-        {openMatch && (activeRole === 'CUSTOMER' || activeRole === 'PROVIDER') && (
+        {openMatch && isRoleAuthorizationReady && (displayRole === 'CUSTOMER' || displayRole === 'PROVIDER') && (
           <MatchChatModal
             state={workspaceState}
             match={openMatch}
-            viewerRole={activeRole}
-            viewerId={activeRole === 'CUSTOMER' ? activeCustomer.id : activeProvider.id}
+            viewerRole={displayRole}
+            viewerId={displayRole === 'CUSTOMER' ? activeCustomer.id : activeProvider.id}
             viewerAccountStatus={
-              activeRole === 'CUSTOMER'
+              displayRole === 'CUSTOMER'
                 ? activeCustomer.accountStatus
                 : activeProvider.accountStatus
             }
@@ -3869,7 +3941,7 @@ export default function App() {
               const runLocalSend = (): boolean => {
                 const res = sendMatchChatMessage(state, {
                   matchId,
-                  senderId: activeRole === 'CUSTOMER' ? activeCustomer.id : activeProvider.id,
+                  senderId: displayRole === 'CUSTOMER' ? activeCustomer.id : activeProvider.id,
                   body,
                 });
                 const ok = applyResult(res, 'تم إرسال الرسالة.', 'Message sent.') !== null;
@@ -3935,7 +4007,7 @@ export default function App() {
               return false;
             }}
             onSubmitReview={
-              activeRole === 'CUSTOMER'
+              displayRole === 'CUSTOMER'
                 ? async (matchId, rating, comment) => {
                     if (!firebaseUser) {
                       const res = submitMatchReview(state, {

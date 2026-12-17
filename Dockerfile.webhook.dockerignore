@@ -13,7 +13,8 @@ public
 src/components
 src/context
 src/domain
-src/lib
+src/lib/*
+!src/lib/shardedCounters.ts
 src/services
 index.html
 vite.config.ts

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Crosshair, Loader2, MapPin, MessageSquare, RefreshCw, ShieldAlert, Star } from 'lucide-react';
 import {
   computeWalletSummary,
@@ -212,6 +212,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
   const [onbBusy, setOnbBusy] = useState<boolean>(false);
   const [onbError, setOnbError] = useState<string | null>(null);
   const [isUpdatingAvailability, setIsUpdatingAvailability] = useState<boolean>(false);
+  const availabilityUpdateInFlightRef = useRef<boolean>(false);
 
   const activeOnboardingCategories = useMemo(
     () => filterActiveCategoriesForSelection(state.categories),
@@ -1557,39 +1558,70 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
               </>
             )}
           </div>
-          <button
-            type="button"
-            data-testid="provider-availability-toggle"
-            aria-pressed={provider.isAvailable}
+          <div
+            role="group"
+            aria-label={isAr ? 'حالة استقبال الطلبات' : 'Job availability status'}
             aria-busy={isUpdatingAvailability}
-            disabled={isSuspended || provider.kycStatus !== 'APPROVED' || isUpdatingAvailability}
-            onClick={async () => {
-              if (isUpdatingAvailability) return;
-              setIsUpdatingAvailability(true);
-              try {
-                await onUpdateProfile({ isAvailable: !provider.isAvailable });
-              } finally {
-                setIsUpdatingAvailability(false);
-              }
-            }}
-            className={`min-h-[38px] px-4 py-2 text-xs font-semibold rounded-lg border whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed transition-colors ${
-              provider.isAvailable
-                ? 'bg-[#0F766E] text-white border-[#0F766E] hover:bg-[#115E59]'
-                : 'bg-white text-stone-700 border-stone-300 hover:bg-stone-50'
-            }`}
+            data-testid="provider-availability-toggle"
+            className="inline-flex w-full sm:w-auto max-w-full items-stretch p-1 rounded-xl bg-stone-100 border border-stone-200 gap-1"
           >
-            {isUpdatingAvailability
-              ? isAr
-                ? 'جاري حفظ الحالة...'
-                : 'Saving status...'
-              : provider.isAvailable
-              ? isAr
-                ? 'متاح لاستقبال الطلبات'
-                : 'Available for Jobs'
-              : isAr
-              ? 'غير متاح حالياً'
-              : 'Currently Offline'}
-          </button>
+            {(() => {
+              const isAvailabilityDisabled =
+                isSuspended || provider.kycStatus !== 'APPROVED' || isUpdatingAvailability;
+              const handleSelectAvailability = async (targetAvailable: boolean) => {
+                if (
+                  isAvailabilityDisabled ||
+                  availabilityUpdateInFlightRef.current ||
+                  provider.isAvailable === targetAvailable
+                ) {
+                  return;
+                }
+                availabilityUpdateInFlightRef.current = true;
+                setIsUpdatingAvailability(true);
+                try {
+                  await onUpdateProfile({ isAvailable: targetAvailable });
+                } finally {
+                  availabilityUpdateInFlightRef.current = false;
+                  setIsUpdatingAvailability(false);
+                }
+              };
+
+              return (
+                <>
+                  <button
+                    type="button"
+                    data-testid="provider-availability-available-btn"
+                    aria-pressed={provider.isAvailable}
+                    aria-busy={isUpdatingAvailability}
+                    disabled={isAvailabilityDisabled}
+                    onClick={() => void handleSelectAvailability(true)}
+                    className={`flex-1 sm:flex-initial min-h-[38px] px-3 sm:px-3.5 py-2 text-xs rounded-lg text-center leading-snug sm:whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-1 focus-visible:ring-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed ${
+                      provider.isAvailable
+                        ? 'bg-emerald-700 text-white font-bold shadow-xs'
+                        : 'bg-transparent text-stone-600 font-medium hover:text-stone-900 hover:bg-stone-200/60'
+                    }`}
+                  >
+                    {isAr ? 'متاح لاستقبال الطلبات' : 'Available for Jobs'}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="provider-availability-unavailable-btn"
+                    aria-pressed={!provider.isAvailable}
+                    aria-busy={isUpdatingAvailability}
+                    disabled={isAvailabilityDisabled}
+                    onClick={() => void handleSelectAvailability(false)}
+                    className={`flex-1 sm:flex-initial min-h-[38px] px-3 sm:px-3.5 py-2 text-xs rounded-lg text-center leading-snug sm:whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-1 focus-visible:ring-slate-700 disabled:opacity-50 disabled:cursor-not-allowed ${
+                      !provider.isAvailable
+                        ? 'bg-slate-700 text-white font-bold shadow-xs'
+                        : 'bg-transparent text-stone-600 font-medium hover:text-stone-900 hover:bg-stone-200/60'
+                    }`}
+                  >
+                    {isAr ? 'غير متاح لاستقبال الطلبات' : 'Unavailable'}
+                  </button>
+                </>
+              );
+            })()}
+          </div>
         </div>
       </div>
 
