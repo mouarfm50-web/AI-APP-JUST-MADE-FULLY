@@ -14,16 +14,40 @@ import {
   countCategoryReferencesInState,
   generateUniqueCategoryId,
   isJobActivityAllowedForCategory,
+  normalizeCategoryNotice,
   slugifyCategoryName,
 } from './categories.ts';
+import { isMatchChatExpired } from './chatLifecycle.ts';
+import {
+  ADMIN_REPLY_MAX,
+  ADMIN_REPLY_MIN,
+  COMPLAINT_CATEGORIES,
+  COMPLAINT_MESSAGE_MAX,
+  COMPLAINT_MESSAGE_MIN,
+  COMPLAINT_SUBJECT_MAX,
+  COMPLAINT_SUBJECT_MIN,
+  MAX_COMPLAINTS_PER_DAY,
+  buildAccountStatusAdminMessage,
+  buildCategoryDecisionAdminMessage,
+  buildComplaintReplyAdminMessage,
+  buildKycReviewAdminMessage,
+  buildReclassificationAdminMessage,
+  formatRelatedJobSummary,
+  getUtcDayString,
+} from './adminMessages.ts';
 import type {
   AccountStatus,
   ActivityType,
   AdminKycAction,
+  AdminMessageRecord,
   AppNotification,
   AuditLogEntry,
   CategoryReferenceReport,
   CategoryRequestType,
+  ComplaintCategory,
+  ComplaintRecord,
+  ComplaintStatus,
+  ComplaintUserRoleContext,
   CorrectionFieldKey,
   FeeResolverScope,
   FeeSide,
@@ -966,7 +990,7 @@ export function sendMatchChatMessage(
     };
   }
 
-  if (Date.parse(nowIso) > Date.parse(match.communicationWindowUntil)) {
+  if (isMatchChatExpired(match.communicationWindowUntil, Date.parse(nowIso))) {
     return {
       ok: false,
       code: 'COMM_WINDOW_CLOSED',
@@ -1298,6 +1322,18 @@ export function adminReviewKyc(
         ],
         nowIso
       ),
+      adminMessages: [
+        buildKycReviewAdminMessage({
+          id: nextId('admmsg_kyc'),
+          recipientUid: provider.id,
+          decisionType: 'CHANGES_REQUESTED',
+          profileType: 'PROVIDER',
+          reason,
+          relatedEntityId: task.id,
+          createdAt: nowIso,
+        }),
+        ...(state.adminMessages ?? []),
+      ],
       auditLogs: appendAudit(
         state,
         {
@@ -1371,38 +1407,50 @@ export function adminReviewKyc(
           }
         : p
     ),
-    notifications: appendNotifications(
-      state,
-      [
-        {
-          userId: provider.id,
-          type: nextStatus === 'APPROVED' ? 'KYC_APPROVED' : 'KYC_REJECTED',
-          titleAr:
-            nextStatus === 'APPROVED'
-              ? 'تم اعتماد ملف التوثيق بنجاح'
-              : nextStatus === 'REJECTED'
-              ? 'تم رفض ملف التوثيق'
-              : 'تم تعليق حالة التوثيق',
-          titleEn:
-            nextStatus === 'APPROVED'
-              ? 'KYC Verification Approved'
-              : nextStatus === 'REJECTED'
-              ? 'KYC Verification Rejected'
-              : 'KYC Status Suspended',
-          bodyAr:
-            nextStatus === 'APPROVED'
-              ? 'يمكنك الآن تفعيل حالة التوفر واستقبال الطلبات القريبة منك.'
-              : `السبب: ${reason}`,
-          bodyEn:
-            nextStatus === 'APPROVED'
-              ? 'You can now toggle availability on and accept nearby job cards.'
-              : `Reason: ${reason}`,
-          referenceId: provider.id,
-        },
+      notifications: appendNotifications(
+        state,
+        [
+          {
+            userId: provider.id,
+            type: nextStatus === 'APPROVED' ? 'KYC_APPROVED' : 'KYC_REJECTED',
+            titleAr:
+              nextStatus === 'APPROVED'
+                ? 'تم اعتماد ملف التوثيق بنجاح'
+                : nextStatus === 'REJECTED'
+                ? 'تم رفض ملف التوثيق'
+                : 'تم تعليق حالة التوثيق',
+            titleEn:
+              nextStatus === 'APPROVED'
+                ? 'KYC Verification Approved'
+                : nextStatus === 'REJECTED'
+                ? 'KYC Verification Rejected'
+                : 'KYC Status Suspended',
+            bodyAr:
+              nextStatus === 'APPROVED'
+                ? 'يمكنك الآن تفعيل حالة التوفر واستقبال الطلبات القريبة منك.'
+                : `السبب: ${reason}`,
+            bodyEn:
+              nextStatus === 'APPROVED'
+                ? 'You can now toggle availability on and accept nearby job cards.'
+                : `Reason: ${reason}`,
+            referenceId: provider.id,
+          },
+        ],
+        nowIso
+      ),
+      adminMessages: [
+        buildKycReviewAdminMessage({
+          id: nextId('admmsg_kyc'),
+          recipientUid: provider.id,
+          decisionType: nextStatus === 'APPROVED' ? 'APPROVED' : 'REJECTED',
+          profileType: 'PROVIDER',
+          reason: reason || null,
+          relatedEntityId: provider.id,
+          createdAt: nowIso,
+        }),
+        ...(state.adminMessages ?? []),
       ],
-      nowIso
-    ),
-    auditLogs: appendAudit(
+      auditLogs: appendAudit(
       state,
       {
         actorId: state.admin.id,
@@ -1972,6 +2020,24 @@ export function adminDecideCategoryChangeRequest(
       ],
       nowIso
     ),
+    adminMessages: (() => {
+      const msgId = `admmsg_catreq_${req.id}`;
+      const existing = state.adminMessages ?? [];
+      if (existing.some((m) => m.id === msgId)) return existing;
+      const targetCat = state.categories.find((c) => c.id === req.targetCategoryId);
+      const msg = buildCategoryDecisionAdminMessage({
+        id: msgId,
+        recipientUid: req.providerId,
+        requestType: req.requestType,
+        approved: params.decision === 'APPROVED',
+        categoryNameAr: targetCat?.nameAr ?? null,
+        categoryNameEn: targetCat?.nameEn ?? null,
+        targetCategoryId: req.targetCategoryId,
+        adminNote: params.adminNote,
+        createdAt: nowIso,
+      });
+      return [msg, ...existing];
+    })(),
     auditLogs: appendAudit(
       state,
       {
@@ -2196,6 +2262,22 @@ export function decideReclassificationRequest(
         ? { ...r, status: nextStatus, adminNote: (params.note ?? '').trim(), decidedAt: nowIso }
         : r
     ),
+    adminMessages: (() => {
+      const msgId = `admmsg_reclass_${req.id}`;
+      const existing = state.adminMessages ?? [];
+      if (existing.some((m) => m.id === msgId)) return existing;
+      const msg = buildReclassificationAdminMessage({
+        id: msgId,
+        recipientUid: req.providerId,
+        approved: nextStatus === 'APPROVED',
+        targetProviderType: req.targetProviderType,
+        targetActivityType: req.targetActivityType,
+        adminNote: params.note ?? null,
+        relatedEntityId: req.id,
+        createdAt: nowIso,
+      });
+      return [msg, ...existing];
+    })(),
     auditLogs: appendAudit(
       state,
       {
@@ -2309,6 +2391,16 @@ export function adminSetAccountStatus(
       ],
       nowIso
     ),
+    adminMessages: [
+      buildAccountStatusAdminMessage({
+        id: nextId('admmsg_acct'),
+        recipientUid: params.userId,
+        nextStatus: params.nextStatus,
+        visibleReason: params.nextStatus === 'SUSPENDED' ? visibleReason : null,
+        createdAt: nowIso,
+      }),
+      ...(state.adminMessages ?? []),
+    ],
     auditLogs: appendAudit(
       state,
       {
@@ -2554,6 +2646,8 @@ export function adminCreateCategory(
     parentId?: string | null;
     activityApplicability: ActivityType;
     openWindowMinutes?: number | null;
+    noticeAr?: string | null;
+    noticeEn?: string | null;
     isActive?: boolean;
     nowIso?: string;
   }
@@ -2567,6 +2661,24 @@ export function adminCreateCategory(
       code: 'INVALID_CATEGORY_NAME',
       messageAr: 'يرجى إدخال اسم واضح للتخصص (حرفان على الأقل).',
       messageEn: 'Category Arabic name must be at least 2 characters.',
+    };
+  }
+  const noticeArCheck = normalizeCategoryNotice(params.noticeAr);
+  if (!noticeArCheck.ok) {
+    return {
+      ok: false,
+      code: noticeArCheck.code,
+      messageAr: noticeArCheck.messageAr,
+      messageEn: noticeArCheck.messageEn,
+    };
+  }
+  const noticeEnCheck = normalizeCategoryNotice(params.noticeEn);
+  if (!noticeEnCheck.ok) {
+    return {
+      ok: false,
+      code: noticeEnCheck.code,
+      messageAr: noticeEnCheck.messageAr,
+      messageEn: noticeEnCheck.messageEn,
     };
   }
   const parentId = params.parentId && params.parentId.trim() ? params.parentId.trim() : null;
@@ -2595,6 +2707,8 @@ export function adminCreateCategory(
     activityApplicability: params.activityApplicability,
     isActive: params.isActive ?? true,
     openWindowMinutes,
+    noticeAr: noticeArCheck.value,
+    noticeEn: noticeEnCheck.value,
   };
 
   const nextState: MarketplaceState = {
@@ -2626,6 +2740,8 @@ export function adminUpdateCategoryConfig(
     parentId?: string | null;
     activityApplicability: ActivityType;
     openWindowMinutes: number | null;
+    noticeAr?: string | null;
+    noticeEn?: string | null;
     isActive: boolean;
     nowIso?: string;
   }
@@ -2639,6 +2755,33 @@ export function adminUpdateCategoryConfig(
       messageAr: 'الفئة غير موجودة.',
       messageEn: 'Category not found.',
     };
+  }
+
+  let nextNoticeAr: string | null | undefined = cat.noticeAr ?? null;
+  if (params.noticeAr !== undefined) {
+    const checkAr = normalizeCategoryNotice(params.noticeAr);
+    if (!checkAr.ok) {
+      return {
+        ok: false,
+        code: checkAr.code,
+        messageAr: checkAr.messageAr,
+        messageEn: checkAr.messageEn,
+      };
+    }
+    nextNoticeAr = checkAr.value;
+  }
+  let nextNoticeEn: string | null | undefined = cat.noticeEn ?? null;
+  if (params.noticeEn !== undefined) {
+    const checkEn = normalizeCategoryNotice(params.noticeEn);
+    if (!checkEn.ok) {
+      return {
+        ok: false,
+        code: checkEn.code,
+        messageAr: checkEn.messageAr,
+        messageEn: checkEn.messageEn,
+      };
+    }
+    nextNoticeEn = checkEn.value;
   }
 
   const nextNameAr =
@@ -2672,6 +2815,8 @@ export function adminUpdateCategoryConfig(
             parentId: nextParentId,
             activityApplicability: params.activityApplicability,
             openWindowMinutes: clampedWindow,
+            noticeAr: nextNoticeAr,
+            noticeEn: nextNoticeEn,
             isActive: params.isActive,
           }
         : c
@@ -3198,4 +3343,296 @@ export function adminToggleReviewVisibility(
   };
 
   return { ok: true, state: nextState, data: undefined };
+}
+
+export function markAdminMessageReadInState(
+  state: MarketplaceState,
+  params: { uid: string; messageId: string; nowIso?: string }
+): EngineResult<{ message: AdminMessageRecord }> {
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const list = state.adminMessages ?? [];
+  const target = list.find((m) => m.id === params.messageId);
+  if (!target) {
+    return {
+      ok: false,
+      code: 'ADMIN_MESSAGE_NOT_FOUND',
+      messageAr: 'الرسالة الإدارية غير موجودة.',
+      messageEn: 'Admin message not found.',
+    };
+  }
+  if (target.recipientUid !== params.uid) {
+    return {
+      ok: false,
+      code: 'FORBIDDEN',
+      messageAr: 'لا تملك صلاحية قراءة هذه الرسالة.',
+      messageEn: 'You do not have permission to access this admin message.',
+    };
+  }
+  const updated: AdminMessageRecord = target.readAt ? target : { ...target, readAt: nowIso };
+  const nextState: MarketplaceState = {
+    ...state,
+    adminMessages: list.map((m) => (m.id === updated.id ? updated : m)),
+  };
+  return { ok: true, state: nextState, data: { message: updated } };
+}
+
+export function markAllAdminMessagesReadInState(
+  state: MarketplaceState,
+  params: { uid: string; nowIso?: string }
+): EngineResult<{ updatedCount: number }> {
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const list = state.adminMessages ?? [];
+  let updatedCount = 0;
+  const nextMessages = list.map((m) => {
+    if (m.recipientUid === params.uid && !m.readAt) {
+      updatedCount += 1;
+      return { ...m, readAt: nowIso };
+    }
+    return m;
+  });
+  return {
+    ok: true,
+    state: { ...state, adminMessages: nextMessages },
+    data: { updatedCount },
+  };
+}
+
+export function submitComplaintInState(
+  state: MarketplaceState,
+  params: {
+    uid: string;
+    userRoleContext: ComplaintUserRoleContext;
+    category: ComplaintCategory;
+    relatedJobId?: string | null;
+    subject: string;
+    message: string;
+    nowIso?: string;
+  }
+): EngineResult<{ complaint: ComplaintRecord }> {
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  if (!COMPLAINT_CATEGORIES.includes(params.category)) {
+    return {
+      ok: false,
+      code: 'INVALID_COMPLAINT_CATEGORY',
+      messageAr: 'تصنيف الشكوى غير صالح.',
+      messageEn: 'Invalid complaint category.',
+    };
+  }
+
+  const subject = params.subject.trim();
+  if (subject.length < COMPLAINT_SUBJECT_MIN || subject.length > COMPLAINT_SUBJECT_MAX) {
+    return {
+      ok: false,
+      code: 'INVALID_COMPLAINT_SUBJECT',
+      messageAr: `يجب أن يتراوح عنوان الشكوى بين ${COMPLAINT_SUBJECT_MIN} و${COMPLAINT_SUBJECT_MAX} حرفاً.`,
+      messageEn: `Subject must be between ${COMPLAINT_SUBJECT_MIN} and ${COMPLAINT_SUBJECT_MAX} characters.`,
+    };
+  }
+
+  const message = params.message.trim();
+  if (message.length < COMPLAINT_MESSAGE_MIN || message.length > COMPLAINT_MESSAGE_MAX) {
+    return {
+      ok: false,
+      code: 'INVALID_COMPLAINT_MESSAGE',
+      messageAr: `يجب أن تتراوح تفاصيل الشكوى بين ${COMPLAINT_MESSAGE_MIN} و${COMPLAINT_MESSAGE_MAX} حرفاً.`,
+      messageEn: `Details must be between ${COMPLAINT_MESSAGE_MIN} and ${COMPLAINT_MESSAGE_MAX} characters.`,
+    };
+  }
+
+  const customer = state.customers.find((c) => c.id === params.uid);
+  const provider = state.providers.find((p) => p.id === params.uid);
+  const userName =
+    params.userRoleContext === 'PROVIDER'
+      ? provider?.fullNameAr || provider?.fullNameEn || customer?.fullNameAr || 'مستخدم'
+      : customer?.fullNameAr || customer?.fullNameEn || provider?.fullNameAr || 'مستخدم';
+  const userPhone =
+    params.userRoleContext === 'PROVIDER'
+      ? provider?.phone || customer?.phone || ''
+      : customer?.phone || provider?.phone || '';
+
+  if (!customer && !provider) {
+    return {
+      ok: false,
+      code: 'USER_NOT_FOUND',
+      messageAr: 'الحساب غير موجود.',
+      messageEn: 'User account not found.',
+    };
+  }
+
+  const todayKey = getUtcDayString(nowIso);
+  const existingComplaints = state.complaints ?? [];
+  const todaysCount = existingComplaints.filter(
+    (c) => c.uid === params.uid && getUtcDayString(c.createdAt) === todayKey
+  ).length;
+  if (todaysCount >= MAX_COMPLAINTS_PER_DAY) {
+    return {
+      ok: false,
+      code: 'COMPLAINT_DAILY_LIMIT_REACHED',
+      messageAr: `تم بلوغ الحد الأقصى للشكاوى اليومي (${MAX_COMPLAINTS_PER_DAY} شكاوى يومياً).`,
+      messageEn: `Daily complaint submission limit reached (${MAX_COMPLAINTS_PER_DAY} per UTC day).`,
+    };
+  }
+
+  const trimmedJobId = params.relatedJobId ? params.relatedJobId.trim() : '';
+  let relatedJobId: string | null = null;
+  let relatedJobSummary: string | null = null;
+  if (trimmedJobId) {
+    const job = state.jobs.find((j) => j.id === trimmedJobId);
+    if (!job) {
+      return {
+        ok: false,
+        code: 'JOB_NOT_FOUND',
+        messageAr: 'الطلب المرتبط غير موجود.',
+        messageEn: 'Related job not found.',
+      };
+    }
+    const ownsJob =
+      job.customerId === params.uid ||
+      state.matches.some(
+        (m) => m.jobId === job.id && (m.providerId === params.uid || m.customerId === params.uid)
+      );
+    if (!ownsJob) {
+      return {
+        ok: false,
+        code: 'FORBIDDEN_JOB_ACCESS',
+        messageAr: 'لا يمكنك ربط الشكوى بطلب لا يخص حسابك.',
+        messageEn: 'You can only link complaints to jobs belonging to your account.',
+      };
+    }
+    const cat = state.categories.find((c) => c.id === job.craftId);
+    relatedJobId = job.id;
+    relatedJobSummary = formatRelatedJobSummary({
+      title: job.title,
+      categoryNameAr: cat?.nameAr ?? null,
+      categoryNameEn: cat?.nameEn ?? null,
+      craftId: job.craftId,
+    });
+  }
+
+  const complaint: ComplaintRecord = {
+    id: nextId('cmp'),
+    uid: params.uid,
+    userRoleContext: params.userRoleContext,
+    userName,
+    userPhone,
+    category: params.category,
+    relatedJobId,
+    relatedJobSummary,
+    subject,
+    message,
+    status: 'OPEN',
+    adminReply: null,
+    repliedByAdminUid: null,
+    repliedAt: null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  return {
+    ok: true,
+    state: {
+      ...state,
+      complaints: [complaint, ...existingComplaints],
+    },
+    data: { complaint },
+  };
+}
+
+export function replyComplaintInState(
+  state: MarketplaceState,
+  params: {
+    complaintId: string;
+    adminUid: string;
+    adminName?: string;
+    reply?: string | null;
+    status?: Exclude<ComplaintStatus, 'OPEN'>;
+    nowIso?: string;
+  }
+): EngineResult<{ complaint: ComplaintRecord; createdAdminMessage: AdminMessageRecord | null }> {
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const existingComplaints = state.complaints ?? [];
+  const complaint = existingComplaints.find((c) => c.id === params.complaintId);
+  if (!complaint) {
+    return {
+      ok: false,
+      code: 'COMPLAINT_NOT_FOUND',
+      messageAr: 'الشكوى غير موجودة.',
+      messageEn: 'Complaint not found.',
+    };
+  }
+
+  const nextStatus: Exclude<ComplaintStatus, 'OPEN'> = params.status ?? 'REPLIED';
+  const trimmedReply = (params.reply ?? '').trim();
+
+  if (trimmedReply.length > ADMIN_REPLY_MAX) {
+    return {
+      ok: false,
+      code: 'REPLY_TOO_LONG',
+      messageAr: `الرد الإداري طويل جداً (الحد الأقصى ${ADMIN_REPLY_MAX} حرفاً).`,
+      messageEn: `Admin reply exceeds ${ADMIN_REPLY_MAX} characters.`,
+    };
+  }
+
+  const hasExistingReply = Boolean((complaint.adminReply ?? '').trim());
+  if ((nextStatus === 'REPLIED' || !hasExistingReply) && trimmedReply.length < ADMIN_REPLY_MIN) {
+    return {
+      ok: false,
+      code: 'REPLY_REQUIRED',
+      messageAr: 'يرجى كتابة رد واضح للشكوى قبل الإرسال.',
+      messageEn: 'Please provide a clear admin reply before submitting.',
+    };
+  }
+
+  const isClosingWithoutNewReply =
+    nextStatus === 'CLOSED' && trimmedReply.length === 0 && hasExistingReply;
+  const effectiveReply = isClosingWithoutNewReply ? complaint.adminReply : trimmedReply;
+  const replyChanged =
+    trimmedReply.length >= ADMIN_REPLY_MIN && trimmedReply !== (complaint.adminReply ?? '').trim();
+
+  const updatedComplaint: ComplaintRecord = {
+    ...complaint,
+    status: nextStatus,
+    adminReply: effectiveReply ?? null,
+    repliedByAdminUid: replyChanged ? params.adminUid : complaint.repliedByAdminUid ?? params.adminUid,
+    repliedAt: replyChanged ? nowIso : complaint.repliedAt ?? nowIso,
+    updatedAt: nowIso,
+  };
+
+  let createdAdminMessage: AdminMessageRecord | null = null;
+  const nextAdminMessages = [...(state.adminMessages ?? [])];
+  if (replyChanged && effectiveReply) {
+    createdAdminMessage = buildComplaintReplyAdminMessage({
+      id: nextId('admmsg_cmp'),
+      recipientUid: complaint.uid,
+      complaintId: complaint.id,
+      complaintSubject: complaint.subject,
+      complaintCategory: complaint.category,
+      reply: effectiveReply,
+      createdAt: nowIso,
+    });
+    nextAdminMessages.unshift(createdAdminMessage);
+  }
+
+  return {
+    ok: true,
+    state: {
+      ...state,
+      complaints: existingComplaints.map((c) => (c.id === updatedComplaint.id ? updatedComplaint : c)),
+      adminMessages: nextAdminMessages,
+      auditLogs: appendAudit(
+        state,
+        {
+          actorId: params.adminUid,
+          actorName: params.adminName || state.admin.fullNameEn || 'Admin',
+          action: nextStatus === 'CLOSED' ? 'COMPLAINT_CLOSED' : 'COMPLAINT_REPLIED',
+          targetType: 'COMPLAINT',
+          targetId: complaint.id,
+          summaryAr: `${nextStatus === 'CLOSED' ? 'إغلاق الشكوى' : 'الرد على الشكوى'}: ${complaint.subject}`,
+          summaryEn: `${nextStatus === 'CLOSED' ? 'Closed' : 'Replied to'} complaint: ${complaint.subject}`,
+        },
+        nowIso
+      ),
+    },
+    data: { complaint: updatedComplaint, createdAdminMessage },
+  };
 }

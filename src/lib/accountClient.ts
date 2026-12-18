@@ -2,10 +2,14 @@ import { auth } from './firebase';
 import type {
   AccountStatus,
   ActivityType,
+  AdminMessageRecord,
   AdminRegion,
   AdminRole,
   CategoryChangeRequest,
   CategoryRequestType,
+  ComplaintCategory,
+  ComplaintRecord,
+  ComplaintUserRoleContext,
   KycReviewTask,
   KycStatus,
   LedgerEntryType,
@@ -426,5 +430,46 @@ export function respondReclassificationViaServer(payload: {
       accept: payload.accept,
       storefrontPhotoUrl: payload.storefrontPhotoUrl,
     },
+  });
+}
+
+export function fetchMyAdminMessagesFromServer(): Promise<
+  AccountApiResult<{ messages: AdminMessageRecord[]; unreadCount: number }>
+> {
+  return requestMeJson('/admin-messages', { method: 'GET' });
+}
+
+export function markAdminMessageReadViaServer(
+  messageId: string
+): Promise<AccountApiResult<{ message: AdminMessageRecord }>> {
+  return requestMeJson(`/admin-messages/${encodeURIComponent(messageId)}/read`, {
+    method: 'POST',
+  });
+}
+
+export function markAllAdminMessagesReadViaServer(): Promise<
+  AccountApiResult<{ updatedCount: number }>
+> {
+  return requestMeJson('/admin-messages/mark-all-read', {
+    method: 'POST',
+  });
+}
+
+export function fetchMyComplaintsFromServer(): Promise<
+  AccountApiResult<{ complaints: ComplaintRecord[] }>
+> {
+  return requestMeJson('/complaints', { method: 'GET' });
+}
+
+export function submitComplaintViaServer(payload: {
+  category: ComplaintCategory;
+  relatedJobId?: string | null;
+  subject: string;
+  message: string;
+  userRoleContext?: ComplaintUserRoleContext;
+}): Promise<AccountApiResult<{ complaint: ComplaintRecord }>> {
+  return requestMeJson('/complaints', {
+    method: 'POST',
+    body: payload,
   });
 }

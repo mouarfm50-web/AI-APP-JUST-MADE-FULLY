@@ -190,6 +190,20 @@ export const ADOPTED_CATEGORIES: ServiceCategory[] = [
     isActive: true,
     openWindowMinutes: null,
   },
+  {
+    id: 'cat_nearby_delivery',
+    slug: 'nearby-errands-walking-delivery',
+    nameAr: 'مشاوير وتوصيل قريب (محيط مشي)',
+    nameEn: 'Nearby Errands & Walking Delivery',
+    parentId: null,
+    activityApplicability: 'SERVICES',
+    isActive: true,
+    openWindowMinutes: null,
+    noticeAr:
+      'للمشاوير والطلبات القريبة في نفس الحي والمحيط المباشر فقط (مشوار مشي). الأجر الاسترشادي للتوصيل 20 ج.م بخلاف ثمن المشتريات، ويُتفق عليه مباشرة مع المندوب المستقل. يُفضّل الدفع عند الاستلام مع الفاتورة.',
+    noticeEn:
+      'For nearby errands and deliveries within walking distance in the same neighborhood only. Suggested delivery fee is 20 EGP (excluding item cost), agreed directly with the independent courier. Cash on delivery with receipt is recommended.',
+  },
 ];
 
 export function createInitialMarketplaceState(nowIso: string = new Date().toISOString()): MarketplaceState {
@@ -249,6 +263,24 @@ export function createInitialMarketplaceState(nowIso: string = new Date().toISOS
         categoryId: 'cat_ac',
         activityType: null,
         amountEgp: 30,
+        updatedAt: daysAgo(3),
+      },
+      {
+        id: 'fee_customer_category_override_cat_nearby_delivery_all',
+        side: 'CUSTOMER',
+        scope: 'CATEGORY_OVERRIDE',
+        categoryId: 'cat_nearby_delivery',
+        activityType: null,
+        amountEgp: 5,
+        updatedAt: daysAgo(3),
+      },
+      {
+        id: 'fee_provider_category_override_cat_nearby_delivery_all',
+        side: 'PROVIDER',
+        scope: 'CATEGORY_OVERRIDE',
+        categoryId: 'cat_nearby_delivery',
+        activityType: null,
+        amountEgp: 5,
         updatedAt: daysAgo(3),
       },
     ],
@@ -791,5 +823,7 @@ export function createInitialMarketplaceState(nowIso: string = new Date().toISOS
       },
     ],
     profileReviewNotes: [],
+    adminMessages: [],
+    complaints: [],
   };
 }

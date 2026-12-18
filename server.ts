@@ -1128,6 +1128,24 @@ async function startServer(): Promise<void> {
       return promise;
     };
 
+    if (profileReviewPersistence) {
+      try {
+        const { ensureNearbyDeliveryCatalogSeeded } = await import(
+          './src/backend/firestoreAdminOperationsAdapter.ts'
+        );
+        await ensureNearbyDeliveryCatalogSeeded({
+          db: profileReviewPersistence.getDb(),
+          toTimestamp: profileReviewPersistence.getToTimestamp(),
+        });
+      } catch (err) {
+        console.warn(
+          `[catalog-seed] Nearby delivery default seed skipped: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+      }
+    }
+
     const accountService = profileReviewPersistence
       ? new FirestoreAccountService({
           db: profileReviewPersistence.getDb(),

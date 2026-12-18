@@ -13,6 +13,7 @@ import {
   adminUpdatePlatformSettings,
   adminUpsertFeeConfig,
   decideReclassificationRequest,
+  replyComplaintInState,
   runFinancialMaintenance,
   submitReclassificationRequest,
   topUpWallet,
@@ -38,11 +39,14 @@ import { createInitialMarketplaceState } from '../domain/seed.ts';
 import type {
   AccountStatus,
   ActivityType,
+  AdminMessageRecord,
   AdminRole,
   AdminRoleAssignment,
   AdminRoleHistoryEntry,
   CategoryChangeRequest,
   CategoryReferenceReport,
+  ComplaintRecord,
+  ComplaintStatus,
   CorrectionFieldKey,
   FeeResolverScope,
   FeeSide,
@@ -1545,6 +1549,8 @@ export class ProfileReviewAdminService {
     parentId?: string | null;
     activityApplicability: ActivityType;
     openWindowMinutes?: number | null;
+    noticeAr?: string | null;
+    noticeEn?: string | null;
     isActive?: boolean;
     nowIso?: string;
   }): Promise<AdminServiceResult<{ category: ServiceCategory }>> {
@@ -1566,6 +1572,8 @@ export class ProfileReviewAdminService {
         parentId: params.parentId,
         activityApplicability: params.activityApplicability,
         openWindowMinutes: params.openWindowMinutes,
+        noticeAr: params.noticeAr,
+        noticeEn: params.noticeEn,
         isActive: params.isActive,
         nowIso: params.nowIso,
       });
@@ -1587,6 +1595,8 @@ export class ProfileReviewAdminService {
       parentId: params.parentId,
       activityApplicability: params.activityApplicability,
       openWindowMinutes: params.openWindowMinutes,
+      noticeAr: params.noticeAr,
+      noticeEn: params.noticeEn,
       isActive: params.isActive,
       nowIso: params.nowIso,
     });
@@ -1604,6 +1614,8 @@ export class ProfileReviewAdminService {
     activityApplicability?: ActivityType;
     isActive?: boolean;
     openWindowMinutes?: number | null;
+    noticeAr?: string | null;
+    noticeEn?: string | null;
     nowIso?: string;
   }): Promise<AdminServiceResult<{ category: ServiceCategory }>> {
     if (this.adminOps) {
@@ -1625,6 +1637,8 @@ export class ProfileReviewAdminService {
         activityApplicability: params.activityApplicability,
         isActive: params.isActive,
         openWindowMinutes: params.openWindowMinutes,
+        noticeAr: params.noticeAr,
+        noticeEn: params.noticeEn,
         nowIso: params.nowIso,
       });
     }
@@ -1652,6 +1666,8 @@ export class ProfileReviewAdminService {
         params.openWindowMinutes !== undefined
           ? params.openWindowMinutes
           : existingCat?.openWindowMinutes ?? null,
+      noticeAr: params.noticeAr,
+      noticeEn: params.noticeEn,
       nowIso: params.nowIso,
     });
     if (!res.ok) return toServiceFailure(res);
@@ -1982,6 +1998,105 @@ export class ProfileReviewAdminService {
           createdAt: r.createdAt,
         },
       },
+    };
+  }
+
+  async listComplaints(params: {
+    actor: AdminActorIdentity | null | undefined;
+    status?: ComplaintStatus | 'ALL';
+    limit?: number;
+  }): Promise<
+    AdminServiceResult<{
+      complaints: ComplaintRecord[];
+      openCount: number;
+      totalCount: number;
+    }>
+  > {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.listComplaints({
+        actor: params.actor,
+        status: params.status,
+        limit: params.limit,
+      });
+    }
+    const authz = await this.authorize(params.actor, 'accounts:manage');
+    if (!authz.ok) return authz;
+    const all = [...(this.state.complaints ?? [])].sort(
+      (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
+    );
+    const openCount = all.filter((c) => c.status === 'OPEN').length;
+    const statusFilter =
+      params.status === 'OPEN' || params.status === 'REPLIED' || params.status === 'CLOSED'
+        ? params.status
+        : 'ALL';
+    const filtered = statusFilter === 'ALL' ? all : all.filter((c) => c.status === statusFilter);
+    const maxLimit = Math.min(Math.max(Math.round(Number(params.limit) || 150), 1), 250);
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: {
+        complaints: filtered.slice(0, maxLimit),
+        openCount,
+        totalCount: all.length,
+      },
+    };
+  }
+
+  async replyComplaint(params: {
+    actor: AdminActorIdentity | null | undefined;
+    complaintId: string;
+    reply?: string;
+    status?: Exclude<ComplaintStatus, 'OPEN'>;
+    nowIso?: string;
+  }): Promise<
+    AdminServiceResult<{
+      complaint: ComplaintRecord;
+      createdAdminMessage: AdminMessageRecord | null;
+    }>
+  > {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.replyComplaint({
+        actor: params.actor,
+        complaintId: params.complaintId,
+        reply: params.reply,
+        status: params.status,
+        nowIso: params.nowIso,
+      });
+    }
+    const authz = await this.authorize(params.actor, 'accounts:manage');
+    if (!authz.ok) return authz;
+    const res = replyComplaintInState(this.state, {
+      complaintId: params.complaintId,
+      adminUid: authz.data.actorId,
+      adminName: authz.data.actorName,
+      reply: params.reply,
+      status: params.status,
+      nowIso: params.nowIso,
+    });
+    if (!res.ok) return toServiceFailure(res);
+    this.state = res.state;
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: res.data,
     };
   }
 
@@ -2948,6 +3063,18 @@ export function createAdminRouter(
                 : undefined,
           activityApplicability,
           openWindowMinutes,
+          noticeAr:
+            body.noticeAr === null
+              ? null
+              : typeof body.noticeAr === 'string'
+                ? body.noticeAr
+                : undefined,
+          noticeEn:
+            body.noticeEn === null
+              ? null
+              : typeof body.noticeEn === 'string'
+                ? body.noticeEn
+                : undefined,
           isActive: typeof body.isActive === 'boolean' ? body.isActive : undefined,
         })
       );
@@ -2998,6 +3125,18 @@ export function createAdminRouter(
         activityApplicability,
         isActive: typeof body.isActive === 'boolean' ? body.isActive : undefined,
         openWindowMinutes,
+        noticeAr:
+          body.noticeAr === null
+            ? null
+            : typeof body.noticeAr === 'string'
+              ? body.noticeAr
+              : undefined,
+        noticeEn:
+          body.noticeEn === null
+            ? null
+            : typeof body.noticeEn === 'string'
+              ? body.noticeEn
+              : undefined,
       })
     );
   });
@@ -3151,6 +3290,80 @@ export function createAdminRouter(
           reviewId: String(req.params.reviewId ?? '').trim(),
           hide: body.hide === true,
           moderationNote: typeof body.moderationNote === 'string' ? body.moderationNote : undefined,
+        })
+      );
+    })
+  );
+
+  router.get(
+    '/complaints',
+    requirePermission('accounts:manage'),
+    asyncRoute(async (req, res) => {
+      const rawStatus = typeof req.query.status === 'string' ? req.query.status.trim() : 'ALL';
+      if (
+        rawStatus !== 'ALL' &&
+        rawStatus !== 'OPEN' &&
+        rawStatus !== 'REPLIED' &&
+        rawStatus !== 'CLOSED'
+      ) {
+        res.status(400).json({
+          ok: false,
+          code: 'INVALID_COMPLAINT_STATUS',
+          messageEn: 'Invalid status filter. Use ALL, OPEN, REPLIED, or CLOSED.',
+          messageAr: 'فلتر حالة الشكوى غير صالح.',
+        });
+        return;
+      }
+      const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      sendResult(
+        res,
+        await service.listComplaints({
+          actor: req.resolvedActor,
+          status: rawStatus,
+          limit: typeof rawLimit === 'number' && Number.isFinite(rawLimit) ? rawLimit : undefined,
+        })
+      );
+    })
+  );
+
+  router.post(
+    '/complaints/:complaintId/reply',
+    requirePermission('accounts:manage'),
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const allowedKeys = new Set(['reply', 'status']);
+      const unexpectedKeys = Object.keys(body).filter((k) => !allowedKeys.has(k));
+      if (unexpectedKeys.length > 0) {
+        res.status(400).json({
+          ok: false,
+          code: 'UNEXPECTED_FIELDS',
+          messageEn: `Unexpected field(s): ${unexpectedKeys.join(', ')}`,
+          messageAr: 'تم إرسال حقول غير مسموح بها في الطلب.',
+        });
+        return;
+      }
+      const status =
+        body.status === undefined
+          ? undefined
+          : body.status === 'REPLIED' || body.status === 'CLOSED'
+            ? body.status
+            : '__INVALID__';
+      if (status === '__INVALID__') {
+        res.status(400).json({
+          ok: false,
+          code: 'INVALID_COMPLAINT_STATUS',
+          messageEn: 'Target status must be REPLIED or CLOSED.',
+          messageAr: 'حالة الشكوى المستهدفة يجب أن تكون REPLIED أو CLOSED.',
+        });
+        return;
+      }
+      sendResult(
+        res,
+        await service.replyComplaint({
+          actor: req.resolvedActor,
+          complaintId: String(req.params.complaintId ?? '').trim(),
+          reply: body.reply as string | undefined,
+          status,
         })
       );
     })

@@ -10,12 +10,15 @@ import {
   Briefcase,
   ChevronLeft,
   ChevronRight,
+  FileText,
   Globe,
   LogIn,
   LogOut,
+  Mail,
   Menu,
   RotateCcw,
   Shield,
+  ShieldCheck,
   User as UserIcon,
   Wrench,
   X,
@@ -39,13 +42,17 @@ import {
   customerCancelOpenJob,
   customerDeleteDraftJob,
   decideReclassificationRequest,
+  markAdminMessageReadInState,
+  markAllAdminMessagesReadInState,
   providerHandleCorrection,
   providerToggleServiceListing,
   providerUpdateOperationalProfile,
   publishDraftJob,
+  replyComplaintInState,
   runFinancialMaintenance,
   sendMatchChatMessage,
   submitCategoryChangeRequest,
+  submitComplaintInState,
   submitMatchReview,
   submitReclassificationRequest,
   topUpWallet,
@@ -61,8 +68,12 @@ import {
 } from './domain/profileReview';
 import { createInitialMarketplaceState } from './domain/seed';
 import type {
+  AdminMessageRecord,
   AdminRole,
   CategoryReferenceReport,
+  ComplaintCategory,
+  ComplaintRecord,
+  ComplaintUserRoleContext,
   JobRequest,
   JobStatus,
   Locale,
@@ -98,9 +109,14 @@ import {
   activateProviderViaServer,
   bootstrapMeViaServer,
   fetchMeStateFromServer,
+  fetchMyAdminMessagesFromServer,
+  fetchMyComplaintsFromServer,
   fetchPublicMarketplaceConfig,
+  markAdminMessageReadViaServer,
+  markAllAdminMessagesReadViaServer,
   respondReclassificationViaServer,
   submitCategoryRequestViaServer,
+  submitComplaintViaServer,
   submitReclassificationViaServer,
   toggleServiceListingViaServer,
   updateCustomerProfileViaServer,
@@ -165,6 +181,13 @@ import type { ProviderTab } from './components/ProviderWorkspace';
 import type { AdminTab } from './components/AdminWorkspace';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { isLockedDeletionStatus } from './lib/accountDeletionClient';
+import {
+  LegalPagesView,
+  PlatformExplainerCard,
+  parseLegalRoute,
+  type LegalRoute,
+} from './components/LegalPagesView';
+import { buildSupportMailtoHref, resolveSupportEmail } from './lib/supportContact';
 
 const AccountDeletionPanel = lazy(() =>
   import('./components/AccountDeletionPanel').then((m) => ({ default: m.AccountDeletionPanel }))
@@ -245,6 +268,9 @@ export default function App() {
   const [adminTab, setAdminTab] = useState<AdminTab>('profile_review');
 
   const [openMatchId, setOpenMatchId] = useState<string | null>(null);
+  const [legalRoute, setLegalRoute] = useState<LegalRoute | null>(() =>
+    typeof window !== 'undefined' ? parseLegalRoute(window.location.pathname) : null
+  );
   const [showNotifications, setShowNotifications] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [showResetConfirm, setShowResetConfirm] = useState(false);
@@ -256,6 +282,8 @@ export default function App() {
   const [isCloudAdmin, setIsCloudAdmin] = useState<boolean>(false);
   const [cloudAdminRole, setCloudAdminRole] = useState<AdminRole | null>(null);
   const [cloudAccount, setCloudAccount] = useState<ClientCloudAccountProfile | null>(null);
+  const [cloudAdminMessages, setCloudAdminMessages] = useState<AdminMessageRecord[]>([]);
+  const [cloudComplaints, setCloudComplaints] = useState<ComplaintRecord[]>([]);
   const [deletedAccountNotice, setDeletedAccountNotice] = useState<boolean>(false);
   const [incomingFounderTransfer, setIncomingFounderTransfer] =
     useState<ClientIncomingFounderTransfer | null>(null);
@@ -305,6 +333,28 @@ export default function App() {
     document.documentElement.dir = locale === 'ar' ? 'rtl' : 'ltr';
     saveLocalePreference(window.localStorage, locale);
   }, [locale]);
+
+  const navigateLegalRoute = useCallback((nextRoute: LegalRoute | null) => {
+    setLegalRoute(nextRoute);
+    setMobileMenuOpen(false);
+    if (typeof window !== 'undefined') {
+      const targetPath =
+        nextRoute === 'terms' ? '/terms' : nextRoute === 'privacy' ? '/privacy' : '/';
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState({}, '', targetPath);
+      }
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handlePopState = () => {
+      setLegalRoute(parseLegalRoute(window.location.pathname));
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
 
   // Close mobile drawer on Escape and lock background body scroll while open
   useEffect(() => {
@@ -357,6 +407,8 @@ export default function App() {
     setRoleValidationResolved(true);
     setDeletedAccountNotice(false);
     setIncomingFounderTransfer(null);
+    setCloudAdminMessages([]);
+    setCloudComplaints([]);
     setFounderTransferBusy(false);
     setFounderBootstrapBusy(false);
     savePersistedActiveRole('CUSTOMER');
@@ -431,15 +483,23 @@ export default function App() {
         setRoleValidationResolved(true);
 
         let openServerJobs: Array<Record<string, unknown> & { id: string }> = [];
-        if (acc.providerProfile?.kycStatus === 'APPROVED') {
-          const openRes = await fetchOpenJobsFromServer({ limit: 50 });
-          if (!isSyncStillValid()) return;
-          if (openRes.ok && Array.isArray(openRes.jobs)) {
-            openServerJobs = openRes.jobs;
-          }
-        }
-
+        const [openRes, adminMsgsRes, complaintsRes] = await Promise.all([
+          acc.providerProfile?.kycStatus === 'APPROVED'
+            ? fetchOpenJobsFromServer({ limit: 50 })
+            : Promise.resolve(null),
+          fetchMyAdminMessagesFromServer(),
+          fetchMyComplaintsFromServer(),
+        ]);
         if (!isSyncStillValid()) return;
+        if (openRes && openRes.ok && Array.isArray(openRes.jobs)) {
+          openServerJobs = openRes.jobs;
+        }
+        if (adminMsgsRes.ok) {
+          setCloudAdminMessages(adminMsgsRes.data.messages);
+        }
+        if (complaintsRes.ok) {
+          setCloudComplaints(complaintsRes.data.complaints);
+        }
 
         setState((prev) => {
           const cleanPrev = sanitizeMarketplaceStateForAuthenticatedUser(prev, expectedUid);
@@ -549,6 +609,8 @@ export default function App() {
             setOpenMatchId(null);
             setDeletedAccountNotice(false);
             setCloudAccount(null);
+            setCloudAdminMessages([]);
+            setCloudComplaints([]);
             setIncomingFounderTransfer(null);
             setIsCloudAdmin(false);
             setCloudAdminRole(null);
@@ -604,6 +666,8 @@ export default function App() {
           setFirebaseUser(null);
           setDeletedAccountNotice(false);
           setCloudAccount(null);
+          setCloudAdminMessages([]);
+          setCloudComplaints([]);
           setIncomingFounderTransfer(null);
           setIsCloudAdmin(false);
           setCloudAdminRole(null);
@@ -961,9 +1025,30 @@ export default function App() {
     () => workspaceState.notifications.filter((n) => n.userId === activeActorId),
     [workspaceState.notifications, activeActorId]
   );
+
+  const activeAdminMessages = useMemo(() => {
+    if (firebaseUser) {
+      return [...cloudAdminMessages].sort((a, b) => (b.createdAt > a.createdAt ? 1 : -1));
+    }
+    return (workspaceState.adminMessages ?? [])
+      .filter((m) => m.recipientUid === activeActorId)
+      .sort((a, b) => (b.createdAt > a.createdAt ? 1 : -1));
+  }, [firebaseUser, cloudAdminMessages, workspaceState.adminMessages, activeActorId]);
+
+  const activeComplaints = useMemo(() => {
+    if (firebaseUser) {
+      return [...cloudComplaints].sort((a, b) => (b.createdAt > a.createdAt ? 1 : -1));
+    }
+    return (workspaceState.complaints ?? [])
+      .filter((c) => c.uid === activeActorId)
+      .sort((a, b) => (b.createdAt > a.createdAt ? 1 : -1));
+  }, [firebaseUser, cloudComplaints, workspaceState.complaints, activeActorId]);
+
   const unreadCount = useMemo(
-    () => actorNotifications.filter((n) => !n.read).length,
-    [actorNotifications]
+    () =>
+      actorNotifications.filter((n) => !n.read).length +
+      activeAdminMessages.filter((m) => !m.readAt).length,
+    [actorNotifications, activeAdminMessages]
   );
 
   const openMatch: MatchRecord | null = useMemo(
@@ -1116,6 +1201,137 @@ export default function App() {
     }));
   };
 
+  const handleMarkAdminMessageRead = async (messageId: string) => {
+    if (!firebaseUser) {
+      const res = markAdminMessageReadInState(state, {
+        uid: activeActorId,
+        messageId,
+      });
+      if (res.ok) {
+        setState(res.state);
+      }
+      return;
+    }
+    const reqSessionGen = authSessionGenRef.current;
+    const reqUid = firebaseUser.uid;
+    const srv = await markAdminMessageReadViaServer(messageId);
+    if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+    if (srv.ok) {
+      setCloudAdminMessages((prev) =>
+        prev.map((m) => (m.id === srv.data.message.id ? srv.data.message : m))
+      );
+    } else {
+      setToast({ kind: 'error', text: isAr ? srv.messageAr : srv.messageEn });
+    }
+  };
+
+  const handleMarkAllAdminMessagesRead = async () => {
+    if (!firebaseUser) {
+      const res = markAllAdminMessagesReadInState(state, { uid: activeActorId });
+      if (res.ok) {
+        setState(res.state);
+      }
+      return;
+    }
+    const reqSessionGen = authSessionGenRef.current;
+    const reqUid = firebaseUser.uid;
+    const srv = await markAllAdminMessagesReadViaServer();
+    if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+    if (srv.ok) {
+      const nowIso = new Date().toISOString();
+      setCloudAdminMessages((prev) =>
+        prev.map((m) => (m.readAt ? m : { ...m, readAt: nowIso }))
+      );
+    } else {
+      setToast({ kind: 'error', text: isAr ? srv.messageAr : srv.messageEn });
+    }
+  };
+
+  const handleSubmitComplaint = async (payload: {
+    category: ComplaintCategory;
+    relatedJobId: string | null;
+    subject: string;
+    message: string;
+    userRoleContext: ComplaintUserRoleContext;
+  }): Promise<{ ok: boolean; errorMessage?: string }> => {
+    if (!firebaseUser) {
+      const res = submitComplaintInState(state, {
+        uid: activeActorId,
+        category: payload.category,
+        relatedJobId: payload.relatedJobId,
+        subject: payload.subject,
+        message: payload.message,
+        userRoleContext: payload.userRoleContext,
+      });
+      if (!res.ok) {
+        const errorMessage = isAr ? res.messageAr : res.messageEn;
+        setToast({ kind: 'error', text: errorMessage });
+        return { ok: false, errorMessage };
+      }
+      setState(res.state);
+      setToast({
+        kind: 'success',
+        text: isAr
+          ? 'تم تسجيل الشكوى بنجاح في وضع المعاينة.'
+          : 'Complaint submitted in demo preview.',
+      });
+      return { ok: true };
+    }
+
+    if (!firebaseUser.emailVerified) {
+      const errorMessage = isAr
+        ? 'يجب توثيق البريد الإلكتروني قبل إرسال شكوى أو طلب دعم.'
+        : 'Please verify your email address before submitting a complaint.';
+      setToast({ kind: 'error', text: errorMessage });
+      return { ok: false, errorMessage };
+    }
+
+    const reqSessionGen = authSessionGenRef.current;
+    const reqUid = firebaseUser.uid;
+    const srv = await submitComplaintViaServer({
+      category: payload.category,
+      relatedJobId: payload.relatedJobId,
+      subject: payload.subject,
+      message: payload.message,
+      userRoleContext: payload.userRoleContext,
+    });
+    if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) {
+      return { ok: false, errorMessage: '' };
+    }
+    if (!srv.ok) {
+      const errorMessage = isAr ? srv.messageAr : srv.messageEn;
+      setToast({ kind: 'error', text: errorMessage });
+      return { ok: false, errorMessage };
+    }
+    setCloudComplaints((prev) => [
+      srv.data.complaint,
+      ...prev.filter((c) => c.id !== srv.data.complaint.id),
+    ]);
+    setToast({
+      kind: 'success',
+      text: isAr
+        ? 'تم إرسال شكواك بنجاح وسيتابعها فريق الإدارة.'
+        : 'Your complaint has been submitted and will be reviewed by our team.',
+    });
+    return { ok: true };
+  };
+
+  const handleOpenSupportFromNotifications = () => {
+    setShowNotifications(false);
+    if (displayRole === 'PROVIDER') {
+      setProviderTab('support');
+    } else if (displayRole === 'ADMIN' && canAccessAdmin) {
+      if (activeAdminRole !== 'PROFILE_REVIEW_ADMIN') {
+        setAdminTab('complaints');
+      } else {
+        setActiveRole('CUSTOMER');
+        setCustomerTab('support');
+      }
+    } else {
+      setCustomerTab('support');
+    }
+  };
+
   const handleResetDemo = () => {
     const guard = guardCloudOnlyLocalMutation({
       isAuthenticatedCloudUser: Boolean(firebaseUser),
@@ -1204,6 +1420,10 @@ export default function App() {
     ? isAr
       ? 'حالة حذف الحساب'
       : 'Account Deletion Status'
+    : legalRoute !== null
+    ? isAr
+      ? 'السياسات والشفافية'
+      : 'Legal & Transparency'
     : !isRoleAuthorizationReady && activeRole !== 'CUSTOMER'
     ? isAr
       ? 'جاري التحقق من الجلسة...'
@@ -1228,6 +1448,12 @@ export default function App() {
     if (isAccountDeletionLocked) {
       return isAr ? 'حساب مقفل خلال إجراءات الحذف' : 'Deletion Lifecycle Lock';
     }
+    if (legalRoute === 'terms') {
+      return isAr ? 'الشروط والأحكام' : 'Terms & Conditions';
+    }
+    if (legalRoute === 'privacy') {
+      return isAr ? 'سياسة الخصوصية' : 'Privacy Policy';
+    }
     if (!isRoleAuthorizationReady && activeRole !== 'CUSTOMER') {
       return isAr ? 'استعادة مساحة العمل' : 'Restoring Workspace';
     }
@@ -1235,6 +1461,7 @@ export default function App() {
       if (providerTab === 'feed') return isAr ? 'الطلبات المتاحة' : 'Live Job Feed';
       if (providerTab === 'matches') return isAr ? 'مطابقاتي والمحادثات' : 'Matches & Chat';
       if (providerTab === 'profile') return isAr ? 'النطاق والفئات والخدمات' : 'Radius & Services';
+      if (providerTab === 'support') return isAr ? 'الشكاوى والدعم' : 'Complaints & Support';
       if (providerTab === 'account') return isAr ? 'إدارة وحذف الحساب' : 'Account & Deletion';
       return isAr ? 'المحفظة التشغيلية' : 'Operational Wallet';
     }
@@ -1245,13 +1472,15 @@ export default function App() {
       if (adminTab === 'accounts') return isAr ? 'إدارة الحسابات' : 'Account Control';
       if (adminTab === 'fees') return isAr ? 'الفئات والرسوم' : 'Categories & Fees';
       if (adminTab === 'ops') return isAr ? 'الأرصدة والاعتمادات' : 'Credits & Approvals';
+      if (adminTab === 'complaints') return isAr ? 'الشكاوى والدعم' : 'Complaints & Support';
       return isAr ? 'سجل التدقيق' : 'Audit Log';
     }
     if (customerTab === 'request') return isAr ? 'إنشاء طلب جديد' : 'New Request';
-    if (customerTab === 'jobs') return isAr ? 'طلباتي والمطابقات' : 'My Jobs & Matches';
+    if (customerTab === 'jobs') return isAr ? 'طلباتي والمحادثات' : 'My Requests & Chats';
+    if (customerTab === 'support') return isAr ? 'الشكاوى والدعم' : 'Complaints & Support';
     if (customerTab === 'account') return isAr ? 'إدارة وحذف الحساب' : 'Account & Deletion';
     return isAr ? 'المحفظة التشغيلية' : 'Operational Wallet';
-  }, [isAccountDeletionLocked, isRoleAuthorizationReady, activeRole, displayRole, canAccessAdmin, customerTab, providerTab, adminTab, isAr]);
+  }, [isAccountDeletionLocked, legalRoute, isRoleAuthorizationReady, activeRole, displayRole, canAccessAdmin, customerTab, providerTab, adminTab, isAr]);
 
   const activeActorDisplayName =
     displayRole === 'PROVIDER'
@@ -1304,10 +1533,10 @@ export default function App() {
               data-testid="nav-customer-portal-btn"
               onClick={() => {
                 setActiveRole('CUSTOMER');
-                setMobileMenuOpen(false);
+                navigateLegalRoute(null);
               }}
-              className={`w-full min-h-[42px] px-3 py-2 text-sm font-bold rounded-lg flex items-center gap-2.5 whitespace-nowrap ${
-                displayRole === 'CUSTOMER'
+              className={`w-full min-h-[42px] px-3 py-2 text-xs sm:text-sm font-bold rounded-lg flex items-center gap-2.5 text-start leading-snug ${
+                displayRole === 'CUSTOMER' && legalRoute === null
                   ? 'bg-[#0F766E] text-white shadow-xs'
                   : 'bg-teal-50/70 text-[#0F766E] border border-teal-200 hover:bg-teal-100/70'
               }`}
@@ -1450,10 +1679,10 @@ export default function App() {
               data-testid="nav-provider-portal-btn"
               onClick={() => {
                 setActiveRole('PROVIDER');
-                setMobileMenuOpen(false);
+                navigateLegalRoute(null);
               }}
               className={`w-full min-h-[40px] px-3 py-2 text-xs font-semibold rounded-lg flex items-center gap-2.5 whitespace-nowrap border ${
-                displayRole === 'PROVIDER'
+                displayRole === 'PROVIDER' && legalRoute === null
                   ? 'bg-[#0F766E] text-white border-[#0F766E]'
                   : 'bg-stone-50 text-stone-700 border-stone-200 hover:bg-stone-100'
               }`}
@@ -1469,10 +1698,10 @@ export default function App() {
                 onClick={() => {
                   if (!canAccessAdmin) return;
                   setActiveRole('ADMIN');
-                  setMobileMenuOpen(false);
+                  navigateLegalRoute(null);
                 }}
                 className={`w-full min-h-[38px] px-3 py-2 text-xs font-semibold rounded-lg flex items-center gap-2.5 whitespace-nowrap ${
-                  displayRole === 'ADMIN'
+                  displayRole === 'ADMIN' && legalRoute === null
                     ? 'bg-[#0F766E] text-white'
                     : 'text-stone-700 hover:bg-stone-100'
                 }`}
@@ -1619,6 +1848,51 @@ export default function App() {
             </button>
           )}
         </div>
+
+        {/* Legal & Support Footer (always reachable pre-login and post-login) */}
+        <div className="pt-3 border-t border-stone-100 space-y-1.5" data-testid="sidebar-legal-footer">
+          <p className="px-2 text-[11px] font-semibold text-stone-400">
+            {isAr ? 'السياسات والدعم' : 'Policies & Support'}
+          </p>
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              data-testid="sidebar-terms-btn"
+              onClick={() => navigateLegalRoute('terms')}
+              className={`min-h-[34px] px-2.5 py-1.5 text-[11px] font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 border ${
+                legalRoute === 'terms'
+                  ? 'bg-[#0F766E] text-white border-[#0F766E]'
+                  : 'bg-stone-50 text-stone-700 border-stone-200 hover:bg-stone-100'
+              }`}
+            >
+              <FileText className="w-3 h-3 shrink-0" />
+              <span className="truncate">{isAr ? 'الشروط' : 'Terms'}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="sidebar-privacy-btn"
+              onClick={() => navigateLegalRoute('privacy')}
+              className={`min-h-[34px] px-2.5 py-1.5 text-[11px] font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 border ${
+                legalRoute === 'privacy'
+                  ? 'bg-[#0F766E] text-white border-[#0F766E]'
+                  : 'bg-stone-50 text-stone-700 border-stone-200 hover:bg-stone-100'
+              }`}
+            >
+              <ShieldCheck className="w-3 h-3 shrink-0" />
+              <span className="truncate">{isAr ? 'الخصوصية' : 'Privacy'}</span>
+            </button>
+          </div>
+          <a
+            href={buildSupportMailtoHref()}
+            data-testid="sidebar-support-email"
+            className="w-full min-h-[32px] px-2.5 py-1 text-[11px] font-medium text-stone-600 hover:text-[#0F766E] hover:bg-stone-50 rounded-lg inline-flex items-center gap-1.5 truncate"
+          >
+            <Mail className="w-3 h-3 shrink-0 text-stone-400" />
+            <span dir="ltr" className="truncate font-mono-num">
+              {resolveSupportEmail()}
+            </span>
+          </a>
+        </div>
       </div>
     </div>
   );
@@ -1678,6 +1952,7 @@ export default function App() {
           <div className="shrink-0">
             <button
               type="button"
+              data-testid="topbar-notifications-btn"
               onClick={() => setShowNotifications(true)}
               aria-label={isAr ? 'الإشعارات' : 'Notifications'}
               className="min-h-[36px] px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-stone-700 bg-stone-100 hover:bg-stone-200 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
@@ -1719,29 +1994,37 @@ export default function App() {
 
         {/* Active Workspace Viewport */}
         <main className="flex-1 p-4 lg:p-8 max-w-6xl w-full mx-auto">
-          {authResolved && !firebaseUser && (
-            <div
-              data-testid="guest-demo-banner"
-              className="mb-5 bg-white border border-stone-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3"
-            >
-              <p className="text-xs text-stone-700 leading-relaxed">
-                <strong className="text-[#14171A] me-1.5">
-                  {isAr ? 'معاينة تجريبية:' : 'Demo Preview:'}
-                </strong>
-                {isAr
-                  ? 'أنت تتصفح بيانات تجريبية محلية. سجّل الدخول بحساب Google لحفظ طلباتك ومحفظتك الحقيقية.'
-                  : 'You are exploring local demo data. Sign in with Google to save real requests and wallet balances.'}
-              </p>
-              <button
-                type="button"
-                data-testid="guest-google-signin-btn"
-                onClick={() => void handleGoogleSignIn()}
-                className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          {authResolved && !firebaseUser && legalRoute === null && (
+            <>
+              <div
+                data-testid="guest-demo-banner"
+                className="mb-4 bg-white border border-stone-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3"
               >
-                <LogIn className="w-3.5 h-3.5" />
-                <span>{isAr ? 'تسجيل الدخول بحساب Google' : 'Sign in with Google'}</span>
-              </button>
-            </div>
+                <p className="text-xs text-stone-700 leading-relaxed">
+                  <strong className="text-[#14171A] me-1.5">
+                    {isAr ? 'معاينة تجريبية:' : 'Demo Preview:'}
+                  </strong>
+                  {isAr
+                    ? 'أنت تتصفح بيانات تجريبية محلية. سجّل الدخول بحساب Google لحفظ طلباتك ومحفظتك الحقيقية.'
+                    : 'You are exploring local demo data. Sign in with Google to save real requests and wallet balances.'}
+                </p>
+                <button
+                  type="button"
+                  data-testid="guest-google-signin-btn"
+                  onClick={() => void handleGoogleSignIn()}
+                  className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <LogIn className="w-3.5 h-3.5" />
+                  <span>{isAr ? 'تسجيل الدخول بحساب Google' : 'Sign in with Google'}</span>
+                </button>
+              </div>
+              <div className="mb-5">
+                <PlatformExplainerCard
+                  locale={locale}
+                  onNavigateLegal={(r) => navigateLegalRoute(r)}
+                />
+              </div>
+            </>
           )}
           {/* AUD-04: Global Incoming Founder Transfer Nominee Banner for ANY signed-in user */}
           {firebaseUser && incomingFounderTransfer && incomingFounderTransfer.status === 'PENDING' && (
@@ -1883,6 +2166,28 @@ export default function App() {
               }}
               onSignOut={handleSignOut}
             />
+          ) : legalRoute !== null ? (
+            <LegalPagesView
+              route={legalRoute}
+              locale={locale}
+              isAuthenticated={Boolean(firebaseUser)}
+              onSelectRoute={(r) => navigateLegalRoute(r)}
+              onBackToApp={() => navigateLegalRoute(null)}
+              onOpenSupport={
+                firebaseUser
+                  ? () => {
+                      navigateLegalRoute(null);
+                      if (displayRole === 'PROVIDER') {
+                        setActiveRole('PROVIDER');
+                        setProviderTab('support');
+                      } else {
+                        setActiveRole('CUSTOMER');
+                        setCustomerTab('support');
+                      }
+                    }
+                  : undefined
+              }
+            />
           ) : !isRoleAuthorizationReady && activeRole !== 'CUSTOMER' ? (
             <div
               data-testid="workspace-restoring-card"
@@ -1902,6 +2207,7 @@ export default function App() {
               onTabChange={setCustomerTab}
               locale={locale}
               nowMs={nowMs}
+              onNavigateLegal={(r) => navigateLegalRoute(r)}
               signedInUid={firebaseUser?.uid ?? null}
               signedInEmail={firebaseUser?.email ?? null}
               signedInDisplayName={firebaseUser?.displayName || firebaseUser?.email || null}
@@ -2295,6 +2601,8 @@ export default function App() {
               }}
               onTopUp={(amount, idemKey) => handleTopUp(activeCustomer.id, amount, idemKey)}
               onOpenMatch={(match) => setOpenMatchId(match.id)}
+              complaints={activeComplaints}
+              onSubmitComplaint={handleSubmitComplaint}
             />
           )}
 
@@ -2736,6 +3044,9 @@ export default function App() {
               }}
               onTopUp={(amount, idemKey) => handleTopUp(activeProvider.id, amount, idemKey)}
               onOpenMatch={(match) => setOpenMatchId(match.id)}
+              complaints={activeComplaints}
+              onSubmitComplaint={handleSubmitComplaint}
+              onNavigateLegal={(r) => navigateLegalRoute(r)}
             />
           )}
 
@@ -3343,13 +3654,11 @@ export default function App() {
               }}
               onUpdateCategory={async (payload) => {
                 if (activeAdminRole !== 'SUPER_ADMIN') {
-                  setToast({
-                    kind: 'error',
-                    text: isAr
-                      ? 'تعديل الفئات متاح لحساب المؤسس (SUPER_ADMIN) فقط.'
-                      : 'Updating categories is restricted to SUPER_ADMIN only.',
-                  });
-                  return;
+                  const msg = isAr
+                    ? 'تعديل الفئات متاح لحساب المؤسس (SUPER_ADMIN) فقط.'
+                    : 'Updating categories is restricted to SUPER_ADMIN only.';
+                  setToast({ kind: 'error', text: msg });
+                  return { ok: false, message: msg };
                 }
                 if (!firebaseUser) {
                   const res = adminUpdateCategoryConfig(state, payload);
@@ -3358,25 +3667,28 @@ export default function App() {
                     'تم تحديث إعدادات الفئة بنجاح.',
                     'Category configuration updated.'
                   );
-                  return;
+                  return res.ok
+                    ? { ok: true }
+                    : { ok: false, message: isAr ? res.messageAr : res.messageEn };
                 }
                 if (!firebaseUser.emailVerified || cloudAdminRole !== 'SUPER_ADMIN') {
-                  setToast({
-                    kind: 'error',
-                    text: isAr
-                      ? 'تعديل الفئات مقتصر على SUPER_ADMIN الموثق.'
-                      : 'Updating categories requires a verified SUPER_ADMIN.',
-                  });
-                  return;
+                  const msg = isAr
+                    ? 'تعديل الفئات مقتصر على SUPER_ADMIN الموثق.'
+                    : 'Updating categories requires a verified SUPER_ADMIN.';
+                  setToast({ kind: 'error', text: msg });
+                  return { ok: false, message: msg };
                 }
                 const reqSessionGen = authSessionGenRef.current;
                 const reqUid = firebaseUser.uid;
                 const srv = await updateCategoryConfigViaServer(payload);
-                if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+                if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) {
+                  return { ok: false };
+                }
                 if (srv.ok) {
                   setState((prev) => {
                     const localRes = adminUpdateCategoryConfig(prev, payload);
-                    return localRes.ok ? localRes.state : prev;
+                    if (localRes.ok) return localRes.state;
+                    return prev;
                   });
                   setCloudProfileRefreshNonce((n) => n + 1);
                   void refreshPublicMarketplaceConfig();
@@ -3386,9 +3698,11 @@ export default function App() {
                       ? 'تم تحديث إعدادات الفئة على الخادم بنجاح.'
                       : 'Category configuration updated on the server.',
                   });
-                  return;
+                  return { ok: true };
                 }
-                setToast({ kind: 'error', text: isAr ? srv.messageAr : srv.messageEn });
+                const msg = isAr ? srv.messageAr : srv.messageEn;
+                setToast({ kind: 'error', text: msg });
+                return { ok: false, message: msg };
               }}
               onDeleteOrDeactivateCategory={async (payload) => {
                 if (activeAdminRole !== 'SUPER_ADMIN') {
@@ -3911,6 +4225,28 @@ export default function App() {
                   });
                 });
               }}
+              onDemoReplyComplaint={(payload) => {
+                const res = replyComplaintInState(state, {
+                  complaintId: payload.complaintId,
+                  adminUid: activeAdminActor.uid,
+                  adminName: activeAdminActor.displayName,
+                  reply: payload.reply,
+                  status: payload.status,
+                });
+                if (!res.ok) {
+                  const errorMessage = isAr ? res.messageAr : res.messageEn;
+                  setToast({ kind: 'error', text: errorMessage });
+                  return { ok: false, errorMessage };
+                }
+                setState(res.state);
+                setToast({
+                  kind: 'success',
+                  text: isAr
+                    ? 'تم حفظ رد الإدارة وتسليم رسالة رسمية للمستخدم.'
+                    : 'Admin reply saved and Admin Message delivered.',
+                });
+                return { ok: true };
+              }}
             />
           )}
             </>
@@ -4076,9 +4412,13 @@ export default function App() {
         {showNotifications && (
           <NotificationsPanel
             notifications={actorNotifications}
+            adminMessages={activeAdminMessages}
             locale={locale}
             onClose={() => setShowNotifications(false)}
             onMarkAllRead={handleMarkNotificationsRead}
+            onMarkAdminMessageRead={(id) => void handleMarkAdminMessageRead(id)}
+            onMarkAllAdminMessagesRead={() => void handleMarkAllAdminMessagesRead()}
+            onOpenSupport={handleOpenSupportFromNotifications}
           />
         )}
       </Suspense>

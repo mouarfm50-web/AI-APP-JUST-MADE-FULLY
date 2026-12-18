@@ -1,6 +1,8 @@
+import { buildKycReviewAdminMessage } from './adminMessages.ts';
 import type { EngineResult } from './engine.ts';
 import type {
   AccountStatus,
+  AdminMessageRecord,
   AdminRole,
   AdminRoleAssignment,
   AdminRoleHistoryEntry,
@@ -906,6 +908,21 @@ export function decideProfileReview(
           : p
       ),
       profileReviews: [reviewRecord, ...(state.profileReviews ?? [])],
+      adminMessages: (() => {
+        const msgId = `admmsg_prev_${reviewRecord.id}`;
+        const existing = state.adminMessages ?? [];
+        if (existing.some((m) => m.id === msgId)) return existing;
+        const msg: AdminMessageRecord = buildKycReviewAdminMessage({
+          id: msgId,
+          recipientUid: provider.id,
+          decisionType: params.decisionType,
+          profileType: 'PROVIDER',
+          reason: reason || null,
+          relatedEntityId: reviewRecord.id,
+          createdAt: nowIso,
+        });
+        return [msg, ...existing];
+      })(),
       notifications: appendNotifications(
         state,
         [
@@ -1068,6 +1085,21 @@ export function decideProfileReview(
         : c
     ),
     profileReviews: [reviewRecord, ...(state.profileReviews ?? [])],
+    adminMessages: (() => {
+      const msgId = `admmsg_prev_${reviewRecord.id}`;
+      const existing = state.adminMessages ?? [];
+      if (existing.some((m) => m.id === msgId)) return existing;
+      const msg: AdminMessageRecord = buildKycReviewAdminMessage({
+        id: msgId,
+        recipientUid: customer.id,
+        decisionType: params.decisionType,
+        profileType: 'CUSTOMER',
+        reason: reason || null,
+        relatedEntityId: reviewRecord.id,
+        createdAt: nowIso,
+      });
+      return [msg, ...existing];
+    })(),
     notifications: appendNotifications(
       state,
       [

@@ -1,7 +1,11 @@
 import type {
   AccountStatus,
   ActivityType,
+  AdminMessageCategory,
+  AdminMessageDecision,
   CategoryRequestType,
+  ComplaintCategory,
+  ComplaintStatus,
   CorrectionFieldKey,
   FeeResolverScope,
   JobStatus,
@@ -212,6 +216,47 @@ export function labelProfileReviewDecision(
   return map[decision][locale];
 }
 
+export function labelAdminMessageCategory(category: AdminMessageCategory, locale: Locale): string {
+  const map: Record<AdminMessageCategory, { ar: string; en: string }> = {
+    TRADE_CHANGE: { ar: 'تغيير المهنة / الفئة الرئيسية', en: 'Primary Trade Change' },
+    SECONDARY_TRADE: { ar: 'الفئات الثانوية', en: 'Secondary Categories' },
+    KYC_REVIEW: { ar: 'مراجعة التوثيق', en: 'KYC Verification' },
+    COMPLAINT_REPLY: { ar: 'رد على شكوى', en: 'Complaint Reply' },
+    ACCOUNT_NOTICE: { ar: 'إشعار الحساب', en: 'Account Notice' },
+  };
+  return map[category][locale];
+}
+
+export function labelAdminMessageDecision(decision: AdminMessageDecision, locale: Locale): string {
+  const map: Record<AdminMessageDecision, { ar: string; en: string }> = {
+    APPROVED: { ar: 'تمت الموافقة', en: 'Approved' },
+    REJECTED: { ar: 'مرفوض', en: 'Rejected' },
+    REPLIED: { ar: 'تم الرد', en: 'Replied' },
+    INFO: { ar: 'إشعار رسمي', en: 'Notice' },
+  };
+  return map[decision][locale];
+}
+
+export function labelComplaintCategory(category: ComplaintCategory, locale: Locale): string {
+  const map: Record<ComplaintCategory, { ar: string; en: string }> = {
+    WALLET_PAYMENT: { ar: 'المحفظة والمدفوعات', en: 'Wallet & Payments' },
+    PARTY_COMPLAINT: { ar: 'شكوى على عميل / مقدم خدمة', en: 'Complaint Against User' },
+    JOB_MATCH_ISSUE: { ar: 'مشكلة في طلب أو مطابقة', en: 'Job or Match Issue' },
+    TECHNICAL_ISSUE: { ar: 'مشكلة تقنية في المنصة', en: 'Technical Issue' },
+    SUGGESTION_OTHER: { ar: 'اقتراح أو استفسار آخر', en: 'Suggestion / Other' },
+  };
+  return map[category][locale];
+}
+
+export function labelComplaintStatus(status: ComplaintStatus, locale: Locale): string {
+  const map: Record<ComplaintStatus, { ar: string; en: string }> = {
+    OPEN: { ar: 'قيد المراجعة', en: 'Open' },
+    REPLIED: { ar: 'تم الرد من الإدارة', en: 'Replied' },
+    CLOSED: { ar: 'مغلقة', en: 'Closed' },
+  };
+  return map[status][locale];
+}
+
 export function statusColorClass(status: string): string {
   switch (status) {
     case 'ACTIVE':
@@ -219,6 +264,7 @@ export function statusColorClass(status: string): string {
     case 'MATCHED':
     case 'CONSUMED':
     case 'OPEN':
+    case 'REPLIED':
       return 'text-[#15803D]';
     case 'PENDING_REVIEW':
     case 'AWAITING_PROVIDER_CONFIRMATION':
@@ -226,6 +272,7 @@ export function statusColorClass(status: string): string {
     case 'RELEASED':
     case 'USED':
     case 'CHANGES_REQUESTED':
+    case 'INFO':
       return 'text-[#B45309]';
     case 'SUSPENDED':
     case 'REJECTED':
@@ -233,6 +280,8 @@ export function statusColorClass(status: string): string {
     case 'DECLINED':
     case 'REVOKED':
       return 'text-[#B91C1C]';
+    case 'CLOSED':
+      return 'text-stone-600';
     default:
       return 'text-stone-600';
   }

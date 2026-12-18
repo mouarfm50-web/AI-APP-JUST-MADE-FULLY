@@ -27,6 +27,7 @@ import {
   selectBestPromotionCredit,
 } from '../domain/fees';
 import { buildGeoSpatialProviderIndex } from '../domain/geohash';
+import { isMatchChatExpired } from '../domain/chatLifecycle';
 import type {
   CustomerProfile,
   JobActivityType,
@@ -48,8 +49,16 @@ import {
 import { ConfirmDialog } from './ConfirmDialog';
 import { WalletPanel } from './WalletPanel';
 import { AccountDeletionPanel } from './AccountDeletionPanel';
+import { ComplaintsSupportPanel } from './ComplaintsSupportPanel';
+import { TradeGuidanceCard } from './TradeGuidanceCard';
+import { PlatformExplainerCard, type LegalRoute } from './LegalPagesView';
+import type {
+  ComplaintCategory,
+  ComplaintRecord,
+  ComplaintUserRoleContext,
+} from '../domain/types';
 
-export type CustomerTab = 'request' | 'jobs' | 'wallet' | 'account';
+export type CustomerTab = 'request' | 'jobs' | 'wallet' | 'account' | 'support';
 
 interface CustomerWorkspaceProps {
   state: MarketplaceState;
@@ -94,6 +103,15 @@ interface CustomerWorkspaceProps {
   }) => Promise<boolean> | boolean | void;
   onTopUp: (amountEgp: number, idempotencyKey: string) => void;
   onOpenMatch: (match: MatchRecord) => void;
+  complaints?: ComplaintRecord[];
+  onSubmitComplaint?: (payload: {
+    category: ComplaintCategory;
+    relatedJobId: string | null;
+    subject: string;
+    message: string;
+    userRoleContext: ComplaintUserRoleContext;
+  }) => Promise<{ ok: boolean; errorMessage?: string }>;
+  onNavigateLegal?: (route: LegalRoute) => void;
 }
 
 export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
@@ -119,6 +137,9 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
   onSaveContactProfile,
   onTopUp,
   onOpenMatch,
+  complaints = [],
+  onSubmitComplaint,
+  onNavigateLegal,
 }) => {
   const isAr = locale === 'ar';
   const isViewingSignedInCustomer = Boolean(signedInUid && customer.id === signedInUid);
@@ -612,7 +633,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                 : 'text-stone-600 hover:text-[#14171A]'
             }`}
           >
-            {isAr ? 'طلباتي والمطابقات' : 'My Jobs & Matches'} (
+            {isAr ? 'طلباتي والمحادثات' : 'My Requests & Chats'} (
             <span className="font-mono-num">{allMyJobs.length}</span>)
           </button>
           <button
@@ -637,6 +658,18 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
             }`}
           >
             {isAr ? 'إدارة وحذف الحساب' : 'Account & Deletion'}
+          </button>
+          <button
+            type="button"
+            data-testid="customer-tab-support"
+            onClick={() => onTabChange('support')}
+            className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+              activeTab === 'support'
+                ? 'bg-white text-[#14171A] shadow-xs'
+                : 'text-stone-600 hover:text-[#14171A]'
+            }`}
+          >
+            {isAr ? 'الشكاوى والدعم' : 'Complaints & Support'}
           </button>
         </div>
 
@@ -704,6 +737,15 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                     </option>
                   ))}
                 </select>
+                {selectedCategory && (
+                  <div className="mt-2.5">
+                    <TradeGuidanceCard
+                      category={selectedCategory}
+                      locale={locale}
+                      testId="customer-job-trade-guidance"
+                    />
+                  </div>
+                )}
               </div>
 
               {selectedCategory?.activityApplicability === 'BOTH' && (
@@ -1165,12 +1207,12 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
         </div>
       )}
 
-      {/* TAB 2: My Jobs & Matches */}
+      {/* TAB 2: My Requests & Chats */}
       {activeTab === 'jobs' && (
         <div className="space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <h2 className="text-base font-bold text-[#14171A]">
-              {isAr ? 'سجل طلباتي وحالة المطابقات' : 'My Requests & Matches'}
+              {isAr ? 'طلباتي والمحادثات' : 'My Requests & Chats'}
             </h2>
             <div className="flex flex-wrap items-center gap-2">
               <div className="relative flex-1 sm:flex-none sm:w-56">
@@ -1236,6 +1278,9 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                   ? providerMap.get(match.providerId) ?? null
                   : null;
                 const reservation = reservationByJobId.get(job.id);
+                const chatExpired = match
+                  ? isMatchChatExpired(match.communicationWindowUntil, nowMs)
+                  : false;
 
                 return (
                   <article
@@ -1245,13 +1290,23 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                   >
                     <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
                       <div className="space-y-1 min-w-0">
-                        <h3 className="text-base font-bold text-[#14171A]">{job.title}</h3>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-base font-bold text-[#14171A]">{job.title}</h3>
+                          {match && chatExpired && (
+                            <span
+                              data-testid={`customer-chat-readonly-badge-${job.id}`}
+                              className="inline-flex items-center px-2 py-0.5 text-[11px] font-medium text-stone-600 bg-stone-100 border border-stone-200 rounded-md whitespace-nowrap"
+                            >
+                              {isAr ? 'انتهت نافذة المحادثة · للقراءة فقط' : 'Chat ended · Read-only'}
+                            </span>
+                          )}
+                        </div>
                         <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500">
                           <span className={`font-semibold ${statusColorClass(job.status)}`}>
                             {labelJobStatus(job.status, locale)}
                           </span>
                           <span aria-hidden="true">·</span>
-                          <span>{isAr ? cat?.nameAr : cat?.nameEn}</span>
+                          <span>{cat ? (isAr ? cat.nameAr : cat.nameEn) : job.craftId}</span>
                           <span aria-hidden="true">·</span>
                           <span>{labelActivityType(job.activityType, locale)}</span>
                           <span aria-hidden="true">·</span>
@@ -1311,11 +1366,24 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                         {match && (
                           <button
                             type="button"
+                            data-testid={`customer-open-chat-${job.id}`}
                             onClick={() => onOpenMatch(match)}
-                            className="min-h-[36px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap"
+                            className={
+                              chatExpired
+                                ? 'min-h-[36px] px-3.5 py-2 text-xs font-semibold text-stone-700 bg-stone-100 hover:bg-stone-200 border border-stone-300 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap'
+                                : 'min-h-[36px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap'
+                            }
                           >
                             <MessageSquare className="w-3.5 h-3.5" />
-                            <span>{isAr ? 'المحادثة والتقييم' : 'Chat & Review'}</span>
+                            <span>
+                              {chatExpired
+                                ? isAr
+                                  ? 'سجل المحادثة والتقييم'
+                                  : 'Chat History & Rating'
+                                : isAr
+                                ? 'المحادثة والتقييم'
+                                : 'Chat & Review'}
+                            </span>
                           </button>
                         )}
                       </div>
@@ -1448,6 +1516,27 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
           onAccountStatusChanged={onRefreshCloudState}
           onSignOut={onSignOut}
           onSignInRequested={onSignInRequested}
+        />
+      )}
+
+      {/* TAB 5: Complaints & Support */}
+      {activeTab === 'support' && onSubmitComplaint && (
+        <ComplaintsSupportPanel
+          state={state}
+          actorUid={customer.id}
+          roleContext="CUSTOMER"
+          complaints={complaints}
+          locale={locale}
+          onSubmitComplaint={onSubmitComplaint}
+        />
+      )}
+
+      {onNavigateLegal && (
+        <PlatformExplainerCard
+          locale={locale}
+          onNavigateLegal={onNavigateLegal}
+          onOpenSupport={() => onTabChange('support')}
+          compact
         />
       )}
 

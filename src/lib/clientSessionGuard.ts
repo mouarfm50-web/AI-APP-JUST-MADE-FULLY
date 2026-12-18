@@ -149,6 +149,8 @@ export function createCleanAuthenticatedMarketplaceState(
     adminRoleHistory: [],
     profileReviews: [],
     profileReviewNotes: [],
+    adminMessages: [],
+    complaints: [],
   };
 }
 
@@ -208,6 +210,8 @@ export function sanitizeMarketplaceStateForAuthenticatedUser(
   const profileReviewNotes = (state.profileReviewNotes ?? []).filter(
     (n) => !isDemoId(n.profileId) && !isDemoId(n.profileOwnerId) && !isDemoId(n.reviewerId)
   );
+  const adminMessages = (state.adminMessages ?? []).filter((m) => !isDemoId(m.recipientUid));
+  const complaints = (state.complaints ?? []).filter((c) => !isDemoId(c.uid));
 
   const admin = isDemoId(state.admin?.id)
     ? {
@@ -244,6 +248,8 @@ export function sanitizeMarketplaceStateForAuthenticatedUser(
     adminRoleHistory,
     profileReviews,
     profileReviewNotes,
+    adminMessages,
+    complaints,
   };
 }
 

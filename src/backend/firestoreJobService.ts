@@ -26,6 +26,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { encodeGeohash, isValidCoordinate } from '../domain/geohash.ts';
 import { calculateDistanceMeters, isActivityCompatible } from '../domain/eligibility.ts';
 import { isJobActivityAllowedForCategory } from '../domain/categories.ts';
+import { isMatchChatExpired } from '../domain/chatLifecycle.ts';
 import { resolveJobOpenWindow, resolveMatchFee } from '../domain/fees.ts';
 import { ADOPTED_REGIONS, createInitialMarketplaceState } from '../domain/seed.ts';
 import { runWithContentionRetry } from '../lib/shardedCounters.ts';
@@ -134,6 +135,18 @@ function resolveEffectiveCategoryFromSnap(params: {
         : cd.openWindowMinutes === null
           ? null
           : seedCat?.openWindowMinutes ?? null,
+    noticeAr:
+      cd.noticeAr === null
+        ? null
+        : typeof cd.noticeAr === 'string'
+          ? cd.noticeAr
+          : seedCat?.noticeAr ?? null,
+    noticeEn:
+      cd.noticeEn === null
+        ? null
+        : typeof cd.noticeEn === 'string'
+          ? cd.noticeEn
+          : seedCat?.noticeEn ?? null,
   };
 }
 
@@ -1087,6 +1100,39 @@ export class FirestoreJobService {
             pushFeeSnap(provParentFeeSnap, `fee_provider_parent_override_${parentId ?? 'none'}_all`);
             pushFeeSnap(provActFeeSnap, `fee_provider_activity_default_all_${actKey}`);
             pushFeeSnap(provGenFeeSnap, 'fee_provider_general_default_all_all');
+
+            if (
+              !settingsSnap.exists &&
+              !custCatFeeSnap.exists &&
+              !custActFeeSnap.exists &&
+              !custGenFeeSnap.exists
+            ) {
+              for (const fc of seedDefaults.feeConfigs) {
+                if (
+                  fc.side === 'CUSTOMER' &&
+                  fc.scope === 'CATEGORY_OVERRIDE' &&
+                  fc.categoryId === craftId
+                ) {
+                  feeConfigs.push(fc);
+                }
+              }
+            }
+            if (
+              !settingsSnap.exists &&
+              !provCatFeeSnap.exists &&
+              !provActFeeSnap.exists &&
+              !provGenFeeSnap.exists
+            ) {
+              for (const fc of seedDefaults.feeConfigs) {
+                if (
+                  fc.side === 'PROVIDER' &&
+                  fc.scope === 'CATEGORY_OVERRIDE' &&
+                  fc.categoryId === craftId
+                ) {
+                  feeConfigs.push(fc);
+                }
+              }
+            }
 
             const resolvedCustomerFee = resolveMatchFee({
               side: 'CUSTOMER',
@@ -2788,7 +2834,7 @@ export class FirestoreJobService {
   /**
    * Sends a persisted chat message inside `matches/{matchId}/messages/{msgId}`,
    * enforcing participant membership, ACTIVE account status, message length (1..1000),
-   * and open communication window (`nowMs <= communicationExpiresAt`).
+   * and open communication window (`nowMs < communicationExpiresAt`).
    */
   async sendMatchMessage(params: {
     actor: JobActorIdentity | null | undefined;
@@ -2898,7 +2944,7 @@ export class FirestoreJobService {
           }
 
           const { communicationExpiresAtIso } = this.resolveMatchExpiresAtIso(md, nowIso);
-          if (nowMs > Date.parse(communicationExpiresAtIso)) {
+          if (isMatchChatExpired(communicationExpiresAtIso, nowMs)) {
             return {
               ok: false as const,
               httpStatus: 403,

@@ -10,6 +10,7 @@ import {
   requiresStorefrontForProviderType,
 } from '../domain/categories';
 import { buildGeoSpatialJobIndex } from '../domain/geohash';
+import { isMatchChatExpired } from '../domain/chatLifecycle';
 import type {
   ActivityType,
   CategoryRequestType,
@@ -33,8 +34,16 @@ import {
 import { WalletPanel } from './WalletPanel';
 import { ImageUploadField } from './ImageUploadField';
 import { AccountDeletionPanel } from './AccountDeletionPanel';
+import { ComplaintsSupportPanel } from './ComplaintsSupportPanel';
+import { TradeGuidanceCard } from './TradeGuidanceCard';
+import { PlatformExplainerCard, type LegalRoute } from './LegalPagesView';
+import type {
+  ComplaintCategory,
+  ComplaintRecord,
+  ComplaintUserRoleContext,
+} from '../domain/types';
 
-export type ProviderTab = 'feed' | 'matches' | 'profile' | 'wallet' | 'account';
+export type ProviderTab = 'feed' | 'matches' | 'profile' | 'wallet' | 'account' | 'support';
 export type ProviderProfileSubTab = 'area' | 'specialties' | 'account_type';
 
 interface ProviderWorkspaceProps {
@@ -116,6 +125,15 @@ interface ProviderWorkspaceProps {
   onRefreshCloudState?: () => Promise<void> | void;
   onSignOut?: () => Promise<void> | void;
   onSignInRequested?: () => Promise<void> | void;
+  complaints?: ComplaintRecord[];
+  onSubmitComplaint?: (payload: {
+    category: ComplaintCategory;
+    relatedJobId: string | null;
+    subject: string;
+    message: string;
+    userRoleContext: ComplaintUserRoleContext;
+  }) => Promise<{ ok: boolean; errorMessage?: string }>;
+  onNavigateLegal?: (route: LegalRoute) => void;
 }
 
 export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
@@ -142,6 +160,9 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
   onRefreshCloudState,
   onSignOut,
   onSignInRequested,
+  complaints = [],
+  onSubmitComplaint,
+  onNavigateLegal,
 }) => {
   const isAr = locale === 'ar';
   const nowIso = new Date(nowMs).toISOString();
@@ -848,6 +869,16 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                       </option>
                     ))}
                   </select>
+                  {onbSelectedCat && (
+                    <div className="mt-2">
+                      <TradeGuidanceCard
+                        category={onbSelectedCat}
+                        locale={locale}
+                        compact
+                        testId="provider-onboarding-trade-guidance"
+                      />
+                    </div>
+                  )}
                 </div>
                 <div>
                   <label htmlFor="onb-radius" className="block text-xs font-semibold text-stone-700 mb-1">
@@ -1685,6 +1716,18 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
         >
           {isAr ? 'إدارة وحذف الحساب' : 'Account & Deletion'}
         </button>
+        <button
+          type="button"
+          data-testid="provider-tab-support"
+          onClick={() => onTabChange('support')}
+          className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+            activeTab === 'support'
+              ? 'bg-white text-[#14171A] shadow-xs'
+              : 'text-stone-600 hover:text-[#14171A]'
+          }`}
+        >
+          {isAr ? 'الشكاوى والدعم' : 'Complaints & Support'}
+        </button>
       </div>
 
       {/* TAB 1: Live Broadcast Discovery Feed */}
@@ -1755,7 +1798,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500">
-                          <span>{isAr ? cat?.nameAr : cat?.nameEn}</span>
+                          <span>{cat ? (isAr ? cat.nameAr : cat.nameEn) : job.craftId}</span>
                           <span aria-hidden="true">·</span>
                           <span>{labelActivityType(job.activityType, locale)}</span>
                           <span aria-hidden="true">·</span>
@@ -1770,6 +1813,14 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                         </div>
 
                         <p className="text-sm text-stone-600 leading-relaxed">{job.description}</p>
+                        {cat && (
+                          <TradeGuidanceCard
+                            category={cat}
+                            locale={locale}
+                            compact
+                            testId={`provider-feed-guidance-${job.id}`}
+                          />
+                        )}
                         {job.budgetText && (
                           <p className="text-xs text-stone-500">
                             {isAr ? 'الميزانية التقديرية' : 'Customer budget'}:{' '}
@@ -1841,23 +1892,42 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
             <>
               {visibleMatches.map((match) => {
                 const job = jobMap.get(match.jobId);
+                const matchCat = categoryMap.get(job?.craftId ?? match.craftId);
                 const customer = customerMap.get(match.customerId);
                 const msgCount = msgCountByMatch.get(match.id) ?? 0;
+                const chatExpired = isMatchChatExpired(match.communicationWindowUntil, nowMs);
                 return (
                   <article
                     key={match.id}
+                    data-testid={`provider-match-${match.id}`}
                     className="bg-white border border-stone-200 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
                   >
-                    <div className="space-y-1">
-                      <h3 className="text-base font-bold text-[#14171A]">
-                        {job?.title ?? match.jobTitle ?? (isAr ? 'مطابقة نشطة' : 'Active Match')}
-                      </h3>
+                    <div className="space-y-1.5 min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-base font-bold text-[#14171A]">
+                          {job?.title ?? match.jobTitle ?? (isAr ? 'مطابقة نشطة' : 'Active Match')}
+                        </h3>
+                        {chatExpired && (
+                          <span
+                            data-testid={`provider-chat-readonly-badge-${match.id}`}
+                            className="inline-flex items-center px-2 py-0.5 text-[11px] font-medium text-stone-600 bg-stone-100 border border-stone-200 rounded-md whitespace-nowrap"
+                          >
+                            {isAr ? 'انتهت نافذة المحادثة · للقراءة فقط' : 'Chat ended · Read-only'}
+                          </span>
+                        )}
+                      </div>
                       <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500">
                         <span>
                           {(isAr ? customer?.fullNameAr : customer?.fullNameEn) ||
                             match.customerDisplayName ||
                             (isAr ? 'العميل' : 'Customer')}
                         </span>
+                        {matchCat && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>{isAr ? matchCat.nameAr : matchCat.nameEn}</span>
+                          </>
+                        )}
                         <span aria-hidden="true">·</span>
                         <span dir="ltr" className="font-mono-num text-[#0F766E] font-semibold">
                           {match.customerPhoneRevealed || (isAr ? 'غير متوفر' : 'Unavailable')}
@@ -1869,15 +1939,35 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                         <span aria-hidden="true">·</span>
                         <span className="font-mono-num">{formatDateTime(match.createdAt, locale)}</span>
                       </div>
+                      {matchCat && (
+                        <TradeGuidanceCard
+                          category={matchCat}
+                          locale={locale}
+                          compact
+                          testId={`provider-match-guidance-${match.id}`}
+                        />
+                      )}
                     </div>
                     <button
                       type="button"
+                      data-testid={`provider-open-chat-${match.id}`}
                       onClick={() => onOpenMatch(match)}
-                      className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                      className={
+                        chatExpired
+                          ? 'min-h-[38px] px-4 py-2 text-xs font-semibold text-stone-700 bg-stone-100 hover:bg-stone-200 border border-stone-300 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0'
+                          : 'min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0'
+                      }
                     >
                       <MessageSquare className="w-4 h-4" />
                       <span>
-                        {isAr ? 'فتح المحادثة' : 'Open Chat'} ({msgCount})
+                        {chatExpired
+                          ? isAr
+                            ? 'سجل المحادثة والتقييم'
+                            : 'Chat History & Rating'
+                          : isAr
+                          ? 'فتح المحادثة'
+                          : 'Open Chat'}{' '}
+                        ({msgCount})
                       </span>
                     </button>
                   </article>
@@ -2154,6 +2244,16 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                         ))
                       )}
                     </select>
+                    {primaryTargetCatId && categoryMap.get(primaryTargetCatId) && (
+                      <div className="mt-2">
+                        <TradeGuidanceCard
+                          category={categoryMap.get(primaryTargetCatId)}
+                          locale={locale}
+                          compact
+                          testId="provider-primary-target-guidance"
+                        />
+                      </div>
+                    )}
                   </div>
 
                   <div className="space-y-3 p-3.5 rounded-lg bg-stone-50 border border-stone-200">
@@ -2329,6 +2429,16 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                           ))
                         )}
                       </select>
+                      {addSecondaryTargetId && categoryMap.get(addSecondaryTargetId) && (
+                        <div className="mt-2">
+                          <TradeGuidanceCard
+                            category={categoryMap.get(addSecondaryTargetId)}
+                            locale={locale}
+                            compact
+                            testId="provider-secondary-target-guidance"
+                          />
+                        </div>
+                      )}
                     </div>
 
                     {secondaryError && (
@@ -2780,6 +2890,27 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
           onAccountStatusChanged={onRefreshCloudState}
           onSignOut={onSignOut}
           onSignInRequested={onSignInRequested}
+        />
+      )}
+
+      {/* TAB 6: Complaints & Support */}
+      {activeTab === 'support' && onSubmitComplaint && (
+        <ComplaintsSupportPanel
+          state={state}
+          actorUid={provider.id}
+          roleContext="PROVIDER"
+          complaints={complaints}
+          locale={locale}
+          onSubmitComplaint={onSubmitComplaint}
+        />
+      )}
+
+      {onNavigateLegal && (
+        <PlatformExplainerCard
+          locale={locale}
+          onNavigateLegal={onNavigateLegal}
+          onOpenSupport={() => onTabChange('support')}
+          compact
         />
       )}
     </div>

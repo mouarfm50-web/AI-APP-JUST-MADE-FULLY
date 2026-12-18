@@ -223,3 +223,59 @@ export function filterActiveCategoriesForSelection(
 ): ServiceCategory[] {
   return categories.filter((c) => c.isActive || (selectedId && c.id === selectedId));
 }
+
+export const MAX_CATEGORY_NOTICE_LENGTH = 500;
+
+export type CategoryNoticeValidationResult =
+  | { ok: true; value: string | null }
+  | { ok: false; code: 'INVALID_CATEGORY_NOTICE'; messageAr: string; messageEn: string };
+
+/**
+ * Normalizes and validates an optional per-trade guidance notice:
+ * - `null`, `undefined`, empty string, or whitespace-only -> `{ ok: true, value: null }`
+ * - Trims leading/trailing whitespace
+ * - Rejects strings exceeding 500 chars cleanly without silent truncation
+ */
+export function normalizeCategoryNotice(raw: unknown): CategoryNoticeValidationResult {
+  if (raw === null || raw === undefined) {
+    return { ok: true, value: null };
+  }
+  if (typeof raw !== 'string') {
+    return {
+      ok: false,
+      code: 'INVALID_CATEGORY_NOTICE',
+      messageAr: 'نص بطاقة التوضيح يجب أن يكون نصاً عادياً لا يتجاوز 500 حرف.',
+      messageEn: 'Guidance card notice must be plain text of at most 500 characters.',
+    };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: true, value: null };
+  }
+  if (trimmed.length > MAX_CATEGORY_NOTICE_LENGTH) {
+    return {
+      ok: false,
+      code: 'INVALID_CATEGORY_NOTICE',
+      messageAr: `نص بطاقة التوضيح يجب ألا يتجاوز ${MAX_CATEGORY_NOTICE_LENGTH} حرف (الحالي: ${trimmed.length}).`,
+      messageEn: `Guidance card notice must not exceed ${MAX_CATEGORY_NOTICE_LENGTH} characters (currently ${trimmed.length}).`,
+    };
+  }
+  return { ok: true, value: trimmed };
+}
+
+/**
+ * Resolves the plain-text guidance notice for a category in the active locale,
+ * falling back cleanly to the alternate language only if non-empty, or returning null.
+ */
+export function resolveCategoryNotice(
+  category: Pick<ServiceCategory, 'noticeAr' | 'noticeEn'> | null | undefined,
+  locale: 'ar' | 'en'
+): string | null {
+  if (!category) return null;
+  const ar = typeof category.noticeAr === 'string' ? category.noticeAr.trim() : '';
+  const en = typeof category.noticeEn === 'string' ? category.noticeEn.trim() : '';
+  if (locale === 'ar') {
+    return ar || en || null;
+  }
+  return en || ar || null;
+}

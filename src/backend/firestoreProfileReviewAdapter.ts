@@ -24,6 +24,7 @@
 
 import crypto from 'node:crypto';
 import { resolveStoredKycDocumentReference } from '../domain/kycMedia.ts';
+import { buildKycReviewAdminMessage } from '../domain/adminMessages.ts';
 import {
   hasAdminPermission,
   type AdminActorIdentity,
@@ -32,6 +33,7 @@ import {
   type ReviewableProfileSummary,
 } from '../domain/profileReview.ts';
 import type {
+  AdminMessageRecord,
   AdminRole,
   AdminRoleAssignment,
   AdminRoleHistoryEntry,
@@ -1278,6 +1280,8 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
     const privateRef = this.db.doc(`users/${params.profileId}/private/info`);
     const reviewRef = this.db.doc(`profile_reviews/${reviewId}`);
     const auditRef = this.db.doc(`audit_logs/${auditId}`);
+    const adminMsgId = `admmsg_prev_${reviewId}`;
+    const adminMsgRef = this.db.doc(`admin_messages/${adminMsgId}`);
 
     const retryRes = await runWithContentionRetry<
       AdapterResult<{
@@ -1297,15 +1301,23 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
           }>
         >(async (tx) => {
           // Phase 1: ALL READS BEFORE ANY WRITES
-      const [ownershipSnap, actorAdminSnap, actorUserSnap, userSnap, privateSnap, existingReviewSnap] =
-        await Promise.all([
-          tx.get(ownershipRef),
-          tx.get(actorAdminRef),
-          tx.get(actorUserRef),
-          tx.get(userRef),
-          tx.get(privateRef),
-          idemKey ? tx.get(reviewRef) : Promise.resolve(null),
-        ]);
+      const [
+        ownershipSnap,
+        actorAdminSnap,
+        actorUserSnap,
+        userSnap,
+        privateSnap,
+        existingReviewSnap,
+        existingAdminMsgSnap,
+      ] = await Promise.all([
+        tx.get(ownershipRef),
+        tx.get(actorAdminRef),
+        tx.get(actorUserRef),
+        tx.get(userRef),
+        tx.get(privateRef),
+        idemKey ? tx.get(reviewRef) : Promise.resolve(null),
+        tx.get(adminMsgRef),
+      ]);
 
       // Phase 2: AUTHORIZATION & VALIDATION
       const authz = this.evaluateAdminActorFromSnapshot(
@@ -1499,6 +1511,25 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
         ),
         { merge: false }
       );
+      if (!existingAdminMsgSnap?.exists) {
+        const adminMsg: AdminMessageRecord = buildKycReviewAdminMessage({
+          id: adminMsgId,
+          recipientUid: params.profileId,
+          decisionType: params.decisionType,
+          profileType: params.profileType,
+          reason: reason || null,
+          relatedEntityId: reviewId,
+          createdAt: nowIso,
+        });
+        tx.set(
+          adminMsgRef,
+          {
+            ...adminMsg,
+            createdAt: this.toTimestamp(adminMsg.createdAt),
+          },
+          { merge: false }
+        );
+      }
 
       return {
         ok: true,

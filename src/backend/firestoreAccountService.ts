@@ -24,13 +24,31 @@ import {
   isProviderModeCompatibleWithCategory,
   requiresStorefrontForProviderType,
 } from '../domain/categories.ts';
+import {
+  COMPLAINT_CATEGORIES,
+  COMPLAINT_MESSAGE_MAX,
+  COMPLAINT_MESSAGE_MIN,
+  COMPLAINT_SUBJECT_MAX,
+  COMPLAINT_SUBJECT_MIN,
+  MAX_COMPLAINTS_PER_DAY,
+  formatRelatedJobSummary,
+  getUtcDayCompact,
+  getUtcDayString,
+} from '../domain/adminMessages.ts';
 import type {
   AccountStatus,
   ActivityType,
+  AdminMessageCategory,
+  AdminMessageDecision,
+  AdminMessageRecord,
   AdminRegion,
   AdminRole,
   CategoryChangeRequest,
   CategoryRequestType,
+  ComplaintCategory,
+  ComplaintRecord,
+  ComplaintStatus,
+  ComplaintUserRoleContext,
   CorrectionFieldKey,
   KycReviewTask,
   KycStatus,
@@ -1025,6 +1043,18 @@ export class FirestoreAccountService {
             : cd.openWindowMinutes === null
               ? null
               : base?.openWindowMinutes ?? null,
+        noticeAr:
+          cd.noticeAr === null
+            ? null
+            : typeof cd.noticeAr === 'string'
+              ? cd.noticeAr
+              : base?.noticeAr ?? null,
+        noticeEn:
+          cd.noticeEn === null
+            ? null
+            : typeof cd.noticeEn === 'string'
+              ? cd.noticeEn
+              : base?.noticeEn ?? null,
       });
     }
 
@@ -3127,6 +3157,500 @@ export class FirestoreAccountService {
     );
     return retryRes.value;
   }
+
+  private mapAdminMessageDoc(
+    id: string,
+    d: Record<string, unknown>,
+    fallbackIso: string
+  ): AdminMessageRecord {
+    const catRaw = String(d.category ?? 'ACCOUNT_NOTICE');
+    const category: AdminMessageCategory =
+      catRaw === 'TRADE_CHANGE' ||
+      catRaw === 'SECONDARY_TRADE' ||
+      catRaw === 'KYC_REVIEW' ||
+      catRaw === 'COMPLAINT_REPLY'
+        ? catRaw
+        : 'ACCOUNT_NOTICE';
+    const decRaw = String(d.decision ?? 'INFO');
+    const decision: AdminMessageDecision =
+      decRaw === 'APPROVED' || decRaw === 'REJECTED' || decRaw === 'REPLIED' ? decRaw : 'INFO';
+    return {
+      id,
+      recipientUid: String(d.recipientUid ?? ''),
+      category,
+      decision,
+      subjectAr: String(d.subjectAr ?? ''),
+      subjectEn: String(d.subjectEn ?? ''),
+      body: String(d.body ?? ''),
+      relatedEntityId:
+        typeof d.relatedEntityId === 'string' && d.relatedEntityId ? d.relatedEntityId : null,
+      createdAt: toIsoString(d.createdAt, fallbackIso),
+      readAt: d.readAt ? toIsoString(d.readAt, fallbackIso) : null,
+    };
+  }
+
+  private mapComplaintDoc(
+    id: string,
+    d: Record<string, unknown>,
+    fallbackIso: string
+  ): ComplaintRecord {
+    const statusRaw = String(d.status ?? 'OPEN');
+    const status: ComplaintStatus =
+      statusRaw === 'REPLIED' || statusRaw === 'CLOSED' ? statusRaw : 'OPEN';
+    const roleRaw = String(d.userRoleContext ?? 'CUSTOMER');
+    const userRoleContext: ComplaintUserRoleContext =
+      roleRaw === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER';
+    const catRaw = String(d.category ?? 'SUGGESTION_OTHER');
+    const category: ComplaintCategory =
+      catRaw === 'WALLET_PAYMENT' ||
+      catRaw === 'PARTY_COMPLAINT' ||
+      catRaw === 'JOB_MATCH_ISSUE' ||
+      catRaw === 'TECHNICAL_ISSUE'
+        ? catRaw
+        : 'SUGGESTION_OTHER';
+    return {
+      id,
+      uid: String(d.uid ?? ''),
+      userRoleContext,
+      userName: String(d.userName ?? ''),
+      userPhone: String(d.userPhone ?? ''),
+      category,
+      relatedJobId: typeof d.relatedJobId === 'string' && d.relatedJobId ? d.relatedJobId : null,
+      relatedJobSummary:
+        typeof d.relatedJobSummary === 'string' && d.relatedJobSummary ? d.relatedJobSummary : null,
+      subject: String(d.subject ?? ''),
+      message: String(d.message ?? ''),
+      status,
+      adminReply: typeof d.adminReply === 'string' && d.adminReply ? d.adminReply : null,
+      repliedByAdminUid:
+        typeof d.repliedByAdminUid === 'string' && d.repliedByAdminUid ? d.repliedByAdminUid : null,
+      repliedAt: d.repliedAt ? toIsoString(d.repliedAt, fallbackIso) : null,
+      createdAt: toIsoString(d.createdAt, fallbackIso),
+      updatedAt: toIsoString(d.updatedAt ?? d.createdAt, fallbackIso),
+    };
+  }
+
+  async listAdminMessages(params: {
+    actor: AccountActorIdentity | null | undefined;
+    nowIso?: string;
+  }): Promise<AccountServiceResult<{ messages: AdminMessageRecord[]; unreadCount: number }>> {
+    const actorRes = this.validateActor(params.actor);
+    if (!actorRes.ok) return actorRes;
+    const actor = actorRes.data;
+    const fallbackNow = params.nowIso ?? new Date().toISOString();
+
+    const docs = await paginateAllSingleQueryDocs(() =>
+      this.db.collection('admin_messages').where('recipientUid', '==', actor.uid)
+    );
+    const messages = docs
+      .map((snap) => this.mapAdminMessageDoc(snap.id, snap.data() ?? {}, fallbackNow))
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+    const unreadCount = messages.filter((m) => !m.readAt).length;
+
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: {
+        messages,
+        unreadCount,
+      },
+    };
+  }
+
+  async markAdminMessageRead(params: {
+    actor: AccountActorIdentity | null | undefined;
+    messageId: string;
+    nowIso?: string;
+  }): Promise<AccountServiceResult<{ message: AdminMessageRecord }>> {
+    const actorRes = this.validateActor(params.actor);
+    if (!actorRes.ok) return actorRes;
+    const actor = actorRes.data;
+
+    const messageId = (params.messageId ?? '').trim().slice(0, 128);
+    if (!messageId || !VALID_ID_REGEX.test(messageId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_ADMIN_MESSAGE_ID',
+        messageEn: 'Invalid admin message ID.',
+        messageAr: 'معرف الرسالة الإدارية غير صالح.',
+      };
+    }
+
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const nowTs = this.toTimestamp(nowIso);
+    const msgRef = this.db.doc(`admin_messages/${messageId}`);
+
+    const retryRes = await runWithContentionRetry(() =>
+      this.db.runTransaction<AccountServiceResult<{ message: AdminMessageRecord }>>(async (tx) => {
+        const snap = await tx.get(msgRef);
+        if (!snap.exists || !snap.data()) {
+          return {
+            ok: false,
+            httpStatus: 404,
+            code: 'ADMIN_MESSAGE_NOT_FOUND',
+            messageEn: 'Admin message not found.',
+            messageAr: 'الرسالة الإدارية غير موجودة.',
+          };
+        }
+        const d = snap.data()!;
+        if (String(d.recipientUid ?? '') !== actor.uid) {
+          return {
+            ok: false,
+            httpStatus: 403,
+            code: 'FORBIDDEN_ADMIN_MESSAGE',
+            messageEn: 'You do not have permission to access this admin message.',
+            messageAr: 'لا تملك صلاحية الوصول إلى هذه الرسالة.',
+          };
+        }
+        const mapped = this.mapAdminMessageDoc(snap.id, d, nowIso);
+        if (mapped.readAt) {
+          return { ok: true, httpStatus: 200, data: { message: mapped } };
+        }
+        tx.set(msgRef, { readAt: nowTs }, { merge: true });
+        return {
+          ok: true,
+          httpStatus: 200,
+          data: { message: { ...mapped, readAt: nowIso } },
+        };
+      })
+    );
+    return retryRes.value;
+  }
+
+  async markAllAdminMessagesRead(params: {
+    actor: AccountActorIdentity | null | undefined;
+    nowIso?: string;
+  }): Promise<AccountServiceResult<{ updatedCount: number }>> {
+    const actorRes = this.validateActor(params.actor);
+    if (!actorRes.ok) return actorRes;
+    const actor = actorRes.data;
+
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const nowTs = this.toTimestamp(nowIso);
+    const docs = await paginateAllSingleQueryDocs(() =>
+      this.db.collection('admin_messages').where('recipientUid', '==', actor.uid)
+    );
+    const unreadIds = docs.filter((d) => !d.data()?.readAt).map((d) => d.id);
+    if (unreadIds.length === 0) {
+      return { ok: true, httpStatus: 200, data: { updatedCount: 0 } };
+    }
+
+    let updatedCount = 0;
+    const CHUNK_SIZE = 200;
+    for (let i = 0; i < unreadIds.length; i += CHUNK_SIZE) {
+      const chunkIds = unreadIds.slice(i, i + CHUNK_SIZE);
+      const refs = chunkIds.map((id) => this.db.doc(`admin_messages/${id}`));
+      const retryRes = await runWithContentionRetry(() =>
+        this.db.runTransaction<AccountServiceResult<{ count: number }>>(async (tx) => {
+          const snaps = await Promise.all(refs.map((r) => tx.get(r)));
+          let chunkUpdated = 0;
+          for (let j = 0; j < snaps.length; j += 1) {
+            const snap = snaps[j];
+            if (!snap.exists || !snap.data()) continue;
+            const d = snap.data()!;
+            if (String(d.recipientUid ?? '') !== actor.uid || d.readAt) continue;
+            tx.set(refs[j], { readAt: nowTs }, { merge: true });
+            chunkUpdated += 1;
+          }
+          return { ok: true, httpStatus: 200, data: { count: chunkUpdated } };
+        })
+      );
+      if (!retryRes.value.ok) return retryRes.value;
+      updatedCount += retryRes.value.data.count;
+    }
+
+    return { ok: true, httpStatus: 200, data: { updatedCount } };
+  }
+
+  async createComplaint(params: {
+    actor: AccountActorIdentity | null | undefined;
+    userRoleContext?: ComplaintUserRoleContext;
+    category: ComplaintCategory;
+    relatedJobId?: string | null;
+    subject: string;
+    message: string;
+    nowIso?: string;
+  }): Promise<AccountServiceResult<{ complaint: ComplaintRecord }>> {
+    const actorRes = this.validateActor(params.actor);
+    if (!actorRes.ok) return actorRes;
+    const actor = actorRes.data;
+
+    if (!actor.emailVerified) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'EMAIL_VERIFICATION_REQUIRED',
+        messageEn: 'Please verify your email address before submitting a complaint.',
+        messageAr: 'يجب توثيق البريد الإلكتروني قبل إرسال شكوى.',
+      };
+    }
+
+    if (!COMPLAINT_CATEGORIES.includes(params.category)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_COMPLAINT_CATEGORY',
+        messageEn: 'Invalid complaint category.',
+        messageAr: 'تصنيف الشكوى غير صالح.',
+      };
+    }
+
+    const subject = typeof params.subject === 'string' ? params.subject.trim() : '';
+    if (subject.length < COMPLAINT_SUBJECT_MIN || subject.length > COMPLAINT_SUBJECT_MAX) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_COMPLAINT_SUBJECT',
+        messageEn: `Subject must be between ${COMPLAINT_SUBJECT_MIN} and ${COMPLAINT_SUBJECT_MAX} characters.`,
+        messageAr: `يجب أن يتراوح عنوان الشكوى بين ${COMPLAINT_SUBJECT_MIN} و${COMPLAINT_SUBJECT_MAX} حرفاً.`,
+      };
+    }
+
+    const message = typeof params.message === 'string' ? params.message.trim() : '';
+    if (message.length < COMPLAINT_MESSAGE_MIN || message.length > COMPLAINT_MESSAGE_MAX) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_COMPLAINT_MESSAGE',
+        messageEn: `Details must be between ${COMPLAINT_MESSAGE_MIN} and ${COMPLAINT_MESSAGE_MAX} characters.`,
+        messageAr: `يجب أن تتراوح تفاصيل الشكوى بين ${COMPLAINT_MESSAGE_MIN} و${COMPLAINT_MESSAGE_MAX} حرفاً.`,
+      };
+    }
+
+    const rawJobId =
+      params.relatedJobId === null || params.relatedJobId === undefined
+        ? ''
+        : typeof params.relatedJobId === 'string'
+          ? params.relatedJobId.trim()
+          : '__INVALID__';
+    if (rawJobId === '__INVALID__' || (rawJobId && !VALID_ID_REGEX.test(rawJobId))) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_JOB_ID',
+        messageEn: 'Invalid relatedJobId.',
+        messageAr: 'معرف الطلب المرتبط غير صالح.',
+      };
+    }
+
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const nowTs = this.toTimestamp(nowIso);
+    const utcDay = getUtcDayString(nowIso);
+    const utcCompact = getUtcDayCompact(nowIso);
+    const seedCategories = createInitialMarketplaceState(nowIso).categories;
+
+    const userRef = this.db.doc(`users/${actor.uid}`);
+    const privRef = this.db.doc(`users/${actor.uid}/private/info`);
+    const rateLimitRef = this.db.doc(`complaint_rate_limits/${actor.uid}_${utcCompact}`);
+    const complaintId = `cmp_${crypto.randomBytes(8).toString('hex')}`;
+    const complaintRef = this.db.doc(`complaints/${complaintId}`);
+    const jobRef = rawJobId ? this.db.doc(`jobs/${rawJobId}`) : null;
+
+    const matchDocs = rawJobId
+      ? await paginateAllSingleQueryDocs(() =>
+          this.db.collection('matches').where('jobId', '==', rawJobId)
+        )
+      : [];
+    const matchRefs = matchDocs.map((d) => this.db.doc(`matches/${d.id}`));
+
+    const retryRes = await runWithContentionRetry(() =>
+      this.db.runTransaction<AccountServiceResult<{ complaint: ComplaintRecord }>>(async (tx) => {
+        const [userSnap, privSnap, rateSnap, jobSnap, ...matchSnaps] = await Promise.all([
+          tx.get(userRef),
+          tx.get(privRef),
+          tx.get(rateLimitRef),
+          jobRef ? tx.get(jobRef) : Promise.resolve(null),
+          ...matchRefs.map((r) => tx.get(r)),
+        ]);
+
+        if (!userSnap.exists || !userSnap.data()) {
+          return {
+            ok: false,
+            httpStatus: 404,
+            code: 'ACCOUNT_NOT_FOUND',
+            messageEn: 'User account was not found. Please refresh your session.',
+            messageAr: 'الحساب غير موجود. يرجى تحديث الجلسة.',
+          };
+        }
+
+        const ud = userSnap.data()!;
+        const pd = privSnap.exists ? privSnap.data() ?? {} : {};
+        const accStatus = normalizeAccountStatus(ud.accountStatus);
+        if (accStatus === 'DELETED' || isDeletionLifecycleStatus(accStatus)) {
+          return buildInactiveAccountRejection(
+            accStatus,
+            'submit a complaint',
+            'إرسال شكوى'
+          );
+        }
+
+        const requestedRole = params.userRoleContext;
+        const hasProviderCapability = ud.role === 'PROVIDER' || pd.providerEnabled === true;
+        if (requestedRole === 'PROVIDER' && !hasProviderCapability) {
+          return {
+            ok: false,
+            httpStatus: 403,
+            code: 'PROVIDER_PROFILE_REQUIRED',
+            messageEn: 'Provider capability is required to submit a complaint under PROVIDER context.',
+            messageAr: 'يلزم تفعيل حساب مقدم الخدمة لإرسال الشكوى بصفة مقدم خدمة.',
+          };
+        }
+        const resolvedRoleContext: ComplaintUserRoleContext =
+          requestedRole === 'PROVIDER' || (!requestedRole && ud.role === 'PROVIDER')
+            ? 'PROVIDER'
+            : 'CUSTOMER';
+
+        let relatedJobId: string | null = null;
+        let relatedJobSummary: string | null = null;
+        if (rawJobId) {
+          if (!jobSnap || !jobSnap.exists || !jobSnap.data()) {
+            return {
+              ok: false,
+              httpStatus: 404,
+              code: 'JOB_NOT_FOUND',
+              messageEn: 'Related job request was not found.',
+              messageAr: 'الطلب المرتبط غير موجود.',
+            };
+          }
+          const jd = jobSnap.data()!;
+          const isJobOwner = String(jd.customerId ?? '') === actor.uid;
+          const isMatchParticipant = matchSnaps.some((ms) => {
+            if (!ms.exists || !ms.data()) return false;
+            const md = ms.data()!;
+            return (
+              String(md.providerId ?? '') === actor.uid ||
+              String(md.customerId ?? '') === actor.uid
+            );
+          });
+          if (!isJobOwner && !isMatchParticipant) {
+            return {
+              ok: false,
+              httpStatus: 403,
+              code: 'FORBIDDEN_JOB_ACCESS',
+              messageEn: 'You can only link complaints to jobs belonging to your account.',
+              messageAr: 'لا يمكنك ربط الشكوى بطلب لا يخص حسابك.',
+            };
+          }
+
+          const craftId = typeof jd.craftId === 'string' ? jd.craftId.trim() : '';
+          let catAr: string | null = null;
+          let catEn: string | null = null;
+          const seedCat = seedCategories.find((c) => c.id === craftId);
+          if (seedCat) {
+            catAr = seedCat.nameAr;
+            catEn = seedCat.nameEn;
+          } else if (craftId && VALID_ID_REGEX.test(craftId)) {
+            const catSnap = await tx.get(this.db.doc(`categories/${craftId}`));
+            if (catSnap.exists && catSnap.data()) {
+              const cd = catSnap.data()!;
+              catAr = typeof cd.nameAr === 'string' ? cd.nameAr : null;
+              catEn = typeof cd.nameEn === 'string' ? cd.nameEn : null;
+            }
+          }
+          relatedJobId = rawJobId;
+          relatedJobSummary = formatRelatedJobSummary({
+            title: typeof jd.title === 'string' ? jd.title : null,
+            categoryNameAr: catAr,
+            categoryNameEn: catEn,
+            craftId,
+          });
+        }
+
+        const rawRateCount = rateSnap.exists ? rateSnap.data()?.count : 0;
+        const currentDailyCount =
+          typeof rawRateCount === 'number' && Number.isFinite(rawRateCount)
+            ? Math.max(0, Math.round(rawRateCount))
+            : 0;
+        if (currentDailyCount >= MAX_COMPLAINTS_PER_DAY) {
+          return {
+            ok: false,
+            httpStatus: 429,
+            code: 'COMPLAINT_DAILY_LIMIT_REACHED',
+            messageEn: `Daily complaint submission limit reached (${MAX_COMPLAINTS_PER_DAY} per UTC day).`,
+            messageAr: `لقد بلغت الحد الأقصى لإرسال الشكاوى اليوم (${MAX_COMPLAINTS_PER_DAY} شكاوى يومياً).`,
+          };
+        }
+
+        const userName =
+          (typeof ud.displayName === 'string' && ud.displayName.trim()) ||
+          actor.displayName ||
+          (typeof pd.email === 'string' && pd.email.split('@')[0]) ||
+          'مستخدم المنصة';
+        const userPhone = typeof pd.phone === 'string' ? pd.phone.trim() : '';
+
+        const record: ComplaintRecord = {
+          id: complaintId,
+          uid: actor.uid,
+          userRoleContext: resolvedRoleContext,
+          userName,
+          userPhone,
+          category: params.category,
+          relatedJobId,
+          relatedJobSummary,
+          subject,
+          message,
+          status: 'OPEN',
+          adminReply: null,
+          repliedByAdminUid: null,
+          repliedAt: null,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+
+        tx.set(
+          rateLimitRef,
+          {
+            uid: actor.uid,
+            day: utcDay,
+            count: currentDailyCount + 1,
+            updatedAt: nowTs,
+          },
+          { merge: true }
+        );
+        tx.set(
+          complaintRef,
+          {
+            ...record,
+            createdAt: nowTs,
+            updatedAt: nowTs,
+          },
+          { merge: false }
+        );
+
+        return {
+          ok: true,
+          httpStatus: 201,
+          data: { complaint: record },
+        };
+      })
+    );
+
+    return retryRes.value;
+  }
+
+  async listMyComplaints(params: {
+    actor: AccountActorIdentity | null | undefined;
+    nowIso?: string;
+  }): Promise<AccountServiceResult<{ complaints: ComplaintRecord[] }>> {
+    const actorRes = this.validateActor(params.actor);
+    if (!actorRes.ok) return actorRes;
+    const actor = actorRes.data;
+    const fallbackNow = params.nowIso ?? new Date().toISOString();
+
+    const docs = await paginateAllSingleQueryDocs(() =>
+      this.db.collection('complaints').where('uid', '==', actor.uid)
+    );
+    const complaints = docs
+      .map((snap) => this.mapComplaintDoc(snap.id, snap.data() ?? {}, fallbackNow))
+      .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: { complaints },
+    };
+  }
 }
 
 interface AuthenticatedAccountRequest extends Request {
@@ -3422,6 +3946,115 @@ export function createMeRouter(
         accept: body.accept === true,
         storefrontPhotoUrl:
           typeof body.storefrontPhotoUrl === 'string' ? body.storefrontPhotoUrl : undefined,
+      });
+      sendResult(res, result);
+    })
+  );
+
+  router.get(
+    '/admin-messages',
+    asyncRoute(async (req, res) => {
+      const result = await service.listAdminMessages({
+        actor: req.resolvedActor,
+      });
+      sendResult(res, result);
+    })
+  );
+
+  router.post(
+    '/admin-messages/mark-all-read',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      if (body && typeof body === 'object' && Object.keys(body).length > 0) {
+        res.status(400).json({
+          ok: false,
+          code: 'UNEXPECTED_FIELDS',
+          messageEn: 'Unexpected fields in mark-all-read request.',
+          messageAr: 'تم إرسال حقول غير متوقعة في الطلب.',
+        });
+        return;
+      }
+      const result = await service.markAllAdminMessagesRead({
+        actor: req.resolvedActor,
+      });
+      sendResult(res, result);
+    })
+  );
+
+  router.post(
+    '/admin-messages/:id/read',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      if (body && typeof body === 'object' && Object.keys(body).length > 0) {
+        res.status(400).json({
+          ok: false,
+          code: 'UNEXPECTED_FIELDS',
+          messageEn: 'Unexpected fields in mark-read request.',
+          messageAr: 'تم إرسال حقول غير متوقعة في الطلب.',
+        });
+        return;
+      }
+      const result = await service.markAdminMessageRead({
+        actor: req.resolvedActor,
+        messageId: String(req.params.id ?? '').trim(),
+      });
+      sendResult(res, result);
+    })
+  );
+
+  router.get(
+    '/complaints',
+    asyncRoute(async (req, res) => {
+      const result = await service.listMyComplaints({
+        actor: req.resolvedActor,
+      });
+      sendResult(res, result);
+    })
+  );
+
+  router.post(
+    '/complaints',
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const allowedKeys = new Set([
+        'category',
+        'relatedJobId',
+        'subject',
+        'message',
+        'userRoleContext',
+      ]);
+      const unexpectedKeys = Object.keys(body).filter((k) => !allowedKeys.has(k));
+      if (unexpectedKeys.length > 0) {
+        res.status(400).json({
+          ok: false,
+          code: 'UNEXPECTED_FIELDS',
+          messageEn: `Unexpected field(s): ${unexpectedKeys.join(', ')}`,
+          messageAr: 'تم إرسال حقول غير مسموح بها في الطلب.',
+        });
+        return;
+      }
+
+      const rawContext = body.userRoleContext;
+      if (rawContext !== undefined && rawContext !== 'CUSTOMER' && rawContext !== 'PROVIDER') {
+        res.status(400).json({
+          ok: false,
+          code: 'INVALID_ROLE_CONTEXT',
+          messageEn: 'userRoleContext must be CUSTOMER or PROVIDER.',
+          messageAr: 'سياق الدور يجب أن يكون CUSTOMER أو PROVIDER.',
+        });
+        return;
+      }
+
+      const result = await service.createComplaint({
+        actor: req.resolvedActor,
+        userRoleContext: rawContext as ComplaintUserRoleContext | undefined,
+        category: body.category as ComplaintCategory,
+        relatedJobId:
+          body.relatedJobId === null || body.relatedJobId === undefined
+            ? null
+            : (body.relatedJobId as string),
+        subject: typeof body.subject === 'string' ? body.subject : '',
+        message: typeof body.message === 'string' ? body.message : '',
       });
       sendResult(res, result);
     })

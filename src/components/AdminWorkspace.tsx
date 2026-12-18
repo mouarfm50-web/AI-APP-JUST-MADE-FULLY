@@ -19,6 +19,8 @@ import type {
   AuditLogEntry,
   CategoryChangeRequest,
   CategoryReferenceReport,
+  ComplaintRecord,
+  ComplaintStatus,
   CorrectionFieldKey,
   FeeResolverScope,
   FeeSide,
@@ -44,6 +46,8 @@ import {
   labelAccountStatus,
   labelActivityType,
   labelCategoryRequestType,
+  labelComplaintCategory,
+  labelComplaintStatus,
   labelCorrectionField,
   labelFeeScope,
   labelKycStatus,
@@ -57,6 +61,7 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { ProfileReviewPanel } from './ProfileReviewPanel';
 import { AdminRolesPanel } from './AdminRolesPanel';
 import { isCustomFeeException } from '../domain/fees';
+import { MAX_CATEGORY_NOTICE_LENGTH } from '../domain/categories';
 import { canAccessAdminConsole, isSyntheticDemoAccountId } from '../lib/clientSessionGuard';
 import {
   adjustWalletViaServer,
@@ -65,6 +70,7 @@ import {
   fetchAdminAuditLogsFromServer,
   fetchAdminCategoriesFromServer,
   fetchAdminCategoryRequestsFromServer,
+  fetchAdminComplaintsFromServer,
   fetchAdminFeeConfigsFromServer,
   fetchAdminOverviewFromServer,
   fetchAdminPaymentConfigFromServer,
@@ -73,6 +79,7 @@ import {
   fetchAdminReviewsFromServer,
   fetchAdminShortfallsFromServer,
   reconcileReversalShortfallViaServer,
+  replyAdminComplaintViaServer,
   updateAdminPaymentConfigViaServer,
   type ClientAdminAccountSummary,
   type ClientAdminOverview,
@@ -81,7 +88,15 @@ import {
   type ClientPersistedPromotion,
 } from '../lib/adminClient';
 
-export type AdminTab = 'profile_review' | 'roles' | 'kyc' | 'accounts' | 'fees' | 'ops' | 'audit';
+export type AdminTab =
+  | 'profile_review'
+  | 'roles'
+  | 'kyc'
+  | 'accounts'
+  | 'fees'
+  | 'ops'
+  | 'complaints'
+  | 'audit';
 
 function toLocalDateTimeInputValue(date: Date): string {
   const pad = (n: number) => String(n).padStart(2, '0');
@@ -161,6 +176,8 @@ interface AdminWorkspaceProps {
     parentId: string | null;
     activityApplicability: ActivityType;
     openWindowMinutes: number | null;
+    noticeAr?: string | null;
+    noticeEn?: string | null;
   }) => Promise<{ ok: boolean; message?: string } | void> | void;
   onUpdateCategory: (payload: {
     categoryId: string;
@@ -170,6 +187,8 @@ interface AdminWorkspaceProps {
     activityApplicability: ActivityType;
     openWindowMinutes: number | null;
     isActive: boolean;
+    noticeAr?: string | null;
+    noticeEn?: string | null;
   }) => Promise<{ ok: boolean; message?: string } | void> | void;
   onDeleteOrDeactivateCategory?: (payload: {
     categoryId: string;
@@ -213,6 +232,11 @@ interface AdminWorkspaceProps {
   }) => Promise<boolean | void> | void;
   onToggleReviewVisibility: (reviewId: string, hide: boolean, note: string) => Promise<void> | void;
   onRunMaintenance: () => Promise<void> | void;
+  onDemoReplyComplaint?: (payload: {
+    complaintId: string;
+    reply?: string;
+    status: 'REPLIED' | 'CLOSED';
+  }) => Promise<{ ok: boolean; errorMessage?: string }> | { ok: boolean; errorMessage?: string };
 }
 
 const CORRECTION_FIELDS: CorrectionFieldKey[] = [
@@ -278,6 +302,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   onGrantPromo,
   onToggleReviewVisibility,
   onRunMaintenance,
+  onDemoReplyComplaint,
 }) => {
   const isAr = locale === 'ar';
   const isProfileReviewOnly = activeAdminRole === 'PROFILE_REVIEW_ADMIN';
@@ -293,6 +318,14 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
       (cloudAccount?.adminRole === 'SUPER_ADMIN' || cloudAccount?.adminRole === 'ADMIN')
   );
   const [cloudPendingCount, setCloudPendingCount] = useState<number | null>(null);
+  const [cloudComplaints, setCloudComplaints] = useState<ComplaintRecord[] | null>(null);
+  const [cloudOpenComplaintsCount, setCloudOpenComplaintsCount] = useState<number>(0);
+  const [complaintFilter, setComplaintFilter] = useState<ComplaintStatus | 'ALL'>('ALL');
+  const [complaintReplyDrafts, setComplaintReplyDrafts] = useState<Record<string, string>>({});
+  const [complaintBusyId, setComplaintBusyId] = useState<string | null>(null);
+  const [complaintFeedbackById, setComplaintFeedbackById] = useState<
+    Record<string, { kind: 'success' | 'error'; text: string }>
+  >({});
 
   const effectiveTab: AdminTab = isProfileReviewOnly
     ? 'profile_review'
@@ -345,6 +378,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
       { id: 'accounts' as const, ar: 'إدارة الحسابات', en: 'Account Control' },
       { id: 'fees' as const, ar: 'الفئات والرسوم', en: 'Categories & Fees' },
       { id: 'ops' as const, ar: 'الأرصدة والاعتمادات', en: 'Credits & Approvals' },
+      { id: 'complaints' as const, ar: 'الشكاوى والدعم', en: 'Complaints & Support' },
       { id: 'audit' as const, ar: 'سجل التدقيق', en: 'Audit Log' },
     ];
   }, [isProfileReviewOnly, isSuperAdmin]);
@@ -396,6 +430,8 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   const [newCatParentId, setNewCatParentId] = useState<string>('');
   const [newCatApplicability, setNewCatApplicability] = useState<ActivityType>('SERVICES');
   const [newCatOpenWin, setNewCatOpenWin] = useState<string>('');
+  const [newCatNoticeAr, setNewCatNoticeAr] = useState<string>('');
+  const [newCatNoticeEn, setNewCatNoticeEn] = useState<string>('');
   const [newCatError, setNewCatError] = useState<string | null>(null);
   const [catCrudBusy, setCatCrudBusy] = useState(false);
 
@@ -405,6 +441,9 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   const [editCatParentId, setEditCatParentId] = useState<string>('');
   const [editCatApplicability, setEditCatApplicability] = useState<ActivityType>('SERVICES');
   const [editCatOpenWin, setEditCatOpenWin] = useState<string>('');
+  const [editCatNoticeAr, setEditCatNoticeAr] = useState<string>('');
+  const [editCatNoticeEn, setEditCatNoticeEn] = useState<string>('');
+  const [editCatError, setEditCatError] = useState<string | null>(null);
   const [catConflictModal, setCatConflictModal] = useState<{
     category: ServiceCategory;
     references: CategoryReferenceReport;
@@ -543,6 +582,19 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
           setPayCfgMaxTopUp(String(payCfgRes.config.maxTopUpEgp ?? 50000));
         }
       }
+      if (tab === 'complaints') {
+        const cmpRes = await fetchAdminComplaintsFromServer({ status: 'ALL', limit: 200 });
+        if (cmpRes.ok) {
+          setCloudComplaints(cmpRes.complaints);
+          setCloudOpenComplaintsCount(cmpRes.openCount);
+        }
+      } else if (cloudComplaints === null) {
+        const cmpRes = await fetchAdminComplaintsFromServer({ status: 'ALL', limit: 100 });
+        if (cmpRes.ok) {
+          setCloudComplaints(cmpRes.complaints);
+          setCloudOpenComplaintsCount(cmpRes.openCount);
+        }
+      }
       if (tab === 'audit') {
         const auditRes = await fetchAdminAuditLogsFromServer(100);
         if (auditRes.ok) {
@@ -581,6 +633,8 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
       setCloudReviews(null);
       setCloudShortfalls(null);
       setCloudPaymentConfig(null);
+      setCloudComplaints(null);
+      setCloudOpenComplaintsCount(0);
     }
   }, [isFullCloudAdmin, effectiveTab, cloudProfileRefreshNonce, refreshCloudAdminData]);
 
@@ -1289,21 +1343,39 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
           data-testid="admin-subnav"
           className="flex flex-wrap items-center gap-1 p-1 bg-stone-200/70 rounded-lg w-fit max-w-full"
         >
-          {visibleTabs.map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              data-testid={`admin-tab-${tab.id}`}
-              onClick={() => onTabChange(tab.id)}
-              className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
-                effectiveTab === tab.id
-                  ? 'bg-white text-[#14171A] shadow-xs'
-                  : 'text-stone-600 hover:text-[#14171A]'
-              }`}
-            >
-              {isAr ? tab.ar : tab.en}
-            </button>
-          ))}
+          {visibleTabs.map((tab) => {
+            const openComplaintsCount =
+              tab.id === 'complaints'
+                ? isFullCloudAdmin
+                  ? cloudComplaints !== null
+                    ? cloudComplaints.filter((c) => c.status === 'OPEN').length
+                    : cloudOpenComplaintsCount
+                  : (state.complaints ?? []).filter((c) => c.status === 'OPEN').length
+                : 0;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                data-testid={`admin-tab-${tab.id}`}
+                onClick={() => onTabChange(tab.id)}
+                className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap inline-flex items-center gap-1.5 ${
+                  effectiveTab === tab.id
+                    ? 'bg-white text-[#14171A] shadow-xs'
+                    : 'text-stone-600 hover:text-[#14171A]'
+                }`}
+              >
+                <span>{isAr ? tab.ar : tab.en}</span>
+                {openComplaintsCount > 0 && (
+                  <span
+                    data-testid="admin-complaints-open-badge"
+                    className="px-1.5 py-0.5 text-[11px] font-bold font-mono-num rounded bg-amber-100 text-[#B45309]"
+                  >
+                    {openComplaintsCount}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
         {isFullCloudAdmin && (
           <button
@@ -2358,6 +2430,52 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                     />
                   </div>
                 </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label htmlFor="new-cat-notice-ar" className="text-xs font-semibold text-stone-700">
+                        {isAr ? 'بطاقة توضيح بالعربية (اختياري)' : 'Arabic Guidance Card (Optional)'}
+                      </label>
+                      <span className="text-[10px] font-mono-num text-stone-400">
+                        {newCatNoticeAr.trim().length}/{MAX_CATEGORY_NOTICE_LENGTH}
+                      </span>
+                    </div>
+                    <textarea
+                      id="new-cat-notice-ar"
+                      data-testid="new-cat-notice-ar"
+                      rows={2}
+                      maxLength={MAX_CATEGORY_NOTICE_LENGTH}
+                      value={newCatNoticeAr}
+                      onChange={(e) => setNewCatNoticeAr(e.target.value)}
+                      placeholder={
+                        isAr
+                          ? 'نص توضيحي مختصر يظهر للعميل ومقدم الخدمة عند اختيار هذا التخصص (يُترك فارغاً إذا لم يكن مطلوباً)...'
+                          : 'Optional guidance note shown in Arabic...'
+                      }
+                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-stone-300 rounded-lg resize-y"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label htmlFor="new-cat-notice-en" className="text-xs font-semibold text-stone-700">
+                        {isAr ? 'بطاقة توضيح بالإنجليزية (اختياري)' : 'English Guidance Card (Optional)'}
+                      </label>
+                      <span className="text-[10px] font-mono-num text-stone-400">
+                        {newCatNoticeEn.trim().length}/{MAX_CATEGORY_NOTICE_LENGTH}
+                      </span>
+                    </div>
+                    <textarea
+                      id="new-cat-notice-en"
+                      data-testid="new-cat-notice-en"
+                      rows={2}
+                      maxLength={MAX_CATEGORY_NOTICE_LENGTH}
+                      value={newCatNoticeEn}
+                      onChange={(e) => setNewCatNoticeEn(e.target.value)}
+                      placeholder="Optional guidance note shown to customers & providers in English..."
+                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-stone-300 rounded-lg resize-y"
+                    />
+                  </div>
+                </div>
                 {newCatError && (
                   <p className="text-xs font-semibold text-[#B91C1C]" role="alert">
                     {newCatError}
@@ -2374,6 +2492,17 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                         );
                         return;
                       }
+                      if (
+                        newCatNoticeAr.trim().length > MAX_CATEGORY_NOTICE_LENGTH ||
+                        newCatNoticeEn.trim().length > MAX_CATEGORY_NOTICE_LENGTH
+                      ) {
+                        setNewCatError(
+                          isAr
+                            ? `نص بطاقة التوضيح يجب ألا يتجاوز ${MAX_CATEGORY_NOTICE_LENGTH} حرف.`
+                            : `Guidance notice must not exceed ${MAX_CATEGORY_NOTICE_LENGTH} characters.`
+                        );
+                        return;
+                      }
                       setNewCatError(null);
                       setCatCrudBusy(true);
                       try {
@@ -2383,6 +2512,8 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                           parentId: newCatParentId || null,
                           activityApplicability: newCatApplicability,
                           openWindowMinutes: newCatOpenWin.trim() ? Number(newCatOpenWin) : null,
+                          noticeAr: newCatNoticeAr.trim() ? newCatNoticeAr.trim() : null,
+                          noticeEn: newCatNoticeEn.trim() ? newCatNoticeEn.trim() : null,
                         });
                         if (res && res.ok === false) {
                           setNewCatError(res.message || (isAr ? 'تعذر إضافة الفئة.' : 'Could not create category.'));
@@ -2392,6 +2523,8 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                         setNewCatNameEn('');
                         setNewCatParentId('');
                         setNewCatOpenWin('');
+                        setNewCatNoticeAr('');
+                        setNewCatNoticeEn('');
                         setShowNewCatForm(false);
                         if (isFullCloudAdmin) await refreshCloudAdminData('fees');
                       } finally {
@@ -2431,9 +2564,10 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                       >
                         <td className="py-2.5 px-4 font-semibold text-[#14171A]">
                           {isEditing ? (
-                            <div className="space-y-1.5 min-w-[200px]">
+                            <div className="space-y-1.5 min-w-[240px]">
                               <input
                                 type="text"
+                                data-testid={`edit-cat-name-ar-${cat.id}`}
                                 value={editCatNameAr}
                                 onChange={(e) => setEditCatNameAr(e.target.value)}
                                 placeholder={isAr ? 'الاسم بالعربية' : 'Arabic name'}
@@ -2441,6 +2575,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                               />
                               <input
                                 type="text"
+                                data-testid={`edit-cat-name-en-${cat.id}`}
                                 value={editCatNameEn}
                                 onChange={(e) => setEditCatNameEn(e.target.value)}
                                 placeholder="English name"
@@ -2460,17 +2595,75 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                                     </option>
                                   ))}
                               </select>
+                              <div className="pt-1 space-y-1">
+                                <div className="flex items-center justify-between gap-2 text-[10px] font-medium text-stone-500">
+                                  <span>{isAr ? 'بطاقة توضيح (عربي)' : 'Guidance Card (AR)'}</span>
+                                  <span className="font-mono-num">
+                                    {editCatNoticeAr.trim().length}/{MAX_CATEGORY_NOTICE_LENGTH}
+                                  </span>
+                                </div>
+                                <textarea
+                                  data-testid={`edit-cat-notice-ar-${cat.id}`}
+                                  rows={2}
+                                  maxLength={MAX_CATEGORY_NOTICE_LENGTH}
+                                  value={editCatNoticeAr}
+                                  onChange={(e) => setEditCatNoticeAr(e.target.value)}
+                                  placeholder={isAr ? 'اتركه فارغاً لإزالة بطاقة التوضيح' : 'Leave blank to clear'}
+                                  className="w-full px-2 py-1 text-xs font-normal border border-stone-300 rounded resize-y"
+                                />
+                                <div className="flex items-center justify-between gap-2 text-[10px] font-medium text-stone-500">
+                                  <span>{isAr ? 'بطاقة توضيح (إنجليزي)' : 'Guidance Card (EN)'}</span>
+                                  <span className="font-mono-num">
+                                    {editCatNoticeEn.trim().length}/{MAX_CATEGORY_NOTICE_LENGTH}
+                                  </span>
+                                </div>
+                                <textarea
+                                  data-testid={`edit-cat-notice-en-${cat.id}`}
+                                  rows={2}
+                                  maxLength={MAX_CATEGORY_NOTICE_LENGTH}
+                                  value={editCatNoticeEn}
+                                  onChange={(e) => setEditCatNoticeEn(e.target.value)}
+                                  placeholder="Leave blank to clear English guidance card"
+                                  className="w-full px-2 py-1 text-xs font-normal border border-stone-300 rounded resize-y"
+                                />
+                                {(editCatNoticeAr.trim().length > 0 || editCatNoticeEn.trim().length > 0) && (
+                                  <button
+                                    type="button"
+                                    data-testid={`clear-cat-notice-${cat.id}`}
+                                    onClick={() => {
+                                      setEditCatNoticeAr('');
+                                      setEditCatNoticeEn('');
+                                    }}
+                                    className="text-[11px] font-semibold text-stone-600 hover:text-[#B91C1C] hover:underline"
+                                  >
+                                    {isAr ? 'مسح بطاقة التوضيح' : 'Clear guidance card'}
+                                  </button>
+                                )}
+                                {editCatError && (
+                                  <p className="text-[11px] font-semibold text-[#B91C1C]" role="alert">
+                                    {editCatError}
+                                  </p>
+                                )}
+                              </div>
                             </div>
                           ) : (
-                            <div className="whitespace-nowrap">
-                              <span>
-                                {cat.parentId ? '↳ ' : ''}
-                                {isAr ? cat.nameAr : cat.nameEn}
-                              </span>
-                              {parentCat && (
-                                <span className="text-[11px] font-normal text-stone-500 ms-1.5">
-                                  ({isAr ? parentCat.nameAr : parentCat.nameEn})
+                            <div className="space-y-0.5 max-w-[320px]">
+                              <div className="whitespace-nowrap">
+                                <span>
+                                  {cat.parentId ? '↳ ' : ''}
+                                  {isAr ? cat.nameAr : cat.nameEn}
                                 </span>
+                                {parentCat && (
+                                  <span className="text-[11px] font-normal text-stone-500 ms-1.5">
+                                    ({isAr ? parentCat.nameAr : parentCat.nameEn})
+                                  </span>
+                                )}
+                              </div>
+                              {(isAr ? cat.noticeAr || cat.noticeEn : cat.noticeEn || cat.noticeAr) && (
+                                <p className="text-[11px] font-normal text-stone-500 truncate">
+                                  {isAr ? 'بطاقة توضيح:' : 'Guidance:'}{' '}
+                                  {isAr ? cat.noticeAr || cat.noticeEn : cat.noticeEn || cat.noticeAr}
+                                </p>
                               )}
                             </div>
                           )}
@@ -2517,10 +2710,16 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                         <td className="py-2.5 px-4 whitespace-nowrap">
                           <span
                             className={`font-semibold ${
-                              cat.isActive ? 'text-[#15803D]' : 'text-stone-400'
+                              cat.isActive ? 'text-[#15803D]' : 'text-stone-500'
                             }`}
                           >
-                            {cat.isActive ? (isAr ? 'نشط' : 'Active') : isAr ? 'معطل' : 'Inactive'}
+                            {cat.isActive
+                              ? isAr
+                                ? 'نشط'
+                                : 'Active'
+                              : isAr
+                              ? 'مؤرشف / مخفي'
+                              : 'Archived / Hidden'}
                           </span>
                         </td>
                         {isSuperAdmin && (
@@ -2529,11 +2728,24 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                               <div className="inline-flex items-center gap-1.5">
                                 <button
                                   type="button"
+                                  data-testid={`save-category-${cat.id}`}
                                   disabled={catCrudBusy}
                                   onClick={async () => {
+                                    if (
+                                      editCatNoticeAr.trim().length > MAX_CATEGORY_NOTICE_LENGTH ||
+                                      editCatNoticeEn.trim().length > MAX_CATEGORY_NOTICE_LENGTH
+                                    ) {
+                                      setEditCatError(
+                                        isAr
+                                          ? `الحد الأقصى لبطاقة التوضيح ${MAX_CATEGORY_NOTICE_LENGTH} حرف.`
+                                          : `Max guidance card length is ${MAX_CATEGORY_NOTICE_LENGTH} chars.`
+                                      );
+                                      return;
+                                    }
+                                    setEditCatError(null);
                                     setCatCrudBusy(true);
                                     try {
-                                      await onUpdateCategory({
+                                      const res = await onUpdateCategory({
                                         categoryId: cat.id,
                                         nameAr: editCatNameAr.trim() || cat.nameAr,
                                         nameEn: editCatNameEn.trim() || cat.nameEn,
@@ -2543,7 +2755,16 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                                           ? Number(editCatOpenWin)
                                           : null,
                                         isActive: cat.isActive,
+                                        noticeAr: editCatNoticeAr.trim() ? editCatNoticeAr.trim() : null,
+                                        noticeEn: editCatNoticeEn.trim() ? editCatNoticeEn.trim() : null,
                                       });
+                                      if (res && res.ok === false) {
+                                        setEditCatError(
+                                          res.message ||
+                                            (isAr ? 'تعذر حفظ تعديلات الفئة.' : 'Could not update category.')
+                                        );
+                                        return;
+                                      }
                                       setEditingCatId(null);
                                       if (isFullCloudAdmin) await refreshCloudAdminData('fees');
                                     } finally {
@@ -2556,7 +2777,10 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => setEditingCatId(null)}
+                                  onClick={() => {
+                                    setEditCatError(null);
+                                    setEditingCatId(null);
+                                  }}
                                   className="min-h-[30px] px-2.5 py-1 text-xs font-semibold text-stone-600 bg-white border border-stone-300 rounded"
                                 >
                                   {isAr ? 'إلغاء' : 'Cancel'}
@@ -2566,7 +2790,9 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                               <div className="inline-flex items-center gap-2">
                                 <button
                                   type="button"
+                                  data-testid={`edit-category-${cat.id}`}
                                   onClick={() => {
+                                    setEditCatError(null);
                                     setEditingCatId(cat.id);
                                     setEditCatNameAr(cat.nameAr);
                                     setEditCatNameEn(cat.nameEn);
@@ -2577,6 +2803,8 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                                         ? String(cat.openWindowMinutes)
                                         : ''
                                     );
+                                    setEditCatNoticeAr(cat.noticeAr ?? '');
+                                    setEditCatNoticeEn(cat.noticeEn ?? '');
                                   }}
                                   className="text-xs font-semibold text-[#0F766E] hover:underline"
                                 >
@@ -2585,6 +2813,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                                 {cat.isActive ? (
                                   <button
                                     type="button"
+                                    data-testid={`archive-category-${cat.id}`}
                                     disabled={catCrudBusy}
                                     onClick={() =>
                                       void Promise.resolve(
@@ -2605,11 +2834,12 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                                     }
                                     className="text-xs font-semibold text-[#B45309] hover:underline"
                                   >
-                                    {isAr ? 'تعطيل' : 'Deactivate'}
+                                    {isAr ? 'أرشفة / إخفاء' : 'Archive'}
                                   </button>
                                 ) : (
                                   <button
                                     type="button"
+                                    data-testid={`restore-category-${cat.id}`}
                                     disabled={catCrudBusy}
                                     onClick={() =>
                                       void Promise.resolve(
@@ -2627,7 +2857,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                                     }
                                     className="text-xs font-semibold text-[#15803D] hover:underline"
                                   >
-                                    {isAr ? 'إعادة تفعيل' : 'Reactivate'}
+                                    {isAr ? 'استعادة' : 'Restore'}
                                   </button>
                                 )}
                                 {onDeleteOrDeactivateCategory && (
@@ -3278,6 +3508,332 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
         </div>
       )}
 
+      {/* TAB 4.5: Complaints & Support Management (ADMIN / SUPER_ADMIN only) */}
+      {!isProfileReviewOnly && effectiveTab === 'complaints' && (
+        <section
+          className="bg-white border border-stone-200 rounded-xl p-5 space-y-5"
+          data-testid="admin-complaints-section"
+        >
+          {(() => {
+            const sourceComplaints =
+              isFullCloudAdmin && cloudComplaints
+                ? cloudComplaints
+                : [...(state.complaints ?? [])].sort(
+                    (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
+                  );
+            const openCount = sourceComplaints.filter((c) => c.status === 'OPEN').length;
+            const repliedCount = sourceComplaints.filter((c) => c.status === 'REPLIED').length;
+            const closedCount = sourceComplaints.filter((c) => c.status === 'CLOSED').length;
+            const visibleComplaints =
+              complaintFilter === 'ALL'
+                ? sourceComplaints
+                : sourceComplaints.filter((c) => c.status === complaintFilter);
+
+            const handleAdminComplaintAction = async (
+              cmp: ComplaintRecord,
+              targetStatus: 'REPLIED' | 'CLOSED'
+            ) => {
+              if (complaintBusyId) return;
+              const draft = (complaintReplyDrafts[cmp.id] ?? '').trim();
+              const hasExistingReply = Boolean((cmp.adminReply ?? '').trim());
+              if ((targetStatus === 'REPLIED' || !hasExistingReply) && draft.length < 2) {
+                setComplaintFeedbackById((prev) => ({
+                  ...prev,
+                  [cmp.id]: {
+                    kind: 'error',
+                    text: isAr
+                      ? 'يرجى كتابة رد واضح للشكوى (حرفان على الأقل) قبل الإرسال.'
+                      : 'Please enter a reply (at least 2 characters) before sending.',
+                  },
+                }));
+                return;
+              }
+
+              setComplaintBusyId(cmp.id);
+              setComplaintFeedbackById((prev) => {
+                const next = { ...prev };
+                delete next[cmp.id];
+                return next;
+              });
+
+              try {
+                if (isFullCloudAdmin) {
+                  const res = await replyAdminComplaintViaServer({
+                    complaintId: cmp.id,
+                    ...(draft ? { reply: draft } : {}),
+                    status: targetStatus,
+                  });
+                  if (!res.ok) {
+                    const errText = isAr ? res.messageAr : res.messageEn;
+                    setComplaintFeedbackById((prev) => ({
+                      ...prev,
+                      [cmp.id]: { kind: 'error', text: errText },
+                    }));
+                    onNotify?.('error', errText);
+                    return;
+                  }
+                  setCloudComplaints((prev) => {
+                    const next = (prev ?? []).map((item) =>
+                      item.id === res.complaint.id ? res.complaint : item
+                    );
+                    setCloudOpenComplaintsCount(next.filter((x) => x.status === 'OPEN').length);
+                    return next;
+                  });
+                  setComplaintReplyDrafts((prev) => ({ ...prev, [cmp.id]: '' }));
+                  const okMsg =
+                    res.createdAdminMessage !== null
+                      ? isAr
+                        ? 'تم حفظ الرد وتسليم نسخة رسمية إلى رسائل الإدارة للمستخدم.'
+                        : 'Reply saved and delivered to user Admin Messages inbox.'
+                      : isAr
+                        ? 'تم تحديث حالة الشكوى بنجاح.'
+                        : 'Complaint status updated.';
+                  setComplaintFeedbackById((prev) => ({
+                    ...prev,
+                    [cmp.id]: { kind: 'success', text: okMsg },
+                  }));
+                  onNotify?.('success', okMsg);
+                } else if (onDemoReplyComplaint) {
+                  const res = await onDemoReplyComplaint({
+                    complaintId: cmp.id,
+                    ...(draft ? { reply: draft } : {}),
+                    status: targetStatus,
+                  });
+                  if (!res.ok) {
+                    setComplaintFeedbackById((prev) => ({
+                      ...prev,
+                      [cmp.id]: {
+                        kind: 'error',
+                        text:
+                          res.errorMessage ||
+                          (isAr ? 'تعذر إرسال الرد.' : 'Unable to send reply.'),
+                      },
+                    }));
+                    return;
+                  }
+                  setComplaintReplyDrafts((prev) => ({ ...prev, [cmp.id]: '' }));
+                  setComplaintFeedbackById((prev) => ({
+                    ...prev,
+                    [cmp.id]: {
+                      kind: 'success',
+                      text: isAr
+                        ? 'تم حفظ الرد وتحديث رسائل الإدارة.'
+                        : 'Reply saved and Admin Messages updated.',
+                    },
+                  }));
+                }
+              } finally {
+                setComplaintBusyId(null);
+              }
+            };
+
+            return (
+              <>
+                <div className="flex flex-wrap items-start justify-between gap-3 border-b border-stone-100 pb-4">
+                  <div>
+                    <h2 className="text-base font-bold text-[#14171A]">
+                      {isAr ? 'إدارة الشكاوى والدعم' : 'Complaints & Support Queue'}
+                    </h2>
+                    <p className="text-xs text-stone-500 mt-0.5">
+                      {isAr
+                        ? 'مراجعة شكاوى العملاء ومقدمي الخدمة. يصل أي رد جديد تلقائياً إلى صندوق رسائل الإدارة الخاص بالمستخدم.'
+                        : 'Review customer & provider complaints. Any new reply automatically delivers an official Admin Message to the user.'}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        { id: 'ALL' as const, ar: 'الكل', en: 'All', count: sourceComplaints.length },
+                        { id: 'OPEN' as const, ar: 'قيد المراجعة', en: 'Open', count: openCount },
+                        { id: 'REPLIED' as const, ar: 'تم الرد', en: 'Replied', count: repliedCount },
+                        { id: 'CLOSED' as const, ar: 'مغلقة', en: 'Closed', count: closedCount },
+                      ] as const
+                    ).map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        data-testid={`admin-complaints-filter-${f.id}`}
+                        onClick={() => setComplaintFilter(f.id)}
+                        className={`min-h-[34px] px-3 py-1 text-xs font-semibold rounded-lg border whitespace-nowrap ${
+                          complaintFilter === f.id
+                            ? 'bg-[#0F766E] text-white border-[#0F766E]'
+                            : 'bg-white text-stone-700 border-stone-200 hover:bg-stone-50'
+                        }`}
+                      >
+                        {isAr ? f.ar : f.en} (<span className="font-mono-num">{f.count}</span>)
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {visibleComplaints.length === 0 ? (
+                  <p className="py-10 text-center text-xs text-stone-500">
+                    {isAr
+                      ? 'لا توجد شكاوى مطابقة لهذا التصنيف حالياً.'
+                      : 'No complaints match the selected filter.'}
+                  </p>
+                ) : (
+                  <div className="space-y-4">
+                    {visibleComplaints.map((cmp) => {
+                      const draftVal = complaintReplyDrafts[cmp.id] ?? '';
+                      const isRowBusy = complaintBusyId === cmp.id;
+                      const feedback = complaintFeedbackById[cmp.id];
+                      const hasExistingReply = Boolean((cmp.adminReply ?? '').trim());
+                      return (
+                        <article
+                          key={cmp.id}
+                          data-testid={`admin-complaint-card-${cmp.id}`}
+                          className="border border-stone-200 rounded-xl p-4 space-y-3 bg-white"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={`px-2 py-0.5 text-[11px] font-bold rounded-md border border-stone-200 bg-stone-50 ${statusColorClass(
+                                  cmp.status
+                                )}`}
+                              >
+                                {labelComplaintStatus(cmp.status, locale)}
+                              </span>
+                              <span className="px-2 py-0.5 text-[11px] font-medium rounded-md border border-stone-200 bg-stone-50 text-stone-700">
+                                {labelComplaintCategory(cmp.category, locale)}
+                              </span>
+                              <span className="px-2 py-0.5 text-[11px] font-semibold rounded-md border border-teal-200 bg-teal-50 text-[#0F766E]">
+                                {cmp.userRoleContext === 'PROVIDER'
+                                  ? isAr
+                                    ? 'مقدم خدمة'
+                                    : 'Provider'
+                                  : isAr
+                                  ? 'عميل'
+                                  : 'Customer'}
+                              </span>
+                            </div>
+                            <span className="text-[11px] text-stone-400 font-mono-num">
+                              {formatDateTime(cmp.createdAt, locale)}
+                            </span>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-stone-600">
+                            <span>
+                              <strong className="text-[#14171A]">{cmp.userName || cmp.uid}</strong>
+                            </span>
+                            {cmp.userPhone && (
+                              <span className="font-mono-num">{cmp.userPhone}</span>
+                            )}
+                            {cmp.relatedJobSummary && (
+                              <span className="text-[#0F766E] font-medium">
+                                {isAr ? 'الطلب المرتبط:' : 'Related Job:'} {cmp.relatedJobSummary}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="space-y-1">
+                            <h3 className="text-sm font-bold text-[#14171A] break-words">
+                              {cmp.subject}
+                            </h3>
+                            <p className="text-xs text-stone-700 leading-relaxed whitespace-pre-wrap break-words bg-stone-50 border border-stone-100 rounded-lg p-3">
+                              {cmp.message}
+                            </p>
+                          </div>
+
+                          {cmp.adminReply && (
+                            <div className="rounded-lg bg-teal-50/60 border border-teal-200 p-3 space-y-1">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-[11px] font-bold text-[#0F766E]">
+                                  {isAr ? 'الرد الحالي (مُرسل إلى رسائل الإدارة)' : 'Current Reply (Delivered to Admin Messages)'}
+                                </span>
+                                {cmp.repliedAt && (
+                                  <span className="text-[11px] text-stone-500 font-mono-num">
+                                    {formatDateTime(cmp.repliedAt, locale)}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-xs text-[#14171A] leading-relaxed whitespace-pre-wrap break-words">
+                                {cmp.adminReply}
+                              </p>
+                            </div>
+                          )}
+
+                          {feedback && (
+                            <p
+                              className={`text-xs font-medium ${
+                                feedback.kind === 'error' ? 'text-[#B91C1C]' : 'text-[#15803D]'
+                              }`}
+                            >
+                              {feedback.text}
+                            </p>
+                          )}
+
+                          <div className="space-y-2 pt-1">
+                            <label
+                              htmlFor={`admin-complaint-reply-${cmp.id}`}
+                              className="block text-[11px] font-semibold text-stone-600"
+                            >
+                              {hasExistingReply
+                                ? isAr
+                                  ? 'إضافة متابعة أو تحديث للرد'
+                                  : 'Add a follow-up reply'
+                                : isAr
+                                  ? 'كتابة الرد الرسمي (يصل إلى رسائل الإدارة)'
+                                  : 'Official Reply (delivered to Admin Messages)'}
+                            </label>
+                            <textarea
+                              id={`admin-complaint-reply-${cmp.id}`}
+                              data-testid={`admin-complaint-reply-input-${cmp.id}`}
+                              rows={2}
+                              value={draftVal}
+                              disabled={isRowBusy}
+                              onChange={(e) =>
+                                setComplaintReplyDrafts((prev) => ({
+                                  ...prev,
+                                  [cmp.id]: e.target.value,
+                                }))
+                              }
+                              placeholder={
+                                isAr
+                                  ? 'اكتب رد الإدارة الواضح على الشكوى...'
+                                  : 'Write a clear administrative response...'
+                              }
+                              className="w-full px-3 py-2 text-xs border border-stone-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0F766E]/30 focus:border-[#0F766E]"
+                            />
+                            <div className="flex flex-wrap items-center justify-end gap-2">
+                              <button
+                                type="button"
+                                data-testid={`admin-complaint-send-reply-${cmp.id}`}
+                                disabled={isRowBusy}
+                                onClick={() => void handleAdminComplaintAction(cmp, 'REPLIED')}
+                                className="min-h-[34px] px-3.5 py-1.5 text-xs font-semibold text-white bg-[#0F766E] hover:bg-teal-800 disabled:opacity-50 rounded-lg whitespace-nowrap"
+                              >
+                                {isAr ? 'إرسال الرد' : 'Send Reply'}
+                              </button>
+                              <button
+                                type="button"
+                                data-testid={`admin-complaint-reply-close-${cmp.id}`}
+                                disabled={isRowBusy}
+                                onClick={() => void handleAdminComplaintAction(cmp, 'CLOSED')}
+                                className="min-h-[34px] px-3.5 py-1.5 text-xs font-semibold text-[#14171A] bg-white border border-stone-300 hover:bg-stone-50 disabled:opacity-50 rounded-lg whitespace-nowrap"
+                              >
+                                {hasExistingReply && draftVal.trim().length === 0
+                                  ? isAr
+                                    ? 'إغلاق الشكوى'
+                                    : 'Close Complaint'
+                                  : isAr
+                                    ? 'إرسال الرد وإغلاق الشكوى'
+                                    : 'Send Reply & Close'}
+                              </button>
+                            </div>
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
+            );
+          })()}
+        </section>
+      )}
+
       {/* TAB 5: Immutable Audit Log */}
       {!isProfileReviewOnly && effectiveTab === 'audit' && (
         <section className="bg-white border border-stone-200 rounded-xl overflow-hidden">
@@ -3515,7 +4071,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                   }}
                   className="min-h-[36px] px-4 py-1.5 text-xs font-semibold text-white bg-[#B45309] hover:bg-amber-800 rounded-lg whitespace-nowrap"
                 >
-                  {isAr ? 'تعطيل الفئة بدلاً من الحذف' : 'Deactivate Instead'}
+                  {isAr ? 'أرشفة وإخفاء الفئة بدلاً من الحذف' : 'Archive Instead'}
                 </button>
               )}
             </div>

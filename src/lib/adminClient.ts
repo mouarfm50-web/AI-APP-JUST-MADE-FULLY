@@ -7,10 +7,13 @@ import type {
 import type {
   AccountStatus,
   ActivityType,
+  AdminMessageRecord,
   AdminRoleAssignment,
   AdminRoleHistoryEntry,
   CategoryChangeRequest,
   CategoryReferenceReport,
+  ComplaintRecord,
+  ComplaintStatus,
   CorrectionFieldKey,
   FeeResolverScope,
   FeeSide,
@@ -778,6 +781,8 @@ export function createCategoryViaServer(
     parentId?: string | null;
     activityApplicability: ActivityType;
     openWindowMinutes?: number | null;
+    noticeAr?: string | null;
+    noticeEn?: string | null;
     isActive?: boolean;
   },
   localDevActor?: AdminActorIdentity
@@ -798,6 +803,8 @@ export function updateCategoryConfigViaServer(
     activityApplicability?: ActivityType;
     isActive?: boolean;
     openWindowMinutes?: number | null;
+    noticeAr?: string | null;
+    noticeEn?: string | null;
   },
   localDevActor?: AdminActorIdentity
 ): Promise<AdminApiResult<{ category: ServiceCategory }>> {
@@ -811,6 +818,8 @@ export function updateCategoryConfigViaServer(
       activityApplicability: payload.activityApplicability,
       isActive: payload.isActive,
       openWindowMinutes: payload.openWindowMinutes,
+      noticeAr: payload.noticeAr,
+      noticeEn: payload.noticeEn,
     },
   });
 }
@@ -1119,5 +1128,43 @@ export async function executeCloudSinglePromoGrant(params: {
     promotion: srv.promotion,
   });
   return true;
+}
+
+export function fetchAdminComplaintsFromServer(params?: {
+  status?: ComplaintStatus | 'ALL';
+  limit?: number;
+}): Promise<
+  AdminApiResult<{
+    complaints: ComplaintRecord[];
+    openCount: number;
+    totalCount: number;
+  }>
+> {
+  const qs = new URLSearchParams();
+  if (params?.status) qs.set('status', params.status);
+  if (typeof params?.limit === 'number') qs.set('limit', String(params.limit));
+  const query = qs.toString();
+  return requestAdminJson(`/complaints${query ? `?${query}` : ''}`, {
+    method: 'GET',
+  });
+}
+
+export function replyAdminComplaintViaServer(payload: {
+  complaintId: string;
+  reply?: string;
+  status?: Exclude<ComplaintStatus, 'OPEN'>;
+}): Promise<
+  AdminApiResult<{
+    complaint: ComplaintRecord;
+    createdAdminMessage: AdminMessageRecord | null;
+  }>
+> {
+  return requestAdminJson(`/complaints/${encodeURIComponent(payload.complaintId)}/reply`, {
+    method: 'POST',
+    body: {
+      ...(payload.reply !== undefined ? { reply: payload.reply } : {}),
+      ...(payload.status !== undefined ? { status: payload.status } : {}),
+    },
+  });
 }
 

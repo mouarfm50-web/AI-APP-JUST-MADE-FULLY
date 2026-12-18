@@ -19,6 +19,10 @@ export interface ClientPaymobConfig {
   configured: boolean;
   sandboxMode: boolean;
   mode: 'SANDBOX' | 'LIVE';
+  minTopUpEgp?: number;
+  maxTopUpEgp?: number;
+  sandboxNoticeEn?: string;
+  sandboxNoticeAr?: string;
   missingVars: string[];
   webhookUrl: string;
   callbackUrl: string;

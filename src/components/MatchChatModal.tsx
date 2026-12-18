@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { MapPin, Phone, Send, Star, X } from 'lucide-react';
 import type { AccountStatus, Locale, MarketplaceState, MatchRecord } from '../domain/types';
+import { isMatchChatExpired } from '../domain/chatLifecycle';
 import { formatDateTime, formatEgp } from '../i18n/translations';
 
 interface MatchChatModalProps {
@@ -54,8 +55,8 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
   const provider = state.providers.find((p) => p.id === match.providerId);
   const messages = state.chatMessages.filter((m) => m.matchId === match.id);
   const existingReview = state.reviews.find((r) => r.matchId === match.id);
-  const expiresMs = Date.parse(match.communicationWindowUntil);
-  const windowOpen = Number.isFinite(expiresMs) && expiresMs > nowMs;
+  const chatExpired = isMatchChatExpired(match.communicationWindowUntil, nowMs);
+  const windowOpen = !chatExpired;
   const canSend = viewerAccountStatus === 'ACTIVE' && windowOpen;
 
   const counterpartName =
@@ -213,7 +214,14 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
           </div>
 
           <p className="text-xs text-stone-500">
-            {isAr ? 'نافذة التواصل مفتوحة حتى' : 'Communication window open until'}:{' '}
+            {chatExpired
+              ? isAr
+                ? 'انتهت نافذة المحادثة في'
+                : 'Chat window ended at'
+              : isAr
+              ? 'نافذة التواصل مفتوحة حتى'
+              : 'Communication window open until'}
+            :{' '}
             <span className="font-mono-num text-stone-700">
               {formatDateTime(match.communicationWindowUntil, locale)}
             </span>
@@ -264,15 +272,23 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
           }`}
         >
           {!canSend && (
-            <p className="text-xs text-[#B91C1C]">
+            <div
+              role="status"
+              data-testid="match-chat-readonly-banner"
+              className={
+                viewerAccountStatus !== 'ACTIVE'
+                  ? 'text-xs text-[#B91C1C] bg-red-50/80 border border-red-200 rounded-lg px-3 py-2'
+                  : 'text-xs text-stone-800 bg-amber-50/80 border border-amber-200 rounded-lg px-3 py-2 font-medium'
+              }
+            >
               {viewerAccountStatus !== 'ACTIVE'
                 ? isAr
                   ? 'الحساب معلق — المحادثة متاحة للقراءة فقط.'
                   : 'Account suspended — chat is read-only.'
                 : isAr
-                ? 'انتهت نافذة التواصل — المحادثة للقراءة فقط.'
-                : 'Communication window ended — chat is read-only.'}
-            </p>
+                ? 'انتهت نافذة المحادثة (24 ساعة) — المحادثة متاحة للقراءة والتقييم فقط.'
+                : 'The 24-hour chat window has ended — this conversation is now read-only for review and rating.'}
+            </div>
           )}
           <div className="flex items-center gap-2">
             <label htmlFor="match-chat-input" className="sr-only">

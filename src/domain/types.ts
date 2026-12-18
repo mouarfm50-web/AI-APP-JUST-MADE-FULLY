@@ -132,6 +132,10 @@ export interface ServiceCategory {
   isActive: boolean;
   /** Optional category-level open window override in minutes */
   openWindowMinutes: number | null;
+  /** Optional plain-text Arabic guidance card notice (max 500 chars) */
+  noticeAr?: string | null;
+  /** Optional plain-text English guidance card notice (max 500 chars) */
+  noticeEn?: string | null;
 }
 
 export interface CategoryReferenceReport {
@@ -503,6 +507,58 @@ export interface AuditLogEntry {
   createdAt: string;
 }
 
+export type AdminMessageCategory =
+  | 'TRADE_CHANGE'
+  | 'SECONDARY_TRADE'
+  | 'KYC_REVIEW'
+  | 'COMPLAINT_REPLY'
+  | 'ACCOUNT_NOTICE';
+
+export type AdminMessageDecision = 'APPROVED' | 'REJECTED' | 'REPLIED' | 'INFO';
+
+export interface AdminMessageRecord {
+  id: string;
+  recipientUid: string;
+  category: AdminMessageCategory;
+  decision: AdminMessageDecision;
+  subjectAr: string;
+  subjectEn: string;
+  body: string;
+  relatedEntityId: string | null;
+  createdAt: string;
+  readAt: string | null;
+}
+
+export type ComplaintCategory =
+  | 'WALLET_PAYMENT'
+  | 'PARTY_COMPLAINT'
+  | 'JOB_MATCH_ISSUE'
+  | 'TECHNICAL_ISSUE'
+  | 'SUGGESTION_OTHER';
+
+export type ComplaintStatus = 'OPEN' | 'REPLIED' | 'CLOSED';
+
+export type ComplaintUserRoleContext = 'CUSTOMER' | 'PROVIDER';
+
+export interface ComplaintRecord {
+  id: string;
+  uid: string;
+  userRoleContext: ComplaintUserRoleContext;
+  userName: string;
+  userPhone: string;
+  category: ComplaintCategory;
+  relatedJobId: string | null;
+  relatedJobSummary: string | null;
+  subject: string;
+  message: string;
+  status: ComplaintStatus;
+  adminReply: string | null;
+  repliedByAdminUid: string | null;
+  repliedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface MarketplaceState {
   settings: PlatformSettings;
   regions: AdminRegion[];
@@ -528,6 +584,8 @@ export interface MarketplaceState {
   adminRoleHistory?: AdminRoleHistoryEntry[];
   profileReviews?: ProfileReviewRecord[];
   profileReviewNotes?: ProfileReviewNote[];
+  adminMessages?: AdminMessageRecord[];
+  complaints?: ComplaintRecord[];
 }
 
 export interface WalletSummary {

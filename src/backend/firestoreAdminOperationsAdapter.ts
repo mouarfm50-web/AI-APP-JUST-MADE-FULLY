@@ -15,15 +15,28 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import {
+  ADMIN_REPLY_MAX,
+  ADMIN_REPLY_MIN,
+  buildAccountStatusAdminMessage,
+  buildCategoryDecisionAdminMessage,
+  buildComplaintReplyAdminMessage,
+  buildReclassificationAdminMessage,
+} from '../domain/adminMessages.ts';
+import {
   type AdminActorIdentity,
   type AdminPermission,
 } from '../domain/profileReview.ts';
 import type {
   AccountStatus,
   ActivityType,
+  AdminMessageRecord,
   AdminRole,
   CategoryChangeRequest,
   CategoryReferenceReport,
+  ComplaintCategory,
+  ComplaintRecord,
+  ComplaintStatus,
+  ComplaintUserRoleContext,
   FeeResolverScope,
   FeeSide,
   JobActivityType,
@@ -35,6 +48,7 @@ import type {
 import {
   generateUniqueCategoryId,
   isProviderModeCompatibleWithCategory,
+  normalizeCategoryNotice,
   requiresStorefrontForProviderType,
   slugifyCategoryName,
 } from '../domain/categories.ts';
@@ -502,6 +516,8 @@ export interface FirestoreAdminOperationsBackend {
     parentId?: string | null;
     activityApplicability: ActivityType;
     openWindowMinutes?: number | null;
+    noticeAr?: string | null;
+    noticeEn?: string | null;
     isActive?: boolean;
     nowIso?: string;
   }): Promise<AdminOpResult<{ category: ServiceCategory }>>;
@@ -515,6 +531,8 @@ export interface FirestoreAdminOperationsBackend {
     activityApplicability?: ActivityType;
     isActive?: boolean;
     openWindowMinutes?: number | null;
+    noticeAr?: string | null;
+    noticeEn?: string | null;
     nowIso?: string;
   }): Promise<AdminOpResult<{ category: ServiceCategory }>>;
 
@@ -575,6 +593,31 @@ export interface FirestoreAdminOperationsBackend {
     moderationNote?: string;
     nowIso?: string;
   }): Promise<AdminOpResult<{ review: AdminReviewRecord }>>;
+
+  listComplaints(params: {
+    actor: AdminActorIdentity;
+    status?: ComplaintStatus | 'ALL';
+    limit?: number;
+  }): Promise<
+    AdminOpResult<{
+      complaints: ComplaintRecord[];
+      openCount: number;
+      totalCount: number;
+    }>
+  >;
+
+  replyComplaint(params: {
+    actor: AdminActorIdentity;
+    complaintId: string;
+    reply?: string;
+    status?: Exclude<ComplaintStatus, 'OPEN'>;
+    nowIso?: string;
+  }): Promise<
+    AdminOpResult<{
+      complaint: ComplaintRecord;
+      createdAdminMessage: AdminMessageRecord | null;
+    }>
+  >;
 
   setAccountDeletionService(service: FirestoreAccountDeletionService): void;
 }
@@ -1378,7 +1421,7 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     }
 
     const seed = createInitialMarketplaceState();
-    const feeProbeSnap = await this.db.collection('fee_configs').limit(1).get();
+    const feeProbeSnap = await this.db.collection('fee_configs').limit(5).get();
 
     const retryRes = await runWithContentionRetry(() =>
       this.db.runTransaction(async (tx) => {
@@ -1420,8 +1463,13 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
         }
 
         const nowTs = this.toTimestamp(nowIso);
-        // Materialize global defaults in fee_configs if collection was empty so seed override does not resurrect
-        if (feeProbeSnap.docs.length === 0) {
+        const hasOtherNonDeletedDocs = feeProbeSnap.docs.some((d) => {
+          if (d.id === feeId || (seedMatch && d.id === seedMatch.id)) return false;
+          const dd = d.data();
+          return Boolean(dd && !dd.deleted);
+        });
+        // Materialize global defaults in fee_configs if no other docs remain so seed overrides do not resurrect
+        if (!hasOtherNonDeletedDocs) {
           const custGenRef = this.db.doc('fee_configs/fee_customer_general_default_all_all');
           const provGenRef = this.db.doc('fee_configs/fee_provider_general_default_all_all');
           const commRef = this.db.doc('fee_configs/fee_customer_activity_default_all_products_and_goods');
@@ -2243,6 +2291,8 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     const targetPrivateRef = this.db.doc(`users/${userId}/private/info`);
     const auditId = `aud_acc_${shortSha256(`${userId}:${params.nextStatus}:${nowIso}`, 24)}`;
     const auditRef = this.db.doc(`audit_logs/${auditId}`);
+    const adminMsgId = `admmsg_acct_${shortSha256(`${userId}:${params.nextStatus}:${nowIso}`, 20)}`;
+    const adminMsgRef = this.db.doc(`admin_messages/${adminMsgId}`);
 
     const retryRes = await runWithContentionRetry(
       () =>
@@ -2250,10 +2300,11 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
           const authz = await this.verifyActorInTx(tx, params.actor, 'accounts:manage');
           if (!authz.ok) return authz;
 
-          const [userSnap, targetAdminSnap, targetPrivateSnap] = await Promise.all([
+          const [userSnap, targetAdminSnap, targetPrivateSnap, adminMsgSnap] = await Promise.all([
             tx.get(userRef),
             tx.get(targetAdminRef),
             tx.get(targetPrivateRef),
+            tx.get(adminMsgRef),
           ]);
 
           if (!userSnap.exists) {
@@ -2342,6 +2393,23 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             summary: `Changed ${actualRole} ${userId} accountStatus ${String(userData.accountStatus ?? 'ACTIVE')} -> ${params.nextStatus}. Visible: ${visibleReason || 'n/a'}. Internal: ${internalNote || 'n/a'}.`,
             createdAt: nowTs,
           });
+          if (!adminMsgSnap.exists) {
+            const adminMsg = buildAccountStatusAdminMessage({
+              id: adminMsgId,
+              recipientUid: userId,
+              nextStatus: params.nextStatus,
+              visibleReason: params.nextStatus === 'SUSPENDED' ? visibleReason : null,
+              createdAt: nowIso,
+            });
+            tx.set(
+              adminMsgRef,
+              {
+                ...adminMsg,
+                createdAt: nowTs,
+              },
+              { merge: false }
+            );
+          }
 
           return {
             ok: true as const,
@@ -4180,6 +4248,18 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             : data.openWindowMinutes === null
               ? null
               : base?.openWindowMinutes ?? null,
+        noticeAr:
+          data.noticeAr === null
+            ? null
+            : typeof data.noticeAr === 'string'
+              ? data.noticeAr
+              : base?.noticeAr ?? null,
+        noticeEn:
+          data.noticeEn === null
+            ? null
+            : typeof data.noticeEn === 'string'
+              ? data.noticeEn
+              : base?.noticeEn ?? null,
       });
     }
     return { ok: true, httpStatus: 200, data: { categories: Array.from(map.values()) } };
@@ -4424,6 +4504,8 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     parentId?: string | null;
     activityApplicability: ActivityType;
     openWindowMinutes?: number | null;
+    noticeAr?: string | null;
+    noticeEn?: string | null;
     isActive?: boolean;
     nowIso?: string;
   }): Promise<AdminOpResult<{ category: ServiceCategory }>> {
@@ -4437,6 +4519,26 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
         code: 'INVALID_CATEGORY_NAME',
         messageEn: 'Both nameAr and nameEn are required.',
         messageAr: 'الاسم العربي والاسم الإنجليزي مطلوبان للفئة.',
+      };
+    }
+    const noticeArCheck = normalizeCategoryNotice(params.noticeAr);
+    if (!noticeArCheck.ok) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: noticeArCheck.code,
+        messageEn: noticeArCheck.messageEn,
+        messageAr: noticeArCheck.messageAr,
+      };
+    }
+    const noticeEnCheck = normalizeCategoryNotice(params.noticeEn);
+    if (!noticeEnCheck.ok) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: noticeEnCheck.code,
+        messageEn: noticeEnCheck.messageEn,
+        messageAr: noticeEnCheck.messageAr,
       };
     }
     if (
@@ -4611,6 +4713,8 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             params.openWindowMinutes !== undefined && params.openWindowMinutes !== null
               ? Math.round(params.openWindowMinutes)
               : null,
+          noticeAr: noticeArCheck.value,
+          noticeEn: noticeEnCheck.value,
         };
 
         const nowTs = this.toTimestamp(nowIso);
@@ -4655,6 +4759,8 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     activityApplicability?: ActivityType;
     isActive?: boolean;
     openWindowMinutes?: number | null;
+    noticeAr?: string | null;
+    noticeEn?: string | null;
     nowIso?: string;
   }): Promise<AdminOpResult<{ category: ServiceCategory }>> {
     const nowIso = params.nowIso ?? new Date().toISOString();
@@ -4707,6 +4813,29 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
         code: 'INVALID_PARENT_ID',
         messageEn: 'A category cannot be its own parent.',
         messageAr: 'لا يمكن أن تكون الفئة أماً لنفسها.',
+      };
+    }
+
+    const noticeArCheck =
+      params.noticeAr !== undefined ? normalizeCategoryNotice(params.noticeAr) : null;
+    if (noticeArCheck && !noticeArCheck.ok) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: noticeArCheck.code,
+        messageEn: noticeArCheck.messageEn,
+        messageAr: noticeArCheck.messageAr,
+      };
+    }
+    const noticeEnCheck =
+      params.noticeEn !== undefined ? normalizeCategoryNotice(params.noticeEn) : null;
+    if (noticeEnCheck && !noticeEnCheck.ok) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: noticeEnCheck.code,
+        messageEn: noticeEnCheck.messageEn,
+        messageAr: noticeEnCheck.messageAr,
       };
     }
 
@@ -4904,6 +5033,20 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
               : typeof existing.openWindowMinutes === 'number'
                 ? existing.openWindowMinutes
                 : seedBase?.openWindowMinutes ?? null,
+          noticeAr: noticeArCheck
+            ? noticeArCheck.value
+            : existing.noticeAr === null
+              ? null
+              : typeof existing.noticeAr === 'string'
+                ? existing.noticeAr
+                : seedBase?.noticeAr ?? null,
+          noticeEn: noticeEnCheck
+            ? noticeEnCheck.value
+            : existing.noticeEn === null
+              ? null
+              : typeof existing.noticeEn === 'string'
+                ? existing.noticeEn
+                : seedBase?.noticeEn ?? null,
         };
 
         const nowTs = this.toTimestamp(nowIso);
@@ -5075,6 +5218,18 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
                 : existing.openWindowMinutes === null
                   ? null
                   : seedBase?.openWindowMinutes ?? null,
+            noticeAr:
+              existing.noticeAr === null
+                ? null
+                : typeof existing.noticeAr === 'string'
+                  ? existing.noticeAr
+                  : seedBase?.noticeAr ?? null,
+            noticeEn:
+              existing.noticeEn === null
+                ? null
+                : typeof existing.noticeEn === 'string'
+                  ? existing.noticeEn
+                  : seedBase?.noticeEn ?? null,
           };
 
           tx.set(catRef, {
@@ -5401,24 +5556,46 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
         const targetCat = String(rd.targetCategoryId ?? '').trim();
         const userRef = this.db.doc(`users/${providerId}`);
         const privRef = this.db.doc(`users/${providerId}/private/info`);
+        const adminMsgId = `admmsg_catreq_${requestId}`;
+        const adminMsgRef = this.db.doc(`admin_messages/${adminMsgId}`);
+        const hasValidTargetCat = Boolean(targetCat && VALID_ID_REGEX.test(targetCat));
         const needsTargetCategoryCheck =
           params.approve &&
-          Boolean(targetCat) &&
+          hasValidTargetCat &&
           (rd.requestType === 'ADD_SECONDARY' || rd.requestType === 'CHANGE_PRIMARY');
 
-        const [userSnap, privSnap, targetCatSnap, targetLockSnap, tombSnap, ...serviceSnaps] =
-          await Promise.all([
-            tx.get(userRef),
-            tx.get(privRef),
-            needsTargetCategoryCheck
-              ? tx.get(this.db.doc(`categories/${targetCat}`))
-              : Promise.resolve(null),
-            needsTargetCategoryCheck
-              ? tx.get(this.db.doc(`category_deletion_locks/${targetCat}`))
-              : Promise.resolve(null),
-            needsTargetCategoryCheck ? tx.get(tombRef) : Promise.resolve(null),
-            ...preServiceEntries.map((entry) => tx.get(entry.ref)),
-          ]);
+        const [
+          userSnap,
+          privSnap,
+          targetCatSnap,
+          targetLockSnap,
+          tombSnap,
+          adminMsgSnap,
+          ...serviceSnaps
+        ] = await Promise.all([
+          tx.get(userRef),
+          tx.get(privRef),
+          hasValidTargetCat
+            ? tx.get(this.db.doc(`categories/${targetCat}`))
+            : Promise.resolve(null),
+          needsTargetCategoryCheck
+            ? tx.get(this.db.doc(`category_deletion_locks/${targetCat}`))
+            : Promise.resolve(null),
+          needsTargetCategoryCheck ? tx.get(tombRef) : Promise.resolve(null),
+          tx.get(adminMsgRef),
+          ...preServiceEntries.map((entry) => tx.get(entry.ref)),
+        ]);
+
+        const seedCat = seedCategories.find((c) => c.id === targetCat);
+        const catData = targetCatSnap?.exists ? targetCatSnap.data() ?? {} : {};
+        const categoryNameAr =
+          typeof catData.nameAr === 'string' && catData.nameAr.trim()
+            ? catData.nameAr.trim()
+            : seedCat?.nameAr ?? null;
+        const categoryNameEn =
+          typeof catData.nameEn === 'string' && catData.nameEn.trim()
+            ? catData.nameEn.trim()
+            : seedCat?.nameEn ?? null;
 
         if (needsTargetCategoryCheck) {
           if (isCategoryDeletionLocked(targetLockSnap)) {
@@ -5434,7 +5611,6 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
           const deletedIds = Array.isArray(rawTombDeleted)
             ? rawTombDeleted.filter((x: unknown): x is string => typeof x === 'string')
             : [];
-          const seedCat = seedCategories.find((c) => c.id === targetCat);
           if (
             deletedIds.includes(targetCat) ||
             (!(targetCatSnap && targetCatSnap.exists) && !seedCat)
@@ -5447,7 +5623,6 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
               messageAr: 'الفئة المستهدفة لم تعد موجودة.',
             };
           }
-          const catData = targetCatSnap?.exists ? targetCatSnap.data() ?? {} : {};
           const catIsActive =
             typeof catData.isActive === 'boolean' ? catData.isActive : seedCat?.isActive ?? true;
           if (!catIsActive) {
@@ -5595,6 +5770,28 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
           summary: `${nextStatus} category request ${requestId} for provider ${providerId}.`,
           createdAt: nowTs,
         });
+        if (!adminMsgSnap.exists && providerId) {
+          const requestType = (rd.requestType ?? 'ADD_SECONDARY') as CategoryChangeRequest['requestType'];
+          const adminMsg = buildCategoryDecisionAdminMessage({
+            id: adminMsgId,
+            recipientUid: providerId,
+            requestType,
+            approved: params.approve,
+            categoryNameAr,
+            categoryNameEn,
+            targetCategoryId: targetCat || null,
+            adminNote,
+            createdAt: nowIso,
+          });
+          tx.set(
+            adminMsgRef,
+            {
+              ...adminMsg,
+              createdAt: nowTs,
+            },
+            { merge: false }
+          );
+        }
 
         return {
           ok: true as const,
@@ -5838,10 +6035,13 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
         const providerId = String(rd.providerId ?? '');
         const userRef = this.db.doc(`users/${providerId}`);
         const privRef = this.db.doc(`users/${providerId}/private/info`);
-        const [userSnap, privSnap, tombSnap, ...serviceSnaps] = await Promise.all([
+        const adminMsgId = `admmsg_reclass_${requestId}`;
+        const adminMsgRef = this.db.doc(`admin_messages/${adminMsgId}`);
+        const [userSnap, privSnap, tombSnap, adminMsgSnap, ...serviceSnaps] = await Promise.all([
           tx.get(userRef),
           tx.get(privRef),
           tx.get(tombRef),
+          tx.get(adminMsgRef),
           ...preServiceEntries.map((entry) => tx.get(entry.ref)),
         ]);
 
@@ -5967,6 +6167,26 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
           summary: `${nextStatus} reclassification request ${requestId} for provider ${providerId}.`,
           createdAt: nowTs,
         });
+        if (!adminMsgSnap.exists && providerId) {
+          const adminMsg = buildReclassificationAdminMessage({
+            id: adminMsgId,
+            recipientUid: providerId,
+            approved: params.approve,
+            targetProviderType,
+            targetActivityType,
+            adminNote,
+            relatedEntityId: requestId,
+            createdAt: nowIso,
+          });
+          tx.set(
+            adminMsgRef,
+            {
+              ...adminMsg,
+              createdAt: nowTs,
+            },
+            { merge: false }
+          );
+        }
 
         return {
           ok: true as const,
@@ -6074,4 +6294,394 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     );
     return retryRes.value;
   }
+
+  async listComplaints(params: {
+    actor: AdminActorIdentity;
+    status?: ComplaintStatus | 'ALL';
+    limit?: number;
+  }): Promise<
+    AdminOpResult<{
+      complaints: ComplaintRecord[];
+      openCount: number;
+      totalCount: number;
+    }>
+  > {
+    const authz = await this.verifyActorForRead(params.actor, 'accounts:manage');
+    if (!authz.ok) return authz;
+
+    const statusFilter: ComplaintStatus | 'ALL' =
+      params.status === 'OPEN' || params.status === 'REPLIED' || params.status === 'CLOSED'
+        ? params.status
+        : 'ALL';
+    const maxLimit = Math.min(Math.max(Math.round(Number(params.limit) || 150), 1), 250);
+
+    const docs = await paginateAllCollectionDocs(() => this.db.collection('complaints'));
+    const fallbackNow = new Date().toISOString();
+    const mapped: ComplaintRecord[] = docs.map((snap) => {
+      const d = snap.data() ?? {};
+      const statusRaw = String(d.status ?? 'OPEN');
+      const status: ComplaintStatus =
+        statusRaw === 'REPLIED' || statusRaw === 'CLOSED' ? statusRaw : 'OPEN';
+      const roleRaw = String(d.userRoleContext ?? 'CUSTOMER');
+      const userRoleContext: ComplaintUserRoleContext =
+        roleRaw === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER';
+      const catRaw = String(d.category ?? 'SUGGESTION_OTHER');
+      const category: ComplaintCategory =
+        catRaw === 'WALLET_PAYMENT' ||
+        catRaw === 'PARTY_COMPLAINT' ||
+        catRaw === 'JOB_MATCH_ISSUE' ||
+        catRaw === 'TECHNICAL_ISSUE'
+          ? catRaw
+          : 'SUGGESTION_OTHER';
+      return {
+        id: snap.id,
+        uid: String(d.uid ?? ''),
+        userRoleContext,
+        userName: String(d.userName ?? ''),
+        userPhone: String(d.userPhone ?? ''),
+        category,
+        relatedJobId: typeof d.relatedJobId === 'string' && d.relatedJobId ? d.relatedJobId : null,
+        relatedJobSummary:
+          typeof d.relatedJobSummary === 'string' && d.relatedJobSummary ? d.relatedJobSummary : null,
+        subject: String(d.subject ?? ''),
+        message: String(d.message ?? ''),
+        status,
+        adminReply: typeof d.adminReply === 'string' && d.adminReply ? d.adminReply : null,
+        repliedByAdminUid:
+          typeof d.repliedByAdminUid === 'string' && d.repliedByAdminUid ? d.repliedByAdminUid : null,
+        repliedAt: d.repliedAt ? toIsoString(d.repliedAt, fallbackNow) : null,
+        createdAt: toIsoString(d.createdAt, fallbackNow),
+        updatedAt: toIsoString(d.updatedAt ?? d.createdAt, fallbackNow),
+      };
+    });
+
+    mapped.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+    const openCount = mapped.filter((c) => c.status === 'OPEN').length;
+    const filtered =
+      statusFilter === 'ALL' ? mapped : mapped.filter((c) => c.status === statusFilter);
+
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: {
+        complaints: filtered.slice(0, maxLimit),
+        openCount,
+        totalCount: mapped.length,
+      },
+    };
+  }
+
+  async replyComplaint(params: {
+    actor: AdminActorIdentity;
+    complaintId: string;
+    reply?: string;
+    status?: Exclude<ComplaintStatus, 'OPEN'>;
+    nowIso?: string;
+  }): Promise<
+    AdminOpResult<{
+      complaint: ComplaintRecord;
+      createdAdminMessage: AdminMessageRecord | null;
+    }>
+  > {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const complaintId = clampString(params.complaintId, 128);
+    if (!complaintId || !VALID_ID_REGEX.test(complaintId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_COMPLAINT_ID',
+        messageEn: 'Invalid complaint ID.',
+        messageAr: 'معرف الشكوى غير صالح.',
+      };
+    }
+
+    if (
+      params.status !== undefined &&
+      params.status !== 'REPLIED' &&
+      params.status !== 'CLOSED'
+    ) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_COMPLAINT_STATUS',
+        messageEn: 'Target complaint status must be REPLIED or CLOSED.',
+        messageAr: 'حالة الشكوى المستهدفة يجب أن تكون REPLIED أو CLOSED.',
+      };
+    }
+
+    if (params.reply !== undefined && typeof params.reply !== 'string') {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_REPLY',
+        messageEn: 'Admin reply must be a string.',
+        messageAr: 'نص الرد الإداري غير صالح.',
+      };
+    }
+
+    const nextStatus: Exclude<ComplaintStatus, 'OPEN'> = params.status ?? 'REPLIED';
+    const trimmedReply = typeof params.reply === 'string' ? params.reply.trim() : '';
+    if (trimmedReply.length > ADMIN_REPLY_MAX) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'REPLY_TOO_LONG',
+        messageEn: `Admin reply exceeds ${ADMIN_REPLY_MAX} characters.`,
+        messageAr: `الرد الإداري طويل جداً (الحد الأقصى ${ADMIN_REPLY_MAX} حرفاً).`,
+      };
+    }
+
+    const complaintRef = this.db.doc(`complaints/${complaintId}`);
+    const adminMsgId = trimmedReply
+      ? `admmsg_cmp_${complaintId}_${shortSha256(trimmedReply, 16)}`
+      : null;
+    const adminMsgRef = adminMsgId ? this.db.doc(`admin_messages/${adminMsgId}`) : null;
+    const auditId = `aud_cmp_${shortSha256(`${complaintId}:${nextStatus}:${trimmedReply}:${nowIso}`, 24)}`;
+    const auditRef = this.db.doc(`audit_logs/${auditId}`);
+
+    const retryRes = await runWithContentionRetry(() =>
+      this.db.runTransaction(async (tx) => {
+        const authz = await this.verifyActorInTx(tx, params.actor, 'accounts:manage');
+        if (!authz.ok) return authz;
+
+        const [complaintSnap, adminMsgSnap] = await Promise.all([
+          tx.get(complaintRef),
+          adminMsgRef ? tx.get(adminMsgRef) : Promise.resolve(null),
+        ]);
+
+        if (!complaintSnap.exists || !complaintSnap.data()) {
+          return {
+            ok: false as const,
+            httpStatus: 404,
+            code: 'COMPLAINT_NOT_FOUND',
+            messageEn: 'Complaint not found.',
+            messageAr: 'الشكوى غير موجودة.',
+          };
+        }
+
+        const cd = complaintSnap.data()!;
+        const existingReply = typeof cd.adminReply === 'string' ? cd.adminReply.trim() : '';
+        const hasExistingReply = existingReply.length > 0;
+
+        if ((nextStatus === 'REPLIED' || !hasExistingReply) && trimmedReply.length < ADMIN_REPLY_MIN) {
+          return {
+            ok: false as const,
+            httpStatus: 400,
+            code: 'REPLY_REQUIRED',
+            messageEn: `Admin reply (at least ${ADMIN_REPLY_MIN} characters) is required.`,
+            messageAr: 'يرجى كتابة رد واضح للشكوى قبل الإرسال.',
+          };
+        }
+
+        const isClosingWithoutNewReply =
+          nextStatus === 'CLOSED' && trimmedReply.length === 0 && hasExistingReply;
+        const replyChanged =
+          trimmedReply.length >= ADMIN_REPLY_MIN && trimmedReply !== existingReply;
+        const effectiveReply = isClosingWithoutNewReply ? existingReply : trimmedReply;
+
+        const recipientUid = String(cd.uid ?? '');
+        const complaintSubject = String(cd.subject ?? '');
+        const catRaw = String(cd.category ?? 'SUGGESTION_OTHER');
+        const complaintCategory: ComplaintCategory =
+          catRaw === 'WALLET_PAYMENT' ||
+          catRaw === 'PARTY_COMPLAINT' ||
+          catRaw === 'JOB_MATCH_ISSUE' ||
+          catRaw === 'TECHNICAL_ISSUE'
+            ? catRaw
+            : 'SUGGESTION_OTHER';
+        const roleRaw = String(cd.userRoleContext ?? 'CUSTOMER');
+        const userRoleContext: ComplaintUserRoleContext =
+          roleRaw === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER';
+        const createdAtIso = toIsoString(cd.createdAt, nowIso);
+        const existingRepliedAtIso = cd.repliedAt ? toIsoString(cd.repliedAt, nowIso) : null;
+        const nowTs = this.toTimestamp(nowIso);
+        const effectiveRepliedAtIso = replyChanged ? nowIso : existingRepliedAtIso ?? nowIso;
+        const effectiveRepliedByUid = replyChanged
+          ? authz.actorId
+          : typeof cd.repliedByAdminUid === 'string' && cd.repliedByAdminUid
+            ? cd.repliedByAdminUid
+            : authz.actorId;
+
+        tx.set(
+          complaintRef,
+          {
+            status: nextStatus,
+            adminReply: effectiveReply || null,
+            repliedByAdminUid: effectiveRepliedByUid,
+            repliedAt: replyChanged ? nowTs : cd.repliedAt ?? nowTs,
+            updatedAt: nowTs,
+          },
+          { merge: true }
+        );
+
+        let createdAdminMessage: AdminMessageRecord | null = null;
+        if (replyChanged && adminMsgRef && adminMsgId && effectiveReply && recipientUid && !adminMsgSnap?.exists) {
+          createdAdminMessage = buildComplaintReplyAdminMessage({
+            id: adminMsgId,
+            recipientUid,
+            complaintId,
+            complaintSubject,
+            complaintCategory,
+            reply: effectiveReply,
+            createdAt: nowIso,
+          });
+          tx.set(
+            adminMsgRef,
+            {
+              ...createdAdminMessage,
+              createdAt: nowTs,
+            },
+            { merge: false }
+          );
+        }
+
+        tx.set(auditRef, {
+          id: auditId,
+          actorId: authz.actorId,
+          action: nextStatus === 'CLOSED' ? 'COMPLAINT_CLOSED' : 'COMPLAINT_REPLIED',
+          targetType: 'COMPLAINT',
+          targetId: complaintId,
+          summary: `${nextStatus === 'CLOSED' ? 'Closed' : 'Replied to'} complaint ${complaintId} for user ${recipientUid}.`,
+          createdAt: nowTs,
+        });
+
+        const updatedComplaint: ComplaintRecord = {
+          id: complaintId,
+          uid: recipientUid,
+          userRoleContext,
+          userName: String(cd.userName ?? ''),
+          userPhone: String(cd.userPhone ?? ''),
+          category: complaintCategory,
+          relatedJobId:
+            typeof cd.relatedJobId === 'string' && cd.relatedJobId ? cd.relatedJobId : null,
+          relatedJobSummary:
+            typeof cd.relatedJobSummary === 'string' && cd.relatedJobSummary
+              ? cd.relatedJobSummary
+              : null,
+          subject: complaintSubject,
+          message: String(cd.message ?? ''),
+          status: nextStatus,
+          adminReply: effectiveReply || null,
+          repliedByAdminUid: effectiveRepliedByUid,
+          repliedAt: effectiveRepliedAtIso,
+          createdAt: createdAtIso,
+          updatedAt: nowIso,
+        };
+
+        return {
+          ok: true as const,
+          httpStatus: 200,
+          data: {
+            complaint: updatedComplaint,
+            createdAdminMessage,
+          },
+        };
+      })
+    );
+    return retryRes.value;
+  }
+}
+
+/**
+ * Idempotent, non-destructive startup seed for `cat_nearby_delivery` and its initial
+ * 5 EGP CATEGORY_OVERRIDE rules in Firestore (both fresh and existing databases).
+ *
+ * Guarantees:
+ * - Runs at most once (`platform_settings/nearby_delivery_seed_v1.seeded === true`).
+ * - Never overwrites admin-edited category fields, archived (`isActive: false`), or tombstoned deletions.
+ * - Never overwrites or re-creates admin-modified/deleted/reset fee overrides once seeded.
+ */
+export async function ensureNearbyDeliveryCatalogSeeded(params: {
+  db: ProfileReviewFirestoreClient;
+  toTimestamp: (iso: string) => unknown;
+  nowIso?: string;
+}): Promise<{ applied: boolean }> {
+  const { db, toTimestamp } = params;
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const seedState = createInitialMarketplaceState(nowIso);
+  const seedCat = seedState.categories.find((c) => c.id === 'cat_nearby_delivery');
+  if (!seedCat) return { applied: false };
+
+  const markerRef = db.doc('platform_settings/nearby_delivery_seed_v1');
+  const catRef = db.doc('categories/cat_nearby_delivery');
+  const tombRef = db.doc('platform_settings/category_tombstones');
+  const custFeeRef = db.doc('fee_configs/fee_customer_category_override_cat_nearby_delivery_all');
+  const provFeeRef = db.doc('fee_configs/fee_provider_category_override_cat_nearby_delivery_all');
+
+  const res = await runWithContentionRetry(() =>
+    db.runTransaction(async (tx) => {
+      const [markerSnap, catSnap, tombSnap, custFeeSnap, provFeeSnap] = await Promise.all([
+        tx.get(markerRef),
+        tx.get(catRef),
+        tx.get(tombRef),
+        tx.get(custFeeRef),
+        tx.get(provFeeRef),
+      ]);
+
+      if (markerSnap.exists && markerSnap.data()?.seeded === true) {
+        return { ok: true as const, applied: false };
+      }
+
+      const rawTomb = tombSnap.exists ? tombSnap.data()?.deletedIds : undefined;
+      const deletedIds = Array.isArray(rawTomb)
+        ? rawTomb.filter((x: unknown): x is string => typeof x === 'string')
+        : [];
+      const isTombstoned = deletedIds.includes('cat_nearby_delivery');
+      const nowTs = toTimestamp(nowIso);
+
+      if (!isTombstoned) {
+        if (!catSnap.exists) {
+          tx.set(catRef, {
+            id: seedCat.id,
+            slug: seedCat.slug,
+            nameAr: seedCat.nameAr,
+            nameEn: seedCat.nameEn,
+            parentId: seedCat.parentId,
+            activityApplicability: seedCat.activityApplicability,
+            isActive: seedCat.isActive,
+            openWindowMinutes: seedCat.openWindowMinutes,
+            noticeAr: seedCat.noticeAr ?? null,
+            noticeEn: seedCat.noticeEn ?? null,
+            updatedBy: 'system_seed',
+            createdAt: nowTs,
+            updatedAt: nowTs,
+          });
+        }
+        if (!custFeeSnap.exists) {
+          tx.set(custFeeRef, {
+            id: 'fee_customer_category_override_cat_nearby_delivery_all',
+            side: 'CUSTOMER',
+            scope: 'CATEGORY_OVERRIDE',
+            categoryId: 'cat_nearby_delivery',
+            activityType: null,
+            amountEgp: 5,
+            updatedAt: nowTs,
+            updatedBy: 'system_seed',
+          });
+        }
+        if (!provFeeSnap.exists) {
+          tx.set(provFeeRef, {
+            id: 'fee_provider_category_override_cat_nearby_delivery_all',
+            side: 'PROVIDER',
+            scope: 'CATEGORY_OVERRIDE',
+            categoryId: 'cat_nearby_delivery',
+            activityType: null,
+            amountEgp: 5,
+            updatedAt: nowTs,
+            updatedBy: 'system_seed',
+          });
+        }
+      }
+
+      tx.set(markerRef, {
+        seeded: true,
+        version: 1,
+        seededAt: nowTs,
+      });
+
+      return { ok: true as const, applied: !isTombstoned };
+    })
+  );
+
+  return { applied: res.value.applied };
 }
