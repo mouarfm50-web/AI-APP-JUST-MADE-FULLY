@@ -217,6 +217,34 @@ export function countCategoryReferencesInState(
   };
 }
 
+/**
+ * Operational references that strictly block permanent category deletion.
+ * Orphaned `feeConfigs` targeting an unused category are NOT operational blockers
+ * and are cleaned up atomically during permanent deletion.
+ */
+export function countOperationalCategoryBlockers(
+  report: Pick<
+    CategoryReferenceReport,
+    | 'providersPrimary'
+    | 'providersSecondary'
+    | 'services'
+    | 'jobs'
+    | 'matches'
+    | 'categoryRequests'
+    | 'childCategories'
+  >
+): number {
+  return (
+    report.providersPrimary +
+    report.providersSecondary +
+    report.services +
+    report.jobs +
+    report.matches +
+    report.categoryRequests +
+    report.childCategories
+  );
+}
+
 export function filterActiveCategoriesForSelection(
   categories: ReadonlyArray<ServiceCategory>,
   selectedId?: string | null

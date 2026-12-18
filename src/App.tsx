@@ -1953,7 +1953,19 @@ export default function App() {
             <button
               type="button"
               data-testid="topbar-notifications-btn"
-              onClick={() => setShowNotifications(true)}
+              onClick={() => {
+                setShowNotifications(true);
+                if (firebaseUser) {
+                  const sessionGen = authSessionGenRef.current;
+                  const expectedUid = firebaseUser.uid;
+                  void fetchMyAdminMessagesFromServer().then((res) => {
+                    if (!isSessionActiveFor(sessionRefs, sessionGen, expectedUid)) return;
+                    if (res.ok) {
+                      setCloudAdminMessages(res.data.messages);
+                    }
+                  });
+                }
+              }}
               aria-label={isAr ? 'الإشعارات' : 'Notifications'}
               className="min-h-[36px] px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-stone-700 bg-stone-100 hover:bg-stone-200 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >

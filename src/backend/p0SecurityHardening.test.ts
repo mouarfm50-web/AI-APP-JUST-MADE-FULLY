@@ -810,3 +810,29 @@ test('P0-02.3: storageUpload.ts never calls getDownloadURL, storage.rules disabl
   // ImageUploadField no longer renders a free-text URL input
   assert.equal(imageUploadFieldText.includes('type="text"'), false);
 });
+
+test('SEC-01 & EDGE-01: firestore.rules locks /categories/{categoryId} client writes and enforces strict < chat communication boundary', () => {
+  const rulesText = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
+
+  // 1. /categories/{categoryId} keeps get/list reads and denies create/update/delete for all clients
+  const catStart = rulesText.indexOf('match /categories/{categoryId}');
+  const jobsStart = rulesText.indexOf('match /jobs/{jobId}');
+  assert.ok(catStart > 0 && jobsStart > catStart);
+  const catBlock = rulesText.slice(catStart, jobsStart);
+  assert.ok(catBlock.includes('allow get: if isValidId(categoryId) && isSignedIn();'));
+  assert.ok(catBlock.includes('allow list: if isSignedIn() && (resource.data.isActive == true || isFullAdmin());'));
+  assert.ok(catBlock.includes('allow create, update, delete: if false;'));
+  assert.equal(catBlock.includes('allow create: if'), false);
+  assert.equal(catBlock.includes('allow update: if'), false);
+
+  // 2. Match chat isCommunicationWindowOpen uses strict < (never <=)
+  const commStart = rulesText.indexOf('function isCommunicationWindowOpen()');
+  const commEnd = rulesText.indexOf('function isValidChatMessage(');
+  assert.ok(commStart > 0 && commEnd > commStart);
+  const commBlock = rulesText.slice(commStart, commEnd);
+  assert.ok(commBlock.includes('request.time < m.communicationExpiresAt'));
+  assert.ok(commBlock.includes("request.time < m.createdAt + duration.value(m.communicationWindowHours, 'h')"));
+  assert.ok(commBlock.includes("request.time < m.createdAt + duration.value(24, 'h')"));
+  assert.equal(commBlock.includes('<='), false, 'Chat window boundary must be strictly < to match backend/domain');
+});
+

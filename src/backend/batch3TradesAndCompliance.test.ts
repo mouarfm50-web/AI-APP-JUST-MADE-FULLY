@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   FOUNDER_SUPER_ADMIN_EMAIL,
   type AdminActorIdentity,
@@ -499,3 +501,137 @@ test('Batch 3 Backend Admin & Public Config: category CRUD, guidance notice vali
   // Global defaults remain materialized (not cleared back to seed overrides)
   assert.ok(pubAfterFeeDeletes.feeConfigs.some((f) => f.scope === 'GENERAL_DEFAULT'));
 });
+
+test('UX/CAT-01: Deleting unused category with orphaned CATEGORY_OVERRIDE fees succeeds and cleans fees atomically (backend + demo), while operational refs still return 409', async () => {
+  // 1. Backend: unused seeded cat_nearby_delivery with 5 EGP fee overrides can be hard-deleted atomically
+  const db = createSeededAdminDb();
+  const toTimestamp = (iso: string) => new Date(iso);
+  const adminOps = new FirestoreAdminOperationsAdapter({ db, toTimestamp });
+  const accountService = new FirestoreAccountService({ db, toTimestamp });
+
+  await ensureNearbyDeliveryCatalogSeeded({ db, toTimestamp });
+  assert.ok(db.readRaw('fee_configs/fee_customer_category_override_cat_nearby_delivery_all'));
+  assert.ok(db.readRaw('fee_configs/fee_provider_category_override_cat_nearby_delivery_all'));
+
+  const refBefore = await adminOps.inspectCategoryReferences({
+    actor: SUPER_ADMIN,
+    categoryId: 'cat_nearby_delivery',
+  });
+  assert.equal(refBefore.ok, true);
+  if (!refBefore.ok) return;
+  assert.equal(refBefore.data.references.feeConfigs, 2, 'feeConfigs must remain visible in CategoryReferenceReport');
+
+  const delUnused = await adminOps.deleteOrDeactivateCategory({
+    actor: SUPER_ADMIN,
+    categoryId: 'cat_nearby_delivery',
+    mode: 'DELETE',
+  });
+  assert.equal(delUnused.ok, true);
+  if (!delUnused.ok) return;
+  assert.equal(delUnused.data.action, 'DELETED');
+  assert.equal(delUnused.data.references.feeConfigs, 2);
+
+  // Orphan fee_configs were atomically deleted (or soft-deleted on tx without delete) and did NOT resurrect from seed
+  const custFeeAfter = db.readRaw('fee_configs/fee_customer_category_override_cat_nearby_delivery_all');
+  const provFeeAfter = db.readRaw('fee_configs/fee_provider_category_override_cat_nearby_delivery_all');
+  assert.ok(!custFeeAfter || custFeeAfter.deleted === true);
+  assert.ok(!provFeeAfter || provFeeAfter.deleted === true);
+  const pubAfter = await accountService.getPublicMarketplaceConfig();
+  assert.equal(pubAfter.categories.some((c) => c.id === 'cat_nearby_delivery'), false);
+  assert.equal(pubAfter.feeConfigs.some((f) => f.categoryId === 'cat_nearby_delivery'), false);
+  assert.ok(pubAfter.feeConfigs.some((f) => f.scope === 'GENERAL_DEFAULT'));
+
+  // 2. Backend: operational reference (e.g. a job referencing the category) still blocks with 409 and preserves fees
+  const createdRes = await adminOps.createCategory({
+    actor: SUPER_ADMIN,
+    nameAr: 'صيانة أجهزة ذكية',
+    nameEn: 'Smart Devices Repair',
+    parentId: null,
+    activityApplicability: 'SERVICES',
+    openWindowMinutes: null,
+  });
+  assert.equal(createdRes.ok, true);
+  if (!createdRes.ok) return;
+  const customCatId = createdRes.data.category.id;
+  await adminOps.updateFeeConfig({
+    actor: SUPER_ADMIN,
+    side: 'CUSTOMER',
+    scope: 'CATEGORY_OVERRIDE',
+    categoryId: customCatId,
+    activityType: null,
+    amountEgp: 12,
+  });
+  db.seed('jobs/job_ref_custom_1', {
+    id: 'job_ref_custom_1',
+    customerId: 'cust_ref_1',
+    craftId: customCatId,
+    status: 'OPEN',
+    createdAt: new Date('2026-12-16T10:00:00.000Z'),
+  });
+  const blockedDel = await adminOps.deleteOrDeactivateCategory({
+    actor: SUPER_ADMIN,
+    categoryId: customCatId,
+    mode: 'DELETE',
+  });
+  assert.equal(blockedDel.ok, false);
+  assert.equal(blockedDel.httpStatus, 409);
+  assert.equal(blockedDel.code, 'CATEGORY_HAS_REFERENCES');
+  assert.ok(
+    db.readRaw(`fee_configs/fee_customer_category_override_${customCatId}_all`),
+    'Blocked delete must leave fee_configs untouched'
+  );
+
+  // 3. Demo engine parity: deleting unused cat_nearby_delivery removes orphaned feeConfigs too
+  const demoState = createInitialMarketplaceState('2026-12-16T12:00:00.000Z');
+  assert.ok(demoState.feeConfigs.some((f) => f.categoryId === 'cat_nearby_delivery'));
+  const demoDel = adminDeleteOrDeactivateCategory(demoState, {
+    categoryId: 'cat_nearby_delivery',
+    mode: 'delete',
+    nowIso: '2026-12-16T12:05:00.000Z',
+  });
+  assert.equal(demoDel.ok, true);
+  if (!demoDel.ok) return;
+  assert.equal(demoDel.data.action, 'DELETED');
+  assert.equal(demoDel.data.references.feeConfigs, 2);
+  assert.equal(demoDel.state.categories.some((c) => c.id === 'cat_nearby_delivery'), false);
+  assert.equal(demoDel.state.feeConfigs.some((f) => f.categoryId === 'cat_nearby_delivery'), false);
+});
+
+test('LEGAL-01: LegalPagesView Terms, Privacy, and PlatformExplainerCard match actual platform implementation in AR & EN', () => {
+  const legalSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/LegalPagesView.tsx'),
+    'utf8'
+  );
+
+  // 1. No false automatic shortfall recovery claim
+  assert.equal(legalSrc.includes('يُحصَّل تلقائياً من الشحنات اللاحقة'), false);
+  assert.equal(legalSrc.includes('automatic recovery on subsequent top-ups'), false);
+
+  // 2. Non-refundable in cash except proven technical duplicate-charge / applicable law
+  assert.ok(legalSrc.includes('غير قابل للاسترداد النقدي إلا في حالات الخطأ التقني المثبت'));
+  assert.ok(
+    legalSrc.includes('non-refundable in cash, except in proven technical duplicate-charge cases')
+  );
+
+  // 3. Match fees confirm request seriousness & cover platform operating costs and profit
+  assert.ok(legalSrc.includes('لتأكيد جدية الطلب وتغطية تكاليف تشغيل المنصة وربحها'));
+  assert.ok(legalSrc.includes('confirm request seriousness and cover platform operating costs and profit'));
+
+  // 4. Nearby Errands & Walking Delivery advisory notice
+  assert.ok(legalSrc.includes('تنويه خاص بتوصيل المشاوير والطلبات القريبة'));
+  assert.ok(legalSrc.includes('Nearby Errands & Walking Delivery Notice'));
+  assert.ok(legalSrc.includes('لا تتداول المنصة ولا تضمن أموال شراء الطلبات'));
+  assert.ok(legalSrc.includes('does not handle, hold, or guarantee item-purchase funds'));
+
+  // 5. Terms §4 reflects 24h default (never 48h)
+  assert.ok(legalSrc.includes('24 ساعة افتراضياً ما لم تُعدّل إدارياً'));
+  assert.ok(legalSrc.includes('24 hours by default unless adjusted by platform administration'));
+  assert.equal(legalSrc.includes('48 ساعة افتراضياً'), false);
+  assert.equal(legalSrc.includes('48 hours by default'), false);
+
+  // 6. Privacy §4 reflects auto-cancel of unmatched requests, 30-day grace, and DELETION_BLOCKED
+  assert.ok(legalSrc.includes('تُلغى تلقائياً طلباتك المفتوحة أو المسودات غير المتطابقة'));
+  assert.ok(legalSrc.includes('unmatched open or draft requests are automatically canceled'));
+  assert.ok(legalSrc.includes('DELETION_BLOCKED'));
+});
+

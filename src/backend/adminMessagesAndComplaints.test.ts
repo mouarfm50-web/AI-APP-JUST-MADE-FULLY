@@ -7,6 +7,7 @@ import { createApiApp } from '../../server.ts';
 import { PaymobPaymentService } from './paymob.ts';
 import { IndexValidatingFirestoreEngine } from '../../scripts/firestoreStressSuite.ts';
 import { FirestoreAccountService, createMeRouter } from './firestoreAccountService.ts';
+import { FirestoreAdminOperationsAdapter } from './firestoreAdminOperationsAdapter.ts';
 import { FirestoreProfileReviewPersistenceAdapter } from './firestoreProfileReviewAdapter.ts';
 import { ProfileReviewAdminService, createAdminRouter } from './profileReviewAdmin.ts';
 import { FOUNDER_SUPER_ADMIN_EMAIL, type AdminActorIdentity, decideProfileReview } from '../domain/profileReview.ts';
@@ -871,3 +872,81 @@ test('Batch 2 Domain Demo Parity & Client Session Guard: all demo hooks + compla
   assert.equal((sanitized.adminMessages ?? []).length, 0);
   assert.equal((sanitized.complaints ?? []).length, 0);
 });
+
+test('EDGE-01: updateAccountStatus is idempotent no-op when status already matches nextStatus (zero duplicate admin_messages, audit_logs, or token revocations)', async () => {
+  const db = createBatch2Db();
+  let revokeCalls = 0;
+  const adminOps = new FirestoreAdminOperationsAdapter({
+    db,
+    authClient: {
+      revokeRefreshTokens: async () => {
+        revokeCalls += 1;
+      },
+    },
+  });
+
+  // 1. First suspend on ACTIVE customer transitions status, creates 1 admin_message, 1 audit_log, and revokes tokens once
+  const firstSuspend = await adminOps.updateAccountStatus({
+    actor: SUPER_ADMIN,
+    userId: CUSTOMER_ACTOR.uid,
+    targetRole: 'CUSTOMER',
+    nextStatus: 'SUSPENDED',
+    visibleReason: 'مخالفة شروط الاستخدام المتكررة',
+    internalNote: 'Confirmed policy breach',
+    nowIso: '2026-12-16T11:00:00.000Z',
+  });
+  assert.equal(firstSuspend.ok, true);
+  assert.equal(firstSuspend.httpStatus, 200);
+  assert.equal(revokeCalls, 1);
+
+  const msgsAfterFirst = db.countCollection('admin_messages');
+  const auditsAfterFirst = db.countCollection('audit_logs');
+  assert.equal(msgsAfterFirst, 1);
+  assert.equal(auditsAfterFirst, 1);
+
+  // 2. Repeated suspend with different timestamp is an idempotent 200 no-op
+  const repeatSuspend = await adminOps.updateAccountStatus({
+    actor: SUPER_ADMIN,
+    userId: CUSTOMER_ACTOR.uid,
+    targetRole: 'CUSTOMER',
+    nextStatus: 'SUSPENDED',
+    visibleReason: 'مخالفة شروط الاستخدام المتكررة',
+    internalNote: 'Duplicate button click',
+    nowIso: '2026-12-16T11:05:00.000Z',
+  });
+  assert.equal(repeatSuspend.ok, true);
+  assert.equal(repeatSuspend.httpStatus, 200);
+  assert.equal(db.countCollection('admin_messages'), msgsAfterFirst);
+  assert.equal(db.countCollection('audit_logs'), auditsAfterFirst);
+  assert.equal(revokeCalls, 1, 'No-op repeated suspend must not redundantly revoke tokens');
+
+  // 3. Reactivating transitions SUSPENDED -> ACTIVE and writes 1 new admin_message + 1 new audit_log
+  const firstReactivate = await adminOps.updateAccountStatus({
+    actor: SUPER_ADMIN,
+    userId: CUSTOMER_ACTOR.uid,
+    targetRole: 'CUSTOMER',
+    nextStatus: 'ACTIVE',
+    visibleReason: '',
+    internalNote: 'Appeal accepted',
+    nowIso: '2026-12-16T11:10:00.000Z',
+  });
+  assert.equal(firstReactivate.ok, true);
+  assert.equal(db.countCollection('admin_messages'), msgsAfterFirst + 1);
+  assert.equal(db.countCollection('audit_logs'), auditsAfterFirst + 1);
+
+  // 4. Repeated reactivate on already ACTIVE account is an idempotent 200 no-op
+  const repeatReactivate = await adminOps.updateAccountStatus({
+    actor: SUPER_ADMIN,
+    userId: CUSTOMER_ACTOR.uid,
+    targetRole: 'CUSTOMER',
+    nextStatus: 'ACTIVE',
+    visibleReason: '',
+    internalNote: 'Duplicate reactivate click',
+    nowIso: '2026-12-16T11:15:00.000Z',
+  });
+  assert.equal(repeatReactivate.ok, true);
+  assert.equal(repeatReactivate.httpStatus, 200);
+  assert.equal(db.countCollection('admin_messages'), msgsAfterFirst + 1);
+  assert.equal(db.countCollection('audit_logs'), auditsAfterFirst + 1);
+});
+

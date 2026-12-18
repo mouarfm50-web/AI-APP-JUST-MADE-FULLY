@@ -151,6 +151,90 @@ test('formatLedgerDescription localizes all known backend ledger templates witho
     formatLedgerDescription(unknownNote, { locale: 'en' }).title,
     'Manual audit reconciliation #42'
   );
+
+  // 7. Admin wallet adjustment template
+  const adminAdjEntry: WalletLedgerEntry = {
+    id: 'led_admin_adj_1',
+    userId: 'cust_nour',
+    entryType: 'ADMIN_ADJUSTMENT',
+    amountEgp: 50,
+    referenceId: null,
+    idempotencyKey: 'admin_adj_1',
+    noteAr: 'Admin wallet adjustment (+50 EGP)',
+    noteEn: 'Admin wallet adjustment (+50 EGP)',
+    createdAt: '2026-12-15T10:11:00.000Z',
+  };
+  assert.equal(
+    formatLedgerDescription(adminAdjEntry, { locale: 'ar' }).title,
+    'تعديل إداري لرصيد المحفظة'
+  );
+  assert.equal(
+    formatLedgerDescription(adminAdjEntry, { locale: 'en' }).title,
+    'Admin wallet adjustment'
+  );
+
+  // 8. Admin TOP_UP / TECHNICAL_REFUND / ADMIN_ADJUSTMENT ledger entry templates
+  const adminRefundEntry: WalletLedgerEntry = {
+    id: 'led_admin_ref_1',
+    userId: 'cust_nour',
+    entryType: 'TECHNICAL_REFUND',
+    amountEgp: 20,
+    referenceId: null,
+    idempotencyKey: 'admin_ref_1',
+    noteAr: 'Admin TECHNICAL_REFUND ledger entry (+20 EGP)',
+    noteEn: 'Admin TECHNICAL_REFUND ledger entry (+20 EGP)',
+    createdAt: '2026-12-15T10:12:00.000Z',
+  };
+  assert.equal(
+    formatLedgerDescription(adminRefundEntry, { locale: 'ar' }).title,
+    'استرداد تقني إداري للمحفظة'
+  );
+  assert.equal(
+    formatLedgerDescription(adminRefundEntry, { locale: 'en' }).title,
+    'Admin technical refund'
+  );
+
+  const adminTopUpEntry: WalletLedgerEntry = {
+    ...adminRefundEntry,
+    id: 'led_admin_topup_1',
+    entryType: 'TOP_UP',
+    noteAr: 'Admin TOP_UP ledger entry (+100 EGP)',
+    noteEn: 'Admin TOP_UP ledger entry (+100 EGP)',
+  };
+  assert.equal(
+    formatLedgerDescription(adminTopUpEntry, { locale: 'ar' }).title,
+    'قيد شحن إداري للمحفظة'
+  );
+  assert.equal(
+    formatLedgerDescription(adminTopUpEntry, { locale: 'en' }).title,
+    'Admin wallet top-up entry'
+  );
+
+  // 9. Final balance closure forfeit template
+  const fullForfeitEntry: WalletLedgerEntry = {
+    id: 'led_forfeit_full_1',
+    userId: 'cust_nour',
+    entryType: 'ACCOUNT_DELETION_FORFEIT',
+    amountEgp: -150,
+    referenceId: 'del_req_1',
+    idempotencyKey: 'account_deletion_forfeit:del_req_1',
+    noteAr: 'تسوية إغلاق الرصيد المتبقي (150 ج.م) عند حذف الحساب نهائياً',
+    noteEn: 'Final balance closure forfeit (150 EGP) upon permanent account deletion',
+    createdAt: '2026-12-15T10:13:00.000Z',
+  };
+  assert.equal(
+    formatLedgerDescription(fullForfeitEntry, { locale: 'ar' }).title,
+    'تسوية إغلاق الرصيد المتبقي عند حذف الحساب نهائياً'
+  );
+  assert.equal(
+    formatLedgerDescription(fullForfeitEntry, { locale: 'en' }).title,
+    'Final balance closure settlement upon permanent account deletion'
+  );
+
+  // 10. Seed defaults unified to 24h communication window and 5 EGP min top-up
+  const defaultSeed = createInitialMarketplaceState('2026-12-15T10:00:00.000Z');
+  assert.equal(defaultSeed.settings.communicationWindowHours, 24);
+  assert.equal(defaultSeed.settings.minTopUpEgp, 5);
 });
 
 test('24h communication window transitions cleanly to read-only at and after expiry without altering MATCHED status or review eligibility', () => {

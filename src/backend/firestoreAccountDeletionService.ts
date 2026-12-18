@@ -743,10 +743,29 @@ export class FirestoreAccountDeletionService {
       });
     }
 
+    const CLOSED_SHORTFALL_STATUSES = new Set([
+      'RECOVERED',
+      'RECONCILED',
+      'RESOLVED',
+      'CLOSED',
+    ]);
     const hasOpenShortfall = shortfallsDocs.some((doc) => {
       const sd = doc.data() ?? {};
-      const st = String(sd.status ?? 'OPEN').toUpperCase();
-      return st !== 'RECONCILED' && st !== 'RESOLVED' && st !== 'CLOSED';
+      const st = String(sd.status ?? 'OPEN').trim().toUpperCase();
+      if (!CLOSED_SHORTFALL_STATUSES.has(st)) {
+        return true;
+      }
+      const rawOutstanding =
+        sd.outstandingAmountEgp !== undefined ? sd.outstandingAmountEgp : sd.shortfallAmountEgp;
+      if (rawOutstanding !== undefined) {
+        if (typeof rawOutstanding !== 'number' || !Number.isFinite(rawOutstanding)) {
+          return true;
+        }
+        if (rawOutstanding < 0 || rawOutstanding > 0) {
+          return true;
+        }
+      }
+      return false;
     });
     const hasOpenReconciliation = reconciliationsDocs.some((doc) => {
       const rd = doc.data() ?? {};
@@ -2008,7 +2027,10 @@ export class FirestoreAccountDeletionService {
             if (existingForfeitSnap.exists && existingForfeitSnap.data()) {
               // Idempotent retry: forfeit ledger entry already exists
               recordedForfeitId = forfeitLedgerId;
-              balanceAtExecution = Math.abs(Number(existingForfeitSnap.data()!.amountEgp ?? 0));
+              const existingForfeit = existingForfeitSnap.data()!;
+              balanceAtExecution = Math.abs(
+                Number(existingForfeit.amount ?? existingForfeit.amountEgp ?? 0)
+              );
               if (check.bookCents !== 0 || check.availableCents !== 0) {
                 tx.set(walletRef, {
                   ...wd,
@@ -2021,15 +2043,20 @@ export class FirestoreAccountDeletionService {
             } else if (check.availableCents > 0) {
               balanceAtExecution = fromPiastresStrict(check.availableCents);
               recordedForfeitId = forfeitLedgerId;
+              const noteAr = `تسوية إغلاق الرصيد المتبقي (${balanceAtExecution} ج.م) عند حذف الحساب نهائياً`;
+              const noteEn = `Final balance closure forfeit (${balanceAtExecution} EGP) upon permanent account deletion`;
               tx.set(forfeitLedgerRef, {
                 id: forfeitLedgerId,
+                ownerId: uid,
                 userId: uid,
                 entryType: 'ACCOUNT_DELETION_FORFEIT',
+                amount: -balanceAtExecution,
                 amountEgp: -balanceAtExecution,
                 referenceId: requestId,
                 idempotencyKey: forfeitIdempotencyKey,
-                noteAr: `تسوية إغلاق الرصيد المتبقي (${balanceAtExecution} ج.م) عند حذف الحساب نهائياً`,
-                noteEn: `Final balance closure forfeit (${balanceAtExecution} EGP) upon permanent account deletion`,
+                note: noteEn,
+                noteAr,
+                noteEn,
                 createdAt: nowTs,
               });
               tx.set(walletRef, {

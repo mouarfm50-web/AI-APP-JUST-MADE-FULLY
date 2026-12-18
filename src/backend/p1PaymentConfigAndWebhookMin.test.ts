@@ -145,12 +145,12 @@ test('P1-08A: Single authoritative owner per field, deterministic precedence, an
   const adminOps = new FirestoreAdminOperationsAdapter({ db, envSource: () => envRef });
   const paymobPersistence = new FirestorePaymobPersistenceAdapter({ db });
 
-  // 1. Default minTopUpEgp is unified at 20 EGP when Firestore settings docs are absent
+  // 1. Default minTopUpEgp is unified at 5 EGP when Firestore settings docs are absent
   const initialCfg = await adminOps.getPaymentConfig({ actor: FOUNDER_ACTOR });
   assert.equal(initialCfg.ok, true);
-  assert.equal(initialCfg.data.config.minTopUpEgp, 20);
+  assert.equal(initialCfg.data.config.minTopUpEgp, 5);
   assert.equal(initialCfg.data.config.maxTopUpEgp, 50_000);
-  assert.equal(initialCfg.data.runtimeStatus.minTopUpEgp, 20);
+  assert.equal(initialCfg.data.runtimeStatus.minTopUpEgp, 5);
   assert.equal(initialCfg.data.runtimeStatus.channels.card.active, true);
   assert.equal(initialCfg.data.runtimeStatus.channels.wallet.active, false);
 

@@ -201,7 +201,7 @@ test('Jobs router exposes POST /publish, GET /mine, GET /open, POST /:jobId/acce
     assert.equal(accJson.matchId, pubData.job.id);
     assert.equal(accJson.customerId, 'cust_route_1');
     assert.equal(accJson.providerId, 'prov_route_1');
-    assert.equal(accJson.communicationWindowHours, 48);
+    assert.equal(accJson.communicationWindowHours, 24);
     assert.equal(accJson.customerPhoneRevealed, '+201001112233');
     assert.equal(accJson.providerPhoneRevealed, '+201004445566');
 
@@ -209,7 +209,7 @@ test('Jobs router exposes POST /publish, GET /mine, GET /open, POST /:jobId/acce
     assert.ok(storedMatch?.communicationExpiresAt);
     const createdMs = Date.parse(String(storedMatch?.createdAt));
     const expiresMs = Date.parse(accJson.communicationExpiresAt);
-    assert.equal(Math.round((expiresMs - createdMs) / 3_600_000), 48);
+    assert.equal(Math.round((expiresMs - createdMs) / 3_600_000), 24);
 
     // Wallet balances updated atomically
     const custWallet = db.readRaw('wallets/cust_route_1');

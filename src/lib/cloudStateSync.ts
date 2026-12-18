@@ -318,7 +318,7 @@ export function mergeCloudAccountStateIntoMarketplace(
     const commHours =
       Number.isFinite(hoursRaw) && hoursRaw >= 1 && hoursRaw <= 720
         ? Math.round(hoursRaw)
-        : cloud.marketplaceConfig?.settings.communicationWindowHours ?? 48;
+        : cloud.marketplaceConfig?.settings.communicationWindowHours ?? 24;
     const explicitExpires =
       typeof m.communicationExpiresAt === 'string' ? m.communicationExpiresAt : '';
     const createdMs = Date.parse(createdAt);

@@ -46,6 +46,7 @@ import type {
   ServiceCategory,
 } from '../domain/types.ts';
 import {
+  countOperationalCategoryBlockers,
   generateUniqueCategoryId,
   isProviderModeCompatibleWithCategory,
   normalizeCategoryNotice,
@@ -771,12 +772,12 @@ async function readDocSnapshotsChunked(
   return results;
 }
 
-const DEFAULT_MIN_TOPUP_EGP = 20;
+const DEFAULT_MIN_TOPUP_EGP = 5;
 const DEFAULT_MAX_TOPUP_EGP = 50_000;
 
 const DEFAULT_PLATFORM_SETTINGS: Omit<PersistedPlatformSettingsRecord, 'updatedAt' | 'updatedBy'> = {
   jobOpenWindowMinutes: 15,
-  communicationWindowHours: 48,
+  communicationWindowHours: 24,
   minTopUpEgp: DEFAULT_MIN_TOPUP_EGP,
   defaultCustomerFeeEgp: 20,
   defaultProviderFeeEgp: 20,
@@ -2350,6 +2351,17 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             };
           }
 
+          // EDGE-01: Idempotent no-op if accountStatus already matches nextStatus
+          const currentStatus = normalizeAccountStatus(userData.accountStatus);
+          if (currentStatus === params.nextStatus) {
+            return {
+              ok: true as const,
+              httpStatus: 200,
+              data: { status: params.nextStatus, userId },
+              _noOp: true as const,
+            };
+          }
+
           const nowTs = this.toTimestamp(nowIso);
           const updatedUser: Record<string, unknown> = {
             ...userData,
@@ -2390,7 +2402,7 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
                 : 'ADMIN_ACCOUNT_REACTIVATE',
             targetType: 'USER',
             targetId: userId,
-            summary: `Changed ${actualRole} ${userId} accountStatus ${String(userData.accountStatus ?? 'ACTIVE')} -> ${params.nextStatus}. Visible: ${visibleReason || 'n/a'}. Internal: ${internalNote || 'n/a'}.`,
+            summary: `Changed ${actualRole} ${userId} accountStatus ${currentStatus} -> ${params.nextStatus}. Visible: ${visibleReason || 'n/a'}. Internal: ${internalNote || 'n/a'}.`,
             createdAt: nowTs,
           });
           if (!adminMsgSnap.exists) {
@@ -2415,12 +2427,15 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             ok: true as const,
             httpStatus: 200,
             data: { status: params.nextStatus, userId },
+            _noOp: false as const,
           };
         }),
       { maxAttempts: 5, baseDelayMs: 25, maxDelayMs: 600 }
     );
 
-    if (retryRes.value.ok && params.nextStatus === 'SUSPENDED' && this.authClient) {
+    const isNoOp = retryRes.value.ok && '_noOp' in retryRes.value && retryRes.value._noOp === true;
+
+    if (retryRes.value.ok && !isNoOp && params.nextStatus === 'SUSPENDED' && this.authClient) {
       try {
         await this.authClient.revokeRefreshTokens(userId);
       } catch (err) {
@@ -2432,6 +2447,13 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
       }
     }
 
+    if (retryRes.value.ok) {
+      return {
+        ok: true,
+        httpStatus: retryRes.value.httpStatus,
+        data: retryRes.value.data,
+      };
+    }
     return retryRes.value;
   }
 
@@ -5324,8 +5346,35 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     try {
       // Phase 2: Full paginated reference scan (fail closed on any query/pagination error)
       let references: CategoryReferenceReport;
+      let orphanFeeDocIds: string[] = [];
+      let feeProbeDocs: ReadonlyArray<{
+        id: string;
+        data: () => Record<string, unknown> | undefined;
+      }> = [];
       try {
-        references = await this.computeCategoryReferences(categoryId);
+        const [refReport, matchingFeeDocs, feeProbeSnap] = await Promise.all([
+          this.computeCategoryReferences(categoryId),
+          paginateAllCollectionDocs(() =>
+            this.db.collection('fee_configs').where('categoryId', '==', categoryId)
+          ),
+          this.db.collection('fee_configs').limit(20).get(),
+        ]);
+        references = refReport;
+        orphanFeeDocIds = Array.from(
+          new Set(
+            matchingFeeDocs
+              .filter((d) => {
+                const fd = d.data();
+                return Boolean(
+                  fd &&
+                    !fd.deleted &&
+                    (fd.scope === 'CATEGORY_OVERRIDE' || fd.scope === 'PARENT_OVERRIDE')
+                );
+              })
+              .map((d) => d.id)
+          )
+        );
+        feeProbeDocs = feeProbeSnap.docs;
       } catch {
         return {
           ok: false,
@@ -5336,18 +5385,35 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
         };
       }
 
-      if (references.total > 0) {
+      // Operational blockers exclude orphaned feeConfigs targeting this unused category.
+      const operationalBlockers = countOperationalCategoryBlockers(references);
+      if (operationalBlockers > 0) {
         return {
           ok: false,
           httpStatus: 409,
           code: 'CATEGORY_HAS_REFERENCES',
-          messageEn: `Cannot permanently delete category "${categoryId}" because ${references.total} existing record(s) reference it. Deactivate/archive it instead.`,
-          messageAr: `لا يمكن حذف الفئة نهائياً لوجود ${references.total} سجل مرتبط بها. يمكنك تعطيلها بدلاً من الحذف.`,
+          messageEn: `Cannot permanently delete category "${categoryId}" because ${operationalBlockers} existing operational record(s) reference it. Deactivate/archive it instead.`,
+          messageAr: `لا يمكن حذف الفئة نهائياً لوجود ${operationalBlockers} سجل تشغيلي مرتبط بها. يمكنك تعطيلها بدلاً من الحذف.`,
           details: { references },
         };
       }
 
-      // Phase 3: Commit delete + tombstone atomically only if our exclusive lockToken is still held
+      const seedState = createInitialMarketplaceState();
+      const seedFeesForCategory = seedState.feeConfigs.filter(
+        (fc) =>
+          fc.categoryId === categoryId &&
+          (fc.scope === 'CATEGORY_OVERRIDE' || fc.scope === 'PARENT_OVERRIDE')
+      );
+      const orphanFeeIdSet = new Set(orphanFeeDocIds);
+      const hasOtherNonDeletedFeeDocs = feeProbeDocs.some((d) => {
+        if (orphanFeeIdSet.has(d.id)) return false;
+        const dd = d.data();
+        return Boolean(dd && !dd.deleted);
+      });
+      const shouldMaterializeGlobalDefaults =
+        !hasOtherNonDeletedFeeDocs && (orphanFeeDocIds.length > 0 || seedFeesForCategory.length > 0);
+
+      // Phase 3: Commit delete + tombstone + atomic orphan fee cleanup only if our exclusive lockToken is still held
       const phase3Res = await runWithContentionRetry(() =>
         this.db.runTransaction(async (tx) => {
           const authz = await this.verifyActorInTx(tx, params.actor, 'settings:manage');
@@ -5362,11 +5428,22 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             };
           }
 
-          const [snap, tombSnap, lockSnap] = await Promise.all([
+          // Strict reads-before-writes: read category, tombstone, lock, orphan fee docs, and global defaults upfront.
+          const orphanFeeRefs = orphanFeeDocIds.map((fid) => this.db.doc(`fee_configs/${fid}`));
+          const custGenRef = this.db.doc('fee_configs/fee_customer_general_default_all_all');
+          const provGenRef = this.db.doc('fee_configs/fee_provider_general_default_all_all');
+          const commRef = this.db.doc('fee_configs/fee_customer_activity_default_all_products_and_goods');
+
+          const [snap, tombSnap, lockSnap, orphanFeeSnaps, defaultFeeSnaps] = await Promise.all([
             tx.get(catRef),
             tx.get(tombRef),
             tx.get(lockRef),
+            Promise.all(orphanFeeRefs.map((ref) => tx.get(ref))),
+            shouldMaterializeGlobalDefaults
+              ? Promise.all([tx.get(custGenRef), tx.get(provGenRef), tx.get(commRef)])
+              : Promise.resolve(null),
           ]);
+
           const currentLockData = lockSnap.exists ? lockSnap.data() : undefined;
           const lockExpiresAtMs = Number(currentLockData?.expiresAtEpochMs ?? 0);
           if (
@@ -5407,6 +5484,72 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             tx.set(catRef, { ...existing, isActive: false, updatedAt: nowTs }, { merge: true });
           }
 
+          // Materialize global defaults if deleting orphan overrides would leave fee_configs empty (prevents seed resurrection)
+          if (defaultFeeSnaps) {
+            const [cG, pG, cA] = defaultFeeSnaps;
+            if (!cG.exists) {
+              tx.set(custGenRef, {
+                id: 'fee_customer_general_default_all_all',
+                side: 'CUSTOMER',
+                scope: 'GENERAL_DEFAULT',
+                categoryId: null,
+                activityType: null,
+                amountEgp: seedState.settings.defaultCustomerFeeEgp,
+                updatedAt: nowTs,
+                updatedBy: authz.actorId,
+              });
+            }
+            if (!pG.exists) {
+              tx.set(provGenRef, {
+                id: 'fee_provider_general_default_all_all',
+                side: 'PROVIDER',
+                scope: 'GENERAL_DEFAULT',
+                categoryId: null,
+                activityType: null,
+                amountEgp: seedState.settings.defaultProviderFeeEgp,
+                updatedAt: nowTs,
+                updatedBy: authz.actorId,
+              });
+            }
+            if (!cA.exists) {
+              tx.set(commRef, {
+                id: 'fee_customer_activity_default_all_products_and_goods',
+                side: 'CUSTOMER',
+                scope: 'ACTIVITY_DEFAULT',
+                categoryId: null,
+                activityType: 'PRODUCTS_AND_GOODS',
+                amountEgp: seedState.settings.defaultCommercialFeeEgp,
+                updatedAt: nowTs,
+                updatedBy: authz.actorId,
+              });
+            }
+          }
+
+          // Atomically delete/clean up orphaned fee_configs targeting this categoryId
+          let cleanedOrphanFees = 0;
+          for (let i = 0; i < orphanFeeRefs.length; i += 1) {
+            const feeSnap = orphanFeeSnaps[i];
+            const feeData = feeSnap.exists ? feeSnap.data() : undefined;
+            if (
+              feeSnap.exists &&
+              feeData &&
+              !feeData.deleted &&
+              feeData.categoryId === categoryId &&
+              (feeData.scope === 'CATEGORY_OVERRIDE' || feeData.scope === 'PARENT_OVERRIDE')
+            ) {
+              cleanedOrphanFees += 1;
+              if (typeof tx.delete === 'function') {
+                tx.delete(orphanFeeRefs[i]);
+              } else {
+                tx.set(
+                  orphanFeeRefs[i],
+                  { ...feeData, deleted: true, updatedAt: nowTs, updatedBy: authz.actorId },
+                  { merge: true }
+                );
+              }
+            }
+          }
+
           const nextDeletedIds = Array.from(new Set([...deletedIds, categoryId]));
           tx.set(
             tombRef,
@@ -5431,7 +5574,10 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             action: 'CATEGORY_DELETED',
             targetType: 'CATEGORY',
             targetId: categoryId,
-            summary: `Permanently deleted unreferenced category ${categoryId}.`,
+            summary:
+              cleanedOrphanFees > 0
+                ? `Permanently deleted unreferenced category ${categoryId} and cleaned ${cleanedOrphanFees} orphaned fee config(s).`
+                : `Permanently deleted unreferenced category ${categoryId}.`,
             createdAt: nowTs,
           });
 

@@ -1976,3 +1976,130 @@ test('Client Helper Test 28: accountDeletionClient validates bilingual phrases, 
     assert.equal(parsed503.persistenceUnavailable, true);
   }
 });
+
+// ============================================================================
+// BUG-02 & EDGE-01 Regression: RECOVERED shortfalls & canonical forfeit fields
+// ============================================================================
+test('BUG-02: RECOVERED shortfall with 0 outstanding allows deletion, while positive/invalid amounts or open statuses fail closed', async () => {
+  const db = new IndexValidatingFirestoreEngine();
+  seedCustomer(db, 'cust_bug02', { bookBalance: 65 });
+
+  // 1. RECOVERED with positive outstandingAmountEgp still blocks
+  db.seed('reversal_shortfalls/sf_bug02', {
+    id: 'sf_bug02',
+    userId: 'cust_bug02',
+    status: 'RECOVERED',
+    outstandingAmountEgp: 15,
+    shortfallAmountEgp: 0,
+    createdAt: new Date(BASE_NOW_MS),
+  });
+
+  const authSpy = createAuthSpy();
+  const storageSpy = createStorageSpy();
+  const service = new FirestoreAccountDeletionService({
+    db,
+    authClient: authSpy,
+    storageClient: storageSpy,
+    nowProvider: () => new Date(BASE_NOW_MS),
+  });
+
+  const actor = makeFreshActor('cust_bug02', BASE_NOW_MS);
+  const posCheck = await service.getDeletionStatus({ actor });
+  assert.ok(posCheck.ok);
+  assert.ok(
+    posCheck.data.blockers.some((b) => b.code === 'ACTIVE_REFUND_OR_SETTLEMENT'),
+    'RECOVERED shortfall with positive outstandingAmountEgp must block'
+  );
+
+  // 2. RECOVERED with invalid/non-finite outstandingAmountEgp fails closed
+  db.seed('reversal_shortfalls/sf_bug02', {
+    id: 'sf_bug02',
+    userId: 'cust_bug02',
+    status: 'RECOVERED',
+    outstandingAmountEgp: 'corrupt',
+    shortfallAmountEgp: 0,
+    createdAt: new Date(BASE_NOW_MS),
+  });
+  const badCheck = await service.getDeletionStatus({ actor });
+  assert.ok(badCheck.ok);
+  assert.ok(
+    badCheck.data.blockers.some((b) => b.code === 'ACTIVE_REFUND_OR_SETTLEMENT'),
+    'Non-finite/invalid outstandingAmountEgp must fail closed'
+  );
+
+  // 3. Legacy RECOVERED with undefined outstandingAmountEgp and positive shortfallAmountEgp blocks
+  db.seed('reversal_shortfalls/sf_bug02', {
+    id: 'sf_bug02',
+    userId: 'cust_bug02',
+    status: 'RECOVERED',
+    shortfallAmountEgp: 25,
+    createdAt: new Date(BASE_NOW_MS),
+  });
+  const legacyPosCheck = await service.getDeletionStatus({ actor });
+  assert.ok(legacyPosCheck.ok);
+  assert.ok(
+    legacyPosCheck.data.blockers.some((b) => b.code === 'ACTIVE_REFUND_OR_SETTLEMENT'),
+    'Legacy positive shortfallAmountEgp must block'
+  );
+
+  // 4. OPEN_SHORTFALL / PARTIALLY_RECOVERED with 0 amount still blocks
+  db.seed('reversal_shortfalls/sf_bug02', {
+    id: 'sf_bug02',
+    userId: 'cust_bug02',
+    status: 'PARTIALLY_RECOVERED',
+    outstandingAmountEgp: 0,
+    shortfallAmountEgp: 0,
+    createdAt: new Date(BASE_NOW_MS),
+  });
+  const openStatusCheck = await service.getDeletionStatus({ actor });
+  assert.ok(openStatusCheck.ok);
+  assert.ok(
+    openStatusCheck.data.blockers.some((b) => b.code === 'ACTIVE_REFUND_OR_SETTLEMENT'),
+    'Non-closed status must block even if amount is 0'
+  );
+
+  // 5. RECOVERED with outstandingAmountEgp === 0 (and shortfallAmountEgp === 0) unblocks deletion
+  db.seed('reversal_shortfalls/sf_bug02', {
+    id: 'sf_bug02',
+    userId: 'cust_bug02',
+    status: 'RECOVERED',
+    outstandingAmountEgp: 0,
+    shortfallAmountEgp: 0,
+    createdAt: new Date(BASE_NOW_MS),
+  });
+  const clearCheck = await service.getDeletionStatus({ actor });
+  assert.ok(clearCheck.ok);
+  assert.equal(
+    clearCheck.data.blockers.some((b) => b.code === 'ACTIVE_REFUND_OR_SETTLEMENT'),
+    false,
+    'Settled RECOVERED shortfall with 0 outstanding must NOT block account deletion'
+  );
+
+  // 6. Full execution succeeds and writes canonical ownerId, amount, and note on ACCOUNT_DELETION_FORFEIT
+  const req = await service.requestAccountDeletion({
+    actor,
+    confirmationPhrase: ACCOUNT_DELETION_CONFIRMATION_PHRASE_EN,
+    acknowledgeForfeiture: true,
+  });
+  assert.ok(req.ok);
+  const done = await service.executeDeletionRequest({
+    requestId: req.data.request.id,
+    workerId: 'worker_bug02',
+    nowIso: AFTER_30_DAYS_ISO,
+  });
+  assert.equal(done.outcome, 'COMPLETED');
+  const forfeitId = done.request?.forfeitLedgerEntryId;
+  assert.ok(forfeitId, 'Expected forfeitLedgerEntryId to be recorded for positive wallet balance');
+  const forfeitDoc = db.readRaw(`wallets/cust_bug02/ledgers/${forfeitId}`);
+  assert.ok(forfeitDoc);
+  assert.equal(forfeitDoc.entryType, 'ACCOUNT_DELETION_FORFEIT');
+  assert.equal(forfeitDoc.ownerId, 'cust_bug02');
+  assert.equal(forfeitDoc.userId, 'cust_bug02');
+  assert.equal(forfeitDoc.amount, -65);
+  assert.equal(forfeitDoc.amountEgp, -65);
+  assert.equal(forfeitDoc.note, forfeitDoc.noteEn);
+  assert.ok(
+    String(forfeitDoc.note).includes('Final balance closure forfeit (65 EGP) upon permanent account deletion')
+  );
+});
+

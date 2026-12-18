@@ -218,8 +218,8 @@ export function createInitialMarketplaceState(nowIso: string = new Date().toISOS
     settings: {
       jobOpenWindowMinutes: 15,
       maxOpenWindowMinutes: 1440,
-      communicationWindowHours: 48,
-      minTopUpEgp: 20,
+      communicationWindowHours: 24,
+      minTopUpEgp: 5,
       chatRateLimitPerMinute: 12,
       broadcastFanoutLimit: 50,
       defaultCustomerFeeEgp: 20,

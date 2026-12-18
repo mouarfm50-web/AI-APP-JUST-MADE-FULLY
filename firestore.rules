@@ -404,33 +404,11 @@ service cloud.firestore {
     }
 
     match /categories/{categoryId} {
-      function isValidServiceCategory(d) {
-        return d.keys().hasAll(['id', 'nameAr', 'nameEn', 'activityApplicability', 'isActive', 'updatedAt']) &&
-          d.keys().hasOnly(['id', 'slug', 'nameAr', 'nameEn', 'parentId', 'activityApplicability', 'isActive', 'openWindowMinutes', 'noticeAr', 'noticeEn', 'updatedAt']) &&
-          isValidId(d.id) &&
-          (!('slug' in d) || (d.slug is string && d.slug.size() <= 128)) &&
-          d.nameAr is string && d.nameAr.size() >= 1 && d.nameAr.size() <= 120 &&
-          d.nameEn is string && d.nameEn.size() >= 1 && d.nameEn.size() <= 120 &&
-          (!('parentId' in d) || d.parentId == null || (d.parentId is string && d.parentId.size() <= 128)) &&
-          d.activityApplicability in ['SERVICES', 'PRODUCTS_AND_GOODS', 'BOTH'] &&
-          d.isActive is bool &&
-          (!('openWindowMinutes' in d) || d.openWindowMinutes == null || (d.openWindowMinutes is number && d.openWindowMinutes >= 1 && d.openWindowMinutes <= 1440)) &&
-          (!('noticeAr' in d) || d.noticeAr == null || (d.noticeAr is string && d.noticeAr.size() <= 500)) &&
-          (!('noticeEn' in d) || d.noticeEn == null || (d.noticeEn is string && d.noticeEn.size() <= 500)) &&
-          d.updatedAt is timestamp;
-      }
-
+      // SECURITY (SEC-01): Categories are mutated exclusively by trusted backend routes via Admin SDK
+      // so category deletion locks, tombstones, hierarchy validation, and audit trails cannot be bypassed.
       allow get: if isValidId(categoryId) && isSignedIn();
       allow list: if isSignedIn() && (resource.data.isActive == true || isFullAdmin());
-      allow create: if isValidId(categoryId) && isFullAdmin() && isValidServiceCategory(request.resource.data) &&
-        request.resource.data.id == categoryId && request.resource.data.updatedAt == request.time;
-      allow update: if isValidId(categoryId) && isFullAdmin() && isValidServiceCategory(request.resource.data) &&
-        request.resource.data.id == resource.data.id &&
-        request.resource.data.updatedAt == request.time &&
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'slug', 'nameAr', 'nameEn', 'parentId', 'activityApplicability', 'isActive', 'openWindowMinutes', 'noticeAr', 'noticeEn', 'updatedAt'
-        ]);
-      allow delete: if false;
+      allow create, update, delete: if false;
     }
 
     match /jobs/{jobId} {
@@ -552,10 +530,10 @@ service cloud.firestore {
         function isCommunicationWindowOpen() {
           let m = get(/databases/$(database)/documents/matches/$(matchId)).data;
           return ('communicationExpiresAt' in m && m.communicationExpiresAt is timestamp)
-            ? request.time <= m.communicationExpiresAt
+            ? request.time < m.communicationExpiresAt
             : (m.communicationWindowHours is int
-                ? request.time <= m.createdAt + duration.value(m.communicationWindowHours, 'h')
-                : request.time <= m.createdAt + duration.value(24, 'h'));
+                ? request.time < m.createdAt + duration.value(m.communicationWindowHours, 'h')
+                : request.time < m.createdAt + duration.value(24, 'h'));
         }
 
         function isValidChatMessage(d) {

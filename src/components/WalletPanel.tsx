@@ -307,6 +307,27 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
       ? paymobConfig.maxTopUpEgp
       : 50000;
 
+  useEffect(() => {
+    setAmountInput((prev) => {
+      const parsed = Number(prev);
+      if (!Number.isFinite(parsed) || parsed < effectiveMinTopUpEgp) {
+        return String(effectiveMinTopUpEgp);
+      }
+      if (parsed > effectiveMaxTopUpEgp) {
+        return String(effectiveMaxTopUpEgp);
+      }
+      return prev;
+    });
+  }, [effectiveMinTopUpEgp, effectiveMaxTopUpEgp]);
+
+  const eligibleTopUpPresets = useMemo(
+    () =>
+      QUICK_TOPUP_PRESETS_EGP.filter(
+        (preset) => preset >= effectiveMinTopUpEgp && preset <= effectiveMaxTopUpEgp
+      ),
+    [effectiveMinTopUpEgp, effectiveMaxTopUpEgp]
+  );
+
   const userLedgers = useMemo(() => {
     const res = [];
     for (const l of state.ledgers) {
@@ -784,27 +805,29 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
                   />
                 </div>
 
-                <div className="flex flex-wrap gap-2">
-                  {QUICK_TOPUP_PRESETS_EGP.map((preset) => (
-                    <button
-                      key={preset}
-                      type="button"
-                      data-testid={`topup-preset-${preset}`}
-                      disabled={accountStatus !== 'ACTIVE' || paymobBusy}
-                      onClick={() => {
-                        setAmountInput(String(preset));
-                        setFormError(null);
-                      }}
-                      className={`min-h-[36px] px-3 py-1.5 text-xs font-mono-num font-semibold border rounded-lg disabled:opacity-40 whitespace-nowrap shrink-0 ${
-                        amountInput === String(preset)
-                          ? 'border-[#0F766E] bg-teal-50/70 text-[#0F766E]'
-                          : 'border-stone-200 text-stone-700 hover:border-[#0F766E] hover:text-[#0F766E]'
-                      }`}
-                    >
-                      +{preset} {isAr ? 'ج.م' : 'EGP'}
-                    </button>
-                  ))}
-                </div>
+                {eligibleTopUpPresets.length > 0 && (
+                  <div className="flex flex-wrap gap-2">
+                    {eligibleTopUpPresets.map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        data-testid={`topup-preset-${preset}`}
+                        disabled={accountStatus !== 'ACTIVE' || paymobBusy}
+                        onClick={() => {
+                          setAmountInput(String(preset));
+                          setFormError(null);
+                        }}
+                        className={`min-h-[36px] px-3 py-1.5 text-xs font-mono-num font-semibold border rounded-lg disabled:opacity-40 whitespace-nowrap shrink-0 ${
+                          amountInput === String(preset)
+                            ? 'border-[#0F766E] bg-teal-50/70 text-[#0F766E]'
+                            : 'border-stone-200 text-stone-700 hover:border-[#0F766E] hover:text-[#0F766E]'
+                        }`}
+                      >
+                        +{preset} {isAr ? 'ج.م' : 'EGP'}
+                      </button>
+                    ))}
+                  </div>
+                )}
 
                 {paymentRail === 'PAYMOB_SANDBOX' && isViewingDemoPersonaWhileSignedIn && (
                   <div

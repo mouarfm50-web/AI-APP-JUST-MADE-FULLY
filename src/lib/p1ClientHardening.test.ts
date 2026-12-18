@@ -1161,7 +1161,7 @@ test('Phase 3 Closure: executeCloudSinglePromoGrant updates only on server ok, s
   assert.equal(staleError, 0);
 });
 
-test('AdminWorkspace Paymob gateway config renders clear bilingual Min/Max Top-up labels and syncs with global minTopUpEgp (default 20)', () => {
+test('AdminWorkspace Paymob gateway config renders clear bilingual Min/Max Top-up labels and syncs with global minTopUpEgp (default 5)', () => {
   const adminWorkspacePath = path.resolve(process.cwd(), 'src/components/AdminWorkspace.tsx');
   const source = fs.readFileSync(adminWorkspacePath, 'utf8');
 
@@ -1173,11 +1173,11 @@ test('AdminWorkspace Paymob gateway config renders clear bilingual Min/Max Top-u
   assert.ok(source.includes("الحد الأقصى للشحن (ج.م)"));
   assert.ok(source.includes("Max Top-up (EGP)"));
 
-  // 2. No hardcoded 50 default/fallback on payCfgMinTopUp; uses authoritative global minTopUpEgp ?? 20
+  // 2. No hardcoded 50 default/fallback on payCfgMinTopUp; uses authoritative global minTopUpEgp ?? 5
   assert.equal(source.includes("setPayCfgMinTopUp] = useState('50')"), false);
   assert.equal(source.includes('payCfgRes.config.minTopUpEgp ?? 50'), false);
   assert.ok(
-    source.includes('cloudOverview?.settings?.minTopUpEgp ?? state.settings.minTopUpEgp ?? 20')
+    source.includes('cloudOverview?.settings?.minTopUpEgp ?? state.settings.minTopUpEgp ?? 5')
   );
   assert.ok(source.includes('setPayCfgMinTopUp(String(authoritativeMinTopUpEgp))'));
   assert.ok(source.includes('...(minChanged ? { minTopUpEgp: parsedMin } : {})'));

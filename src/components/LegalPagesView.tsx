@@ -92,8 +92,8 @@ export const PlatformExplainerCard: React.FC<PlatformExplainerCardProps> = ({
           </p>
           <p>
             {isAr
-              ? 'تربط المنصة العملاء بمقدمي الخدمة والمندوبين المستقلين. الاتفاق على قيمة التنفيذ أو المشتريات والدفع عند الاستلام يتم مباشرة بين الطرفين.'
-              : 'Sanayee connects customers with independent technicians, shops, and couriers. Service pricing, purchases, and cash settlement happen directly between both parties.'}
+              ? 'تربط المنصة العملاء بمقدمي الخدمة والمندوبين المستقلين. الاتفاق على قيمة التنفيذ أو توصيل المشاوير القريبة وثمن المشتريات والدفع عند الاستلام يتم مباشرة بين الطرفين.'
+              : 'Sanayee connects customers with independent technicians, shops, and couriers. Service pricing, nearby delivery fees, item purchases, and cash-on-delivery settlement are agreed directly between both parties.'}
           </p>
         </div>
 
@@ -103,8 +103,8 @@ export const PlatformExplainerCard: React.FC<PlatformExplainerCardProps> = ({
           </p>
           <p>
             {isAr
-              ? 'يُحجز رسم المطابقة (حسب التخصص أو القاعدة العامة) عند النشر ولا يُخصم إلا عند قبول أول مقدم خدمة مؤهل. رصيد المحفظة تشغيلي غير قابل للسحب.'
-              : 'The category or default match fee is reserved on publish and charged only when a qualified provider accepts first. Wallet credits are non-withdrawable operational funds.'}
+              ? 'يُحجز رسم المطابقة لتأكيد جدية الطلب وتغطية تكاليف تشغيل المنصة وربحها عند النشر ولا يُخصم إلا عند قبول أول مقدم خدمة مؤهل. رصيد المحفظة تشغيلي غير قابل للسحب النقدي.'
+              : 'Match fees confirm request seriousness and cover platform operating costs and profit; they are reserved on publish and charged only when a qualified provider accepts first. Wallet credits are non-withdrawable operational funds.'}
           </p>
         </div>
 
@@ -239,8 +239,13 @@ export const LegalPagesView: React.FC<LegalPagesViewProps> = ({
             </h2>
             <p>
               {isAr
-                ? 'تعمل منصة «سوق الصنايعية» كوسيط تقني يربط بين العملاء الباحثين عن خدمات أو قطع غيار أو توصيل مشاوير قريبة وبين مقدمي الخدمة والمحال والمندوبين المستقلين. لا توظف المنصة مقدمي الخدمة ولا تنفذ الأعمال بنفسها ولا تتدخل في تسعير التنفيذ أو ثمن المشتريات، كما يُتفق على التنفيذ والدفع (مثل الدفع عند الاستلام مع الفاتورة) مباشرة بين العميل ومقدم الخدمة.'
-                : 'Sanayee operates strictly as a technology intermediary connecting customers seeking repairs, spare parts, or nearby errands with independent technicians, shops, and couriers. Sanayee does not employ providers, execute work directly, or process service payments; service pricing, item costs, and cash-on-delivery settlement are agreed directly between the customer and independent provider.'}
+                ? 'تعمل منصة «سوق الصنايعية» كوسيط تقني يربط بين العملاء الباحثين عن خدمات أو قطع غيار أو توصيل مشاوير قريبة وبين مقدمي الخدمة والمحال والمندوبين المستقلين. لا توظف المنصة مقدمي الخدمة ولا تنفذ الأعمال بنفسها ولا تتدخل في تسعير التنفيذ أو ثمن المشتريات، كما يُتفق على التنفيذ والدفع مباشرة بين العميل ومقدم الخدمة.'
+                : 'Sanayee operates strictly as a technology intermediary connecting customers seeking repairs, spare parts, or nearby errands with independent technicians, shops, and couriers. Sanayee does not employ providers, execute work directly, or process service payments; service pricing, item costs, and settlement are agreed directly between the customer and independent provider.'}
+            </p>
+            <p>
+              {isAr
+                ? 'تنويه خاص بتوصيل المشاوير والطلبات القريبة (مشي): أي أجر توصيل مقترح يظهر داخل التخصص (مثل 20 ج.م، بخلاف ثمن المشتريات) هو قيمة استرشادية فقط يتم الاتفاق عليها مباشرة مع المندوب المستقل. لا تتداول المنصة ولا تضمن أموال شراء الطلبات أو السلع، ويُنصح دوماً بالدفع عند الاستلام مع استلام الفاتورة.'
+                : 'Nearby Errands & Walking Delivery Notice: Any suggested delivery fee shown in this category (e.g., 20 EGP, excluding item cost) is advisory only and is agreed directly with the independent courier. Sanayee does not handle, hold, or guarantee item-purchase funds; cash on delivery with a receipt is strongly recommended.'}
             </p>
           </section>
 
@@ -250,8 +255,8 @@ export const LegalPagesView: React.FC<LegalPagesViewProps> = ({
             </h2>
             <p>
               {isAr
-                ? 'تفرض المنصة رسوم مطابقة تشغيلية لتأكيد جدية الطلب وتغطية تكاليف الربط، وتُحدَّد قيمتها حسب التخصص أو الإعدادات العامة وقت نشر الطلب. عند نشر العميل لطلبه، يُحجز صافي رسوم المطابقة مؤقتاً من محفظته ولا يُخصم نهائياً إلا عند قبول أول مقدم خدمة مؤهل. إذا أُلغي الطلب قبل المطابقة أو انتهت نافذته دون قبول، يُفك الحجز المالي تلقائياً بالكامل بدون خصم. كما قد تُطبَّق هدايا المطابقة المجانية المؤقتة الممنوحة من الإدارة تلقائياً متى كانت سارية.'
-                : 'Sanayee charges operational match fees to ensure request seriousness and cover platform matching costs, locked transparently from the active category or default fee rule at publish time. Publishing reserves the customer’s net fee temporarily and charges it only when the first qualified provider accepts. Canceling an open request before matching or expiring unmatched releases the full hold at 0 EGP cost. Valid admin-granted free-match gift credits apply automatically when available.'}
+                ? 'تفرض المنصة رسوم مطابقة تشغيلية لتأكيد جدية الطلب وتغطية تكاليف تشغيل المنصة وربحها، وتُحدَّد قيمتها حسب التخصص أو الإعدادات العامة وقت نشر الطلب. عند نشر العميل لطلبه، يُحجز صافي رسوم المطابقة مؤقتاً من محفظته ولا يُخصم نهائياً إلا عند قبول أول مقدم خدمة مؤهل. إذا أُلغي الطلب قبل المطابقة أو انتهت نافذته دون قبول، يُفك الحجز المالي تلقائياً بالكامل بدون خصم. كما قد تُطبَّق هدايا المطابقة المجانية المؤقتة الممنوحة من الإدارة تلقائياً متى كانت سارية.'
+                : 'Sanayee charges operational match fees to confirm request seriousness and cover platform operating costs and profit, locked transparently from the active category or default fee rule at publish time. Publishing reserves the customer’s net fee temporarily and charges it only when the first qualified provider accepts. Canceling an open request before matching or expiring unmatched releases the full hold at 0 EGP cost. Valid admin-granted free-match gift credits apply automatically when available.'}
             </p>
           </section>
 
@@ -261,8 +266,8 @@ export const LegalPagesView: React.FC<LegalPagesViewProps> = ({
             </h2>
             <p>
               {isAr
-                ? 'رصيد المحفظة التشغيلية مخصص حصرياً لتغطية رسوم المطابقة داخل المنصة وهو رصيد تشغيلي غير قابل للسحب النقدي. يتم الشحن الإلكتروني عبر بوابة Paymob المستضافة، ولا يُضاف الرصيد إلا بعد التحقق الرسمي من الخادم. في حال حدوث استرجاع بنكي أو إلغاء عملية شحن ناجحة (Refund/Reversal)، يخصم الخادم القيمة المسترجعة من المحفظة ويُسجل أي عجز غير مغطى كالتزام مستحق يُحصَّل تلقائياً من الشحنات اللاحقة.'
-                : 'Wallet credits are non-withdrawable operational funds usable strictly for platform match fees. Electronic top-ups execute through Paymob’s hosted checkout and are credited only after authoritative server verification. If a settled payment is reversed or refunded by the gateway, the server debits the wallet and records any uncovered shortfall for automatic recovery on subsequent top-ups.'}
+                ? 'رصيد المحفظة التشغيلية مخصص حصرياً لتغطية رسوم المطابقة داخل المنصة، وهو رصيد تشغيلي غير قابل للسحب النقدي وغير قابل للاسترداد النقدي إلا في حالات الخطأ التقني المثبت (مثل الخصم المكرر) أو متى استوجب القانون الساري ذلك. يتم الشحن الإلكتروني عبر بوابة Paymob المستضافة، ولا يُضاف الرصيد إلا بعد التحقق الرسمي من الخادم. في حال حدوث استرجاع بنكي أو إلغاء عملية شحن ناجحة (Refund/Reversal)، يخصم الخادم القيمة المسترجعة من الرصيد المتاح فقط دون المساس بالرصيد المحجوز للطلبات القائمة، ويُسجل أي عجز غير مغطى كسجل عجز مفتوح تتم تسويته إدارياً عبر خصم من الرصيد المتاح لاحقاً أو عبر تسوية خارجية موثقة.'
+                : 'Wallet credits are operational funds usable strictly for platform match fees and are non-withdrawable and non-refundable in cash, except in proven technical duplicate-charge cases or where required by applicable law. Electronic top-ups execute through Paymob’s hosted checkout and are credited only after authoritative server verification. If a settled payment is reversed or refunded by the gateway, the server debits strictly from the user’s available balance without invading reserved funds, and records any uncovered deficit as an open shortfall reconciled administratively via wallet debit from available balance or documented external settlement.'}
             </p>
           </section>
 
@@ -272,8 +277,8 @@ export const LegalPagesView: React.FC<LegalPagesViewProps> = ({
             </h2>
             <p>
               {isAr
-                ? 'عند إتمام المطابقة يُكشف رقم الهاتف للطرفين المتطابقين فقط وتُفتح محادثة مباشرة لفترة محددة وفق إعدادات المنصة (48 ساعة افتراضياً ما لم تُعدّل إدارياً). بعد انتهاء هذه النافذة تُغلق المحادثة وتتحول إلى سجل للقراءة فقط حفاظاً على الخصوصية.'
-                : 'Once matched, participant mobile numbers are disclosed exclusively to the matched parties and in-app chat opens for the configured communication window (48 hours by default unless adjusted by platform administration). Once expired, messaging closes and chat remains read-only.'}
+                ? 'عند إتمام المطابقة يُكشف رقم الهاتف للطرفين المتطابقين فقط وتُفتح محادثة مباشرة لفترة محددة وفق إعدادات المنصة (24 ساعة افتراضياً ما لم تُعدّل إدارياً). بعد انتهاء هذه النافذة تُغلق المحادثة وتتحول إلى سجل للقراءة فقط حفاظاً على الخصوصية.'
+                : 'Once matched, participant mobile numbers are disclosed exclusively to the matched parties and in-app chat opens for the configured communication window (24 hours by default unless adjusted by platform administration). Once expired, messaging closes and chat remains read-only.'}
             </p>
           </section>
 
@@ -344,8 +349,8 @@ export const LegalPagesView: React.FC<LegalPagesViewProps> = ({
             </h2>
             <p>
               {isAr
-                ? 'يمكنك طلب حذف حسابك في أي وقت من تبويب «إدارة وحذف الحساب» بعد إعادة التحقق من هويتك عبر Google (بشرط عدم وجود طلبات مفتوحة أو مطابقات قيد نافذة التواصل أو رصيد عجز مفتوح). يدخل الحساب في فترة تعليق وانتظار لمدة 30 يوماً يمكن خلالها استعادته قبل الحذف النهائي، وبانتهائها يتم حذف ملف المصادقة وصور التوثيق والبيانات الشخصية نهائياً.'
-                : 'You can request account deletion anytime from the "Account & Deletion" tab after fresh Google re-authentication (provided there are no active open requests, active match communication windows, or open reversal shortfalls). Deletion enters a 30-day pending grace window allowing reactivation before permanent execution removes your auth profile, KYC media, and personal identifiers.'}
+                ? 'يمكنك طلب حذف حسابك في أي وقت من تبويب «إدارة وحذف الحساب» بعد إعادة التحقق الفوري من هويتك عبر Google. عند تقديم الطلب تُلغى تلقائياً طلباتك المفتوحة أو المسودات غير المتطابقة ويُفك حجز رسومها تلقائياً، ويدخل الحساب فترة سماح وانتظار لمدة 30 يوماً يمكنك خلالها استعادته قبل التنفيذ النهائي. وإذا بقيت التزامات متطابقة نشطة أو نوافذ محادثة مفتوحة، أو معاملات Paymob معلّقة، أو سجلات عجز/مطابقة مالية مفتوحة، أو نزاعات/شكاوى مفتوحة، أو ملكية المؤسس الوحيد دون نقلها، يتوقف التنفيذ النهائي مؤقتاً في حالة محجوزة (DELETION_BLOCKED) حتى زوال هذه العوائق، ثم تُحذف بيانات المصادقة وصور التوثيق والمعرّفات الشخصية نهائياً مع الاحتفاظ بسجلات الدفتر المالي والرقابة.'
+                : 'You can request account deletion anytime from the "Account & Deletion" tab after fresh Google re-authentication. Upon request, unmatched open or draft requests are automatically canceled and their fee holds released, and the account enters a 30-day pending grace period during which you may reactivate it. Final execution pauses in a blocked state (DELETION_BLOCKED) if active matched obligations or open chat windows, pending Paymob transactions, open shortfalls or wallet reconciliations, open disputes, or sole Founder ownership remain unresolved; once cleared, permanent execution removes your auth profile, KYC media, and personal identifiers while preserving financial and audit records.'}
             </p>
           </section>
 

@@ -412,7 +412,7 @@ const ALLOWED_PAYMOB_HOSTS = new Set([
 ]);
 
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
-const MIN_TOPUP_EGP = 20;
+const MIN_TOPUP_EGP = 5;
 const MAX_TOPUP_EGP = 50_000;
 const MIN_HMAC_SECRET_LENGTH = 8;
 

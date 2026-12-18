@@ -454,7 +454,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   const [openWinInput, setOpenWinInput] = useState(String(state.settings.jobOpenWindowMinutes));
   const [maxWinInput, setMaxWinInput] = useState(String(state.settings.maxOpenWindowMinutes));
   const [commWinInput, setCommWinInput] = useState(String(state.settings.communicationWindowHours));
-  const [minTopUpInput, setMinTopUpInput] = useState(String(state.settings.minTopUpEgp ?? 20));
+  const [minTopUpInput, setMinTopUpInput] = useState(String(state.settings.minTopUpEgp ?? 5));
 
   // AUD-02 & AUD-08: Server-authoritative Cloud Admin state
   const [cloudOverview, setCloudOverview] = useState<ClientAdminOverview | null>(null);
@@ -483,12 +483,12 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   const [ledgerBusy, setLedgerBusy] = useState(false);
 
   const authoritativeMinTopUpEgp =
-    cloudOverview?.settings?.minTopUpEgp ?? state.settings.minTopUpEgp ?? 20;
+    cloudOverview?.settings?.minTopUpEgp ?? state.settings.minTopUpEgp ?? 5;
 
   const [payCfgCardEnabled, setPayCfgCardEnabled] = useState(true);
   const [payCfgWalletEnabled, setPayCfgWalletEnabled] = useState(true);
   const [payCfgMinTopUp, setPayCfgMinTopUp] = useState(() =>
-    String(state.settings.minTopUpEgp ?? 20)
+    String(state.settings.minTopUpEgp ?? 5)
   );
   const [payCfgMaxTopUp, setPayCfgMaxTopUp] = useState('50000');
   const [payCfgBusy, setPayCfgBusy] = useState(false);
@@ -577,7 +577,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
           const syncedMinTopUp =
             overviewRes.ok && Number.isFinite(overviewRes.settings?.minTopUpEgp)
               ? overviewRes.settings.minTopUpEgp
-              : payCfgRes.config.minTopUpEgp ?? state.settings.minTopUpEgp ?? 20;
+              : payCfgRes.config.minTopUpEgp ?? state.settings.minTopUpEgp ?? 5;
           setPayCfgMinTopUp(String(syncedMinTopUp));
           setPayCfgMaxTopUp(String(payCfgRes.config.maxTopUpEgp ?? 50000));
         }

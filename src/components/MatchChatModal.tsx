@@ -286,8 +286,8 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
                   ? 'الحساب معلق — المحادثة متاحة للقراءة فقط.'
                   : 'Account suspended — chat is read-only.'
                 : isAr
-                ? 'انتهت نافذة المحادثة (24 ساعة) — المحادثة متاحة للقراءة والتقييم فقط.'
-                : 'The 24-hour chat window has ended — this conversation is now read-only for review and rating.'}
+                ? 'انتهت نافذة المحادثة — المحادثة متاحة للقراءة والتقييم فقط.'
+                : 'The chat window has ended — this conversation is now read-only for review and rating.'}
             </div>
           )}
           <div className="flex items-center gap-2">

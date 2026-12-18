@@ -260,15 +260,57 @@ export function formatLedgerDescription(
     };
   }
 
-  // 8. Account deletion forfeit
-  if (/^Account deletion(?: balance)? forfeit$/i.test(primaryRaw)) {
+  // 8. Admin wallet adjustment (<signedAmount> EGP)
+  const adminWalletAdj = primaryRaw.match(
+    /^Admin wallet adjustment\s*\(([+-]?[\d.,]+\s*EGP)\)$/i
+  );
+  if (adminWalletAdj) {
     return {
-      title: isAr ? 'تسوية إغلاق رصيد عند حذف الحساب' : 'Account deletion balance settlement',
+      title: isAr ? 'تعديل إداري لرصيد المحفظة' : 'Admin wallet adjustment',
       details: dedupeDetails([...buildBaseDetails(entry)]),
     };
   }
 
-  // 9. Safe fallback: preserve unknown/custom notes verbatim (localized when available)
+  // 9. Admin TOP_UP / ADMIN_ADJUSTMENT / TECHNICAL_REFUND ledger entry (<signedAmount> EGP)
+  const adminLedgerEntry = primaryRaw.match(
+    /^Admin\s+(TOP_UP|ADMIN_ADJUSTMENT|TECHNICAL_REFUND)\s+ledger entry\s*\(([+-]?[\d.,]+\s*EGP)\)$/i
+  );
+  if (adminLedgerEntry) {
+    const kind = adminLedgerEntry[1].toUpperCase();
+    const title =
+      kind === 'TOP_UP'
+        ? isAr
+          ? 'قيد شحن إداري للمحفظة'
+          : 'Admin wallet top-up entry'
+        : kind === 'TECHNICAL_REFUND'
+        ? isAr
+          ? 'استرداد تقني إداري للمحفظة'
+          : 'Admin technical refund'
+        : isAr
+        ? 'تعديل إداري لرصيد المحفظة'
+        : 'Admin wallet adjustment';
+    return {
+      title,
+      details: dedupeDetails([...buildBaseDetails(entry)]),
+    };
+  }
+
+  // 10. Account deletion forfeit (short or full backend template)
+  if (
+    /^Account deletion(?: balance)? forfeit$/i.test(primaryRaw) ||
+    /^Final balance closure forfeit\s*\([\d.,]+\s*EGP\)\s*upon permanent account deletion$/i.test(
+      primaryRaw
+    )
+  ) {
+    return {
+      title: isAr
+        ? 'تسوية إغلاق الرصيد المتبقي عند حذف الحساب نهائياً'
+        : 'Final balance closure settlement upon permanent account deletion',
+      details: dedupeDetails([...buildBaseDetails(entry)]),
+    };
+  }
+
+  // 11. Safe fallback: preserve unknown/custom notes verbatim (localized when available)
   const fallbackText = isAr ? rawAr || rawEn : rawEn || rawAr;
   return {
     title: fallbackText || labelLedgerType(entry.entryType, locale),

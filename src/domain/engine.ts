@@ -12,6 +12,7 @@ import {
 import { computeGeoFields } from './geohash.ts';
 import {
   countCategoryReferencesInState,
+  countOperationalCategoryBlockers,
   generateUniqueCategoryId,
   isJobActivityAllowedForCategory,
   normalizeCategoryNotice,
@@ -2859,19 +2860,22 @@ export function adminDeleteOrDeactivateCategory(
   }
 
   const references = countCategoryReferencesInState(state, cat.id);
-  if (params.mode === 'delete' && references.total > 0) {
+  const operationalBlockers = countOperationalCategoryBlockers(references);
+  if (params.mode === 'delete' && operationalBlockers > 0) {
     return {
       ok: false,
       code: 'CATEGORY_HAS_REFERENCES',
-      messageAr: `لا يمكن حذف هذا التخصص نهائياً لوجود ${references.total} ارتباط نشط أو تاريخي به؛ يمكنك إيقافه/أرشفته بدلاً من ذلك.`,
-      messageEn: `Cannot permanently delete category because ${references.total} references exist; deactivate/archive it instead.`,
+      messageAr: `لا يمكن حذف هذا التخصص نهائياً لوجود ${operationalBlockers} ارتباط نشط أو تاريخي به؛ يمكنك إيقافه/أرشفته بدلاً من ذلك.`,
+      messageEn: `Cannot permanently delete category because ${operationalBlockers} operational references exist; deactivate/archive it instead.`,
     };
   }
 
   if (params.mode === 'delete') {
+    const cleanedFeeCount = state.feeConfigs.filter((f) => f.categoryId === cat.id).length;
     const nextState: MarketplaceState = {
       ...state,
       categories: state.categories.filter((c) => c.id !== cat.id),
+      feeConfigs: state.feeConfigs.filter((f) => f.categoryId !== cat.id),
       auditLogs: appendAudit(
         state,
         {
@@ -2880,8 +2884,14 @@ export function adminDeleteOrDeactivateCategory(
           action: 'CATEGORY_HARD_DELETED',
           targetType: 'CATEGORY',
           targetId: cat.id,
-          summaryAr: `حذف التخصص نهائياً: ${cat.nameAr} (بدون أي ارتباطات)`,
-          summaryEn: `Permanently deleted unreferenced category ${cat.nameEn}`,
+          summaryAr:
+            cleanedFeeCount > 0
+              ? `حذف التخصص نهائياً: ${cat.nameAr} مع تنظيف ${cleanedFeeCount} قاعدة رسوم مخصصة مرتبطة به`
+              : `حذف التخصص نهائياً: ${cat.nameAr} (بدون أي ارتباطات)`,
+          summaryEn:
+            cleanedFeeCount > 0
+              ? `Permanently deleted unreferenced category ${cat.nameEn} and cleaned ${cleanedFeeCount} orphaned fee rule(s)`
+              : `Permanently deleted unreferenced category ${cat.nameEn}`,
         },
         nowIso
       ),

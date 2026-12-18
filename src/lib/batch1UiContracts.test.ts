@@ -25,6 +25,8 @@ test('WalletPanel enforces cleaned main view, [5,10,20,50] presets, default 20, 
 
   assert.ok(walletSrc.includes('const QUICK_TOPUP_PRESETS_EGP = [5, 10, 20, 50] as const;'));
   assert.ok(walletSrc.includes("useState<string>('20')"));
+  assert.ok(walletSrc.includes('eligibleTopUpPresets'));
+  assert.ok(walletSrc.includes('preset >= effectiveMinTopUpEgp && preset <= effectiveMaxTopUpEgp'));
   assert.ok(walletSrc.includes('displayedReservedEgp > 0'));
   assert.ok(walletSrc.includes('wallet-tab-main'));
   assert.ok(walletSrc.includes('wallet-tab-records'));
@@ -40,20 +42,22 @@ test('WalletPanel enforces cleaned main view, [5,10,20,50] presets, default 20, 
   assert.equal(walletSrc.includes('توقيع'), false);
 });
 
-test('MatchChatModal, CustomerWorkspace, and ProviderWorkspace share 24h read-only copy and expired-chat button states', () => {
+test('MatchChatModal, CustomerWorkspace, and ProviderWorkspace share duration-neutral read-only copy and expired-chat button states', () => {
   const chatSrc = readSource('src/components/MatchChatModal.tsx');
   const custSrc = readSource('src/components/CustomerWorkspace.tsx');
   const provSrc = readSource('src/components/ProviderWorkspace.tsx');
 
   assert.ok(chatSrc.includes('isMatchChatExpired'));
   assert.ok(
-    chatSrc.includes('انتهت نافذة المحادثة (24 ساعة) — المحادثة متاحة للقراءة والتقييم فقط.')
+    chatSrc.includes('انتهت نافذة المحادثة — المحادثة متاحة للقراءة والتقييم فقط.')
   );
   assert.ok(
     chatSrc.includes(
-      'The 24-hour chat window has ended — this conversation is now read-only for review and rating.'
+      'The chat window has ended — this conversation is now read-only for review and rating.'
     )
   );
+  assert.equal(chatSrc.includes('(24 ساعة)'), false);
+  assert.equal(chatSrc.includes('24-hour'), false);
 
   for (const src of [custSrc, provSrc]) {
     assert.ok(src.includes('isMatchChatExpired'));
@@ -62,4 +66,15 @@ test('MatchChatModal, CustomerWorkspace, and ProviderWorkspace share 24h read-on
     assert.ok(src.includes('سجل المحادثة والتقييم'));
     assert.ok(src.includes('Chat History & Rating'));
   }
+});
+
+test('Opening the Notifications drawer refreshes server admin messages with sessionGen/uid guard', () => {
+  const appSrc = readSource('src/App.tsx');
+  const btnIdx = appSrc.indexOf('data-testid="topbar-notifications-btn"');
+  assert.ok(btnIdx > 0, 'topbar-notifications-btn must exist in App.tsx');
+  const snippet = appSrc.slice(btnIdx, btnIdx + 600);
+  assert.ok(snippet.includes('setShowNotifications(true)'));
+  assert.ok(snippet.includes('fetchMyAdminMessagesFromServer()'));
+  assert.ok(snippet.includes('isSessionActiveFor(sessionRefs, sessionGen, expectedUid)'));
+  assert.ok(snippet.includes('setCloudAdminMessages(res.data.messages)'));
 });

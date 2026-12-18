@@ -514,7 +514,7 @@ test('P1-10: runScheduledMaintenance paginates expired jobs & promotions with cu
 // 3. AUD-01 + AUD-06: JSON Fail-Closed Routes, Config Defaults & Client HTML Guard
 // =============================================================================
 
-test('AUD-01 & AUD-06: Unmounted /api/me & /api/jobs return JSON 503, unknown /api/* returns JSON 404, /api/marketplace/config returns unified 20/20/15/48 defaults, and client rejects HTML 200', async () => {
+test('AUD-01 & AUD-06: Unmounted /api/me & /api/jobs return JSON 503, unknown /api/* returns JSON 404, /api/marketplace/config returns unified 20/20/15/24/5 defaults, and client rejects HTML 200', async () => {
   const app = createApiApp(new PaymobPaymentService());
 
   await withServer(app, async (baseUrl) => {
@@ -543,7 +543,8 @@ test('AUD-01 & AUD-06: Unmounted /api/me & /api/jobs return JSON 503, unknown /a
     assert.equal(cfgBody.data.settings.defaultCustomerFeeEgp, 20);
     assert.equal(cfgBody.data.settings.defaultProviderFeeEgp, 20);
     assert.equal(cfgBody.data.settings.jobOpenWindowMinutes, 15);
-    assert.equal(cfgBody.data.settings.communicationWindowHours, 48);
+    assert.equal(cfgBody.data.settings.communicationWindowHours, 24);
+    assert.equal(cfgBody.data.settings.minTopUpEgp, 5);
   });
 
   // Frontend clients must fail closed when a proxy/SPA returns HTTP 200 text/html
