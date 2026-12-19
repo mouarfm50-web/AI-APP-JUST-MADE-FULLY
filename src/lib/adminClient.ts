@@ -410,6 +410,7 @@ export function resetFeeExceptionsViaServer(
 export function updatePlatformSettingsViaServer(
   payload: {
     jobOpenWindowMinutes?: number;
+    maxOpenWindowMinutes?: number;
     communicationWindowHours?: number;
     minTopUpEgp?: number;
     defaultCustomerFeeEgp?: number;
@@ -627,6 +628,7 @@ export interface ClientAdminPaymentGatewayConfig {
 export interface ClientAdminOverview {
   settings: {
     jobOpenWindowMinutes: number;
+    maxOpenWindowMinutes?: number;
     communicationWindowHours: number;
     minTopUpEgp: number;
     defaultCustomerFeeEgp: number;

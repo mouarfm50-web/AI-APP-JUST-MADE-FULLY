@@ -1165,6 +1165,9 @@ export class FirestoreJobService {
             const openWindowDefaultRaw = Number(
               settings.jobOpenWindowMinutes ?? DEFAULT_OPEN_WINDOW_MINUTES
             );
+            const maxOpenWindowRaw = Number(
+              settings.maxOpenWindowMinutes ?? seedDefaults.settings.maxOpenWindowMinutes
+            );
             const resolvedPlatformSettings: PlatformSettings = {
               ...seedDefaults.settings,
               jobOpenWindowMinutes:
@@ -1173,6 +1176,12 @@ export class FirestoreJobService {
                 openWindowDefaultRaw <= 1440
                   ? Math.round(openWindowDefaultRaw)
                   : DEFAULT_OPEN_WINDOW_MINUTES,
+              maxOpenWindowMinutes:
+                Number.isFinite(maxOpenWindowRaw) &&
+                maxOpenWindowRaw >= 5 &&
+                maxOpenWindowRaw <= 1440
+                  ? Math.round(maxOpenWindowRaw)
+                  : seedDefaults.settings.maxOpenWindowMinutes,
               defaultCustomerFeeEgp: settingsCustFee,
               defaultProviderFeeEgp: settingsProvFee,
               defaultCommercialFeeEgp: settingsCommercialFee,

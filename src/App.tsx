@@ -4095,6 +4095,7 @@ export default function App() {
                 const reqUid = firebaseUser.uid;
                 void updatePlatformSettingsViaServer({
                   jobOpenWindowMinutes: payload.jobOpenWindowMinutes,
+                  maxOpenWindowMinutes: payload.maxOpenWindowMinutes,
                   communicationWindowHours: payload.communicationWindowHours,
                   minTopUpEgp: payload.minTopUpEgp,
                   defaultCustomerFeeEgp: payload.defaultCustomerFeeEgp,

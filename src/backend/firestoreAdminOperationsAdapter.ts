@@ -88,6 +88,7 @@ import {
   toPiastresStrict,
 } from './reservationRelease.ts';
 import {
+  isDeletionLifecycleStatus,
   normalizeAccountStatus,
   type AccountDeletionSweepSummary,
   type FirestoreAccountDeletionService,
@@ -128,6 +129,7 @@ export interface PersistedPaymentGatewayConfig {
 
 export interface PersistedPlatformSettingsRecord {
   jobOpenWindowMinutes: number;
+  maxOpenWindowMinutes: number;
   communicationWindowHours: number;
   minTopUpEgp: number;
   defaultCustomerFeeEgp: number;
@@ -359,6 +361,7 @@ export interface FirestoreAdminOperationsBackend {
   updatePlatformSettings(params: {
     actor: AdminActorIdentity;
     jobOpenWindowMinutes?: number;
+    maxOpenWindowMinutes?: number;
     communicationWindowHours?: number;
     minTopUpEgp?: number;
     defaultCustomerFeeEgp?: number;
@@ -795,6 +798,7 @@ const DEFAULT_MAX_TOPUP_EGP = 50_000;
 
 const DEFAULT_PLATFORM_SETTINGS: Omit<PersistedPlatformSettingsRecord, 'updatedAt' | 'updatedBy'> = {
   jobOpenWindowMinutes: 15,
+  maxOpenWindowMinutes: 1440,
   communicationWindowHours: 24,
   minTopUpEgp: DEFAULT_MIN_TOPUP_EGP,
   defaultCustomerFeeEgp: 20,
@@ -1102,6 +1106,17 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
               code: 'TARGET_ACCOUNT_NOT_FOUND',
               messageEn: `Target user "${userId}" was not found.`,
               messageAr: 'الحساب المستهدف غير موجود.',
+            };
+          }
+
+          const targetAccountStatus = normalizeAccountStatus(userSnap.data()?.accountStatus);
+          if (isDeletionLifecycleStatus(targetAccountStatus)) {
+            return {
+              ok: false as const,
+              httpStatus: 409,
+              code: 'ACCOUNT_DELETION_LOCKED',
+              messageEn: `Wallet and ledger mutations are blocked because account "${userId}" is in deletion lifecycle state "${targetAccountStatus}".`,
+              messageAr: `لا يمكن تعديل المحفظة أو السجل المالي لأن الحساب في حالة الحذف (${targetAccountStatus}).`,
             };
           }
 
@@ -1661,6 +1676,9 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
           jobOpenWindowMinutes: Math.round(
             Number(current.jobOpenWindowMinutes ?? DEFAULT_PLATFORM_SETTINGS.jobOpenWindowMinutes)
           ),
+          maxOpenWindowMinutes: Math.round(
+            Number(current.maxOpenWindowMinutes ?? DEFAULT_PLATFORM_SETTINGS.maxOpenWindowMinutes)
+          ),
           communicationWindowHours: Math.round(
             Number(
               current.communicationWindowHours ?? DEFAULT_PLATFORM_SETTINGS.communicationWindowHours
@@ -1850,6 +1868,7 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
   async updatePlatformSettings(params: {
     actor: AdminActorIdentity;
     jobOpenWindowMinutes?: number;
+    maxOpenWindowMinutes?: number;
     communicationWindowHours?: number;
     minTopUpEgp?: number;
     defaultCustomerFeeEgp?: number;
@@ -1860,6 +1879,7 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     const nowIso = params.nowIso ?? new Date().toISOString();
     const hasAnyField =
       params.jobOpenWindowMinutes !== undefined ||
+      params.maxOpenWindowMinutes !== undefined ||
       params.communicationWindowHours !== undefined ||
       params.minTopUpEgp !== undefined ||
       params.defaultCustomerFeeEgp !== undefined ||
@@ -1877,20 +1897,21 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     }
 
     const validateRange = (
-      val: number | undefined,
+      val: unknown,
       min: number,
       max: number,
       field: string
     ): string | null => {
       if (val === undefined) return null;
-      if (!Number.isFinite(val) || val < min || val > max) {
-        return `${field} must be between ${min} and ${max}.`;
+      if (typeof val !== 'number' || !Number.isFinite(val) || val < min || val > max) {
+        return `${field} must be a finite number between ${min} and ${max}.`;
       }
       return null;
     };
 
     const validationError =
       validateRange(params.jobOpenWindowMinutes, 5, 1440, 'jobOpenWindowMinutes') ??
+      validateRange(params.maxOpenWindowMinutes, 5, 1440, 'maxOpenWindowMinutes') ??
       validateRange(params.communicationWindowHours, 1, 168, 'communicationWindowHours') ??
       validateRange(params.minTopUpEgp, 1, 50_000, 'minTopUpEgp') ??
       validateRange(params.defaultCustomerFeeEgp, 0, MAX_FEE_AMOUNT_EGP, 'defaultCustomerFeeEgp') ??
@@ -1947,11 +1968,27 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             };
           }
 
+          const nextJobOpenWindow = Math.round(
+            params.jobOpenWindowMinutes ??
+              Number(current.jobOpenWindowMinutes ?? DEFAULT_PLATFORM_SETTINGS.jobOpenWindowMinutes)
+          );
+          const nextMaxOpenWindow = Math.round(
+            params.maxOpenWindowMinutes ??
+              Number(current.maxOpenWindowMinutes ?? DEFAULT_PLATFORM_SETTINGS.maxOpenWindowMinutes)
+          );
+          if (nextJobOpenWindow > nextMaxOpenWindow) {
+            return {
+              ok: false as const,
+              httpStatus: 400,
+              code: 'INVALID_PLATFORM_SETTING',
+              messageEn: `jobOpenWindowMinutes (${nextJobOpenWindow}) cannot exceed maxOpenWindowMinutes (${nextMaxOpenWindow}).`,
+              messageAr: 'مدة فتح الطلب الافتراضية لا يمكن أن تتجاوز الحد الأقصى لمدة فتح الطلب.',
+            };
+          }
+
           const merged: PersistedPlatformSettingsRecord = {
-            jobOpenWindowMinutes: Math.round(
-              params.jobOpenWindowMinutes ??
-                Number(current.jobOpenWindowMinutes ?? DEFAULT_PLATFORM_SETTINGS.jobOpenWindowMinutes)
-            ),
+            jobOpenWindowMinutes: nextJobOpenWindow,
+            maxOpenWindowMinutes: nextMaxOpenWindow,
             communicationWindowHours: Math.round(
               params.communicationWindowHours ??
                 Number(
@@ -2037,7 +2074,7 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             action: 'ADMIN_PLATFORM_SETTINGS_UPDATE',
             targetType: 'PLATFORM_SETTINGS',
             targetId: 'global',
-            summary: `Updated platform settings: openWindow=${merged.jobOpenWindowMinutes}m, commWindow=${merged.communicationWindowHours}h, minTopUp=${merged.minTopUpEgp}, custFee=${merged.defaultCustomerFeeEgp}, provFee=${merged.defaultProviderFeeEgp}, commercialFee=${merged.defaultCommercialFeeEgp}.`,
+            summary: `Updated platform settings: openWindow=${merged.jobOpenWindowMinutes}m, maxOpenWindow=${merged.maxOpenWindowMinutes}m, commWindow=${merged.communicationWindowHours}h, minTopUp=${merged.minTopUpEgp}, custFee=${merged.defaultCustomerFeeEgp}, provFee=${merged.defaultProviderFeeEgp}, commercialFee=${merged.defaultCommercialFeeEgp}.`,
             createdAt: nowTs,
           });
 
@@ -2274,6 +2311,12 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
                       DEFAULT_PLATFORM_SETTINGS.jobOpenWindowMinutes
                   )
                 ),
+                maxOpenWindowMinutes: Math.round(
+                  Number(
+                    globalCurrent.maxOpenWindowMinutes ??
+                      DEFAULT_PLATFORM_SETTINGS.maxOpenWindowMinutes
+                  )
+                ),
                 communicationWindowHours: Math.round(
                   Number(
                     globalCurrent.communicationWindowHours ??
@@ -2499,8 +2542,19 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             };
           }
 
-          // EDGE-01: Idempotent no-op if accountStatus already matches nextStatus
+          // Account deletion lifecycle lock: NEVER overwrite PENDING_DELETION / DELETION_PROCESSING / DELETION_BLOCKED / DELETED
           const currentStatus = normalizeAccountStatus(userData.accountStatus);
+          if (isDeletionLifecycleStatus(currentStatus)) {
+            return {
+              ok: false as const,
+              httpStatus: 409,
+              code: 'ACCOUNT_DELETION_LOCKED',
+              messageEn: `Account "${userId}" is in deletion lifecycle state "${currentStatus}" and cannot be transitioned to "${params.nextStatus}".`,
+              messageAr: `لا يمكن تغيير حالة الحساب لأنه في حالة الحذف (${currentStatus}).`,
+            };
+          }
+
+          // EDGE-01: Idempotent no-op if accountStatus already matches nextStatus
           if (currentStatus === params.nextStatus) {
             return {
               ok: true as const,
@@ -3766,6 +3820,17 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             };
           }
 
+          const targetAccountStatus = normalizeAccountStatus(userSnap.data()!.accountStatus);
+          if (isDeletionLifecycleStatus(targetAccountStatus)) {
+            return {
+              ok: false as const,
+              httpStatus: 409,
+              code: 'ACCOUNT_DELETION_LOCKED',
+              messageEn: `Cannot grant promotion credits to account "${targetUserId}" because it is in deletion lifecycle state "${targetAccountStatus}".`,
+              messageAr: `لا يمكن منح هدايا أو عروض لهذا الحساب لأنه في حالة الحذف (${targetAccountStatus}).`,
+            };
+          }
+
           const nowTs = this.toTimestamp(nowIso);
           const validFromTs = this.toTimestamp(validFromIso);
           const validToTs = this.toTimestamp(validToIso);
@@ -3981,6 +4046,9 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
     const settings: PersistedPlatformSettingsRecord = {
       jobOpenWindowMinutes: Number(
         sd.jobOpenWindowMinutes ?? DEFAULT_PLATFORM_SETTINGS.jobOpenWindowMinutes
+      ),
+      maxOpenWindowMinutes: Number(
+        sd.maxOpenWindowMinutes ?? DEFAULT_PLATFORM_SETTINGS.maxOpenWindowMinutes
       ),
       communicationWindowHours: Number(
         sd.communicationWindowHours ?? DEFAULT_PLATFORM_SETTINGS.communicationWindowHours

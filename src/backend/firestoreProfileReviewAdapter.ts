@@ -68,6 +68,90 @@ import {
   resolveAuthoritativeAdminRoleFromSnapshots,
   type FounderBootstrapPolicy,
 } from './firestoreFounderOwnership.ts';
+import {
+  isDeletionLifecycleStatus,
+  normalizeAccountStatus,
+} from './firestoreAccountDeletionService.ts';
+
+const SUPPORTED_CORRECTION_FIELD_KEYS: ReadonlySet<CorrectionFieldKey> = new Set<CorrectionFieldKey>(
+  [
+    'base_location',
+    'base_location_address',
+    'national_id_front_url',
+    'national_id_back_url',
+    'storefront_photo_url',
+    'profile_photo_url',
+    'verification_doc_url',
+  ]
+);
+
+function parseSanitizedRequestedFields(
+  raw: unknown,
+  options?: { strict?: boolean; fallbackNote?: string }
+):
+  | { ok: true; value: Partial<Record<CorrectionFieldKey, string>> | undefined }
+  | { ok: false; invalidKey: string } {
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: undefined };
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    return options?.strict
+      ? { ok: false, invalidKey: 'requestedFields' }
+      : { ok: true, value: undefined };
+  }
+  const out: Partial<Record<CorrectionFieldKey, string>> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!SUPPORTED_CORRECTION_FIELD_KEYS.has(k as CorrectionFieldKey)) {
+      if (options?.strict) {
+        return { ok: false, invalidKey: k };
+      }
+      continue;
+    }
+    if (typeof v !== 'string') {
+      if (options?.strict) {
+        return { ok: false, invalidKey: k };
+      }
+      continue;
+    }
+    const trimmed = v.trim().slice(0, 300);
+    const fallback = (options?.fallbackNote ?? '').trim().slice(0, 300);
+    out[k as CorrectionFieldKey] = trimmed || fallback;
+    count += 1;
+  }
+  return { ok: true, value: count > 0 ? out : undefined };
+}
+
+function buildKycReviewTasksFromRecords(params: {
+  profileId: string;
+  currentReviewRound: number;
+  verificationStatus: KycStatus;
+  decisions: ReadonlyArray<ProfileReviewRecord>;
+  fallbackIso: string;
+}): KycReviewTask[] {
+  const sorted = [...params.decisions].sort((a, b) =>
+    String(b.createdAt).localeCompare(String(a.createdAt))
+  );
+  const tasks: KycReviewTask[] = [];
+  sorted.forEach((rec, idx) => {
+    if (rec.decisionType !== 'CHANGES_REQUESTED') return;
+    const isOpen =
+      idx === 0 &&
+      params.verificationStatus === 'PENDING_REVIEW' &&
+      rec.reviewRound >= params.currentReviewRound;
+    tasks.push({
+      id: `kyc_task_${rec.id}`,
+      providerId: params.profileId,
+      reviewRound: rec.reviewRound,
+      status: isOpen ? 'OPEN' : 'RESOLVED',
+      adminNote: rec.reason ?? '',
+      requestedFields: rec.requestedFields ? { ...rec.requestedFields } : {},
+      createdAt: rec.createdAt,
+      resolvedAt: isOpen ? null : sorted[idx - 1]?.createdAt ?? params.fallbackIso,
+    });
+  });
+  return tasks;
+}
 
 export type ProfileReviewFirestoreClientLike = ProfileReviewFirestoreClient;
 export type ProfileReviewDocRefLike = FirestoreDocRefLike;
@@ -425,6 +509,10 @@ export function toFirestoreProfileReviewRecordDoc(
   if (reason) doc.reason = reason;
   const internalNote = clampString(rec.internalNote, 1000);
   if (internalNote) doc.internalNote = internalNote;
+  const parsedRequested = parseSanitizedRequestedFields(rec.requestedFields);
+  if (parsedRequested.ok && parsedRequested.value) {
+    doc.requestedFields = parsedRequested.value;
+  }
   return doc;
 }
 
@@ -485,6 +573,8 @@ function fromFirestoreProfileReviewDoc(
   const profileType: ProfileTargetType = data.profileType === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER';
   const reviewerId = String(data.reviewerId ?? '');
 
+  const parsedRequested = parseSanitizedRequestedFields(data.requestedFields);
+
   return {
     id: typeof data.id === 'string' && data.id ? data.id : docId,
     profileId: String(data.profileId ?? ''),
@@ -498,6 +588,9 @@ function fromFirestoreProfileReviewDoc(
     decisionType,
     reason: typeof data.reason === 'string' ? data.reason : null,
     internalNote: typeof data.internalNote === 'string' ? data.internalNote : null,
+    ...(parsedRequested.ok && parsedRequested.value
+      ? { requestedFields: parsedRequested.value }
+      : {}),
     reviewRound: Number(data.reviewRound ?? 1),
     previousVersion: Number(data.previousVersion ?? 1),
     newVersion: Number(data.newVersion ?? 2),
@@ -564,8 +657,10 @@ function fromFirestoreAdminRecordDoc(
       : email || uid;
   const baseUserRole: 'CUSTOMER' | 'PROVIDER' =
     userProfile?.role === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER';
-  const status = data.status === 'REVOKED' ? 'REVOKED' : 'ACTIVE';
-  const adminRole = parseAdminRole(data.adminRole) ?? 'ADMIN';
+  const parsedRole = parseAdminRole(data.adminRole);
+  const status: 'ACTIVE' | 'REVOKED' =
+    data.status === 'ACTIVE' && parsedRole !== null ? 'ACTIVE' : 'REVOKED';
+  const adminRole: AdminRole = parsedRole ?? 'PROFILE_REVIEW_ADMIN';
   const grantedBy = typeof data.grantedBy === 'string' ? data.grantedBy : 'super_admin';
   const revokedBy = typeof data.revokedBy === 'string' ? data.revokedBy : null;
 
@@ -592,14 +687,15 @@ function buildReviewableProfileSummary(
   uid: string,
   userData: Record<string, unknown>,
   privateData: Record<string, unknown> | undefined,
-  fallbackIso: string
+  fallbackIso: string,
+  openTask: KycReviewTask | null = null
 ): ReviewableProfileSummary {
   const profileType: ProfileTargetType = userData.role === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER';
   const displayName =
     typeof userData.displayName === 'string' && userData.displayName.trim()
       ? userData.displayName.trim()
       : uid;
-  const accountStatus = userData.accountStatus === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE';
+  const accountStatus = normalizeAccountStatus(userData.accountStatus);
   const reviewRound = Math.max(1, Number(userData.reviewRound ?? 1));
   const reviewVersion = Math.max(1, Number(userData.reviewVersion ?? 1));
   const email = typeof privateData?.email === 'string' ? privateData.email : '';
@@ -684,7 +780,7 @@ function buildReviewableProfileSummary(
       coordinates,
       providerType,
       activityType: typeof userData.activityType === 'string' ? userData.activityType : null,
-      openTask: null,
+      openTask,
       createdAt: toIsoString(userData.createdAt, fallbackIso),
     };
   }
@@ -724,7 +820,7 @@ function buildReviewableProfileSummary(
     coordinates,
     providerType: null,
     activityType: null,
-    openTask: null,
+    openTask,
     createdAt: toIsoString(userData.createdAt, fallbackIso),
   };
 }
@@ -1175,12 +1271,6 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
       };
     }
 
-    const profile = buildReviewableProfileSummary(
-      userSnap.id,
-      userData,
-      privateSnap.exists ? privateSnap.data() : undefined,
-      nowIso
-    );
     const decisions = reviewsSnap.docs
       .filter((d) => Boolean(d.data()))
       .map((d) => fromFirestoreProfileReviewDoc(d.id, d.data()!, nowIso));
@@ -1188,10 +1278,30 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
       .filter((d) => Boolean(d.data()))
       .map((d) => fromFirestoreProfileReviewNoteDoc(d.id, d.data()!, nowIso));
 
+    const statusField = userData.role === 'PROVIDER' ? 'kycStatus' : 'profileReviewStatus';
+    const currentReviewRound = Math.max(1, Math.round(Number(userData.reviewRound ?? 1)));
+    const verificationStatus = parseKycStatus(userData[statusField], 'PENDING_REVIEW');
+    const tasks = buildKycReviewTasksFromRecords({
+      profileId: userSnap.id,
+      currentReviewRound,
+      verificationStatus,
+      decisions,
+      fallbackIso: nowIso,
+    });
+    const openTask = tasks.find((t) => t.status === 'OPEN') ?? null;
+
+    const profile = buildReviewableProfileSummary(
+      userSnap.id,
+      userData,
+      privateSnap.exists ? privateSnap.data() : undefined,
+      nowIso,
+      openTask
+    );
+
     return {
       ok: true,
       httpStatus: 200,
-      data: { profile, decisions, notes, tasks: [] },
+      data: { profile, decisions, notes, tasks },
     };
   }
 
@@ -1274,6 +1384,22 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
             : 'يجب إدخال شرح واضح للتعديلات المطلوبة (3 أحرف على الأقل).',
       };
     }
+
+    const parsedRequestedFields = parseSanitizedRequestedFields(params.requestedFields, {
+      strict: true,
+      fallbackNote: reason,
+    });
+    if (!parsedRequestedFields.ok) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_REQUESTED_FIELDS',
+        messageEn: `Unsupported or invalid correction field key: "${parsedRequestedFields.invalidKey}".`,
+        messageAr: `حقل التعديل المطلوب غير مدعوم أو غير صالح: "${parsedRequestedFields.invalidKey}".`,
+      };
+    }
+    const sanitizedRequestedFields =
+      params.decisionType === 'CHANGES_REQUESTED' ? parsedRequestedFields.value : undefined;
 
     const idemKey = normalizeIdempotencyKey(params.idempotencyKey);
     const reviewId = idemKey
@@ -1408,6 +1534,17 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
         };
       }
 
+      const currentAccountStatus = normalizeAccountStatus(userData.accountStatus);
+      if (isDeletionLifecycleStatus(currentAccountStatus)) {
+        return {
+          ok: false,
+          httpStatus: 409,
+          code: 'ACCOUNT_DELETION_LOCKED',
+          messageEn: `Cannot submit a profile review decision because account "${params.profileId}" is in deletion lifecycle state "${currentAccountStatus}".`,
+          messageAr: `لا يمكن تنفيذ قرار مراجعة الملف لأن الحساب في حالة الحذف (${currentAccountStatus}).`,
+        };
+      }
+
       const currentVersion = Math.max(1, Math.round(Number(userData.reviewVersion ?? 1)));
       if (
         typeof params.expectedVersion === 'number' &&
@@ -1487,6 +1624,7 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
         decisionType: params.decisionType,
         reason: reason || null,
         internalNote,
+        ...(sanitizedRequestedFields ? { requestedFields: sanitizedRequestedFields } : {}),
         reviewRound,
         previousVersion: currentVersion,
         newVersion,
@@ -1832,10 +1970,9 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
           const u = uSnap.data()!;
           const p = pSnap?.exists ? pSnap.data() : undefined;
           const a = aSnap?.exists ? aSnap.data() : undefined;
-          const activeRole =
-            a && (a.status === 'ACTIVE' || !('status' in a))
-              ? parseAdminRole(a.adminRole) ?? 'ADMIN'
-              : 'NONE';
+          const parsedDirectRole = a ? parseAdminRole(a.adminRole) : null;
+          const activeRole: AdminRole | 'NONE' =
+            a && a.status === 'ACTIVE' && parsedDirectRole !== null ? parsedDirectRole : 'NONE';
           const name = typeof u.displayName === 'string' && u.displayName ? u.displayName : directUid;
           return {
             ok: true,
@@ -1849,7 +1986,7 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
                   fullNameAr: name,
                   fullNameEn: name,
                   baseUserRole: u.role === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER',
-                  accountStatus: u.accountStatus === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE',
+                  accountStatus: normalizeAccountStatus(u.accountStatus),
                   currentAdminRole: activeRole,
                 },
               ],
@@ -1880,9 +2017,11 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
     const activeAdminMap = new Map<string, AdminRole>();
     for (const d of adminsSnap.docs) {
       const data = d.data();
-      if (data && (data.status === 'ACTIVE' || !('status' in data))) {
-        const role = parseAdminRole(data.adminRole) ?? 'ADMIN';
-        activeAdminMap.set(d.id, role);
+      if (data && data.status === 'ACTIVE') {
+        const role = parseAdminRole(data.adminRole);
+        if (role !== null) {
+          activeAdminMap.set(d.id, role);
+        }
       }
     }
 
@@ -1902,7 +2041,7 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
         fullNameAr: name,
         fullNameEn: name,
         baseUserRole: u.role === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER',
-        accountStatus: u.accountStatus === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE',
+        accountStatus: normalizeAccountStatus(u.accountStatus),
         currentAdminRole: activeAdminMap.get(d.id) ?? 'NONE',
       };
     });
@@ -2283,7 +2422,17 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
         };
       }
 
-      if (targetUser.accountStatus !== 'ACTIVE') {
+      const targetAccountStatus = normalizeAccountStatus(targetUser.accountStatus);
+      if (isDeletionLifecycleStatus(targetAccountStatus)) {
+        return {
+          ok: false,
+          httpStatus: 409,
+          code: 'ACCOUNT_DELETION_LOCKED',
+          messageEn: `Cannot assign an administrative role because account "${targetUid}" is in deletion lifecycle state "${targetAccountStatus}".`,
+          messageAr: `لا يمكن تعيين صلاحية إدارية لأن الحساب في حالة الحذف (${targetAccountStatus}).`,
+        };
+      }
+      if (targetAccountStatus !== 'ACTIVE') {
         return {
           ok: false,
           httpStatus: 400,
@@ -2298,7 +2447,7 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
         existingAdmin && typeof existingAdmin.status === 'string' ? existingAdmin.status : null;
       const existingRole = existingAdmin ? parseAdminRole(existingAdmin.adminRole) : null;
 
-      if (existingAdmin && (existingStatus === 'ACTIVE' || !existingStatus)) {
+      if (existingAdmin && existingStatus === 'ACTIVE' && existingRole !== null) {
         if (existingRole === 'PROFILE_REVIEW_ADMIN') {
           return {
             ok: false,

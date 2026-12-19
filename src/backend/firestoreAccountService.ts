@@ -958,6 +958,13 @@ export class FirestoreAccountService {
         rawSettings.jobOpenWindowMinutes >= 1
           ? Math.round(rawSettings.jobOpenWindowMinutes)
           : defaults.settings.jobOpenWindowMinutes,
+      maxOpenWindowMinutes:
+        typeof rawSettings.maxOpenWindowMinutes === 'number' &&
+        Number.isFinite(rawSettings.maxOpenWindowMinutes) &&
+        rawSettings.maxOpenWindowMinutes >= 5 &&
+        rawSettings.maxOpenWindowMinutes <= 1440
+          ? Math.round(rawSettings.maxOpenWindowMinutes)
+          : defaults.settings.maxOpenWindowMinutes,
       communicationWindowHours:
         typeof rawSettings.communicationWindowHours === 'number' &&
         Number.isFinite(rawSettings.communicationWindowHours) &&
@@ -1629,11 +1636,13 @@ export class FirestoreAccountService {
       })
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
+    const currentReviewRound = Math.max(1, Math.round(Number(bootRes.data.reviewRound ?? 1)));
     const kycTasks: KycReviewTask[] = sortedProfileReviews
       .map((rec, idx) => {
         if (rec.decisionType !== 'CHANGES_REQUESTED') return null;
         const isOpen =
           idx === 0 &&
+          rec.reviewRound >= currentReviewRound &&
           (bootRes.data.kycStatus === 'PENDING_REVIEW' ||
             bootRes.data.profileReviewStatus === 'PENDING_REVIEW');
         return {
@@ -2345,7 +2354,7 @@ export class FirestoreAccountService {
           };
         }
 
-        if (anyKycDocumentChanged || input.resubmitForReview) {
+        if (input.resubmitForReview === true) {
           const prevRound = Math.max(1, Math.round(Number(userData.reviewRound ?? 1)));
           const prevVersion = Math.max(1, Math.round(Number(userData.reviewVersion ?? 1)));
           userData.kycStatus = 'PENDING_REVIEW';

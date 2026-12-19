@@ -538,7 +538,8 @@ test('HIGH-01 & HIGH-03: Silent KYC doc mutation on APPROVED provider is blocked
   if (state.ok) {
     assert.equal(state.data.account.suspensionReasonVisible, 'Repeated policy violation');
     assert.equal(state.data.kycTasks.length, 1);
-    assert.equal(state.data.kycTasks[0].status, 'OPEN');
+    // Round 1 CHANGES_REQUESTED task is superseded/RESOLVED once provider resubmits (reviewRound=2)
+    assert.equal(state.data.kycTasks[0].status, 'RESOLVED');
     assert.equal(state.data.kycTasks[0].adminNote, 'Please upload a clearer front ID photo.');
     assert.equal('internalNote' in state.data.kycTasks[0], false);
   }

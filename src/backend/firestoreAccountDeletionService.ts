@@ -629,6 +629,7 @@ export class FirestoreAccountDeletionService {
       custDisputesDocs,
       provDisputesDocs,
       userDisputesDocs,
+      userComplaintsDocs,
     ] = await Promise.all([
       this.db.doc(FOUNDER_OWNERSHIP_DOC_PATH).get(),
       this.db.doc(`users/${uid}`).get(),
@@ -648,6 +649,7 @@ export class FirestoreAccountDeletionService {
       paginateAllSingleQueryDocs(() => this.db.collection('disputes').where('customerId', '==', uid)),
       paginateAllSingleQueryDocs(() => this.db.collection('disputes').where('providerId', '==', uid)),
       paginateAllSingleQueryDocs(() => this.db.collection('disputes').where('userId', '==', uid)),
+      paginateAllSingleQueryDocs(() => this.db.collection('complaints').where('uid', '==', uid)),
     ]);
 
     // A. Sole Founder Ownership Check (NEVER bypass Founder Ownership Transfer)
@@ -792,10 +794,15 @@ export class FirestoreAccountDeletionService {
     ];
     const hasOpenDispute = allDisputeDocs.some((doc) => {
       const dd = doc.data() ?? {};
-      const st = String(dd.status ?? '').toUpperCase();
+      const st = String(dd.status ?? '').trim().toUpperCase();
       return st === 'OPEN' || st === 'UNDER_REVIEW' || st === 'INVESTIGATING';
     });
-    if (hasOpenDispute) {
+    const hasOpenComplaint = userComplaintsDocs.some((doc) => {
+      const cd = doc.data() ?? {};
+      const st = String(cd.status ?? '').trim().toUpperCase();
+      return st === 'OPEN' || st === 'UNDER_REVIEW' || st === 'INVESTIGATING';
+    });
+    if (hasOpenDispute || hasOpenComplaint) {
       addBlocker({
         code: 'OPEN_DISPUTE',
         category: 'PERMANENT_USER_ACTION',

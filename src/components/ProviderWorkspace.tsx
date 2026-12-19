@@ -1368,17 +1368,59 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
             )}
           </div>
 
+          {corrError && (
+            <div
+              role="alert"
+              data-testid="provider-correction-error"
+              className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs font-medium text-[#B91C1C]"
+            >
+              {corrError}
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center gap-3">
-            <button
-              type="button"
-              disabled={isSuspended || isCorrectionBusy}
-              onClick={async () => {
+            {(() => {
+              const submitCorrectionAction = async (mode: 'SAVE' | 'RESUBMIT') => {
                 if (isCorrectionBusy) return;
+                const latStr = corrLat.trim();
+                const lngStr = corrLng.trim();
+                const requiresBaseLocation = Boolean(openCorrectionTask.requestedFields.base_location);
+
+                let parsedBaseLocation: { lat: number; lng: number } | undefined;
+                if (latStr !== '' || lngStr !== '') {
+                  const latNum = latStr !== '' ? Number(latStr) : Number.NaN;
+                  const lngNum = lngStr !== '' ? Number(lngStr) : Number.NaN;
+                  if (
+                    !Number.isFinite(latNum) ||
+                    !Number.isFinite(lngNum) ||
+                    latNum < -90 ||
+                    latNum > 90 ||
+                    lngNum < -180 ||
+                    lngNum > 180
+                  ) {
+                    setCorrError(
+                      isAr
+                        ? 'يرجى إدخال إحداثيات جغرافية صالحة (خط العرض بين -90 و 90 وخط الطول بين -180 و 180).'
+                        : 'Please enter valid coordinates (latitude -90 to 90 and longitude -180 to 180).'
+                    );
+                    return;
+                  }
+                  parsedBaseLocation = { lat: latNum, lng: lngNum };
+                } else if (requiresBaseLocation && mode === 'RESUBMIT') {
+                  setCorrError(
+                    isAr
+                      ? 'إحداثيات الموقع الأساسي مطلوبة قبل إعادة الإرسال للمراجعة.'
+                      : 'Valid base location coordinates are required before resubmitting for review.'
+                  );
+                  return;
+                }
+
+                setCorrError(null);
                 setIsCorrectionBusy(true);
                 try {
-                  await onHandleCorrection('SAVE', {
+                  await onHandleCorrection(mode, {
                     baseLocationAddress: corrAddress,
-                    baseLocation: { lat: Number(corrLat), lng: Number(corrLng) },
+                    ...(parsedBaseLocation ? { baseLocation: parsedBaseLocation } : {}),
                     nationalIdFrontUrl: corrFrontUrl,
                     nationalIdBackUrl: corrBackUrl,
                     ...(corrStorefrontUrl ? { storefrontPhotoUrl: corrStorefrontUrl } : {}),
@@ -1386,39 +1428,35 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                 } finally {
                   setIsCorrectionBusy(false);
                 }
-              }}
-              className="min-h-[38px] px-4 py-2 text-xs font-semibold text-stone-800 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg disabled:opacity-40 whitespace-nowrap"
-            >
-              {isAr ? 'حفظ التعديلات كمسودة' : 'Save Correction Draft'}
-            </button>
-            <button
-              type="button"
-              disabled={isSuspended || isCorrectionBusy}
-              onClick={async () => {
-                if (isCorrectionBusy) return;
-                setIsCorrectionBusy(true);
-                try {
-                  await onHandleCorrection('RESUBMIT', {
-                    baseLocationAddress: corrAddress,
-                    baseLocation: { lat: Number(corrLat), lng: Number(corrLng) },
-                    nationalIdFrontUrl: corrFrontUrl,
-                    nationalIdBackUrl: corrBackUrl,
-                    ...(corrStorefrontUrl ? { storefrontPhotoUrl: corrStorefrontUrl } : {}),
-                  });
-                } finally {
-                  setIsCorrectionBusy(false);
-                }
-              }}
-              className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 whitespace-nowrap"
-            >
-              {isCorrectionBusy
-                ? isAr
-                  ? 'جاري الإرسال...'
-                  : 'Submitting...'
-                : isAr
-                ? 'إعادة الإرسال للمراجعة'
-                : 'Resubmit for Review'}
-            </button>
+              };
+
+              return (
+                <>
+                  <button
+                    type="button"
+                    disabled={isSuspended || isCorrectionBusy}
+                    onClick={() => void submitCorrectionAction('SAVE')}
+                    className="min-h-[38px] px-4 py-2 text-xs font-semibold text-stone-800 bg-white border border-stone-300 hover:bg-stone-50 rounded-lg disabled:opacity-40 whitespace-nowrap"
+                  >
+                    {isAr ? 'حفظ التعديلات كمسودة' : 'Save Correction Draft'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isSuspended || isCorrectionBusy}
+                    onClick={() => void submitCorrectionAction('RESUBMIT')}
+                    className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 whitespace-nowrap"
+                  >
+                    {isCorrectionBusy
+                      ? isAr
+                        ? 'جاري الإرسال...'
+                        : 'Submitting...'
+                      : isAr
+                      ? 'إعادة الإرسال للمراجعة'
+                      : 'Resubmit for Review'}
+                  </button>
+                </>
+              );
+            })()}
           </div>
         </section>
       ) : provider.kycStatus === 'REJECTED' ? (

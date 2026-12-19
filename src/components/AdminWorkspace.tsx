@@ -5,6 +5,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  ShieldAlert,
   ShieldCheck,
   ShieldOff,
   Trash2,
@@ -560,7 +561,9 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
     setOpenWinInput(
       String(cloudOverview?.settings?.jobOpenWindowMinutes ?? state.settings.jobOpenWindowMinutes)
     );
-    setMaxWinInput(String(state.settings.maxOpenWindowMinutes));
+    setMaxWinInput(
+      String(cloudOverview?.settings?.maxOpenWindowMinutes ?? state.settings.maxOpenWindowMinutes)
+    );
     setCommWinInput(
       String(cloudOverview?.settings?.communicationWindowHours ?? state.settings.communicationWindowHours)
     );
@@ -700,9 +703,16 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   }, [isFullCloudAdmin, effectiveTab, cloudProfileRefreshNonce, refreshCloudAdminData]);
 
   // Temporary Free-Match Credits (Single User ONLY — zero coupon codes, zero fixed discounts, zero bulk)
-  const [promoUserId, setPromoUserId] = useState<string>(() =>
-    cloudAdminEnabled ? '' : state.customers[0]?.id ?? state.providers[0]?.id ?? ''
-  );
+  const [promoUserId, setPromoUserId] = useState<string>(() => {
+    if (cloudAdminEnabled) return '';
+    const firstEligible =
+      state.customers.find((c) => c.accountStatus === 'ACTIVE' || c.accountStatus === 'SUSPENDED')
+        ?.id ??
+      state.providers.find((p) => p.accountStatus === 'ACTIVE' || p.accountStatus === 'SUSPENDED')
+        ?.id ??
+      '';
+    return firstEligible;
+  });
   const [promoAudience, setPromoAudience] = useState<PromotionAudience>('CUSTOMER');
   const [promoQuantity, setPromoQuantity] = useState<string>('1');
   const [promoValidFrom, setPromoValidFrom] = useState<string>(() =>
@@ -1024,6 +1034,19 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
         isAr
           ? 'لا يمكن منح هدايا لحسابات العرض التجريبية في الوضع السحابي.'
           : 'Synthetic Demo accounts cannot receive server free-match grants.'
+      );
+      return;
+    }
+    const matchedPromoAccount = allAccounts.find((a) => a.id === cleanUserId);
+    if (
+      matchedPromoAccount &&
+      matchedPromoAccount.status !== 'ACTIVE' &&
+      matchedPromoAccount.status !== 'SUSPENDED'
+    ) {
+      setPromoError(
+        isAr
+          ? 'لا يمكن منح هدايا أو عروض لحساب في حالة الحذف.'
+          : 'Cannot grant promotions to an account in the deletion lifecycle.'
       );
       return;
     }
@@ -1923,6 +1946,16 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                   <option value="ALL">{isAr ? 'كل الحالات' : 'All Statuses'}</option>
                   <option value="ACTIVE">{labelAccountStatus('ACTIVE', locale)}</option>
                   <option value="SUSPENDED">{labelAccountStatus('SUSPENDED', locale)}</option>
+                  <option value="PENDING_DELETION">
+                    {labelAccountStatus('PENDING_DELETION', locale)}
+                  </option>
+                  <option value="DELETION_PROCESSING">
+                    {labelAccountStatus('DELETION_PROCESSING', locale)}
+                  </option>
+                  <option value="DELETION_BLOCKED">
+                    {labelAccountStatus('DELETION_BLOCKED', locale)}
+                  </option>
+                  <option value="DELETED">{labelAccountStatus('DELETED', locale)}</option>
                 </select>
               </div>
             </div>
@@ -1970,7 +2003,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                               <ShieldOff className="w-3.5 h-3.5" />
                               <span>{isAr ? 'تعليق الحساب' : 'Suspend'}</span>
                             </button>
-                          ) : (
+                          ) : acc.status === 'SUSPENDED' ? (
                             <button
                               type="button"
                               onClick={() =>
@@ -1987,6 +2020,20 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                               <ShieldCheck className="w-3.5 h-3.5" />
                               <span>{isAr ? 'إعادة التفعيل' : 'Reactivate'}</span>
                             </button>
+                          ) : (
+                            <span
+                              data-testid={`acp-deletion-locked-${acc.id}`}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded-md bg-stone-100 border border-stone-200 ${statusColorClass(
+                                acc.status
+                              )}`}
+                            >
+                              <ShieldAlert className="w-3.5 h-3.5" />
+                              <span>
+                                {isAr
+                                  ? `مقفل للحذف — ${labelAccountStatus(acc.status, locale)}`
+                                  : `Deletion Locked — ${labelAccountStatus(acc.status, locale)}`}
+                              </span>
+                            </span>
                           )}
                         </td>
                       </tr>
@@ -2204,6 +2251,10 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                   const custFee = Number(defaultCustFeeInput.trim());
                   const provFee = Number(defaultProvFeeInput.trim());
                   const commFee = Number(defaultCommFeeInput.trim());
+                  const openWin = Number(openWinInput.trim());
+                  const maxWin = Number(maxWinInput.trim());
+                  const commWin = Number(commWinInput.trim());
+                  const minTopUp = Number(minTopUpInput.trim());
                   if (
                     custFee < 0 ||
                     custFee > 10_000 ||
@@ -2219,16 +2270,32 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                     );
                     return;
                   }
+                  if (openWin < 5 || openWin > 1440 || maxWin < 5 || maxWin > 1440) {
+                    setGlobalSettingsError(
+                      isAr
+                        ? 'يجب أن تكون مدة فتح الطلب والحد الأقصى بين 5 و 1440 دقيقة.'
+                        : 'Default and max job open windows must be between 5 and 1440 minutes.'
+                    );
+                    return;
+                  }
+                  if (openWin > maxWin) {
+                    setGlobalSettingsError(
+                      isAr
+                        ? 'مدة فتح الطلب الافتراضية لا يمكن أن تتجاوز الحد الأقصى لمدة فتح الطلب.'
+                        : 'Default open window cannot exceed max open window.'
+                    );
+                    return;
+                  }
                   setGlobalSettingsError(null);
                   void Promise.resolve(
                     onUpdateSettings({
                       defaultCustomerFeeEgp: custFee,
                       defaultProviderFeeEgp: provFee,
                       defaultCommercialFeeEgp: commFee,
-                      jobOpenWindowMinutes: Number(openWinInput.trim()),
-                      maxOpenWindowMinutes: Number(maxWinInput.trim()),
-                      communicationWindowHours: Number(commWinInput.trim()),
-                      minTopUpEgp: Number(minTopUpInput.trim()),
+                      jobOpenWindowMinutes: openWin,
+                      maxOpenWindowMinutes: maxWin,
+                      communicationWindowHours: commWin,
+                      minTopUpEgp: minTopUp,
                     })
                   ).then(() => {
                     if (isFullCloudAdmin) void refreshCloudAdminData('fees');
@@ -3105,7 +3172,15 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                 </label>
                 <select
                   id="single-promo-user"
-                  value={allAccounts.some((a) => a.id === promoUserId) ? promoUserId : ''}
+                  value={
+                    allAccounts.some(
+                      (a) =>
+                        a.id === promoUserId &&
+                        (a.status === 'ACTIVE' || a.status === 'SUSPENDED')
+                    )
+                      ? promoUserId
+                      : ''
+                  }
                   onChange={(e) => {
                     const nextId = e.target.value;
                     setPromoUserId(nextId);
@@ -3121,7 +3196,11 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                     {isAr ? '— اختر مستخدماً أو أدخل UID —' : '— Select user or enter UID —'}
                   </option>
                   {allAccounts
-                    .filter((a) => !cloudAdminEnabled || !isSyntheticDemoAccountId(a.id))
+                    .filter(
+                      (a) =>
+                        (a.status === 'ACTIVE' || a.status === 'SUSPENDED') &&
+                        (!cloudAdminEnabled || !isSyntheticDemoAccountId(a.id))
+                    )
                     .slice(0, 100)
                     .map((a) => (
                       <option key={a.id} value={a.id}>

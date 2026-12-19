@@ -401,6 +401,20 @@ export function assignProfileReviewAdminRole(
     };
   }
 
+  if (
+    target.accountStatus === 'PENDING_DELETION' ||
+    target.accountStatus === 'DELETION_PROCESSING' ||
+    target.accountStatus === 'DELETION_BLOCKED' ||
+    target.accountStatus === 'DELETED'
+  ) {
+    return {
+      ok: false,
+      code: 'ACCOUNT_DELETION_LOCKED',
+      messageAr: 'لا يمكن تعيين صلاحية إدارية لحساب في حالة الحذف.',
+      messageEn: 'Cannot assign an administrative role to an account in the deletion lifecycle.',
+    };
+  }
+
   if (target.accountStatus !== 'ACTIVE') {
     return {
       ok: false,

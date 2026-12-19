@@ -273,13 +273,19 @@ export function statusColorClass(status: string): string {
     case 'USED':
     case 'CHANGES_REQUESTED':
     case 'INFO':
+    case 'PENDING_DELETION':
       return 'text-[#B45309]';
+    case 'DELETION_PROCESSING':
+      return 'text-stone-700';
     case 'SUSPENDED':
     case 'REJECTED':
     case 'EXPIRED':
     case 'DECLINED':
     case 'REVOKED':
+    case 'DELETION_BLOCKED':
       return 'text-[#B91C1C]';
+    case 'DELETED':
+      return 'text-stone-500';
     case 'CLOSED':
       return 'text-stone-600';
     default:

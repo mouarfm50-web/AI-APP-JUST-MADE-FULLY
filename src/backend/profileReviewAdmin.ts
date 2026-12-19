@@ -782,6 +782,7 @@ export class ProfileReviewAdminService {
   async updatePlatformSettings(params: {
     actor: AdminActorIdentity | null | undefined;
     jobOpenWindowMinutes?: number;
+    maxOpenWindowMinutes?: number;
     communicationWindowHours?: number;
     minTopUpEgp?: number;
     defaultCustomerFeeEgp?: number;
@@ -802,6 +803,7 @@ export class ProfileReviewAdminService {
       return this.adminOps.updatePlatformSettings({
         actor: params.actor,
         jobOpenWindowMinutes: params.jobOpenWindowMinutes,
+        maxOpenWindowMinutes: params.maxOpenWindowMinutes,
         communicationWindowHours: params.communicationWindowHours,
         minTopUpEgp: params.minTopUpEgp,
         defaultCustomerFeeEgp: params.defaultCustomerFeeEgp,
@@ -814,8 +816,55 @@ export class ProfileReviewAdminService {
     const authz = await this.authorize(params.actor, 'settings:manage');
     if (!authz.ok) return authz;
 
+    if (
+      params.maxOpenWindowMinutes !== undefined &&
+      (typeof params.maxOpenWindowMinutes !== 'number' ||
+        !Number.isFinite(params.maxOpenWindowMinutes) ||
+        params.maxOpenWindowMinutes < 5 ||
+        params.maxOpenWindowMinutes > 1440)
+    ) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_PLATFORM_SETTING',
+        messageEn: 'maxOpenWindowMinutes must be a finite number between 5 and 1440.',
+        messageAr: 'الحد الأقصى لمدة فتح الطلب يجب أن يكون بين 5 و 1440 دقيقة.',
+      };
+    }
+    if (
+      params.jobOpenWindowMinutes !== undefined &&
+      (typeof params.jobOpenWindowMinutes !== 'number' ||
+        !Number.isFinite(params.jobOpenWindowMinutes) ||
+        params.jobOpenWindowMinutes < 5 ||
+        params.jobOpenWindowMinutes > 1440)
+    ) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_PLATFORM_SETTING',
+        messageEn: 'jobOpenWindowMinutes must be a finite number between 5 and 1440.',
+        messageAr: 'مدة فتح الطلب الافتراضية يجب أن تكون بين 5 و 1440 دقيقة.',
+      };
+    }
+    const mergedJobOpen = Math.round(
+      params.jobOpenWindowMinutes ?? this.state.settings.jobOpenWindowMinutes
+    );
+    const mergedMaxOpen = Math.round(
+      params.maxOpenWindowMinutes ?? this.state.settings.maxOpenWindowMinutes
+    );
+    if (mergedJobOpen > mergedMaxOpen) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_PLATFORM_SETTING',
+        messageEn: `jobOpenWindowMinutes (${mergedJobOpen}) cannot exceed maxOpenWindowMinutes (${mergedMaxOpen}).`,
+        messageAr: 'مدة فتح الطلب الافتراضية لا يمكن أن تتجاوز الحد الأقصى لمدة فتح الطلب.',
+      };
+    }
+
     const res = adminUpdatePlatformSettings(this.state, {
       jobOpenWindowMinutes: params.jobOpenWindowMinutes,
+      maxOpenWindowMinutes: params.maxOpenWindowMinutes,
       communicationWindowHours: params.communicationWindowHours,
       minTopUpEgp: params.minTopUpEgp,
       defaultCustomerFeeEgp: params.defaultCustomerFeeEgp,
@@ -1292,6 +1341,7 @@ export class ProfileReviewAdminService {
       data: {
         settings: {
           jobOpenWindowMinutes: s.jobOpenWindowMinutes,
+          maxOpenWindowMinutes: s.maxOpenWindowMinutes,
           communicationWindowHours: s.communicationWindowHours,
           minTopUpEgp: s.minTopUpEgp,
           defaultCustomerFeeEgp: s.defaultCustomerFeeEgp,
@@ -3031,12 +3081,37 @@ export function createAdminRouter(
     requirePermission('settings:manage'),
     asyncRoute(async (req, res) => {
       const body = (req.body ?? {}) as Record<string, unknown>;
+      const numericKeys = [
+        'jobOpenWindowMinutes',
+        'maxOpenWindowMinutes',
+        'communicationWindowHours',
+        'minTopUpEgp',
+        'defaultCustomerFeeEgp',
+        'defaultProviderFeeEgp',
+        'defaultCommercialFeeEgp',
+      ] as const;
+      for (const key of numericKeys) {
+        if (key in body && body[key] !== undefined) {
+          const v = body[key];
+          if (typeof v !== 'number' || !Number.isFinite(v)) {
+            res.status(400).json({
+              ok: false,
+              code: 'INVALID_PLATFORM_SETTING',
+              messageEn: `${key} must be a finite number.`,
+              messageAr: 'قيمة أحد إعدادات المنصة غير صالحة.',
+            });
+            return;
+          }
+        }
+      }
       sendResult(
         res,
         await service.updatePlatformSettings({
           actor: req.resolvedActor,
           jobOpenWindowMinutes:
             typeof body.jobOpenWindowMinutes === 'number' ? body.jobOpenWindowMinutes : undefined,
+          maxOpenWindowMinutes:
+            typeof body.maxOpenWindowMinutes === 'number' ? body.maxOpenWindowMinutes : undefined,
           communicationWindowHours:
             typeof body.communicationWindowHours === 'number'
               ? body.communicationWindowHours

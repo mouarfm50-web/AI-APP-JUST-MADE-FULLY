@@ -758,6 +758,13 @@ export const AdminRolesPanel: React.FC<AdminRolesPanelProps> = ({
                       ? isAr
                         ? 'مُعيّن بالفعل'
                         : 'Already Assigned'
+                      : acc.accountStatus === 'PENDING_DELETION' ||
+                        acc.accountStatus === 'DELETION_PROCESSING' ||
+                        acc.accountStatus === 'DELETION_BLOCKED' ||
+                        acc.accountStatus === 'DELETED'
+                      ? isAr
+                        ? 'مقفل للحذف'
+                        : 'Deletion Locked'
                       : isAr
                       ? 'تعيين كمشرف مراجعة'
                       : 'Assign Review Role'}

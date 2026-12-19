@@ -1578,6 +1578,7 @@ export function providerHandleCorrection(
       baseLocationAddress?: string;
       nationalIdFrontUrl?: string;
       nationalIdBackUrl?: string;
+      storefrontPhotoUrl?: string;
     };
     nowIso?: string;
   }
@@ -1648,6 +1649,12 @@ export function providerHandleCorrection(
   ) {
     nextProvider.nationalIdBackUrl = params.updates.nationalIdBackUrl.trim();
   }
+  if (
+    typeof params.updates.storefrontPhotoUrl === 'string' &&
+    allowed.has('storefront_photo_url')
+  ) {
+    nextProvider.storefrontPhotoUrl = params.updates.storefrontPhotoUrl.trim();
+  }
 
   if (params.mode === 'SAVE') {
     const nextState: MarketplaceState = {
@@ -1657,11 +1664,13 @@ export function providerHandleCorrection(
     return { ok: true, state: nextState, data: { reviewRound: nextProvider.reviewRound } };
   }
 
-  // RESUBMIT validation: every requested text field must be non-empty
+  // RESUBMIT validation: every requested field must be non-empty
   if (
     (allowed.has('base_location_address') && nextProvider.baseLocationAddress.length < 3) ||
     (allowed.has('national_id_front_url') && nextProvider.nationalIdFrontUrl.length < 3) ||
-    (allowed.has('national_id_back_url') && nextProvider.nationalIdBackUrl.length < 3)
+    (allowed.has('national_id_back_url') && nextProvider.nationalIdBackUrl.length < 3) ||
+    (allowed.has('storefront_photo_url') &&
+      (!nextProvider.storefrontPhotoUrl || nextProvider.storefrontPhotoUrl.trim().length < 3))
   ) {
     return {
       ok: false,

@@ -63,6 +63,7 @@
         "decisionType": { "type": "string", "enum": ["APPROVED", "REJECTED", "CHANGES_REQUESTED"] },
         "reason": { "type": "string", "maxLength": 500 },
         "internalNote": { "type": "string", "maxLength": 1000 },
+        "requestedFields": { "type": "object" },
         "reviewRound": { "type": "integer" },
         "previousVersion": { "type": "integer" },
         "newVersion": { "type": "integer" },
