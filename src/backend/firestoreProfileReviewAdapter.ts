@@ -1241,6 +1241,16 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
         messageAr: 'معرف الملف غير صالح.',
       };
     }
+    // AUD-R1-03 (Fail-Fast): Segregation of Duties — block self-review before opening a transaction
+    if (params.profileId === params.actor.uid) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'SELF_REVIEW_FORBIDDEN',
+        messageEn: 'You cannot review or submit a decision on your own profile.',
+        messageAr: 'لا يمكنك مراجعة ملفك الشخصي أو اتخاذ قرار بشأنه.',
+      };
+    }
 
     const nowIso = params.nowIso ?? new Date().toISOString();
     const reason = (params.reason ?? '').trim();
@@ -1328,6 +1338,17 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
         'profile:review'
       );
       if (!authz.ok) return authz;
+
+      // AUD-R1-03 (Defense-in-Depth inside transaction, strictly before any writes)
+      if (params.profileId === authz.data.actorId) {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: 'SELF_REVIEW_FORBIDDEN',
+          messageEn: 'You cannot review or submit a decision on your own profile.',
+          messageAr: 'لا يمكنك مراجعة ملفك الشخصي أو اتخاذ قرار بشأنه.',
+        };
+      }
 
       if (existingReviewSnap?.exists && existingReviewSnap.data()) {
         const existingRec = fromFirestoreProfileReviewDoc(
@@ -1572,6 +1593,16 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
         messageAr: 'معرف الملف غير صالح.',
       };
     }
+    // AUD-R1-03 (Fail-Fast): Segregation of Duties — block self-notes before opening a transaction
+    if (params.profileId === params.actor.uid) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'SELF_REVIEW_FORBIDDEN',
+        messageEn: 'You cannot add internal review notes to your own profile.',
+        messageAr: 'لا يمكنك إضافة ملاحظات مراجعة داخلية على ملفك الشخصي.',
+      };
+    }
 
     const trimmed = params.note.trim();
     if (trimmed.length < 3 || trimmed.length > 1000) {
@@ -1626,6 +1657,17 @@ export class FirestoreProfileReviewPersistenceAdapter implements ProfileReviewPe
         'profile:note'
       );
       if (!authz.ok) return authz;
+
+      // AUD-R1-03 (Defense-in-Depth inside transaction, strictly before any writes)
+      if (params.profileId === authz.data.actorId) {
+        return {
+          ok: false,
+          httpStatus: 403,
+          code: 'SELF_REVIEW_FORBIDDEN',
+          messageEn: 'You cannot add internal review notes to your own profile.',
+          messageAr: 'لا يمكنك إضافة ملاحظات مراجعة داخلية على ملفك الشخصي.',
+        };
+      }
 
       if (existingNoteSnap?.exists && existingNoteSnap.data()) {
         const existingNote = fromFirestoreProfileReviewNoteDoc(

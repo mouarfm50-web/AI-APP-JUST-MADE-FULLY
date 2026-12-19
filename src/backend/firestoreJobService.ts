@@ -2853,6 +2853,13 @@ export class FirestoreJobService {
             updatedAt: this.toTimestamp(nowIso),
           });
 
+          const customerGrossEgp = fromPiastresStrict(customerFeeCents);
+          const providerGrossEgp = fromPiastresStrict(providerFeeCents);
+          const customerCoverageEgp = fromPiastresStrict(customerCoverageCents);
+          const providerCoverageEgp = fromPiastresStrict(providerCoverageCents);
+          const customerNetEgp = fromPiastresStrict(customerNetCents);
+          const providerNetEgp = fromPiastresStrict(providerNetCents);
+
           tx.set(matchRef, {
             id: jobId,
             jobId,
@@ -2860,12 +2867,12 @@ export class FirestoreJobService {
             providerId,
             craftId,
             activityType: jobActivityType,
-            customerFee: fromPiastresStrict(customerFeeCents),
-            providerFee: fromPiastresStrict(providerFeeCents),
-            customerCoverage: fromPiastresStrict(customerCoverageCents),
-            providerCoverage: fromPiastresStrict(providerCoverageCents),
-            customerNetFee: fromPiastresStrict(customerNetCents),
-            providerNetFee: fromPiastresStrict(providerNetCents),
+            customerFee: customerGrossEgp,
+            providerFee: providerGrossEgp,
+            customerCoverage: customerCoverageEgp,
+            providerCoverage: providerCoverageEgp,
+            customerNetFee: customerNetEgp,
+            providerNetFee: providerNetEgp,
             ...(customerPromo.promoId ? { customerPromotionId: customerPromo.promoId } : {}),
             ...(providerPromo.promoId ? { providerPromotionId: providerPromo.promoId } : {}),
             communicationWindowHours,
@@ -2875,6 +2882,23 @@ export class FirestoreJobService {
             ...(customerDisplayName ? { customerDisplayName } : {}),
             ...(providerDisplayName ? { providerDisplayName } : {}),
             ...(jobTitle ? { jobTitle } : {}),
+            createdAt: this.toTimestamp(nowIso),
+          });
+
+          // AUD-R1-09: Deterministic atomic audit log inside the same match transaction
+          const matchAuditId = `aud_match_${jobId}`;
+          const promoSummaryParts: string[] = [];
+          if (customerPromo.promoId) promoSummaryParts.push(`customerPromo=${customerPromo.promoId}`);
+          if (providerPromo.promoId) promoSummaryParts.push(`providerPromo=${providerPromo.promoId}`);
+          const promoSummary =
+            promoSummaryParts.length > 0 ? promoSummaryParts.join(', ') : 'none';
+          tx.set(this.db.doc(`audit_logs/${matchAuditId}`), {
+            id: matchAuditId,
+            actorId: providerId,
+            action: 'JOB_MATCH_ACCEPTED',
+            targetType: 'MATCH',
+            targetId: jobId,
+            summary: `Match ${jobId} accepted by provider ${providerId} for customer ${customerId}. Customer fee: gross=${customerGrossEgp}, coverage=${customerCoverageEgp}, net=${customerNetEgp} EGP; Provider fee: gross=${providerGrossEgp}, coverage=${providerCoverageEgp}, net=${providerNetEgp} EGP; Promos: ${promoSummary}.`,
             createdAt: this.toTimestamp(nowIso),
           });
 

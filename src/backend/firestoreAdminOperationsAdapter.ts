@@ -1275,16 +1275,22 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
       };
     }
 
-    const amountNum = Number(params.amountEgp);
-    if (!Number.isFinite(amountNum) || amountNum < 0 || amountNum > MAX_FEE_AMOUNT_EGP) {
+    // AUD-R1-07: Strict numeric validation — reject null, "", booleans, arrays, strings, NaN, Infinity
+    if (
+      typeof params.amountEgp !== 'number' ||
+      !Number.isFinite(params.amountEgp) ||
+      params.amountEgp < 0 ||
+      params.amountEgp > MAX_FEE_AMOUNT_EGP
+    ) {
       return {
         ok: false,
         httpStatus: 400,
         code: 'INVALID_FEE_AMOUNT',
-        messageEn: `Fee amount must be between 0 and ${MAX_FEE_AMOUNT_EGP} EGP.`,
-        messageAr: `يجب أن تكون قيمة الرسم بين 0 و ${MAX_FEE_AMOUNT_EGP} ج.م.`,
+        messageEn: `Fee amount must be a finite number between 0 and ${MAX_FEE_AMOUNT_EGP} EGP.`,
+        messageAr: `يجب أن تكون قيمة الرسم رقماً صالحاً بين 0 و ${MAX_FEE_AMOUNT_EGP} ج.م.`,
       };
     }
+    const amountNum = params.amountEgp;
 
     if (
       (params.scope === 'CATEGORY_OVERRIDE' || params.scope === 'PARENT_OVERRIDE') &&
@@ -2378,6 +2384,16 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
       };
     }
 
+    if (params.targetRole !== 'CUSTOMER' && params.targetRole !== 'PROVIDER') {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_TARGET_ROLE',
+        messageEn: 'targetRole must be CUSTOMER or PROVIDER.',
+        messageAr: 'نوع الحساب المستهدف يجب أن يكون CUSTOMER أو PROVIDER.',
+      };
+    }
+
     if (params.nextStatus !== 'ACTIVE' && params.nextStatus !== 'SUSPENDED') {
       return {
         ok: false,
@@ -2450,6 +2466,25 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
               code: 'FORBIDDEN_ACCOUNT_CONTROL',
               messageEn: 'Cannot suspend or change status of the Founder, SUPER_ADMIN, or yourself.',
               messageAr: 'لا يمكن إيقاف حساب المؤسس أو المدير الأعلى أو حسابك الشخصي.',
+            };
+          }
+
+          // AUD-R1-04: Cross-Admin Lockout Prevention — non-SUPER_ADMIN cannot suspend or reactivate
+          // any active ADMIN or PROFILE_REVIEW_ADMIN (verified atomically inside transaction via /admins/{targetUserId})
+          if (
+            targetAdminData &&
+            targetAdminStatus === 'ACTIVE' &&
+            (targetAdminRole === 'ADMIN' || targetAdminRole === 'PROFILE_REVIEW_ADMIN') &&
+            authz.role !== 'SUPER_ADMIN'
+          ) {
+            return {
+              ok: false as const,
+              httpStatus: 403,
+              code: 'FORBIDDEN_ACCOUNT_CONTROL',
+              messageEn:
+                'Only the Founder (SUPER_ADMIN) can change the account status of another active admin or profile reviewer.',
+              messageAr:
+                'فقط المؤسس (SUPER_ADMIN) يملك صلاحية تغيير حالة حساب مشرف أو مراجع ملفات نشط.',
             };
           }
 

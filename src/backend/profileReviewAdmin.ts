@@ -146,6 +146,7 @@ function mapEngineErrorToHttpStatus(code: string): number {
     case 'SUPER_ADMIN_REQUIRED':
     case 'ROLE_ESCALATION_BLOCKED':
     case 'SELF_OR_FOUNDER_ASSIGNMENT_FORBIDDEN':
+    case 'SELF_REVIEW_FORBIDDEN':
     case 'FORBIDDEN_ACCOUNT_CONTROL':
       return 403;
     case 'PROFILE_NOT_FOUND':
@@ -1041,6 +1042,68 @@ export class ProfileReviewAdminService {
 
     const authz = await this.authorize(params.actor, 'accounts:manage');
     if (!authz.ok) return authz;
+
+    if (!params.userId || !VALID_ID_REGEX.test(params.userId)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_USER_ID',
+        messageEn: 'A valid target userId is required.',
+        messageAr: 'معرف المستخدم غير صالح.',
+      };
+    }
+    if (params.targetRole !== 'CUSTOMER' && params.targetRole !== 'PROVIDER') {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_TARGET_ROLE',
+        messageEn: 'targetRole must be CUSTOMER or PROVIDER.',
+        messageAr: 'نوع الحساب المستهدف يجب أن يكون CUSTOMER أو PROVIDER.',
+      };
+    }
+    if (params.nextStatus !== 'ACTIVE' && params.nextStatus !== 'SUSPENDED') {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_ACCOUNT_STATUS',
+        messageEn: 'nextStatus must be ACTIVE or SUSPENDED.',
+        messageAr: 'حالة الحساب يجب أن تكون ACTIVE أو SUSPENDED.',
+      };
+    }
+
+    // AUD-R1-04: Cross-Admin Lockout Prevention on in-memory fallback path
+    const targetAdminAssignment = (this.state.adminRoleAssignments ?? []).find(
+      (a) => a.userId === params.userId && a.status === 'ACTIVE'
+    );
+    if (
+      params.userId === authz.data.actorId ||
+      params.userId === this.state.admin.id ||
+      targetAdminAssignment?.adminRole === 'SUPER_ADMIN'
+    ) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'FORBIDDEN_ACCOUNT_CONTROL',
+        messageEn: 'Cannot suspend or change status of the Founder, SUPER_ADMIN, or yourself.',
+        messageAr: 'لا يمكن إيقاف حساب المؤسس أو المدير الأعلى أو حسابك الشخصي.',
+      };
+    }
+    if (
+      targetAdminAssignment &&
+      (targetAdminAssignment.adminRole === 'ADMIN' ||
+        targetAdminAssignment.adminRole === 'PROFILE_REVIEW_ADMIN') &&
+      authz.data.role !== 'SUPER_ADMIN'
+    ) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        code: 'FORBIDDEN_ACCOUNT_CONTROL',
+        messageEn:
+          'Only the Founder (SUPER_ADMIN) can change the account status of another active admin or profile reviewer.',
+        messageAr:
+          'فقط المؤسس (SUPER_ADMIN) يملك صلاحية تغيير حالة حساب مشرف أو مراجع ملفات نشط.',
+      };
+    }
 
     const res = adminSetAccountStatus(this.state, {
       userId: params.userId,
@@ -2590,6 +2653,16 @@ export function createAdminRouter(
         res.status(400).json({ ok: false, code: 'INVALID_INPUT', messageEn: 'Invalid profileId.' });
         return;
       }
+      // AUD-R1-03 (Fail-Fast route guard): block self-review immediately
+      if (req.resolvedActor?.uid && profileId === req.resolvedActor.uid) {
+        res.status(403).json({
+          ok: false,
+          code: 'SELF_REVIEW_FORBIDDEN',
+          messageEn: 'You cannot review or submit a decision on your own profile.',
+          messageAr: 'لا يمكنك مراجعة ملفك الشخصي أو اتخاذ قرار بشأنه.',
+        });
+        return;
+      }
       const body = (req.body ?? {}) as Record<string, unknown>;
       const profileType = body.profileType;
       const decisionType = body.decisionType;
@@ -2648,6 +2721,16 @@ export function createAdminRouter(
       const profileId = String(req.params.profileId ?? '').trim();
       if (!VALID_ID_REGEX.test(profileId)) {
         res.status(400).json({ ok: false, code: 'INVALID_INPUT', messageEn: 'Invalid profileId.' });
+        return;
+      }
+      // AUD-R1-03 (Fail-Fast route guard): block self-notes immediately
+      if (req.resolvedActor?.uid && profileId === req.resolvedActor.uid) {
+        res.status(403).json({
+          ok: false,
+          code: 'SELF_REVIEW_FORBIDDEN',
+          messageEn: 'You cannot add internal review notes to your own profile.',
+          messageAr: 'لا يمكنك إضافة ملاحظات مراجعة داخلية على ملفك الشخصي.',
+        });
         return;
       }
       const body = (req.body ?? {}) as Record<string, unknown>;
@@ -2804,18 +2887,95 @@ export function createAdminRouter(
     requirePermission('fees:manage'),
     asyncRoute(async (req, res) => {
       const body = (req.body ?? {}) as Record<string, unknown>;
-      const side: FeeSide = body.side === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER';
-      const scope: FeeResolverScope =
-        body.scope === 'PARENT_OVERRIDE' ||
-        body.scope === 'CATEGORY_OVERRIDE' ||
-        body.scope === 'ACTIVITY_DEFAULT'
-          ? body.scope
-          : 'GENERAL_DEFAULT';
-      const categoryId = typeof body.categoryId === 'string' ? body.categoryId : null;
-      const activityType: JobActivityType | null =
-        body.activityType === 'SERVICES' || body.activityType === 'PRODUCTS_AND_GOODS'
-          ? body.activityType
-          : null;
+      // AUD-R1-07: Strict allowlist validation — no silent enum fallbacks or Number() coercion
+      if (body.side !== 'CUSTOMER' && body.side !== 'PROVIDER') {
+        res.status(400).json({
+          ok: false,
+          code: 'INVALID_FEE_SIDE',
+          messageEn: 'side must be CUSTOMER or PROVIDER.',
+          messageAr: 'يجب أن يكون الطرف CUSTOMER أو PROVIDER.',
+        });
+        return;
+      }
+      if (
+        body.scope !== 'GENERAL_DEFAULT' &&
+        body.scope !== 'ACTIVITY_DEFAULT' &&
+        body.scope !== 'PARENT_OVERRIDE' &&
+        body.scope !== 'CATEGORY_OVERRIDE'
+      ) {
+        res.status(400).json({
+          ok: false,
+          code: 'INVALID_FEE_SCOPE',
+          messageEn:
+            'scope must be GENERAL_DEFAULT, ACTIVITY_DEFAULT, PARENT_OVERRIDE, or CATEGORY_OVERRIDE.',
+          messageAr: 'نطاق تسعير الرسوم غير صالح.',
+        });
+        return;
+      }
+      if (
+        typeof body.amountEgp !== 'number' ||
+        !Number.isFinite(body.amountEgp) ||
+        body.amountEgp < 0 ||
+        body.amountEgp > 10_000
+      ) {
+        res.status(400).json({
+          ok: false,
+          code: 'INVALID_FEE_AMOUNT',
+          messageEn: 'amountEgp must be a finite number between 0 and 10000.',
+          messageAr: 'يجب أن تكون قيمة الرسم رقماً صالحاً بين 0 و 10000 ج.م.',
+        });
+        return;
+      }
+
+      const side: FeeSide = body.side;
+      const scope: FeeResolverScope = body.scope;
+
+      let categoryId: string | null = null;
+      if (body.categoryId !== undefined && body.categoryId !== null) {
+        if (typeof body.categoryId !== 'string' || !VALID_ID_REGEX.test(body.categoryId.trim())) {
+          res.status(400).json({
+            ok: false,
+            code: 'INVALID_CATEGORY_ID',
+            messageEn: 'categoryId must be a valid identifier or null.',
+            messageAr: 'معرف الفئة غير صالح.',
+          });
+          return;
+        }
+        categoryId = body.categoryId.trim();
+      }
+      if ((scope === 'CATEGORY_OVERRIDE' || scope === 'PARENT_OVERRIDE') && !categoryId) {
+        res.status(400).json({
+          ok: false,
+          code: 'INVALID_CATEGORY_ID',
+          messageEn: `Scope ${scope} requires a valid categoryId.`,
+          messageAr: 'هذا النطاق يتطلب معرف فئة صالح.',
+        });
+        return;
+      }
+
+      let activityType: JobActivityType | null = null;
+      if (body.activityType !== undefined && body.activityType !== null) {
+        if (body.activityType !== 'SERVICES' && body.activityType !== 'PRODUCTS_AND_GOODS') {
+          res.status(400).json({
+            ok: false,
+            code: 'INVALID_ACTIVITY_TYPE',
+            messageEn: 'activityType must be SERVICES, PRODUCTS_AND_GOODS, or null.',
+            messageAr: 'نوع النشاط غير صالح.',
+          });
+          return;
+        }
+        activityType = body.activityType;
+      }
+      if (scope === 'ACTIVITY_DEFAULT' && !activityType) {
+        res.status(400).json({
+          ok: false,
+          code: 'INVALID_ACTIVITY_TYPE',
+          messageEn: 'Scope ACTIVITY_DEFAULT requires activityType SERVICES or PRODUCTS_AND_GOODS.',
+          messageAr: 'نطاق النشاط يتطلب نوع نشاط صالح.',
+        });
+        return;
+      }
+
       sendResult(
         res,
         await service.updateFeeConfig({
@@ -2824,7 +2984,7 @@ export function createAdminRouter(
           scope,
           categoryId,
           activityType,
-          amountEgp: Number(body.amountEgp),
+          amountEgp: body.amountEgp,
         })
       );
     })
@@ -2985,15 +3145,42 @@ export function createAdminRouter(
     requirePermission('accounts:manage'),
     asyncRoute(async (req, res) => {
       const body = (req.body ?? {}) as Record<string, unknown>;
-      const targetRole = body.targetRole === 'PROVIDER' ? 'PROVIDER' : 'CUSTOMER';
-      const nextStatus: AccountStatus = body.nextStatus === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE';
+      // AUD-R1-07: Strict Fail-Closed validation — no silent fallback to ACTIVE or CUSTOMER
+      const userId = typeof body.userId === 'string' ? body.userId.trim() : '';
+      if (!userId || !VALID_ID_REGEX.test(userId)) {
+        res.status(400).json({
+          ok: false,
+          code: 'INVALID_USER_ID',
+          messageEn: 'A valid target userId is required.',
+          messageAr: 'معرف المستخدم غير صالح.',
+        });
+        return;
+      }
+      if (body.targetRole !== 'CUSTOMER' && body.targetRole !== 'PROVIDER') {
+        res.status(400).json({
+          ok: false,
+          code: 'INVALID_TARGET_ROLE',
+          messageEn: 'targetRole must be CUSTOMER or PROVIDER.',
+          messageAr: 'نوع الحساب المستهدف يجب أن يكون CUSTOMER أو PROVIDER.',
+        });
+        return;
+      }
+      if (body.nextStatus !== 'ACTIVE' && body.nextStatus !== 'SUSPENDED') {
+        res.status(400).json({
+          ok: false,
+          code: 'INVALID_ACCOUNT_STATUS',
+          messageEn: 'nextStatus must be ACTIVE or SUSPENDED.',
+          messageAr: 'حالة الحساب يجب أن تكون ACTIVE أو SUSPENDED.',
+        });
+        return;
+      }
       sendResult(
         res,
         await service.updateAccountStatus({
           actor: req.resolvedActor,
-          userId: typeof body.userId === 'string' ? body.userId : '',
-          targetRole,
-          nextStatus,
+          userId,
+          targetRole: body.targetRole,
+          nextStatus: body.nextStatus,
           visibleReason: typeof body.visibleReason === 'string' ? body.visibleReason : '',
           internalNote: typeof body.internalNote === 'string' ? body.internalNote : '',
         })

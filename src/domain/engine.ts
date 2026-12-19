@@ -2417,6 +2417,22 @@ export function adminSetAccountStatus(
   }
 ): EngineResult {
   const nowIso = params.nowIso ?? new Date().toISOString();
+  if (params.targetRole !== 'CUSTOMER' && params.targetRole !== 'PROVIDER') {
+    return {
+      ok: false,
+      code: 'INVALID_TARGET_ROLE',
+      messageAr: 'نوع الحساب المستهدف يجب أن يكون CUSTOMER أو PROVIDER.',
+      messageEn: 'targetRole must be CUSTOMER or PROVIDER.',
+    };
+  }
+  if (params.nextStatus !== 'ACTIVE' && params.nextStatus !== 'SUSPENDED') {
+    return {
+      ok: false,
+      code: 'INVALID_ACCOUNT_STATUS',
+      messageAr: 'حالة الحساب يجب أن تكون ACTIVE أو SUSPENDED.',
+      messageEn: 'nextStatus must be ACTIVE or SUSPENDED.',
+    };
+  }
   const visibleReason = params.visibleReason.trim();
   if (params.nextStatus === 'SUSPENDED' && visibleReason.length < 3) {
     return {
@@ -2538,12 +2554,38 @@ export function adminUpsertFeeConfig(
   }
 ): EngineResult {
   const nowIso = params.nowIso ?? new Date().toISOString();
-  if (!Number.isFinite(params.amountEgp) || params.amountEgp < 0 || params.amountEgp > 10_000) {
+  if (params.side !== 'CUSTOMER' && params.side !== 'PROVIDER') {
+    return {
+      ok: false,
+      code: 'INVALID_FEE_SIDE',
+      messageAr: 'يجب أن يكون الطرف CUSTOMER أو PROVIDER.',
+      messageEn: 'side must be CUSTOMER or PROVIDER.',
+    };
+  }
+  if (
+    params.scope !== 'GENERAL_DEFAULT' &&
+    params.scope !== 'ACTIVITY_DEFAULT' &&
+    params.scope !== 'PARENT_OVERRIDE' &&
+    params.scope !== 'CATEGORY_OVERRIDE'
+  ) {
+    return {
+      ok: false,
+      code: 'INVALID_FEE_SCOPE',
+      messageAr: 'نطاق تسعير الرسوم غير صالح.',
+      messageEn: 'Invalid fee resolver scope.',
+    };
+  }
+  if (
+    typeof params.amountEgp !== 'number' ||
+    !Number.isFinite(params.amountEgp) ||
+    params.amountEgp < 0 ||
+    params.amountEgp > 10_000
+  ) {
     return {
       ok: false,
       code: 'INVALID_FEE',
-      messageAr: 'قيمة الرسوم يجب أن تكون بين 0 و 10000 ج.م.',
-      messageEn: 'Fee amount must be between 0 and 10,000 EGP.',
+      messageAr: 'قيمة الرسوم يجب أن تكون رقماً صالحاً بين 0 و 10000 ج.م.',
+      messageEn: 'Fee amount must be a finite number between 0 and 10,000 EGP.',
     };
   }
 

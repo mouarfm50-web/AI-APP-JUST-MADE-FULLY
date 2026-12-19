@@ -3165,6 +3165,12 @@ export class FirestoreAccountService {
             };
           }
 
+          const ud = userSnap.exists ? userSnap.data() ?? {} : {};
+          const previousProviderType = parseProviderType(ud.providerType);
+          const previousActivityType = parseActivityType(ud.activityType);
+          const afterProviderType = params.accept ? targetProviderType : previousProviderType;
+          const afterActivityType = params.accept ? targetActivityType : previousActivityType;
+
           const nextStatus: 'APPROVED' | 'DECLINED' = params.accept ? 'APPROVED' : 'DECLINED';
           if (params.accept && userSnap.exists) {
             tx.set(
@@ -3213,6 +3219,20 @@ export class FirestoreAccountService {
             },
             { merge: true }
           );
+
+          // AUD-R1-09: Deterministic atomic audit log inside the same reclassification response transaction
+          const reclassAuditId = `aud_reclass_resp_${requestId}`;
+          tx.set(this.db.doc(`audit_logs/${reclassAuditId}`), {
+            id: reclassAuditId,
+            actorId: actor.uid,
+            action: params.accept
+              ? 'RECLASSIFICATION_PROVIDER_ACCEPTED'
+              : 'RECLASSIFICATION_PROVIDER_DECLINED',
+            targetType: 'RECLASSIFICATION_REQUEST',
+            targetId: requestId,
+            summary: `Provider ${actor.uid} ${params.accept ? 'ACCEPTED' : 'DECLINED'} reclassification request ${requestId}: providerType ${previousProviderType} -> ${afterProviderType}, activityType ${previousActivityType} -> ${afterActivityType}.`,
+            createdAt: nowTs,
+          });
 
           return {
             ok: true,

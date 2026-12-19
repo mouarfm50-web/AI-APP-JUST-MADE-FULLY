@@ -757,6 +757,16 @@ export function decideProfileReview(
   const authz = authorizeAdminActor(state, params.actor, 'profile:review');
   if (!authz.ok) return authz;
 
+  // AUD-R1-03: Segregation of Duties — reviewers cannot decide on their own profile
+  if (params.profileId === authz.data.actorId) {
+    return {
+      ok: false,
+      code: 'SELF_REVIEW_FORBIDDEN',
+      messageAr: 'لا يمكنك مراجعة ملفك الشخصي أو اتخاذ قرار بشأنه.',
+      messageEn: 'You cannot review or submit a decision on your own profile.',
+    };
+  }
+
   const reason = (params.reason ?? '').trim();
   const internalNote = (params.internalNote ?? '').trim() || null;
 
@@ -1170,6 +1180,16 @@ export function addProfileInternalReviewNote(
   const nowIso = params.nowIso ?? new Date().toISOString();
   const authz = authorizeAdminActor(state, params.actor, 'profile:note');
   if (!authz.ok) return authz;
+
+  // AUD-R1-03: Segregation of Duties — reviewers cannot add internal notes on their own profile
+  if (params.profileId === authz.data.actorId) {
+    return {
+      ok: false,
+      code: 'SELF_REVIEW_FORBIDDEN',
+      messageAr: 'لا يمكنك إضافة ملاحظات مراجعة داخلية على ملفك الشخصي.',
+      messageEn: 'You cannot add internal review notes to your own profile.',
+    };
+  }
 
   const trimmed = params.note.trim();
   if (trimmed.length < 3 || trimmed.length > 1000) {

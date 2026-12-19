@@ -474,6 +474,8 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   const [feeScope, setFeeScope] = useState<'CATEGORY_OVERRIDE' | 'PARENT_OVERRIDE'>('CATEGORY_OVERRIDE');
   const [feeCategoryId, setFeeCategoryId] = useState<string>('cat_plumbing');
   const [feeAmount, setFeeAmount] = useState<string>('35');
+  const [feeFormError, setFeeFormError] = useState<string | null>(null);
+  const [globalSettingsError, setGlobalSettingsError] = useState<string | null>(null);
 
   // Category Hierarchy CRUD state (SUPER_ADMIN only)
   const [showNewCatForm, setShowNewCatForm] = useState(false);
@@ -2166,25 +2168,72 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
               </div>
             </div>
 
+            {globalSettingsError && (
+              <p className="text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                {globalSettingsError}
+              </p>
+            )}
+
             <div className="flex justify-end">
               <button
                 type="button"
                 data-testid="save-global-settings-btn"
-                onClick={() =>
+                onClick={() => {
+                  const rawInputs = [
+                    defaultCustFeeInput,
+                    defaultProvFeeInput,
+                    defaultCommFeeInput,
+                    openWinInput,
+                    maxWinInput,
+                    commWinInput,
+                    minTopUpInput,
+                  ];
+                  if (
+                    rawInputs.some((raw) => {
+                      const t = raw.trim();
+                      return t === '' || !Number.isFinite(Number(t));
+                    })
+                  ) {
+                    setGlobalSettingsError(
+                      isAr
+                        ? 'يرجى إدخال أرقام صالحة وغير فارغة لجميع حقول التسعير والإعدادات.'
+                        : 'Please enter valid non-empty numeric values for all pricing and settings fields.'
+                    );
+                    return;
+                  }
+                  const custFee = Number(defaultCustFeeInput.trim());
+                  const provFee = Number(defaultProvFeeInput.trim());
+                  const commFee = Number(defaultCommFeeInput.trim());
+                  if (
+                    custFee < 0 ||
+                    custFee > 10_000 ||
+                    provFee < 0 ||
+                    provFee > 10_000 ||
+                    commFee < 0 ||
+                    commFee > 10_000
+                  ) {
+                    setGlobalSettingsError(
+                      isAr
+                        ? 'يجب أن تكون رسوم المطابقة بين 0 و 10000 ج.م.'
+                        : 'Match fees must be between 0 and 10,000 EGP.'
+                    );
+                    return;
+                  }
+                  setGlobalSettingsError(null);
                   void Promise.resolve(
                     onUpdateSettings({
-                      defaultCustomerFeeEgp: Number(defaultCustFeeInput),
-                      defaultProviderFeeEgp: Number(defaultProvFeeInput),
-                      defaultCommercialFeeEgp: Number(defaultCommFeeInput),
-                      jobOpenWindowMinutes: Number(openWinInput),
-                      maxOpenWindowMinutes: Number(maxWinInput),
-                      communicationWindowHours: Number(commWinInput),
-                      minTopUpEgp: Number(minTopUpInput),
+                      defaultCustomerFeeEgp: custFee,
+                      defaultProviderFeeEgp: provFee,
+                      defaultCommercialFeeEgp: commFee,
+                      jobOpenWindowMinutes: Number(openWinInput.trim()),
+                      maxOpenWindowMinutes: Number(maxWinInput.trim()),
+                      communicationWindowHours: Number(commWinInput.trim()),
+                      minTopUpEgp: Number(minTopUpInput.trim()),
                     })
                   ).then(() => {
                     if (isFullCloudAdmin) void refreshCloudAdminData('fees');
-                  })
-                }
+                  });
+                }}
                 className="min-h-[38px] px-5 py-2 text-xs font-semibold text-white bg-[#14171A] hover:bg-stone-800 rounded-lg whitespace-nowrap"
               >
                 {isAr ? 'حفظ الأسعار والإعدادات الافتراضية' : 'Save Default Pricing & Settings'}
@@ -2286,32 +2335,67 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                       min={0}
                       max={10000}
                       value={feeAmount}
-                      onChange={(e) => setFeeAmount(e.target.value)}
+                      onChange={(e) => {
+                        setFeeAmount(e.target.value);
+                        if (feeFormError) setFeeFormError(null);
+                      }}
                       className="w-full min-h-[38px] px-3 py-2 text-sm font-mono-num bg-white border border-stone-300 rounded-lg"
                     />
                   </div>
                   <button
                     type="button"
                     data-testid="save-fee-exception-btn"
-                    onClick={() =>
+                    onClick={() => {
+                      const trimmed = feeAmount.trim();
+                      const parsed = Number(trimmed);
+                      if (
+                        trimmed === '' ||
+                        !Number.isFinite(parsed) ||
+                        parsed < 0 ||
+                        parsed > 10_000
+                      ) {
+                        setFeeFormError(
+                          isAr
+                            ? 'يرجى إدخال قيمة رسوم رقمية صالحة بين 0 و 10000 ج.م.'
+                            : 'Please enter a valid numeric fee between 0 and 10,000 EGP.'
+                        );
+                        return;
+                      }
+                      if (!feeCategoryId.trim()) {
+                        setFeeFormError(
+                          isAr
+                            ? 'يرجى اختيار الفئة المستهدفة أولاً.'
+                            : 'Please select a target category first.'
+                        );
+                        return;
+                      }
+                      setFeeFormError(null);
                       void Promise.resolve(
                         onUpsertFeeConfig({
                           side: feeSide,
                           scope: feeScope,
-                          categoryId: feeCategoryId,
+                          categoryId: feeCategoryId.trim(),
                           activityType: null,
-                          amountEgp: Number(feeAmount),
+                          amountEgp: parsed,
                         })
                       ).then(() => {
                         setShowAddExceptionForm(false);
                         if (isFullCloudAdmin) void refreshCloudAdminData('fees');
-                      })
-                    }
+                      });
+                    }}
                     className="min-h-[38px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg whitespace-nowrap shrink-0"
                   >
                     {isAr ? 'حفظ' : 'Save'}
                   </button>
                 </div>
+                {feeFormError && (
+                  <p
+                    data-testid="fee-form-error"
+                    className="sm:col-span-2 lg:col-span-5 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2"
+                  >
+                    {feeFormError}
+                  </p>
+                )}
               </div>
             )}
 
