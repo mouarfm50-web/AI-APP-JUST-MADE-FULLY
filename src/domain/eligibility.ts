@@ -13,9 +13,14 @@ import type {
   JobRequest,
   PromotionCredit,
   ProviderProfile,
+  WalkingDeliverySettings,
   WalletLedgerEntry,
   WalletSummary,
 } from './types.ts';
+import {
+  isWalkingDeliveryCategory,
+  roundDistanceToNearest50m,
+} from './walkingDelivery.ts';
 
 const EARTH_RADIUS_METERS = 6_371_000;
 const MAX_MATCH_RADIUS_METERS = 5000;
@@ -214,6 +219,7 @@ export function findEligibleProvidersForJob(params: {
   nowIso: string;
   financialIndex?: FinancialIndex;
   geoProviderIndex?: GeoSpatialProviderIndex;
+  walkingDeliverySettings?: WalkingDeliverySettings | null;
 }): EligibleProviderMatch[] {
   const {
     job,
@@ -226,7 +232,11 @@ export function findEligibleProvidersForJob(params: {
     nowIso,
     financialIndex,
     geoProviderIndex,
+    walkingDeliverySettings,
   } = params;
+  const isWalkingJob = isWalkingDeliveryCategory(job.craftId);
+  const walkingMaxRadius =
+    isWalkingJob && walkingDeliverySettings ? walkingDeliverySettings.maxRadiusMeters : MAX_MATCH_RADIUS_METERS;
 
   const candidatePool = geoProviderIndex
     ? queryGeoSpatialProviderIndex(geoProviderIndex, job.location, MAX_MATCH_RADIUS_METERS)
@@ -249,7 +259,7 @@ export function findEligibleProvidersForJob(params: {
     }
 
     if (!isActivityCompatible(provider.activityType, job.activityType)) continue;
-    if (!provider.workRegionIds.includes(job.regionId)) continue;
+    if (!isWalkingJob && !provider.workRegionIds.includes(job.regionId)) continue;
 
     // Fast lat/lng bounding box pre-reject before trig Haversine
     if (
@@ -260,7 +270,10 @@ export function findEligibleProvidersForJob(params: {
     }
 
     const distanceMeters = calculateDistanceMeters(provider.baseLocation, job.location);
-    const radiusMeters = Math.max(300, Math.min(MAX_MATCH_RADIUS_METERS, provider.customMatchRadiusMeters));
+    const radiusMeters = Math.min(
+      walkingMaxRadius,
+      Math.max(300, Math.min(MAX_MATCH_RADIUS_METERS, provider.customMatchRadiusMeters))
+    );
     if (distanceMeters > radiusMeters) continue;
 
     geoCandidates.push({ provider, distanceMeters });
@@ -329,6 +342,7 @@ export function findEligibleProvidersForJob(params: {
 export interface EligibleJobFeedItem {
   job: JobRequest;
   distanceBucketMeters: number;
+  approximateDistanceMeters: number;
   grossFeeEgp: number;
   promotionCoverageEgp: number;
   netFeeEgp: number;
@@ -348,8 +362,20 @@ export function findEligibleJobsForProvider(params: {
   nowMs?: number;
   walletSummary?: WalletSummary;
   geoJobIndex?: GeoSpatialJobIndex;
+  liveLocation?: GeoPoint | null;
+  walkingDeliverySettings?: WalkingDeliverySettings | null;
 }): EligibleJobFeedItem[] {
-  const { provider, jobs, ledgers, reservations, promotionCredits, nowIso, geoJobIndex } = params;
+  const {
+    provider,
+    jobs,
+    ledgers,
+    reservations,
+    promotionCredits,
+    nowIso,
+    geoJobIndex,
+    liveLocation,
+    walkingDeliverySettings,
+  } = params;
   if (
     provider.accountStatus !== 'ACTIVE' ||
     provider.kycStatus !== 'APPROVED' ||
@@ -372,10 +398,23 @@ export function findEligibleJobsForProvider(params: {
   const approvedCats = new Set([provider.primaryCategoryId, ...provider.secondaryCategoryIds]);
   const workRegions = new Set(provider.workRegionIds);
   const radiusMeters = Math.max(300, Math.min(MAX_MATCH_RADIUS_METERS, provider.customMatchRadiusMeters));
+  const originLocation = liveLocation ?? provider.baseLocation;
 
-  const candidateJobs = geoJobIndex
-    ? queryGeoSpatialJobIndex(geoJobIndex, provider.baseLocation, radiusMeters)
+  let candidateJobs = geoJobIndex
+    ? queryGeoSpatialJobIndex(geoJobIndex, originLocation, radiusMeters)
     : jobs;
+
+  // Include server-filtered privacy-redacted open jobs (their exact lat/lng/geohash were stripped
+  // before matching; server already verified geodesic proximity).
+  if (geoJobIndex) {
+    const indexedIds = new Set(candidateJobs.map((j) => j.id));
+    const redactedExtras = jobs.filter(
+      (j) => j.status === 'OPEN' && j.coordinatesRedacted === true && !indexedIds.has(j.id)
+    );
+    if (redactedExtras.length > 0) {
+      candidateJobs = [...candidateJobs, ...redactedExtras];
+    }
+  }
 
   const providerActiveCredits = promotionCredits.filter(
     (c) =>
@@ -400,17 +439,41 @@ export function findEligibleJobsForProvider(params: {
     if (job.expiresAt && !(Date.parse(job.expiresAt) > nowMs)) continue;
     if (!approvedCats.has(job.craftId)) continue;
     if (!isActivityCompatible(provider.activityType, job.activityType)) continue;
-    if (!workRegions.has(job.regionId)) continue;
+    const isWalkingJob = isWalkingDeliveryCategory(job.craftId);
+    if (!isWalkingJob && !workRegions.has(job.regionId)) continue;
 
-    if (
-      Math.abs(provider.baseLocation.lat - job.location.lat) > BOUNDING_BOX_LAT_DEG ||
-      Math.abs(provider.baseLocation.lng - job.location.lng) > BOUNDING_BOX_LNG_DEG
-    ) {
-      continue;
+    let distanceMeters: number;
+    let approximateDistanceMeters: number;
+    if (job.coordinatesRedacted) {
+      const serverApprox =
+        typeof job.approximateDistanceMeters === 'number' &&
+        Number.isFinite(job.approximateDistanceMeters)
+          ? roundDistanceToNearest50m(job.approximateDistanceMeters)
+          : 0;
+      distanceMeters = serverApprox;
+      approximateDistanceMeters = serverApprox;
+    } else {
+      if (
+        Math.abs(originLocation.lat - job.location.lat) > BOUNDING_BOX_LAT_DEG ||
+        Math.abs(originLocation.lng - job.location.lng) > BOUNDING_BOX_LNG_DEG
+      ) {
+        continue;
+      }
+
+      distanceMeters = calculateDistanceMeters(originLocation, job.location);
+      const effectiveRadius =
+        isWalkingJob && walkingDeliverySettings
+          ? Math.min(radiusMeters, walkingDeliverySettings.maxRadiusMeters)
+          : radiusMeters;
+      if (distanceMeters > effectiveRadius) continue;
+
+      approximateDistanceMeters =
+        typeof job.approximateDistanceMeters === 'number' &&
+        Number.isFinite(job.approximateDistanceMeters) &&
+        !liveLocation
+          ? roundDistanceToNearest50m(job.approximateDistanceMeters)
+          : roundDistanceToNearest50m(distanceMeters);
     }
-
-    const distanceMeters = calculateDistanceMeters(provider.baseLocation, job.location);
-    if (distanceMeters > radiusMeters) continue;
 
     const grossFee = job.snapshot.providerGrossFeeEgp;
     let cachedPromo = feePromoCache.get(grossFee);
@@ -433,6 +496,7 @@ export function findEligibleJobsForProvider(params: {
     items.push({
       job,
       distanceBucketMeters: formatDistanceBucketMeters(distanceMeters),
+      approximateDistanceMeters,
       grossFeeEgp: grossFee,
       promotionCoverageEgp: cachedPromo.coverageEgp,
       netFeeEgp: cachedPromo.netDueEgp,

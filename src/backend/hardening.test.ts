@@ -139,15 +139,32 @@ test('2. NaN wallet balance invariant guard blocks corrupted non-finite balances
     /Wallet balance invariant violation/
   );
 
+  db.seed('payment_transactions/pay_nan2', {
+    id: 'pay_nan2',
+    userId: 'uid_corrupt',
+    provider: 'PAYMOB',
+    mode: 'SANDBOX',
+    amountEgp: 100,
+    amountCents: 10000,
+    currency: 'EGP',
+    status: 'PENDING',
+    specialReference: 'pay_nan2',
+    paymobOrderId: 'ord_nan2',
+    idempotencyKey: 'paymob_init_pay_nan2',
+    credited: false,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+
   const settle = await adapter.settleWebhookTransactionAtomic({
     paymentId: 'pay_nan2',
     specialReference: 'pay_nan2',
-    fallbackUserId: 'uid_corrupt',
     mode: 'SANDBOX',
     amountEgp: 100,
     amountCents: 10000,
     nextStatus: 'PAID',
     paymobTransactionId: 'nan2',
+    paymobOrderId: 'ord_nan2',
     idempotencyKey: 'paymob_tx_nan2',
     nowIso: new Date().toISOString(),
   });
@@ -164,16 +181,33 @@ test('3. saveTransaction non-clobber guard refuses to overwrite PAID settlement 
   const db = new IndexValidatingFirestoreEngine();
   const adapter = new FirestorePaymobPersistenceAdapter({ db });
 
-  // Fast webhook wins the race and commits PAID first
+  db.seed('payment_transactions/pay_race_nonclobber', {
+    id: 'pay_race_nonclobber',
+    userId: 'uid_user_a',
+    provider: 'PAYMOB',
+    mode: 'SANDBOX',
+    amountEgp: 150,
+    amountCents: 15000,
+    currency: 'EGP',
+    status: 'PENDING',
+    specialReference: 'pay_race_nonclobber',
+    paymobOrderId: 'ord_nonclobber_1',
+    idempotencyKey: 'paymob_init_pay_race_nonclobber',
+    credited: false,
+    createdAt: new Date('2026-12-13T11:59:59.000Z'),
+    updatedAt: new Date('2026-12-13T11:59:59.000Z'),
+  });
+
+  // Fast webhook commits PAID first
   const settle = await adapter.settleWebhookTransactionAtomic({
     paymentId: 'pay_race_nonclobber',
     specialReference: 'pay_race_nonclobber',
-    fallbackUserId: 'uid_user_a',
     mode: 'SANDBOX',
     amountEgp: 150,
     amountCents: 15000,
     nextStatus: 'PAID',
     paymobTransactionId: '599111222',
+    paymobOrderId: 'ord_nonclobber_1',
     idempotencyKey: 'paymob_tx_599111222',
     nowIso: '2026-12-13T12:00:00.000Z',
   });
@@ -207,15 +241,32 @@ test('4. Post-settlement REFUNDED/VOIDED webhook preserves wallet invariants and
   const db = new IndexValidatingFirestoreEngine();
   const adapter = new FirestorePaymobPersistenceAdapter({ db });
 
+  db.seed('payment_transactions/pay_rev_1', {
+    id: 'pay_rev_1',
+    userId: 'uid_user_a',
+    provider: 'PAYMOB',
+    mode: 'SANDBOX',
+    amountEgp: 200,
+    amountCents: 20000,
+    currency: 'EGP',
+    status: 'PENDING',
+    specialReference: 'pay_rev_1',
+    paymobOrderId: 'ord_rev_1',
+    idempotencyKey: 'paymob_init_pay_rev_1',
+    credited: false,
+    createdAt: new Date('2026-12-13T11:59:00.000Z'),
+    updatedAt: new Date('2026-12-13T11:59:00.000Z'),
+  });
+
   const paid = await adapter.settleWebhookTransactionAtomic({
     paymentId: 'pay_rev_1',
     specialReference: 'pay_rev_1',
-    fallbackUserId: 'uid_user_a',
     mode: 'SANDBOX',
     amountEgp: 200,
     amountCents: 20000,
     nextStatus: 'PAID',
     paymobTransactionId: '599333444',
+    paymobOrderId: 'ord_rev_1',
     idempotencyKey: 'paymob_tx_599333444',
     nowIso: '2026-12-13T12:00:00.000Z',
   });
@@ -224,12 +275,12 @@ test('4. Post-settlement REFUNDED/VOIDED webhook preserves wallet invariants and
   const refund = await adapter.settleWebhookTransactionAtomic({
     paymentId: 'pay_rev_1',
     specialReference: 'pay_rev_1',
-    fallbackUserId: 'uid_user_a',
     mode: 'SANDBOX',
     amountEgp: 200,
     amountCents: 20000,
     nextStatus: 'REFUNDED',
     paymobTransactionId: '599333445',
+    paymobOrderId: 'ord_rev_1',
     idempotencyKey: 'paymob_tx_599333445',
     nowIso: '2026-12-13T12:05:00.000Z',
   });
@@ -290,10 +341,13 @@ test('5. Empty integration_id rejected, Paymob upstream timeout returns 504, fai
   const failingSvc = new PaymobPaymentService({
     envSource: () => TEST_ENV,
     fetchImpl: async () =>
-      new Response(JSON.stringify({ id: 'pi_fail_1', client_secret: 'cs_secret_1' }), {
-        status: 201,
-        headers: { 'Content-Type': 'application/json' },
-      }),
+      new Response(
+        JSON.stringify({ id: 'pi_fail_1', client_secret: 'cs_secret_1', intention_order_id: 679444001 }),
+        {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        }
+      ),
     persistence: {
       saveTransaction: async () => {
         throw new Error('Firestore temporarily unavailable');
@@ -307,7 +361,23 @@ test('5. Empty integration_id rejected, Paymob upstream timeout returns 504, fai
   );
   assert.equal(failingSvc.listUserTransactions('uid_user_a').length, 0);
 
-  // 5d. Cold webhook with atomic settlement skips redundant pre-tx loadTransaction()
+  // 5d. Cold webhook for a persisted intention skips redundant pre-tx loadTransaction()
+  db.seed('payment_transactions/pay_cold_opt_1', {
+    id: 'pay_cold_opt_1',
+    userId: 'uid_user_a',
+    provider: 'PAYMOB',
+    mode: 'SANDBOX',
+    amountEgp: 100,
+    amountCents: 10000,
+    currency: 'EGP',
+    status: 'PENDING',
+    specialReference: 'pay_cold_opt_1',
+    paymobOrderId: '679444555',
+    idempotencyKey: 'paymob_init_pay_cold_opt_1',
+    credited: false,
+    createdAt: new Date('2026-12-13T12:00:00.000Z'),
+    updatedAt: new Date('2026-12-13T12:00:00.000Z'),
+  });
   let preTxLoadCount = 0;
   const wrappedAdapter = Object.assign(Object.create(Object.getPrototypeOf(adapter)), adapter, {
     loadTransaction: async (id: string) => {
@@ -336,16 +406,32 @@ test('6. Paymob HTTP routes enforce auth, block cross-user IDOR, read Firestore 
   const db = new IndexValidatingFirestoreEngine();
   const adapter = new FirestorePaymobPersistenceAdapter({ db });
 
-  // Pre-seed a settled transaction in Firestore (simulating another Cloud Run instance)
+  // Pre-seed a pending intention and settle it in Firestore (simulating another Cloud Run instance)
+  db.seed('payment_transactions/pay_cross_inst_1', {
+    id: 'pay_cross_inst_1',
+    userId: 'uid_owner_a',
+    provider: 'PAYMOB',
+    mode: 'SANDBOX',
+    amountEgp: 125,
+    amountCents: 12500,
+    currency: 'EGP',
+    status: 'PENDING',
+    specialReference: 'pay_cross_inst_1',
+    paymobOrderId: 'ord_cross_inst_1',
+    idempotencyKey: 'paymob_init_pay_cross_inst_1',
+    credited: false,
+    createdAt: new Date('2026-12-13T12:09:00.000Z'),
+    updatedAt: new Date('2026-12-13T12:09:00.000Z'),
+  });
   const settled = await adapter.settleWebhookTransactionAtomic({
     paymentId: 'pay_cross_inst_1',
     specialReference: 'pay_cross_inst_1',
-    fallbackUserId: 'uid_owner_a',
     mode: 'SANDBOX',
     amountEgp: 125,
     amountCents: 12500,
     nextStatus: 'PAID',
     paymobTransactionId: '599777888',
+    paymobOrderId: 'ord_cross_inst_1',
     idempotencyKey: 'paymob_tx_599777888',
     nowIso: '2026-12-13T12:10:00.000Z',
   });
@@ -356,10 +442,13 @@ test('6. Paymob HTTP routes enforce auth, block cross-user IDOR, read Firestore 
     persistence: adapter,
     envSource: () => TEST_ENV,
     fetchImpl: async () =>
-      new Response(JSON.stringify({ id: 'pi_auth_1', client_secret: 'cs_auth_1' }), {
-        status: 201,
-        headers: { 'Content-Type': 'application/json' },
-      }),
+      new Response(
+        JSON.stringify({ id: 'pi_auth_1', client_secret: 'cs_auth_1', intention_order_id: 679777001 }),
+        {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        }
+      ),
   });
 
   const app = createApiApp(coldService, {

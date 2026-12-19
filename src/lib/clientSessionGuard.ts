@@ -117,6 +117,10 @@ export function createCleanAuthenticatedMarketplaceState(
   const seed = createInitialMarketplaceState(nowIso);
   return {
     settings: { ...seed.settings },
+    walkingDeliverySettings: {
+      ...seed.walkingDeliverySettings,
+      quickFeeOptions: [...seed.walkingDeliverySettings.quickFeeOptions],
+    },
     regions: seed.regions.map((r) => ({ ...r, center: { ...r.center } })),
     categories: seed.categories.map((c) => ({ ...c })),
     feeConfigs: seed.feeConfigs.map((f) => ({ ...f })),

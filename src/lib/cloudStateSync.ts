@@ -13,6 +13,10 @@ import type {
   ProviderProfile,
   WalletLedgerEntry,
 } from '../domain/types';
+import {
+  isValidPurchaseCashTier,
+  normalizeWalkingDeliverySettings,
+} from '../domain/walkingDelivery';
 import type {
   ClientCloudAccountProfile,
   ClientCloudAccountState,
@@ -26,6 +30,11 @@ export function applyPublicMarketplaceConfigIntoMarketplace(
   return {
     ...prev,
     settings: config.settings ?? prev.settings,
+    walkingDeliverySettings: normalizeWalkingDeliverySettings(
+      (config.walkingDeliverySettings ?? prev.walkingDeliverySettings) as unknown as
+        | Record<string, unknown>
+        | undefined
+    ),
     feeConfigs: Array.isArray(config.feeConfigs) ? config.feeConfigs : prev.feeConfigs,
     categories:
       Array.isArray(config.categories) && config.categories.length > 0
@@ -283,6 +292,18 @@ export function mergeCloudAccountStateIntoMarketplace(
       title: typeof j.title === 'string' ? j.title : '',
       description: typeof j.description === 'string' ? j.description : '',
       budgetText: typeof j.budgetText === 'string' ? j.budgetText : '',
+      deliveryFeeEgp:
+        typeof j.deliveryFeeEgp === 'number' && Number.isFinite(j.deliveryFeeEgp)
+          ? j.deliveryFeeEgp
+          : null,
+      purchaseCashTier: isValidPurchaseCashTier(j.purchaseCashTier)
+        ? j.purchaseCashTier
+        : null,
+      approximateDistanceMeters:
+        typeof j.approximateDistanceMeters === 'number' &&
+        Number.isFinite(j.approximateDistanceMeters)
+          ? j.approximateDistanceMeters
+          : null,
       status,
       expiredReason: typeof j.expiredReason === 'string' ? j.expiredReason : null,
       eligibleProviderCountAtPublish: Number(j.eligibleProviderCountAtPublish ?? 0),

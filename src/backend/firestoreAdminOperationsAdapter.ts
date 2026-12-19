@@ -54,6 +54,14 @@ import {
   slugifyCategoryName,
 } from '../domain/categories.ts';
 import { createInitialMarketplaceState } from '../domain/seed.ts';
+import {
+  WALKING_DELIVERY_COPY,
+  WALKING_DELIVERY_SETTINGS_DOC_PATH,
+  isWalkingDeliveryCategory,
+  normalizeWalkingDeliverySettings,
+  validateWalkingDeliverySettingsPatch,
+  type WalkingDeliverySettings,
+} from '../domain/walkingDelivery.ts';
 import { runWithContentionRetry } from '../lib/shardedCounters.ts';
 import {
   getPublicPaymobConfigStatus,
@@ -358,6 +366,16 @@ export interface FirestoreAdminOperationsBackend {
     defaultCommercialFeeEgp?: number;
     nowIso?: string;
   }): Promise<AdminOpResult<{ updated: boolean; settings: PersistedPlatformSettingsRecord }>>;
+
+  getWalkingDeliverySettings(params: {
+    actor: AdminActorIdentity;
+  }): Promise<AdminOpResult<{ settings: WalkingDeliverySettings }>>;
+
+  updateWalkingDeliverySettings(params: {
+    actor: AdminActorIdentity;
+    patch?: Record<string, unknown>;
+    nowIso?: string;
+  }): Promise<AdminOpResult<{ updated: boolean; settings: WalkingDeliverySettings }>>;
 
   getPaymentConfig(params: {
     actor: AdminActorIdentity;
@@ -1727,6 +1745,101 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
   // ---------------------------------------------------------------------------
   // 4. Durable Platform Settings Update
   // ---------------------------------------------------------------------------
+
+  async getWalkingDeliverySettings(params: {
+    actor: AdminActorIdentity;
+  }): Promise<AdminOpResult<{ settings: WalkingDeliverySettings }>> {
+    const walkingRef = this.db.doc(WALKING_DELIVERY_SETTINGS_DOC_PATH);
+    const retryRes = await runWithContentionRetry(
+      () =>
+        this.db.runTransaction(async (tx) => {
+          const authz = await this.verifyActorInTx(tx, params.actor, 'settings:manage');
+          if (!authz.ok) return authz;
+          const snap = await tx.get(walkingRef);
+          const settings = normalizeWalkingDeliverySettings(
+            snap.exists ? snap.data() ?? undefined : undefined
+          );
+          return {
+            ok: true as const,
+            httpStatus: 200,
+            data: { settings },
+          };
+        }),
+      { maxAttempts: 3, baseDelayMs: 20, maxDelayMs: 300 }
+    );
+    return retryRes.value;
+  }
+
+  async updateWalkingDeliverySettings(params: {
+    actor: AdminActorIdentity;
+    patch?: Record<string, unknown>;
+    nowIso?: string;
+  }): Promise<AdminOpResult<{ updated: boolean; settings: WalkingDeliverySettings }>> {
+    const nowIso = params.nowIso ?? new Date().toISOString();
+    const walkingRef = this.db.doc(WALKING_DELIVERY_SETTINGS_DOC_PATH);
+    const auditId = `aud_wdset_${shortSha256(`${nowIso}:${JSON.stringify(params.patch ?? {})}`, 24)}`;
+    const auditRef = this.db.doc(`audit_logs/${auditId}`);
+
+    const retryRes = await runWithContentionRetry(
+      () =>
+        this.db.runTransaction(async (tx) => {
+          const authz = await this.verifyActorInTx(tx, params.actor, 'settings:manage');
+          if (!authz.ok) return authz;
+
+          const snap = await tx.get(walkingRef);
+          const current = normalizeWalkingDeliverySettings(
+            snap.exists ? snap.data() ?? undefined : undefined
+          );
+          const validation = validateWalkingDeliverySettingsPatch(current, params.patch);
+          if (!validation.ok) {
+            return {
+              ok: false as const,
+              httpStatus: 400,
+              code: validation.code,
+              messageEn: validation.messageEn,
+              messageAr: validation.messageAr,
+            };
+          }
+
+          const nextSettings: WalkingDeliverySettings = {
+            ...validation.next,
+            updatedAt: nowIso,
+            updatedBy: params.actor.uid,
+          };
+
+          const nowTs = this.toTimestamp(nowIso);
+          tx.set(walkingRef, {
+            enabled: nextSettings.enabled,
+            maxRadiusMeters: nextSettings.maxRadiusMeters,
+            matchFee: nextSettings.matchFee,
+            quickFeeOptions: nextSettings.quickFeeOptions,
+            minDeliveryFee: nextSettings.minDeliveryFee,
+            autoExpireMinutes: nextSettings.autoExpireMinutes,
+            updatedAt: nowTs,
+            updatedBy: params.actor.uid,
+          });
+
+          tx.set(auditRef, {
+            id: auditId,
+            actorId: params.actor.uid,
+            action: 'WALKING_DELIVERY_SETTINGS_UPDATED',
+            targetType: 'PLATFORM_SETTINGS',
+            targetId: WALKING_DELIVERY_SETTINGS_DOC_PATH,
+            summary: `Updated Walking Delivery settings: enabled=${nextSettings.enabled}, maxRadiusMeters=${nextSettings.maxRadiusMeters}, matchFee=${nextSettings.matchFee} EGP, minDeliveryFee=${nextSettings.minDeliveryFee} EGP, autoExpireMinutes=${nextSettings.autoExpireMinutes}m, quickFeeOptions=${JSON.stringify(nextSettings.quickFeeOptions)}`,
+            createdAt: nowTs,
+          });
+
+          return {
+            ok: true as const,
+            httpStatus: 200,
+            data: { updated: true, settings: nextSettings },
+          };
+        }),
+      { maxAttempts: 5, baseDelayMs: 25, maxDelayMs: 600 }
+    );
+
+    return retryRes.value;
+  }
 
   async updatePlatformSettings(params: {
     actor: AdminActorIdentity;
@@ -5709,6 +5822,8 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
           params.approve &&
           hasValidTargetCat &&
           (rd.requestType === 'ADD_SECONDARY' || rd.requestType === 'CHANGE_PRIMARY');
+        const needsWalkingToggleCheck =
+          needsTargetCategoryCheck && isWalkingDeliveryCategory(targetCat);
 
         const [
           userSnap,
@@ -5716,6 +5831,7 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
           targetCatSnap,
           targetLockSnap,
           tombSnap,
+          walkingSettingsSnap,
           adminMsgSnap,
           ...serviceSnaps
         ] = await Promise.all([
@@ -5728,6 +5844,9 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             ? tx.get(this.db.doc(`category_deletion_locks/${targetCat}`))
             : Promise.resolve(null),
           needsTargetCategoryCheck ? tx.get(tombRef) : Promise.resolve(null),
+          needsWalkingToggleCheck
+            ? tx.get(this.db.doc(WALKING_DELIVERY_SETTINGS_DOC_PATH))
+            : Promise.resolve(null),
           tx.get(adminMsgRef),
           ...preServiceEntries.map((entry) => tx.get(entry.ref)),
         ]);
@@ -5744,6 +5863,20 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
             : seedCat?.nameEn ?? null;
 
         if (needsTargetCategoryCheck) {
+          if (needsWalkingToggleCheck) {
+            const walkingSettings = normalizeWalkingDeliverySettings(
+              walkingSettingsSnap?.exists ? walkingSettingsSnap.data() ?? undefined : undefined
+            );
+            if (!walkingSettings.enabled) {
+              return {
+                ok: false as const,
+                httpStatus: 403,
+                code: 'WALKING_DELIVERY_DISABLED',
+                messageEn: WALKING_DELIVERY_COPY.disabledEn,
+                messageAr: WALKING_DELIVERY_COPY.disabledAr,
+              };
+            }
+          }
           if (isCategoryDeletionLocked(targetLockSnap)) {
             return {
               ok: false as const,

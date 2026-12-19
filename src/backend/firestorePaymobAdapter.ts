@@ -112,15 +112,15 @@ export interface PersistedWalletLedgerRecord {
 export interface AtomicWebhookSettlementInput {
   paymentId: string;
   specialReference: string;
-  fallbackUserId?: string;
   claimedUserId?: string;
   mode: PaymobMode;
   amountEgp: number;
   amountCents: number;
+  currency?: 'EGP';
   refundedAmountCents?: number;
   nextStatus: PaymobPaymentStatus;
   paymobTransactionId: string;
-  paymobOrderId?: string;
+  paymobOrderId: string;
   integrationIdUsed?: string;
   idempotencyKey: string;
   failureReason?: string;
@@ -150,6 +150,9 @@ export type AtomicWebhookSettlementResult =
   | {
       ok: false;
       code:
+        | 'PAYMENT_INTENTION_NOT_FOUND'
+        | 'PAYMOB_TX_ALREADY_CONSUMED'
+        | 'UNSUPPORTED_CURRENCY'
         | 'AMOUNT_MISMATCH'
         | 'ORDER_MISMATCH'
         | 'OWNERSHIP_MISMATCH'
@@ -802,15 +805,48 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
     if (!VALID_ID_REGEX.test(input.paymentId)) {
       return {
         ok: false,
-        code: 'MISSING_PAYMENT_REFERENCE',
+        code: 'PAYMENT_INTENTION_NOT_FOUND',
+        httpStatus: 404,
+        messageEn: 'Invalid or unknown paymentId for transactional settlement.',
+        messageAr: 'معرف نية الدفع غير صالح أو غير موجود.',
+      };
+    }
+
+    const paymobTxId = String(input.paymobTransactionId ?? '').trim();
+    if (!VALID_ID_REGEX.test(paymobTxId)) {
+      return {
+        ok: false,
+        code: 'INVALID_STATE',
         httpStatus: 400,
-        messageEn: 'Invalid paymentId for transactional settlement.',
-        messageAr: 'معرف الدفع غير صالح للتسوية.',
+        messageEn: 'Invalid Paymob transaction identifier.',
+        messageAr: 'معرف معاملة Paymob غير صالح.',
+      };
+    }
+
+    const incomingOrderId = String(input.paymobOrderId ?? '').trim();
+    if (!incomingOrderId) {
+      return {
+        ok: false,
+        code: 'ORDER_MISMATCH',
+        httpStatus: 400,
+        messageEn: 'Missing required Paymob order ID for settlement.',
+        messageAr: 'رقم طلب Paymob مطلوب لإتمام التسوية.',
+      };
+    }
+
+    if (input.currency && input.currency !== 'EGP') {
+      return {
+        ok: false,
+        code: 'UNSUPPORTED_CURRENCY',
+        httpStatus: 400,
+        messageEn: `Unsupported settlement currency: ${input.currency}.`,
+        messageAr: 'العملة غير مدعومة (المطلوب EGP).',
       };
     }
 
     const paymentRef = this.db.doc(`payment_transactions/${input.paymentId}`);
-    const ledgerEntryId = `led_paymob_${input.paymobTransactionId}`;
+    const paymobTxLockRef = this.db.doc(`paymob_transactions/${paymobTxId}`);
+    const ledgerEntryId = `led_paymob_${paymobTxId}`;
     if (!VALID_ID_REGEX.test(ledgerEntryId)) {
       return {
         ok: false,
@@ -835,27 +871,106 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
     const retryRes = await runWithContentionRetry(
       () =>
         this.db.runTransaction(async (tx): Promise<AtomicWebhookSettlementResult> => {
-          // Phase 1: Read payment transaction first to determine authoritative owner userId
-          const paymentSnap = await tx.get(paymentRef);
-          let existing: PaymentTransactionRecord | undefined;
+          // Phase 1: Read authoritative intention AND global Paymob transaction lock atomically
+          const [paymentSnap, paymobTxLockSnap] = await Promise.all([
+            tx.get(paymentRef),
+            tx.get(paymobTxLockRef),
+          ]);
 
-          if (paymentSnap.exists) {
-            const raw = paymentSnap.data();
-            if (raw) {
-              existing = fromFirestorePaymentTransactionDoc(paymentSnap.id, raw, input.nowIso);
+          // AUD-R1-01: Fail closed with 404 if no pre-existing intention exists (ZERO writes)
+          if (!paymentSnap.exists) {
+            return {
+              ok: false,
+              code: 'PAYMENT_INTENTION_NOT_FOUND',
+              httpStatus: 404,
+              messageEn: `Payment intention (${input.paymentId}) does not exist.`,
+              messageAr: 'لم يتم العثور على نية الدفع المسجلة في النظام.',
+            };
+          }
+          const rawPayment = paymentSnap.data();
+          if (!rawPayment) {
+            return {
+              ok: false,
+              code: 'PAYMENT_INTENTION_NOT_FOUND',
+              httpStatus: 404,
+              messageEn: `Payment intention (${input.paymentId}) has no data.`,
+              messageAr: 'بيانات نية الدفع المسجلة غير موجودة.',
+            };
+          }
+
+          const existing = fromFirestorePaymentTransactionDoc(paymentSnap.id, rawPayment, input.nowIso);
+
+          const rawCurrency = String(rawPayment.currency ?? '').trim().toUpperCase();
+          if (rawCurrency !== 'EGP') {
+            return {
+              ok: false,
+              code: 'UNSUPPORTED_CURRENCY',
+              httpStatus: 400,
+              messageEn: `Stored payment intention currency (${rawCurrency || 'MISSING'}) is not EGP.`,
+              messageAr: 'عملة نية الدفع المحفوظة غير مدعومة.',
+            };
+          }
+
+          const resolvedUserId = existing.userId;
+          if (!resolvedUserId || !VALID_ID_REGEX.test(resolvedUserId)) {
+            return {
+              ok: false,
+              code: 'MISSING_PAYMENT_REFERENCE',
+              httpStatus: 400,
+              messageEn: 'Stored payment record has an invalid owner userId.',
+              messageAr: 'سجل نية الدفع لا يحتوي على معرف مستخدم صالح.',
+            };
+          }
+
+          if (input.claimedUserId && resolvedUserId !== input.claimedUserId) {
+            return {
+              ok: false,
+              code: 'OWNERSHIP_MISMATCH',
+              httpStatus: 400,
+              messageEn: `Webhook owner (${input.claimedUserId}) does not match stored payment owner (${resolvedUserId}).`,
+              messageAr: 'صاحب المعاملة في إشعار الدفع لا يطابق صاحب سجل الدفع الأصلي.',
+            };
+          }
+
+          // Strict paymobOrderId parity (stored intention MUST hold matching paymobOrderId)
+          if (!existing.paymobOrderId || existing.paymobOrderId !== incomingOrderId) {
+            return {
+              ok: false,
+              code: 'ORDER_MISMATCH',
+              httpStatus: 400,
+              messageEn: `Webhook order ID (${incomingOrderId}) does not match stored Paymob order ID (${existing.paymobOrderId || 'MISSING'}).`,
+              messageAr: 'رقم طلب Paymob في إشعار الدفع لا يطابق رقم الطلب المحفوظ.',
+            };
+          }
+
+          // Global atomic lock validation: `paymob_transactions/{paymobTxId}`
+          // Blocks cross-account and cross-intention replay across stateless Cloud Run instances
+          const existingLockData = paymobTxLockSnap.exists ? paymobTxLockSnap.data() ?? {} : null;
+          if (existingLockData) {
+            const lockPaymentId =
+              typeof existingLockData.paymentId === 'string' ? existingLockData.paymentId.trim() : '';
+            const lockUserId =
+              typeof existingLockData.userId === 'string' ? existingLockData.userId.trim() : '';
+            if (lockPaymentId !== existing.id || lockUserId !== resolvedUserId) {
+              return {
+                ok: false,
+                code: 'PAYMOB_TX_ALREADY_CONSUMED',
+                httpStatus: 409,
+                messageEn: `Paymob transaction ID (${paymobTxId}) is already consumed by another payment intention or account.`,
+                messageAr: 'معرف معاملة Paymob مستخدم بالفعل لنية دفع أو حساب آخر.',
+              };
             }
           }
 
           // Detect partial refund BEFORE generic amount mismatch so ops gets explicit 422
           if (
-            existing &&
             input.nextStatus === 'REFUNDED' &&
             ((input.refundedAmountCents !== undefined &&
               input.refundedAmountCents > 0 &&
               input.refundedAmountCents < existing.amountCents) ||
               input.amountCents < existing.amountCents)
           ) {
-            const alertId = `aud_paypart_${existing.id.slice(0, 48)}_${input.paymobTransactionId.slice(0, 28)}`;
+            const alertId = `aud_paypart_${existing.id.slice(0, 48)}_${paymobTxId.slice(0, 28)}`;
             const alertRef = this.db.doc(`audit_logs/${alertId}`);
             tx.set(alertRef, {
               id: alertId,
@@ -863,7 +978,7 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
               action: 'PAYMOB_PARTIAL_REFUND_REJECTED',
               targetType: 'PAYMENT_TRANSACTION',
               targetId: existing.id,
-              summary: `Rejected unsupported partial refund (${input.refundedAmountCents ?? input.amountCents} piastres of ${existing.amountCents} piastres) on tx #${input.paymobTransactionId} for user ${existing.userId}. Manual finance resolution required.`,
+              summary: `Rejected unsupported partial refund (${input.refundedAmountCents ?? input.amountCents} piastres of ${existing.amountCents} piastres) on tx #${paymobTxId} for user ${resolvedUserId}. Manual finance resolution required.`,
               createdAt: this.toTimestamp(input.nowIso),
             });
             return {
@@ -875,54 +990,13 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
             };
           }
 
-          if (existing && existing.amountCents !== input.amountCents) {
+          if (existing.amountCents !== input.amountCents) {
             return {
               ok: false,
               code: 'AMOUNT_MISMATCH',
               httpStatus: 400,
               messageEn: `Webhook amount (${input.amountCents} piastres) does not match stored payment amount (${existing.amountCents} piastres).`,
               messageAr: 'قيمة المبلغ في إشعار الدفع لا تطابق المبلغ المحفوظ في قاعدة البيانات.',
-            };
-          }
-
-          if (
-            existing &&
-            existing.paymobOrderId &&
-            input.paymobOrderId &&
-            existing.paymobOrderId !== input.paymobOrderId
-          ) {
-            return {
-              ok: false,
-              code: 'ORDER_MISMATCH',
-              httpStatus: 400,
-              messageEn: `Webhook order ID (${input.paymobOrderId}) does not match stored Paymob order ID (${existing.paymobOrderId}).`,
-              messageAr: 'رقم طلب Paymob في إشعار الدفع لا يطابق رقم الطلب المحفوظ.',
-            };
-          }
-
-          if (
-            existing &&
-            existing.userId &&
-            input.claimedUserId &&
-            existing.userId !== input.claimedUserId
-          ) {
-            return {
-              ok: false,
-              code: 'OWNERSHIP_MISMATCH',
-              httpStatus: 400,
-              messageEn: `Webhook owner (${input.claimedUserId}) does not match stored payment owner (${existing.userId}).`,
-              messageAr: 'صاحب المعاملة في إشعار الدفع لا يطابق صاحب سجل الدفع الأصلي.',
-            };
-          }
-
-          const resolvedUserId = existing?.userId || input.fallbackUserId || '';
-          if (!resolvedUserId || !VALID_ID_REGEX.test(resolvedUserId)) {
-            return {
-              ok: false,
-              code: 'MISSING_PAYMENT_REFERENCE',
-              httpStatus: 400,
-              messageEn: 'Cannot resolve target wallet owner from stored payment record or webhook.',
-              messageAr: 'تعذر تحديد صاحب المحفظة من سجل الدفع أو إشعار Paymob.',
             };
           }
 
@@ -938,23 +1012,7 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
             tx.get(reversalLedgerRef),
           ]);
 
-          const baseRecord: PaymentTransactionRecord = existing ?? {
-            id: input.paymentId,
-            userId: resolvedUserId,
-            provider: 'PAYMOB',
-            mode: input.mode,
-            amountEgp: fromCents(Math.round(input.amountCents)),
-            amountCents: Math.round(input.amountCents),
-            currency: 'EGP',
-            status: 'PENDING',
-            specialReference: input.specialReference || input.paymentId,
-            paymobOrderId: input.paymobOrderId,
-            integrationIdUsed: input.integrationIdUsed,
-            idempotencyKey: input.idempotencyKey,
-            credited: false,
-            createdAt: input.nowIso,
-            updatedAt: input.nowIso,
-          };
+          const baseRecord: PaymentTransactionRecord = existing;
 
           const prevWalletData = walletSnap.exists ? walletSnap.data() ?? {} : {};
           const prevBookRaw = Number(prevWalletData.bookBalance ?? 0);
@@ -997,48 +1055,79 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
             };
           }
 
-          // Evaluate authoritative state machine when a stored record exists
-          if (existing) {
-            const transition = evaluatePaymobStateTransition(baseRecord.status, input.nextStatus);
-            if (transition.action === 'REJECT') {
-              return {
-                ok: false,
-                code: 'INVALID_STATE',
-                httpStatus: transition.httpStatus ?? 409,
-                messageEn:
-                  transition.reason ??
-                  `Cannot transition payment status ${baseRecord.status} to ${input.nextStatus}.`,
-                messageAr: 'انتقال حالة عملية الدفع غير مسموح به.',
-              };
-            }
+          // Same-(paymentId, userId) lock already credited and PAID replayed -> ZERO writes
+          if (existingLockData?.credited === true && input.nextStatus === 'PAID') {
+            const existingCredit: ServerWalletCreditEntry | undefined = ledgerSnap.exists
+              ? this.readCreditFromSnapshot(ledgerSnap, resolvedUserId, baseRecord.id, paymobTxId)
+              : undefined;
+            return {
+              ok: true,
+              transaction: baseRecord,
+              duplicate: true,
+              credited: false,
+              reversed: false,
+              ledgerEntry: existingCredit,
+              walletSnapshot: {
+                bookBalance: prevBook,
+                reservedBalance: prevReserved,
+                availableBalance: prevAvailable,
+              },
+            };
+          }
 
-            if (transition.action === 'NOOP_DUPLICATE' || transition.action === 'NOOP_STALE') {
-              const existingCredit: ServerWalletCreditEntry | undefined = ledgerSnap.exists
-                ? this.readCreditFromSnapshot(
-                    ledgerSnap,
-                    resolvedUserId,
-                    baseRecord.id,
-                    input.paymobTransactionId
-                  )
-                : undefined;
-              const existingReversal: ServerWalletCreditEntry | undefined = reversalLedgerSnap.exists
-                ? this.readCreditFromSnapshot(
-                    reversalLedgerSnap,
-                    resolvedUserId,
-                    baseRecord.id,
-                    input.paymobTransactionId
-                  )
-                : undefined;
+          // Evaluate authoritative state machine
+          const transition = evaluatePaymobStateTransition(baseRecord.status, input.nextStatus);
+          if (transition.action === 'REJECT') {
+            return {
+              ok: false,
+              code: 'INVALID_STATE',
+              httpStatus: transition.httpStatus ?? 409,
+              messageEn:
+                transition.reason ??
+                `Cannot transition payment status ${baseRecord.status} to ${input.nextStatus}.`,
+              messageAr: 'انتقال حالة عملية الدفع غير مسموح به.',
+            };
+          }
+
+          // First-time PENDING webhook binds `paymob_transactions/{paymobTxId}` with credited=false
+          // so the same paymobTxId can never be replayed against another account, while still
+          // allowing the later signed PENDING -> PAID transition for the same (paymentId, userId).
+          if (baseRecord.status === 'PENDING' && input.nextStatus === 'PENDING') {
+            if (!paymobTxLockSnap.exists) {
+              const nowTs = this.toTimestamp(input.nowIso);
+              const pendingRecord: PaymentTransactionRecord = {
+                ...baseRecord,
+                paymobTransactionId: paymobTxId,
+                integrationIdUsed: input.integrationIdUsed ?? baseRecord.integrationIdUsed,
+                updatedAt: input.nowIso,
+              };
+              tx.set(
+                paymentRef,
+                toFirestorePaymentTransactionDoc(pendingRecord, this.toTimestamp),
+                { merge: false }
+              );
+              tx.set(paymobTxLockRef, {
+                id: paymobTxId,
+                paymobTransactionId: paymobTxId,
+                paymentId: baseRecord.id,
+                userId: resolvedUserId,
+                paymobOrderId: baseRecord.paymobOrderId,
+                amountCents: baseRecord.amountCents,
+                currency: 'EGP',
+                status: 'PENDING',
+                credited: false,
+                settledAt: null,
+                createdAt: nowTs,
+                updatedAt: nowTs,
+              });
               return {
                 ok: true,
-                transaction: baseRecord,
-                duplicate: true,
+                transaction: pendingRecord,
+                duplicate: false,
                 credited: false,
                 reversed: false,
                 recoveredReversalEgp: 0,
                 unrecoveredShortfallEgp: 0,
-                ledgerEntry: existingCredit,
-                reversalLedgerEntry: existingReversal,
                 walletSnapshot: {
                   bookBalance: prevBook,
                   reservedBalance: prevReserved,
@@ -1046,17 +1135,50 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
                 },
               };
             }
-          } else {
-            // New (cold-webhook) record cannot immediately arrive as REFUNDED without prior settlement
-            if (input.nextStatus === 'REFUNDED') {
-              return {
-                ok: false,
-                code: 'INVALID_STATE',
-                httpStatus: 409,
-                messageEn: 'Cannot refund a payment that was never settled.',
-                messageAr: 'لا يمكن استرداد عملية دفع لم تتم تسويتها.',
-              };
-            }
+            return {
+              ok: true,
+              transaction: baseRecord,
+              duplicate: true,
+              credited: false,
+              reversed: false,
+              recoveredReversalEgp: 0,
+              unrecoveredShortfallEgp: 0,
+              walletSnapshot: {
+                bookBalance: prevBook,
+                reservedBalance: prevReserved,
+                availableBalance: prevAvailable,
+              },
+            };
+          }
+
+          if (transition.action === 'NOOP_DUPLICATE' || transition.action === 'NOOP_STALE') {
+            const existingCredit: ServerWalletCreditEntry | undefined = ledgerSnap.exists
+              ? this.readCreditFromSnapshot(ledgerSnap, resolvedUserId, baseRecord.id, paymobTxId)
+              : undefined;
+            const existingReversal: ServerWalletCreditEntry | undefined = reversalLedgerSnap.exists
+              ? this.readCreditFromSnapshot(
+                  reversalLedgerSnap,
+                  resolvedUserId,
+                  baseRecord.id,
+                  paymobTxId
+                )
+              : undefined;
+            return {
+              ok: true,
+              transaction: baseRecord,
+              duplicate: true,
+              credited: false,
+              reversed: false,
+              recoveredReversalEgp: 0,
+              unrecoveredShortfallEgp: 0,
+              ledgerEntry: existingCredit,
+              reversalLedgerEntry: existingReversal,
+              walletSnapshot: {
+                bookBalance: prevBook,
+                reservedBalance: prevReserved,
+                availableBalance: prevAvailable,
+              },
+            };
           }
 
           // Secondary idempotency guard: PAID replay where credit ledger already exists -> ZERO writes
@@ -1065,12 +1187,7 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
             (baseRecord.credited || ledgerSnap.exists || Boolean(baseRecord.ledgerEntryId))
           ) {
             const existingCredit: ServerWalletCreditEntry | undefined = ledgerSnap.exists
-              ? this.readCreditFromSnapshot(
-                  ledgerSnap,
-                  resolvedUserId,
-                  baseRecord.id,
-                  input.paymobTransactionId
-                )
+              ? this.readCreditFromSnapshot(ledgerSnap, resolvedUserId, baseRecord.id, paymobTxId)
               : undefined;
             return {
               ok: true,
@@ -1130,14 +1247,14 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
 
             const noteAr = `شحن المحفظة عبر Paymob (${
               baseRecord.mode === 'SANDBOX' ? 'وضع التجربة' : 'مباشر'
-            } · #${input.paymobTransactionId})`;
-            const noteEn = `Paymob wallet top-up (${baseRecord.mode} · tx #${input.paymobTransactionId})`;
+            } · #${paymobTxId})`;
+            const noteEn = `Paymob wallet top-up (${baseRecord.mode} · tx #${paymobTxId})`;
 
             createdCredit = {
               id: ledgerEntryId,
               userId: resolvedUserId,
               paymentId: baseRecord.id,
-              paymobTransactionId: input.paymobTransactionId,
+              paymobTransactionId: paymobTxId,
               idempotencyKey: input.idempotencyKey,
               amountEgp: creditAmountEgp,
               currency: 'EGP',
@@ -1175,12 +1292,6 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
 
           // Post-settlement full financial reversal (PAID -> REFUNDED | VOIDED):
           // Policy: DEBIT_AVAILABLE_AND_RECORD_SHORTFALL
-          // - Never touches reservedBalance (active job Match Fee reservations remain intact).
-          // - Debits up to availableBalance in integer piastres and appends a deterministic
-          //   TECHNICAL_REFUND ledger entry (`led_payrev_<paymentId>`).
-          // - If availableBalance < reversal amount (e.g. funds already reserved or consumed),
-          //   recovers whatever is available and writes an immutable `reversal_shortfalls/{paymentId}`
-          //   debt record + audit log so solvency (`book == reserved + available >= 0`) strictly holds.
           if (
             baseRecord.status === 'PAID' &&
             baseRecord.credited &&
@@ -1219,15 +1330,15 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
                 const revIdemKey = `paymob_rev_${baseRecord.id}`;
                 const revNoteEn =
                   shortfallCents > 0
-                    ? `Paymob ${input.nextStatus} partial-recovery debit (${recoveredReversalEgp}/${baseRecord.amountEgp} EGP; shortfall ${unrecoveredShortfallEgp} EGP · tx #${input.paymobTransactionId})`
-                    : `Paymob ${input.nextStatus} full wallet reversal (-${recoveredReversalEgp} EGP · tx #${input.paymobTransactionId})`;
-                const revNoteAr = `عكس شحن Paymob (${input.nextStatus} · -${recoveredReversalEgp} ج.م · #${input.paymobTransactionId})`;
+                    ? `Paymob ${input.nextStatus} partial-recovery debit (${recoveredReversalEgp}/${baseRecord.amountEgp} EGP; shortfall ${unrecoveredShortfallEgp} EGP · tx #${paymobTxId})`
+                    : `Paymob ${input.nextStatus} full wallet reversal (-${recoveredReversalEgp} EGP · tx #${paymobTxId})`;
+                const revNoteAr = `عكس شحن Paymob (${input.nextStatus} · -${recoveredReversalEgp} ج.م · #${paymobTxId})`;
 
                 createdReversal = {
                   id: reversalLedgerId,
                   userId: resolvedUserId,
                   paymentId: baseRecord.id,
-                  paymobTransactionId: input.paymobTransactionId,
+                  paymobTransactionId: paymobTxId,
                   idempotencyKey: revIdemKey,
                   amountEgp: -recoveredReversalEgp,
                   currency: 'EGP',
@@ -1276,7 +1387,7 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
                   outstandingAmountEgp: unrecoveredShortfallEgp,
                   shortfallAmountEgp: unrecoveredShortfallEgp,
                   status: 'OPEN_SHORTFALL',
-                  paymobTransactionId: input.paymobTransactionId,
+                  paymobTransactionId: paymobTxId,
                   recoveryLedgerEntryIds: [],
                   recoveryIds: [],
                   closedAt: null,
@@ -1286,7 +1397,7 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
                 });
               }
 
-              const reversalAuditId = `aud_payrev_${baseRecord.id.slice(0, 48)}_${input.paymobTransactionId.slice(0, 28)}`;
+              const reversalAuditId = `aud_payrev_${baseRecord.id.slice(0, 48)}_${paymobTxId.slice(0, 28)}`;
               const auditRef = this.db.doc(`audit_logs/${reversalAuditId}`);
               tx.set(auditRef, {
                 id: reversalAuditId,
@@ -1297,7 +1408,7 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
                     : 'PAYMOB_POST_SETTLEMENT_REVERSAL',
                 targetType: 'PAYMENT_TRANSACTION',
                 targetId: baseRecord.id,
-                summary: `Post-settlement ${input.nextStatus} for payment ${baseRecord.id} (tx #${input.paymobTransactionId}, user ${resolvedUserId}): reversed ${recoveredReversalEgp} EGP of ${baseRecord.amountEgp} EGP (shortfall: ${unrecoveredShortfallEgp} EGP).`,
+                summary: `Post-settlement ${input.nextStatus} for payment ${baseRecord.id} (tx #${paymobTxId}, user ${resolvedUserId}): reversed ${recoveredReversalEgp} EGP of ${baseRecord.amountEgp} EGP (shortfall: ${unrecoveredShortfallEgp} EGP).`,
                 createdAt: this.toTimestamp(input.nowIso),
               });
 
@@ -1308,8 +1419,8 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
           const updatedRecord: PaymentTransactionRecord = {
             ...baseRecord,
             status: input.nextStatus,
-            paymobTransactionId: input.paymobTransactionId,
-            paymobOrderId: baseRecord.paymobOrderId ?? input.paymobOrderId,
+            paymobTransactionId: paymobTxId,
+            paymobOrderId: baseRecord.paymobOrderId,
             integrationIdUsed: input.integrationIdUsed ?? baseRecord.integrationIdUsed,
             idempotencyKey: input.idempotencyKey,
             credited: baseRecord.credited || newlyCredited,
@@ -1327,10 +1438,41 @@ export class FirestorePaymobPersistenceAdapter implements PaymobPersistenceAdapt
             updatedAt: input.nowIso,
           };
 
+          const nowTs = this.toTimestamp(input.nowIso);
+
           // Write PaymentTransaction (strictly filtered to blueprint/rules keys)
           tx.set(paymentRef, toFirestorePaymentTransactionDoc(updatedRecord, this.toTimestamp), {
             merge: false,
           });
+
+          // Atomically bind/update global Paymob transaction lock inside the SAME transaction
+          tx.set(
+            paymobTxLockRef,
+            {
+              id: paymobTxId,
+              paymobTransactionId: paymobTxId,
+              paymentId: updatedRecord.id,
+              userId: resolvedUserId,
+              paymobOrderId: updatedRecord.paymobOrderId,
+              amountCents: updatedRecord.amountCents,
+              currency: 'EGP',
+              status: updatedRecord.status,
+              credited: updatedRecord.credited,
+              settledAt: newlyCredited
+                ? nowTs
+                : existingLockData && existingLockData.settledAt !== undefined
+                ? existingLockData.settledAt
+                : updatedRecord.credited
+                ? nowTs
+                : null,
+              createdAt:
+                existingLockData && existingLockData.createdAt !== undefined
+                  ? existingLockData.createdAt
+                  : nowTs,
+              updatedAt: nowTs,
+            },
+            { merge: false }
+          );
 
           return {
             ok: true,

@@ -1916,26 +1916,25 @@ test('Security Test 26: Non-Founder active admin undergoing final deletion has a
   assert.equal(adminDoc.status, 'REVOKED');
 });
 
-test('Rules Test 27: firestore.rules enforces server-only deletion writes, non-ACTIVE user update locks, and zero client delete on protected collections', () => {
+test('Rules Test 27: firestore.rules enforces server-only deletion writes, server-only user/private writes, and zero client delete on protected collections', () => {
   const rulesText = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
-  // 6-state accountStatus enum present
-  for (const status of [
-    'ACTIVE',
-    'SUSPENDED',
-    'PENDING_DELETION',
-    'DELETION_PROCESSING',
-    'DELETION_BLOCKED',
-    'DELETED',
-  ]) {
-    assert.ok(rulesText.includes(`'${status}'`), `firestore.rules must allow status ${status}`);
-  }
   // Server-only collections for account_deletion_requests & disputes
   assert.match(rulesText, /match \/account_deletion_requests\/\{requestId\}/);
   assert.match(rulesText, /match \/disputes\/\{disputeId\}/);
-  // Owner updates require existing resource.data.accountStatus == 'ACTIVE'
-  assert.match(rulesText, /resource\.data\.accountStatus == 'ACTIVE'/);
-  // Client delete forbidden on users & account_deletion_requests
-  assert.match(rulesText, /allow create, update, delete: if false;/);
+  // AUD-R1-02 / AUD-R1-08: users & users/private forbid ALL client SDK writes (create, update, delete)
+  const usersIdx = rulesText.indexOf('match /users/{userId}');
+  const categoriesIdx = rulesText.indexOf('match /categories/{categoryId}');
+  assert.ok(usersIdx > 0 && categoriesIdx > usersIdx);
+  const usersSection = rulesText.slice(usersIdx, categoriesIdx);
+  const privateIdx = usersSection.indexOf('match /private/{docId}');
+  const shardsIdx = usersSection.indexOf('match /counter_shards/{shardId}');
+  assert.ok(privateIdx > 0 && shardsIdx > privateIdx);
+  const usersDocRules = usersSection.slice(0, privateIdx);
+  const privateDocRules = usersSection.slice(privateIdx, shardsIdx);
+  assert.ok(usersDocRules.includes('allow create, update, delete: if false;'));
+  assert.ok(privateDocRules.includes('allow create, update, delete: if false;'));
+  assert.equal(usersDocRules.includes('allow update: if'), false);
+  assert.equal(privateDocRules.includes('allow update: if'), false);
 });
 
 test('Client Helper Test 28: accountDeletionClient validates bilingual phrases, countdown, locked states, and fails closed on non-JSON / 503', async () => {

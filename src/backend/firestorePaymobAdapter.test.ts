@@ -332,6 +332,7 @@ test('Concurrent duplicate webhooks across two stateless instances produce exact
     currency: 'EGP',
     status: 'PENDING',
     specialReference: 'pay_race_1',
+    paymobOrderId: '676990777',
     idempotencyKey: 'paymob_init_pay_race_1',
     credited: false,
     createdAt: new Date('2026-12-13T00:05:00.000Z'),
@@ -398,6 +399,7 @@ test('Failed, cancelled, tampered-amount, stale-downgrade, and refund transition
     currency: 'EGP',
     status: 'PENDING',
     specialReference: 'pay_fail_1',
+    paymobOrderId: '676990102',
     idempotencyKey: 'paymob_init_pay_fail_1',
     credited: false,
     createdAt: new Date('2026-12-13T00:00:00.000Z'),
@@ -413,6 +415,7 @@ test('Failed, cancelled, tampered-amount, stale-downgrade, and refund transition
     currency: 'EGP',
     status: 'PENDING',
     specialReference: 'pay_ok_1',
+    paymobOrderId: '676990103',
     idempotencyKey: 'paymob_init_pay_ok_1',
     credited: false,
     createdAt: new Date('2026-12-13T00:00:00.000Z'),
@@ -428,7 +431,7 @@ test('Failed, cancelled, tampered-amount, stale-downgrade, and refund transition
   const badAmt = makeSignedWebhook({
     id: 593990101,
     amount_cents: 99900,
-    order: { id: 676990101, merchant_order_id: 'pay_ok_1' },
+    order: { id: 676990103, merchant_order_id: 'pay_ok_1' },
   });
   const badAmtRes = await svc.handleWebhook({ body: badAmt.body, receivedHmac: badAmt.hmac });
   assert.equal(badAmtRes.ok, false);

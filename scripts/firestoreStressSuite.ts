@@ -349,7 +349,15 @@ export class IndexValidatingFirestoreEngine
           this.counters.indexHits.set(sig, (this.counters.indexHits.get(sig) ?? 0) + 1);
           return sig;
         }
-        if (collectionGroup === 'private' && targetField === 'email') {
+        const hasEnterpriseSingleField = this.indexes.some(
+          (idx) =>
+            idx.collectionGroup === collectionGroup &&
+            idx.queryScope === 'COLLECTION_GROUP' &&
+            idx.fields.length === 1 &&
+            idx.fields[0].fieldPath === targetField &&
+            idx.fields[0].order === 'ASCENDING'
+        );
+        if (hasEnterpriseSingleField) {
           const sig = `ENTERPRISE_SINGLE_FIELD:${collectionGroup}:${targetField}:COLLECTION_GROUP:ASCENDING`;
           this.counters.indexHits.set(sig, (this.counters.indexHits.get(sig) ?? 0) + 1);
           return sig;
@@ -1631,6 +1639,7 @@ export async function runFirestoreStressQualificationSuite(options?: {
       currency: 'EGP',
       status: 'PENDING',
       specialReference: sharedPayId,
+      paymobOrderId: `ord_${sharedPayId}`,
       idempotencyKey: `paymob_init_${sharedPayId}`,
       credited: false,
       createdAt: new Date(),
@@ -1647,12 +1656,12 @@ export async function runFirestoreStressQualificationSuite(options?: {
             const settle = await paymobAdapter.settleWebhookTransactionAtomic({
               paymentId: sharedPayId,
               specialReference: sharedPayId,
-              fallbackUserId: sharedPayUser,
               mode: 'SANDBOX',
               amountEgp: 100,
               amountCents: 10000,
               nextStatus: 'PAID',
               paymobTransactionId: `pm_tx_${sharedPayId}`,
+              paymobOrderId: `ord_${sharedPayId}`,
               idempotencyKey: `paymob_tx_pm_tx_${sharedPayId}`,
               nowIso: new Date().toISOString(),
             });
@@ -1883,18 +1892,35 @@ export async function runFirestoreStressQualificationSuite(options?: {
             return n.ok ? 'OK' : 'UNEXPECTED_ERROR';
           }
           if (bucket < 19) {
-            // 10%: Paymob webhook settlement on unique payment
+            // 10%: Paymob webhook settlement on unique pre-seeded payment intention
             const pid = `pay_mix_${concurrency}_${i}`;
             const uid = dataset.sampleCustomerIds[i % dataset.customers];
+            const orderId = `ord_mix_${concurrency}_${i}`;
+            db.seed(`payment_transactions/${pid}`, {
+              id: pid,
+              userId: uid,
+              provider: 'PAYMOB',
+              mode: 'SANDBOX',
+              amountEgp: 50,
+              amountCents: 5000,
+              currency: 'EGP',
+              status: 'PENDING',
+              specialReference: pid,
+              paymobOrderId: orderId,
+              idempotencyKey: `paymob_init_${pid}`,
+              credited: false,
+              createdAt: new Date(),
+              updatedAt: new Date(),
+            });
             const settle = await paymobAdapter.settleWebhookTransactionAtomic({
               paymentId: pid,
               specialReference: pid,
-              fallbackUserId: uid,
               mode: 'SANDBOX',
               amountEgp: 50,
               amountCents: 5000,
               nextStatus: 'PAID',
               paymobTransactionId: `pm_mix_${concurrency}_${i}`,
+              paymobOrderId: orderId,
               idempotencyKey: `paymob_tx_pm_mix_${concurrency}_${i}`,
               nowIso: new Date().toISOString(),
             });
@@ -1930,6 +1956,7 @@ export async function runFirestoreStressQualificationSuite(options?: {
     currency: 'EGP',
     status: 'PENDING',
     specialReference: burstSharedPayId,
+    paymobOrderId: `ord_${burstSharedPayId}`,
     idempotencyKey: `paymob_init_${burstSharedPayId}`,
     credited: false,
     createdAt: new Date(),
@@ -1947,12 +1974,12 @@ export async function runFirestoreStressQualificationSuite(options?: {
           const settle = await paymobAdapter.settleWebhookTransactionAtomic({
             paymentId: burstSharedPayId,
             specialReference: burstSharedPayId,
-            fallbackUserId: burstWalletUid,
             mode: 'SANDBOX',
             amountEgp: 75,
             amountCents: 7500,
             nextStatus: 'PAID',
             paymobTransactionId: 'pm_burst_hot_001',
+            paymobOrderId: `ord_${burstSharedPayId}`,
             idempotencyKey: 'paymob_tx_pm_burst_hot_001',
             nowIso: new Date().toISOString(),
           });
@@ -2020,15 +2047,32 @@ export async function runFirestoreStressQualificationSuite(options?: {
         workerFn: async (i) => {
           const pid = `pay_outage_${i}`;
           const uid = dataset.sampleCustomerIds[i % dataset.customers];
+          const orderId = `ord_outage_${i}`;
+          db.seed(`payment_transactions/${pid}`, {
+            id: pid,
+            userId: uid,
+            provider: 'PAYMOB',
+            mode: 'SANDBOX',
+            amountEgp: 40,
+            amountCents: 4000,
+            currency: 'EGP',
+            status: 'PENDING',
+            specialReference: pid,
+            paymobOrderId: orderId,
+            idempotencyKey: `paymob_init_${pid}`,
+            credited: false,
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          });
           const res = await paymobAdapter.settleWebhookTransactionAtomic({
             paymentId: pid,
             specialReference: pid,
-            fallbackUserId: uid,
             mode: 'SANDBOX',
             amountEgp: 40,
             amountCents: 4000,
             nextStatus: 'PAID',
             paymobTransactionId: `pm_outage_${i}`,
+            paymobOrderId: orderId,
             idempotencyKey: `paymob_tx_pm_outage_${i}`,
             nowIso: new Date().toISOString(),
           });
@@ -2299,15 +2343,32 @@ export async function runFirestoreStressQualificationSuite(options?: {
         if (mod === 1) {
           const pid = `pay_soak_${i}`;
           const uid = dataset.sampleCustomerIds[i % dataset.customers];
+          const orderId = `ord_soak_${i}`;
+          db.seed(`payment_transactions/${pid}`, {
+            id: pid,
+            userId: uid,
+            provider: 'PAYMOB',
+            mode: 'SANDBOX',
+            amountEgp: 25,
+            amountCents: 2500,
+            currency: 'EGP',
+            status: 'PENDING',
+            specialReference: pid,
+            paymobOrderId: orderId,
+            idempotencyKey: `paymob_init_${pid}`,
+            credited: false,
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          });
           const w = await paymobAdapter.settleWebhookTransactionAtomic({
             paymentId: pid,
             specialReference: pid,
-            fallbackUserId: uid,
             mode: 'SANDBOX',
             amountEgp: 25,
             amountCents: 2500,
             nextStatus: 'PAID',
             paymobTransactionId: `pm_soak_${i}`,
+            paymobOrderId: orderId,
             idempotencyKey: `paymob_tx_pm_soak_${i}`,
             nowIso: new Date().toISOString(),
           });

@@ -59,8 +59,16 @@ import type {
   ProviderServiceListing,
   ProviderType,
   ServiceCategory,
+  WalkingDeliverySettings,
 } from '../domain/types.ts';
 import { createInitialMarketplaceState } from '../domain/seed.ts';
+import {
+  WALKING_DELIVERY_COPY,
+  WALKING_DELIVERY_SETTINGS_DOC_PATH,
+  clampProviderRadiusForWalkingDelivery,
+  isWalkingDeliveryCategory,
+  normalizeWalkingDeliverySettings,
+} from '../domain/walkingDelivery.ts';
 import { runWithContentionRetry } from '../lib/shardedCounters.ts';
 import type { AdminActorIdentity } from '../domain/profileReview.ts';
 import { AdminAuthError } from './firebaseAdminAuth.ts';
@@ -221,6 +229,7 @@ export interface CloudAccountLedgerItem {
 
 export interface PublicMarketplaceConfigSnapshot {
   settings: PlatformSettings;
+  walkingDeliverySettings: WalkingDeliverySettings;
   feeConfigs: MatchFeeConfig[];
   categories: ServiceCategory[];
   regions: AdminRegion[];
@@ -927,14 +936,19 @@ export class FirestoreAccountService {
     const refNow = nowIso ?? new Date().toISOString();
     const defaults = createInitialMarketplaceState();
 
-    const [settingsSnap, feesDocs, categoriesDocs, regionsDocs, tombSnap] = await Promise.all([
-      this.db.doc('platform_settings/global').get(),
-      paginateAllSingleQueryDocs(() => this.db.collection('fee_configs')),
-      paginateAllSingleQueryDocs(() => this.db.collection('categories')),
-      paginateAllSingleQueryDocs(() => this.db.collection('regions')),
-      this.db.doc('platform_settings/category_tombstones').get(),
-    ]);
+    const [settingsSnap, walkingSettingsSnap, feesDocs, categoriesDocs, regionsDocs, tombSnap] =
+      await Promise.all([
+        this.db.doc('platform_settings/global').get(),
+        this.db.doc(WALKING_DELIVERY_SETTINGS_DOC_PATH).get(),
+        paginateAllSingleQueryDocs(() => this.db.collection('fee_configs')),
+        paginateAllSingleQueryDocs(() => this.db.collection('categories')),
+        paginateAllSingleQueryDocs(() => this.db.collection('regions')),
+        this.db.doc('platform_settings/category_tombstones').get(),
+      ]);
 
+    const walkingDeliverySettings = normalizeWalkingDeliverySettings(
+      walkingSettingsSnap.exists ? walkingSettingsSnap.data() ?? undefined : undefined
+    );
     const rawSettings = settingsSnap.exists ? settingsSnap.data() ?? {} : {};
     const settings: PlatformSettings = {
       ...defaults.settings,
@@ -1107,6 +1121,7 @@ export class FirestoreAccountService {
 
     return {
       settings,
+      walkingDeliverySettings,
       feeConfigs,
       categories: Array.from(categoryMap.values()),
       regions: Array.from(regionMap.values()),
@@ -1837,6 +1852,7 @@ export class FirestoreAccountService {
       lockRef: this.db.doc(`category_deletion_locks/${secId}`),
     }));
     const tombRef = this.db.doc('platform_settings/category_tombstones');
+    const walkingSettingsRef = this.db.doc(WALKING_DELIVERY_SETTINGS_DOC_PATH);
     const seedCategories = createInitialMarketplaceState(nowIso).categories;
 
     const retryRes = await runWithContentionRetry(() =>
@@ -1850,6 +1866,7 @@ export class FirestoreAccountService {
           categorySnap,
           categoryLockSnap,
           tombSnap,
+          walkingSettingsSnap,
           ...secondarySnaps
         ] = await Promise.all([
           tx.get(userRef),
@@ -1860,8 +1877,30 @@ export class FirestoreAccountService {
           tx.get(categoryRef),
           tx.get(categoryLockRef),
           tx.get(tombRef),
+          tx.get(walkingSettingsRef),
           ...secondaryCatRefs.flatMap((entry) => [tx.get(entry.catRef), tx.get(entry.lockRef)]),
         ]);
+
+        const walkingSettings = normalizeWalkingDeliverySettings(
+          walkingSettingsSnap.exists ? walkingSettingsSnap.data() ?? undefined : undefined
+        );
+        const requestsWalkingCategory =
+          isWalkingDeliveryCategory(primaryCategoryId) ||
+          secondaryCategoryIds.some((secId) => isWalkingDeliveryCategory(secId));
+        if (requestsWalkingCategory && !walkingSettings.enabled) {
+          return {
+            ok: false,
+            httpStatus: 403,
+            code: 'WALKING_DELIVERY_DISABLED',
+            messageEn: WALKING_DELIVERY_COPY.disabledEn,
+            messageAr: WALKING_DELIVERY_COPY.disabledAr,
+          };
+        }
+        const effectiveRadiusMeters = clampProviderRadiusForWalkingDelivery({
+          radiusMeters,
+          primaryCategoryId,
+          walkingSettings,
+        });
 
         if (isCategoryDeletionLockedSnap(categoryLockSnap)) {
           return {
@@ -1985,7 +2024,7 @@ export class FirestoreAccountService {
           providerType,
           activityType,
           isAvailable: false,
-          customMatchRadiusMeters: radiusMeters,
+          customMatchRadiusMeters: effectiveRadiusMeters,
           lat: input.lat,
           lng: input.lng,
           geohash5: geo.geohash5,
@@ -2098,16 +2137,23 @@ export class FirestoreAccountService {
     const walletRef = this.db.doc(`wallets/${actor.uid}`);
     const adminRef = this.db.doc(`admins/${actor.uid}`);
     const founderRef = this.db.doc(FOUNDER_OWNERSHIP_DOC_PATH);
+    const walkingSettingsRef = this.db.doc(WALKING_DELIVERY_SETTINGS_DOC_PATH);
 
     const retryRes = await runWithContentionRetry(() =>
       this.db.runTransaction<AccountServiceResult<CloudAccountProfileSnapshot>>(async (tx) => {
-        const [userSnap, privateSnap, walletSnap, adminSnap, founderSnap] = await Promise.all([
-          tx.get(userRef),
-          tx.get(privateRef),
-          tx.get(walletRef),
-          tx.get(adminRef),
-          tx.get(founderRef),
-        ]);
+        const [userSnap, privateSnap, walletSnap, adminSnap, founderSnap, walkingSettingsSnap] =
+          await Promise.all([
+            tx.get(userRef),
+            tx.get(privateRef),
+            tx.get(walletRef),
+            tx.get(adminRef),
+            tx.get(founderRef),
+            tx.get(walkingSettingsRef),
+          ]);
+
+        const walkingSettings = normalizeWalkingDeliverySettings(
+          walkingSettingsSnap.exists ? walkingSettingsSnap.data() ?? undefined : undefined
+        );
 
         const existingUserData =
           userSnap.exists && userSnap.data() ? { ...userSnap.data()! } : null;
@@ -2158,10 +2204,17 @@ export class FirestoreAccountService {
         }
 
         if (typeof input.customMatchRadiusMeters === 'number' && Number.isFinite(input.customMatchRadiusMeters)) {
-          userData.customMatchRadiusMeters = Math.max(
-            300,
-            Math.min(5000, Math.round(input.customMatchRadiusMeters))
-          );
+          const providerPrimaryCat =
+            typeof privateData.primaryCategoryId === 'string' && privateData.primaryCategoryId
+              ? privateData.primaryCategoryId
+              : typeof userData.primaryCategoryId === 'string'
+                ? userData.primaryCategoryId
+                : '';
+          userData.customMatchRadiusMeters = clampProviderRadiusForWalkingDelivery({
+            radiusMeters: input.customMatchRadiusMeters,
+            primaryCategoryId: providerPrimaryCat,
+            walkingSettings,
+          });
         }
 
         if (typeof input.lat === 'number' && typeof input.lng === 'number') {
@@ -2411,7 +2464,11 @@ export class FirestoreAccountService {
     const catRef = this.db.doc(`categories/${targetCategoryId}`);
     const catLockRef = this.db.doc(`category_deletion_locks/${targetCategoryId}`);
     const tombRef = this.db.doc('platform_settings/category_tombstones');
+    const walkingSettingsRef = this.db.doc(WALKING_DELIVERY_SETTINGS_DOC_PATH);
     const seedCategories = createInitialMarketplaceState(nowIso).categories;
+    const isTargetingWalking =
+      isWalkingDeliveryCategory(targetCategoryId) &&
+      (params.requestType === 'ADD_SECONDARY' || params.requestType === 'CHANGE_PRIMARY');
 
     const existingReqsDocs = await paginateAllSingleQueryDocs(() =>
       this.db.collection('category_requests').where('providerId', '==', actor.uid)
@@ -2422,12 +2479,21 @@ export class FirestoreAccountService {
 
     const retryRes = await runWithContentionRetry(() =>
       this.db.runTransaction<AccountServiceResult<{ request: CategoryChangeRequest }>>(async (tx) => {
-        const [userSnap, privSnap, catSnap, catLockSnap, tombSnap, ...pendingSnaps] = await Promise.all([
+        const [
+          userSnap,
+          privSnap,
+          catSnap,
+          catLockSnap,
+          tombSnap,
+          walkingSettingsSnap,
+          ...pendingSnaps
+        ] = await Promise.all([
           tx.get(userRef),
           tx.get(privateRef),
           tx.get(catRef),
           tx.get(catLockRef),
           tx.get(tombRef),
+          isTargetingWalking ? tx.get(walkingSettingsRef) : Promise.resolve(null),
           ...candidatePendingRefs.map((ref) => tx.get(ref)),
         ]);
         const u = userSnap.exists ? userSnap.data() ?? {} : {};
@@ -2447,6 +2513,21 @@ export class FirestoreAccountService {
             'submit category change requests',
             'إرسال طلبات تعديل التخصص'
           );
+        }
+
+        if (isTargetingWalking) {
+          const walkingSettings = normalizeWalkingDeliverySettings(
+            walkingSettingsSnap?.exists ? walkingSettingsSnap.data() ?? undefined : undefined
+          );
+          if (!walkingSettings.enabled) {
+            return {
+              ok: false,
+              httpStatus: 403,
+              code: 'WALKING_DELIVERY_DISABLED',
+              messageEn: WALKING_DELIVERY_COPY.disabledEn,
+              messageAr: WALKING_DELIVERY_COPY.disabledAr,
+            };
+          }
         }
 
         if (isCategoryDeletionLockedSnap(catLockSnap)) {

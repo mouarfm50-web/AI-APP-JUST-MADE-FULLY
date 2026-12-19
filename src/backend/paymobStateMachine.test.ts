@@ -191,6 +191,7 @@ test('P4.2–P4.4: Full refund debits wallet atomically, creates deterministic l
     paymentId: 'pay_ref_1',
     userId: 'cust_ref_1',
     amountEgp: 250,
+    paymobOrderId: '500101',
     bookBalance: 100,
     reservedBalance: 25,
   });
@@ -251,6 +252,7 @@ test('P4.5: Void after settlement reverses balance cleanly without corrupting re
     paymentId: 'pay_void_1',
     userId: 'cust_void_1',
     amountEgp: 120,
+    paymobOrderId: '500201',
     bookBalance: 80,
     reservedBalance: 30,
   });
@@ -290,6 +292,7 @@ test('P4.6: Partial refund rejected explicitly with 422 PARTIAL_REFUND_UNSUPPORT
     paymentId: 'pay_partial_1',
     userId: 'cust_partial_1',
     amountEgp: 200,
+    paymobOrderId: '500301',
   });
 
   const service = createService(db);
@@ -334,6 +337,7 @@ test('P4.7: Insufficient available balance on refund preserves reservedBalance a
     paymentId: 'pay_short_1',
     userId: 'cust_short_1',
     amountEgp: 200,
+    paymobOrderId: '500401',
     bookBalance: 0,
     reservedBalance: 0,
   });
@@ -391,9 +395,9 @@ test('P4.7: Insufficient available balance on refund preserves reservedBalance a
 
 test('P4.8–P4.12: Delayed approval after failure (409), delayed failure after approval (no-op), out-of-order & concurrent multi-instance processing', async () => {
   const db = new IndexValidatingFirestoreEngine();
-  seedPayment(db, { paymentId: 'pay_fail_then_paid', userId: 'cust_st_1', amountEgp: 100 });
-  seedPayment(db, { paymentId: 'pay_paid_then_fail', userId: 'cust_st_2', amountEgp: 100 });
-  seedPayment(db, { paymentId: 'pay_conc_multi', userId: 'cust_st_3', amountEgp: 150 });
+  seedPayment(db, { paymentId: 'pay_fail_then_paid', userId: 'cust_st_1', amountEgp: 100, paymobOrderId: '500501' });
+  seedPayment(db, { paymentId: 'pay_paid_then_fail', userId: 'cust_st_2', amountEgp: 100, paymobOrderId: '500502' });
+  seedPayment(db, { paymentId: 'pay_conc_multi', userId: 'cust_st_3', amountEgp: 150, paymobOrderId: '500503' });
 
   const serviceA = createService(db);
   const serviceB = createService(db);
@@ -486,6 +490,7 @@ test('P4.13–P4.18: Amount, currency, integration ID, order ID, ownership misma
     paymentId: 'pay_cancel_1',
     userId: 'cust_owner_A',
     amountEgp: 100,
+    paymobOrderId: '777002',
   });
 
   const service = createService(db);
@@ -553,7 +558,8 @@ test('P4.13–P4.18: Amount, currency, integration ID, order ID, ownership misma
   assert.equal(ownRes.ok, false);
   assert.equal(ownRes.code, 'OWNERSHIP_MISMATCH');
 
-  // CANCELLED detection -> status persisted as CANCELLED (not PAID)
+  // AUD-R1-06: Unsigned CANCELLED_BY_USER with signed success=false, pending=false ->
+  // authoritative status is FAILED (derived strictly from HMAC-signed fields), with non-binding cancellation note in failureReason.
   const canEvt = makeSignedEvent({
     paymobTxId: 900606,
     orderId: 777002,
@@ -564,6 +570,10 @@ test('P4.13–P4.18: Amount, currency, integration ID, order ID, ownership misma
   });
   const canRes = await service.handleWebhook({ body: canEvt.body, receivedHmac: canEvt.hmac });
   assert.equal(canRes.ok, true);
-  assert.equal(canRes.data.status, 'CANCELLED');
+  assert.equal(canRes.data.status, 'FAILED');
+  assert.match(
+    String(db.readRaw('payment_transactions/pay_cancel_1')?.failureReason ?? ''),
+    /CANCEL/i
+  );
   assert.equal(db.readRaw('wallets/cust_owner_A')?.bookBalance, 0);
 });

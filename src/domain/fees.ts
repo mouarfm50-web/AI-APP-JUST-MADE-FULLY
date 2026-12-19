@@ -7,7 +7,9 @@ import type {
   PlatformSettings,
   PromotionCredit,
   ServiceCategory,
+  WalkingDeliverySettings,
 } from './types.ts';
+import { isWalkingDeliveryCategory } from './walkingDelivery.ts';
 
 export interface ResolvedFee {
   amountEgp: number;
@@ -21,6 +23,7 @@ export interface ResolvedOpenWindow {
 
 /**
  * Blueprint §F.7 Match Fee Resolution Precedence (independently for CUSTOMER and PROVIDER):
+ * 0. Dedicated Walking Delivery independent matchFee (cat_nearby_delivery only, when provided)
  * 1. Selected category override (CATEGORY_OVERRIDE)
  * 2. Parent category override (PARENT_OVERRIDE)
  * 3. Activity default (ACTIVITY_DEFAULT) — explicitly skipped if the selected category supports BOTH
@@ -33,8 +36,24 @@ export function resolveMatchFee(params: {
   activityType: JobActivityType;
   feeConfigs: MatchFeeConfig[];
   settings: PlatformSettings;
+  walkingDeliverySettings?: WalkingDeliverySettings | null;
 }): ResolvedFee {
-  const { side, category, parentCategory, activityType, feeConfigs, settings } = params;
+  const {
+    side,
+    category,
+    parentCategory,
+    activityType,
+    feeConfigs,
+    settings,
+    walkingDeliverySettings,
+  } = params;
+
+  if (isWalkingDeliveryCategory(category.id) && walkingDeliverySettings) {
+    return {
+      amountEgp: walkingDeliverySettings.matchFee,
+      scope: 'CATEGORY_OVERRIDE',
+    };
+  }
 
   const sideConfigs = feeConfigs.filter((c) => c.side === side);
 
@@ -102,16 +121,23 @@ export function isCustomFeeException(
 
 /**
  * Resolves the Job Open Window duration in minutes with precedence:
- * Selected category override -> Parent category override -> Global platform default,
- * clamped to [1, settings.maxOpenWindowMinutes].
+ * Walking Delivery dedicated autoExpireMinutes -> Selected category override ->
+ * Parent category override -> Global platform default, clamped to [1, max].
  */
 export function resolveJobOpenWindow(params: {
   category: ServiceCategory;
   parentCategory: ServiceCategory | null;
   settings: PlatformSettings;
+  walkingDeliverySettings?: WalkingDeliverySettings | null;
 }): ResolvedOpenWindow {
-  const { category, parentCategory, settings } = params;
+  const { category, parentCategory, settings, walkingDeliverySettings } = params;
+  const maxAllowed = Math.max(settings.maxOpenWindowMinutes, 1440);
   const clamp = (val: number) => Math.max(1, Math.min(settings.maxOpenWindowMinutes, Math.round(val)));
+
+  if (isWalkingDeliveryCategory(category.id) && walkingDeliverySettings) {
+    const minutes = Math.max(1, Math.min(maxAllowed, Math.round(walkingDeliverySettings.autoExpireMinutes)));
+    return { minutes, source: 'CATEGORY_OVERRIDE' };
+  }
 
   if (category.openWindowMinutes !== null && category.openWindowMinutes > 0) {
     return { minutes: clamp(category.openWindowMinutes), source: 'CATEGORY_OVERRIDE' };
@@ -133,6 +159,7 @@ export function createJobCommercialSnapshot(params: {
   activityType: JobActivityType;
   feeConfigs: MatchFeeConfig[];
   settings: PlatformSettings;
+  walkingDeliverySettings?: WalkingDeliverySettings | null;
   nowIso: string;
 }): JobCommercialSnapshot {
   const customerFee = resolveMatchFee({
@@ -142,6 +169,7 @@ export function createJobCommercialSnapshot(params: {
     activityType: params.activityType,
     feeConfigs: params.feeConfigs,
     settings: params.settings,
+    walkingDeliverySettings: params.walkingDeliverySettings,
   });
 
   const providerFee = resolveMatchFee({
@@ -151,12 +179,14 @@ export function createJobCommercialSnapshot(params: {
     activityType: params.activityType,
     feeConfigs: params.feeConfigs,
     settings: params.settings,
+    walkingDeliverySettings: params.walkingDeliverySettings,
   });
 
   const openWindow = resolveJobOpenWindow({
     category: params.category,
     parentCategory: params.parentCategory,
     settings: params.settings,
+    walkingDeliverySettings: params.walkingDeliverySettings,
   });
 
   return {

@@ -467,6 +467,7 @@ test('P1-09 (4, 5, 6): Webhook-only service accepts valid HMAC, rejects invalid 
     currency: 'EGP',
     status: 'PENDING',
     specialReference: 'pay_min_1',
+    paymobOrderId: '882200',
     idempotencyKey: 'idem_min_1',
     credited: false,
     createdAt: new Date('2026-12-14T10:00:00.000Z'),

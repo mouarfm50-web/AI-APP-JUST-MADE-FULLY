@@ -1,3 +1,7 @@
+import type { PurchaseCashTier, WalkingDeliverySettings } from './walkingDelivery.ts';
+
+export type { PurchaseCashTier, WalkingDeliverySettings } from './walkingDelivery.ts';
+
 export type Locale = 'ar' | 'en';
 
 export type UserRole = 'CUSTOMER' | 'PROVIDER' | 'ADMIN';
@@ -396,6 +400,14 @@ export interface JobRequest {
   title: string;
   description: string;
   budgetText: string;
+  /** Suggested delivery fee in EGP (excluding item cost) — mandatory for Walking Delivery */
+  deliveryFeeEgp?: number | null;
+  /** Mandatory approximate cash tier for purchases — Walking Delivery only */
+  purchaseCashTier?: PurchaseCashTier | null;
+  /** Server-computed distance rounded to nearest 50m for open job cards */
+  approximateDistanceMeters?: number | null;
+  /** True when exact coordinates were intentionally redacted by the server prior to matching */
+  coordinatesRedacted?: boolean;
   status: JobStatus;
   snapshot: JobCommercialSnapshot | null;
   publishedAt: string | null;
@@ -561,6 +573,7 @@ export interface ComplaintRecord {
 
 export interface MarketplaceState {
   settings: PlatformSettings;
+  walkingDeliverySettings: WalkingDeliverySettings;
   regions: AdminRegion[];
   categories: ServiceCategory[];
   feeConfigs: MatchFeeConfig[];

@@ -4,6 +4,7 @@ import type {
   MarketplaceState,
   ServiceCategory,
 } from './types.ts';
+import { DEFAULT_WALKING_DELIVERY_SETTINGS } from './walkingDelivery.ts';
 
 export const BASE_NOW_ISO = '2026-12-11T12:00:00.000Z';
 
@@ -225,6 +226,10 @@ export function createInitialMarketplaceState(nowIso: string = new Date().toISOS
       defaultCustomerFeeEgp: 20,
       defaultProviderFeeEgp: 20,
       defaultCommercialFeeEgp: 25,
+    },
+    walkingDeliverySettings: {
+      ...DEFAULT_WALKING_DELIVERY_SETTINGS,
+      quickFeeOptions: [...DEFAULT_WALKING_DELIVERY_SETTINGS.quickFeeOptions],
     },
     regions: ADOPTED_REGIONS,
     categories: ADOPTED_CATEGORIES,

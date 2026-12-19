@@ -37,6 +37,7 @@ import {
   adminToggleReviewVisibility,
   adminUpdateCategoryConfig,
   adminUpdatePlatformSettings,
+  adminUpdateWalkingDeliverySettings,
   adminUpsertFeeConfig,
   createAndOptionallyPublishJob,
   customerCancelOpenJob,
@@ -59,6 +60,10 @@ import {
   type EngineResult,
 } from './domain/engine';
 import { countCategoryReferencesInState } from './domain/categories';
+import {
+  isValidPurchaseCashTier,
+  normalizeWalkingDeliverySettings,
+} from './domain/walkingDelivery';
 import {
   addProfileInternalReviewNote,
   assignProfileReviewAdminRole,
@@ -154,6 +159,7 @@ import {
   updateAccountStatusViaServer,
   updateCategoryConfigViaServer,
   updatePlatformSettingsViaServer,
+  updateWalkingDeliverySettingsViaServer,
   upsertFeeConfigViaServer,
 } from './lib/adminClient';
 import {
@@ -244,7 +250,13 @@ function loadPersistedState(): MarketplaceState {
     if (raw) {
       const parsed = JSON.parse(raw) as MarketplaceState;
       if (parsed && Array.isArray(parsed.categories) && Array.isArray(parsed.providers)) {
-        return backfillGeohashesInState(parsed).state;
+        const backfilled = backfillGeohashesInState(parsed).state;
+        return {
+          ...backfilled,
+          walkingDeliverySettings: normalizeWalkingDeliverySettings(
+            backfilled.walkingDeliverySettings as unknown as Record<string, unknown> | undefined
+          ),
+        };
       }
     }
   } catch {
@@ -433,7 +445,11 @@ export default function App() {
   }, []);
 
   const syncCloudAccountFromServer = useCallback(
-    async (user: User | null, expectedSessionGen?: number) => {
+    async (
+      user: User | null,
+      expectedSessionGen?: number,
+      liveLocation?: { lat: number; lng: number } | null
+    ) => {
       if (!user) return;
       const sessionGen = expectedSessionGen ?? authSessionGenRef.current;
       const expectedUid = user.uid;
@@ -485,7 +501,11 @@ export default function App() {
         let openServerJobs: Array<Record<string, unknown> & { id: string }> = [];
         const [openRes, adminMsgsRes, complaintsRes] = await Promise.all([
           acc.providerProfile?.kycStatus === 'APPROVED'
-            ? fetchOpenJobsFromServer({ limit: 50 })
+            ? fetchOpenJobsFromServer({
+                limit: 50,
+                lat: liveLocation?.lat,
+                lng: liveLocation?.lng,
+              })
             : Promise.resolve(null),
           fetchMyAdminMessagesFromServer(),
           fetchMyComplaintsFromServer(),
@@ -507,9 +527,14 @@ export default function App() {
           if (openServerJobs.length > 0) {
             const mergedJobsMap = new Map<string, JobRequest>(next.jobs.map((j) => [j.id, j]));
             for (const rawJob of openServerJobs) {
-              const lat = typeof rawJob.lat === 'number' ? rawJob.lat : 29.9602;
-              const lng = typeof rawJob.lng === 'number' ? rawJob.lng : 31.2569;
-              const geo = computeGeoFields({ lat, lng });
+              const hasExactCoords =
+                typeof rawJob.lat === 'number' &&
+                Number.isFinite(rawJob.lat) &&
+                typeof rawJob.lng === 'number' &&
+                Number.isFinite(rawJob.lng);
+              const geo = hasExactCoords
+                ? computeGeoFields({ lat: rawJob.lat as number, lng: rawJob.lng as number })
+                : null;
               const createdAt = typeof rawJob.createdAt === 'string' ? rawJob.createdAt : acc.createdAt;
               const expiresAt = typeof rawJob.expiresAt === 'string' ? rawJob.expiresAt : acc.createdAt;
               const status: JobStatus =
@@ -523,13 +548,30 @@ export default function App() {
                 activityType:
                   rawJob.activityType === 'PRODUCTS_AND_GOODS' ? 'PRODUCTS_AND_GOODS' : 'SERVICES',
                 regionId: typeof rawJob.regionId === 'string' ? rawJob.regionId : 'reg_maadi',
-                location: { lat, lng },
-                geohash5: typeof rawJob.geohash5 === 'string' ? rawJob.geohash5 : geo.geohash5,
-                geohash6: typeof rawJob.geohash6 === 'string' ? rawJob.geohash6 : geo.geohash6,
+                location: hasExactCoords
+                  ? { lat: rawJob.lat as number, lng: rawJob.lng as number }
+                  : { lat: 0, lng: 0 },
+                geohash5:
+                  typeof rawJob.geohash5 === 'string' ? rawJob.geohash5 : geo?.geohash5,
+                geohash6:
+                  typeof rawJob.geohash6 === 'string' ? rawJob.geohash6 : geo?.geohash6,
+                coordinatesRedacted: !hasExactCoords,
                 addressDetails: typeof rawJob.addressDetails === 'string' ? rawJob.addressDetails : '',
                 title: typeof rawJob.title === 'string' ? rawJob.title : '',
                 description: typeof rawJob.description === 'string' ? rawJob.description : '',
                 budgetText: typeof rawJob.budgetText === 'string' ? rawJob.budgetText : '',
+                deliveryFeeEgp:
+                  typeof rawJob.deliveryFeeEgp === 'number' && Number.isFinite(rawJob.deliveryFeeEgp)
+                    ? rawJob.deliveryFeeEgp
+                    : null,
+                purchaseCashTier: isValidPurchaseCashTier(rawJob.purchaseCashTier)
+                  ? rawJob.purchaseCashTier
+                  : null,
+                approximateDistanceMeters:
+                  typeof rawJob.approximateDistanceMeters === 'number' &&
+                  Number.isFinite(rawJob.approximateDistanceMeters)
+                    ? rawJob.approximateDistanceMeters
+                    : null,
                 status,
                 expiredReason: typeof rawJob.expiredReason === 'string' ? rawJob.expiredReason : null,
                 eligibleProviderCountAtPublish: Number(rawJob.eligibleProviderCountAtPublish ?? 0),
@@ -569,23 +611,32 @@ export default function App() {
     [sessionRefs]
   );
 
-  // AUD-06: Hydrate public marketplace settings/fees/categories/regions on startup & after admin edits
+  // AUD-06: Hydrate public marketplace settings/fees/categories/regions on startup, tab focus & after admin edits
+  const publicConfigInFlightRef = useRef<boolean>(false);
   const refreshPublicMarketplaceConfig = useCallback(async () => {
-    const res = await fetchPublicMarketplaceConfig();
-    if (!res.ok) return;
-    setState((prev) => applyPublicMarketplaceConfigIntoMarketplace(prev, res.data));
+    if (publicConfigInFlightRef.current) return;
+    publicConfigInFlightRef.current = true;
+    try {
+      const res = await fetchPublicMarketplaceConfig();
+      if (!res.ok) return;
+      setState((prev) => applyPublicMarketplaceConfigIntoMarketplace(prev, res.data));
+    } finally {
+      publicConfigInFlightRef.current = false;
+    }
   }, []);
 
   useEffect(() => {
-    let active = true;
-    void fetchPublicMarketplaceConfig().then((res) => {
-      if (!active || !res.ok) return;
-      setState((prev) => applyPublicMarketplaceConfigIntoMarketplace(prev, res.data));
-    });
-    return () => {
-      active = false;
+    void refreshPublicMarketplaceConfig();
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        void refreshPublicMarketplaceConfig();
+      }
     };
-  }, []);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [refreshPublicMarketplaceConfig]);
 
   // Firebase Auth listener + scoped listener cleanup (AUD-10: no unauthenticated Firestore ping)
   useEffect(() => {
@@ -2310,6 +2361,8 @@ export default function App() {
                     title: payload.title,
                     description: payload.description,
                     budgetText: payload.budgetText,
+                    deliveryFeeEgp: payload.deliveryFeeEgp,
+                    purchaseCashTier: payload.purchaseCashTier,
                     publishImmediately: payload.publishImmediately,
                   });
                   applyResult(
@@ -2353,6 +2406,8 @@ export default function App() {
                     title: payload.title,
                     description: payload.description,
                     budgetText: payload.budgetText,
+                    deliveryFeeEgp: payload.deliveryFeeEgp,
+                    purchaseCashTier: payload.purchaseCashTier,
                     addressDetails: payload.addressDetails,
                     lat: payload.lat,
                     lng: payload.lng,
@@ -2391,6 +2446,8 @@ export default function App() {
                   title: payload.title,
                   description: payload.description,
                   budgetText: payload.budgetText,
+                  deliveryFeeEgp: payload.deliveryFeeEgp,
+                  purchaseCashTier: payload.purchaseCashTier,
                   addressDetails: payload.addressDetails,
                   lat: payload.lat,
                   lng: payload.lng,
@@ -2462,6 +2519,12 @@ export default function App() {
 
                 const reqSessionGen = authSessionGenRef.current;
                 const reqUid = firebaseUser.uid;
+                const hasValidDraftCoords =
+                  !draft.coordinatesRedacted &&
+                  draft.location &&
+                  Number.isFinite(draft.location.lat) &&
+                  Number.isFinite(draft.location.lng) &&
+                  (draft.location.lat !== 0 || draft.location.lng !== 0);
                 void publishJobViaServer({
                   draftJobId: jobId,
                   craftId: draft.craftId,
@@ -2470,9 +2533,11 @@ export default function App() {
                   title: draft.title,
                   description: draft.description,
                   budgetText: draft.budgetText,
+                  deliveryFeeEgp: draft.deliveryFeeEgp,
+                  purchaseCashTier: draft.purchaseCashTier,
                   addressDetails: draft.addressDetails,
-                  lat: draft.location.lat,
-                  lng: draft.location.lng,
+                  lat: hasValidDraftCoords ? draft.location.lat : undefined,
+                  lng: hasValidDraftCoords ? draft.location.lng : undefined,
                   idempotencyKey: `draftpub_${jobId}`,
                 }).then((srv) => {
                   if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
@@ -2643,9 +2708,13 @@ export default function App() {
                   setActiveProviderId(firebaseUser.uid);
                 }
               }}
-              onRefreshCloudState={async () => {
+              onRefreshCloudState={async (liveLocation) => {
                 if (firebaseUser) {
-                  await syncCloudAccountFromServer(firebaseUser, authSessionGenRef.current);
+                  await syncCloudAccountFromServer(
+                    firebaseUser,
+                    authSessionGenRef.current,
+                    liveLocation
+                  );
                 }
               }}
               onSignOut={handleSignOut}
@@ -2682,11 +2751,96 @@ export default function App() {
                 });
                 return { ok: true };
               }}
-              onAcceptJob={(jobId) => {
+              onRefreshOpenJobsWithLiveLocation={async (liveLocation) => {
+                if (!firebaseUser || !firebaseUser.emailVerified) return;
+                const reqSessionGen = authSessionGenRef.current;
+                const reqUid = firebaseUser.uid;
+                const openRes = await fetchOpenJobsFromServer({
+                  limit: 50,
+                  lat: liveLocation?.lat,
+                  lng: liveLocation?.lng,
+                });
+                if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+                if (!openRes.ok || !Array.isArray(openRes.jobs)) return;
+                setState((prev) => {
+                  const keptNonOpen = prev.jobs.filter((j) => j.status !== 'OPEN' || j.customerId === reqUid);
+                  const mergedMap = new Map<string, JobRequest>(keptNonOpen.map((j) => [j.id, j]));
+                  for (const rawJob of openRes.jobs) {
+                    const hasExactCoords =
+                      typeof rawJob.lat === 'number' &&
+                      Number.isFinite(rawJob.lat) &&
+                      typeof rawJob.lng === 'number' &&
+                      Number.isFinite(rawJob.lng);
+                    const geo = hasExactCoords
+                      ? computeGeoFields({ lat: rawJob.lat as number, lng: rawJob.lng as number })
+                      : null;
+                    const createdAt =
+                      typeof rawJob.createdAt === 'string' ? rawJob.createdAt : new Date().toISOString();
+                    const expiresAt =
+                      typeof rawJob.expiresAt === 'string' ? rawJob.expiresAt : createdAt;
+                    mergedMap.set(rawJob.id, {
+                      id: rawJob.id,
+                      customerId: typeof rawJob.customerId === 'string' ? rawJob.customerId : '',
+                      craftId: typeof rawJob.craftId === 'string' ? rawJob.craftId : 'cat_plumbing',
+                      activityType:
+                        rawJob.activityType === 'PRODUCTS_AND_GOODS'
+                          ? 'PRODUCTS_AND_GOODS'
+                          : 'SERVICES',
+                      regionId: typeof rawJob.regionId === 'string' ? rawJob.regionId : 'reg_maadi',
+                      location: hasExactCoords
+                        ? { lat: rawJob.lat as number, lng: rawJob.lng as number }
+                        : { lat: 0, lng: 0 },
+                      geohash5:
+                        typeof rawJob.geohash5 === 'string' ? rawJob.geohash5 : geo?.geohash5,
+                      geohash6:
+                        typeof rawJob.geohash6 === 'string' ? rawJob.geohash6 : geo?.geohash6,
+                      coordinatesRedacted: !hasExactCoords,
+                      addressDetails: '',
+                      title: typeof rawJob.title === 'string' ? rawJob.title : '',
+                      description: typeof rawJob.description === 'string' ? rawJob.description : '',
+                      budgetText: typeof rawJob.budgetText === 'string' ? rawJob.budgetText : '',
+                      deliveryFeeEgp:
+                        typeof rawJob.deliveryFeeEgp === 'number' &&
+                        Number.isFinite(rawJob.deliveryFeeEgp)
+                          ? rawJob.deliveryFeeEgp
+                          : null,
+                      purchaseCashTier: isValidPurchaseCashTier(rawJob.purchaseCashTier)
+                        ? rawJob.purchaseCashTier
+                        : null,
+                      approximateDistanceMeters:
+                        typeof rawJob.approximateDistanceMeters === 'number' &&
+                        Number.isFinite(rawJob.approximateDistanceMeters)
+                          ? rawJob.approximateDistanceMeters
+                          : null,
+                      status: 'OPEN',
+                      expiredReason: null,
+                      eligibleProviderCountAtPublish: Number(rawJob.eligibleProviderCountAtPublish ?? 0),
+                      snapshot: {
+                        jobId: rawJob.id,
+                        currency: 'EGP',
+                        customerGrossFeeEgp: Number(rawJob.customerGrossFee ?? 20),
+                        providerGrossFeeEgp: Number(rawJob.providerGrossFee ?? 20),
+                        customerResolverScope: 'GENERAL_DEFAULT',
+                        providerResolverScope: 'GENERAL_DEFAULT',
+                        openWindowMinutes: Number(rawJob.openWindowMinutes ?? 15),
+                        openWindowSource: 'GLOBAL_DEFAULT',
+                        capturedAt: createdAt,
+                      },
+                      publishedAt: createdAt,
+                      expiresAt,
+                      createdAt,
+                      updatedAt: typeof rawJob.updatedAt === 'string' ? rawJob.updatedAt : createdAt,
+                    });
+                  }
+                  return { ...prev, jobs: Array.from(mergedMap.values()) };
+                });
+              }}
+              onAcceptJob={(jobId, liveLocation) => {
                 const runLocalAccept = () => {
                   const res = acceptJobMatch(state, {
                     jobId,
                     providerId: activeProvider.id,
+                    liveLocation: liveLocation ?? undefined,
                   });
                   const data = applyResult(
                     res,
@@ -2714,7 +2868,7 @@ export default function App() {
 
                 const reqSessionGen = authSessionGenRef.current;
                 const reqUid = firebaseUser.uid;
-                void acceptJobViaServer(jobId).then(async (srv) => {
+                void acceptJobViaServer(jobId, liveLocation).then(async (srv) => {
                   if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
                   if (srv.ok) {
                     await syncCloudAccountFromServer(firebaseUser, reqSessionGen);
@@ -3858,6 +4012,60 @@ export default function App() {
                   return;
                 }
                 setToast({ kind: 'error', text: isAr ? srv.messageAr : srv.messageEn });
+              }}
+              onUpdateWalkingDeliverySettings={async (payload) => {
+                const runLocalWalkingSettings = () => {
+                  const res = adminUpdateWalkingDeliverySettings(state, payload);
+                  applyResult(
+                    res,
+                    'تم تحديث إعدادات توصيل المشي بنجاح.',
+                    'Walking Delivery settings updated.'
+                  );
+                  return res.ok;
+                };
+
+                if (!firebaseUser) {
+                  return runLocalWalkingSettings();
+                }
+                if (!firebaseUser.emailVerified || !isCloudAdmin) {
+                  setToast({
+                    kind: 'error',
+                    text: isAr
+                      ? 'تحديث إعدادات توصيل المشي مقتصر على مسؤولي المنصة المعتمدين.'
+                      : 'Updating Walking Delivery settings requires an authorized platform administrator.',
+                  });
+                  return false;
+                }
+
+                const reqSessionGen = authSessionGenRef.current;
+                const reqUid = firebaseUser.uid;
+                const srv = await updateWalkingDeliverySettingsViaServer(payload);
+                if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return false;
+                if (srv.ok) {
+                  setState((prev) => ({
+                    ...prev,
+                    walkingDeliverySettings: srv.settings,
+                  }));
+                  void refreshPublicMarketplaceConfig();
+                  setCloudProfileRefreshNonce((n) => n + 1);
+                  setToast({
+                    kind: 'success',
+                    text: isAr
+                      ? 'تم حفظ إعدادات توصيل المشي على الخادم بنجاح.'
+                      : 'Walking Delivery settings saved on the server.',
+                  });
+                  return true;
+                }
+                if (
+                  canFallbackToDemoMutation({
+                    isAuthenticatedCloudUser: Boolean(firebaseUser),
+                    persistenceUnavailable: srv.persistenceUnavailable,
+                  })
+                ) {
+                  return runLocalWalkingSettings();
+                }
+                setToast({ kind: 'error', text: isAr ? srv.messageAr : srv.messageEn });
+                return false;
               }}
               onUpdateSettings={(payload) => {
                 const runLocalSettings = () => {

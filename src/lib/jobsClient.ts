@@ -1,5 +1,5 @@
 import { auth } from './firebase';
-import type { JobActivityType } from '../domain/types';
+import type { JobActivityType, PurchaseCashTier } from '../domain/types';
 
 export interface ServerApiFailure {
   ok: false;
@@ -120,6 +120,8 @@ export async function saveDraftJobViaServer(payload: {
   title: string;
   description: string;
   budgetText?: string;
+  deliveryFeeEgp?: number | null;
+  purchaseCashTier?: PurchaseCashTier | null;
   addressDetails?: string;
   lat?: number;
   lng?: number;
@@ -178,6 +180,8 @@ export async function publishJobViaServer(payload: {
   title: string;
   description: string;
   budgetText?: string;
+  deliveryFeeEgp?: number | null;
+  purchaseCashTier?: PurchaseCashTier | null;
   addressDetails?: string;
   lat?: number;
   lng?: number;
@@ -193,6 +197,9 @@ export async function publishJobViaServer(payload: {
       title: string;
       description: string;
       budgetText?: string;
+      deliveryFeeEgp?: number;
+      purchaseCashTier?: PurchaseCashTier;
+      approximateDistanceMeters?: number;
       lat?: number;
       lng?: number;
       geohash5?: string;
@@ -254,7 +261,10 @@ export async function cancelJobViaServer(jobId: string): Promise<
   }
 }
 
-export async function acceptJobViaServer(jobId: string): Promise<
+export async function acceptJobViaServer(
+  jobId: string,
+  liveLocation?: { lat: number; lng: number; capturedAtMs?: number } | null
+): Promise<
   ServerJobResult<{
     matchId: string;
     jobId: string;
@@ -273,6 +283,16 @@ export async function acceptJobViaServer(jobId: string): Promise<
     const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/accept`, {
       method: 'POST',
       headers,
+      body: liveLocation
+        ? JSON.stringify({
+            liveLat: liveLocation.lat,
+            liveLng: liveLocation.lng,
+            ...(typeof liveLocation.capturedAtMs === 'number' &&
+            Number.isFinite(liveLocation.capturedAtMs)
+              ? { liveGpsCapturedAtMs: liveLocation.capturedAtMs }
+              : {}),
+          })
+        : undefined,
     });
     return await parseStrictJsonResponse(res);
   } catch {
@@ -382,6 +402,8 @@ export async function fetchMyJobsFromServer(limit = 25): Promise<
 export async function fetchOpenJobsFromServer(params?: {
   regionId?: string;
   craftId?: string;
+  lat?: number;
+  lng?: number;
   limit?: number;
 }): Promise<
   ServerJobResult<{ jobs: Array<Record<string, unknown> & { id: string }> }>
@@ -391,6 +413,12 @@ export async function fetchOpenJobsFromServer(params?: {
     const qs = new URLSearchParams();
     if (params?.regionId) qs.set('regionId', params.regionId);
     if (params?.craftId) qs.set('craftId', params.craftId);
+    if (typeof params?.lat === 'number' && Number.isFinite(params.lat)) {
+      qs.set('lat', String(params.lat));
+    }
+    if (typeof params?.lng === 'number' && Number.isFinite(params.lng)) {
+      qs.set('lng', String(params.lng));
+    }
     if (params?.limit) qs.set('limit', String(params.limit));
     const queryStr = qs.toString();
     const res = await fetch(`/api/jobs/open${queryStr ? `?${queryStr}` : ''}`, {

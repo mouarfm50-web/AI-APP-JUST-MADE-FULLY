@@ -28,6 +28,15 @@ import {
 } from '../domain/fees';
 import { buildGeoSpatialProviderIndex } from '../domain/geohash';
 import { isMatchChatExpired } from '../domain/chatLifecycle';
+import {
+  DEFAULT_WALKING_DELIVERY_SETTINGS,
+  PURCHASE_CASH_TIERS,
+  WALKING_DELIVERY_COPY,
+  formatPurchaseCashTier,
+  isWalkingDeliveryCategory,
+  validateWalkingDeliveryJobFields,
+} from '../domain/walkingDelivery';
+import { requestOneTimeLiveGps } from '../lib/liveLocation';
 import type {
   CustomerProfile,
   JobActivityType,
@@ -35,6 +44,7 @@ import type {
   Locale,
   MarketplaceState,
   MatchRecord,
+  PurchaseCashTier,
 } from '../domain/types';
 import {
   formatDateTime,
@@ -77,6 +87,8 @@ interface CustomerWorkspaceProps {
     title: string;
     description: string;
     budgetText: string;
+    deliveryFeeEgp?: number | null;
+    purchaseCashTier?: PurchaseCashTier | null;
     publishImmediately: boolean;
   }) => Promise<boolean> | boolean | void;
   onPublishDraft: (jobId: string) => void;
@@ -143,9 +155,13 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
 }) => {
   const isAr = locale === 'ar';
   const isViewingSignedInCustomer = Boolean(signedInUid && customer.id === signedInUid);
+  const walkingSettings = state.walkingDeliverySettings ?? DEFAULT_WALKING_DELIVERY_SETTINGS;
   const activeCategories = useMemo(
-    () => filterActiveCategoriesForSelection(state.categories),
-    [state.categories]
+    () =>
+      filterActiveCategoriesForSelection(state.categories).filter(
+        (cat) => walkingSettings.enabled || !isWalkingDeliveryCategory(cat.id)
+      ),
+    [state.categories, walkingSettings.enabled]
   );
 
   const [craftId, setCraftId] = useState<string>(activeCategories[0]?.id ?? 'cat_plumbing');
@@ -159,10 +175,18 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
   const [description, setDescription] = useState('');
   const [addressDetails, setAddressDetails] = useState(customer.defaultAddress ?? '');
   const [budgetText, setBudgetText] = useState('');
+  const [deliveryFeeEgp, setDeliveryFeeEgp] = useState<number | null>(
+    walkingSettings.quickFeeOptions[1] ?? walkingSettings.quickFeeOptions[0] ?? 20
+  );
+  const [customDeliveryFeeMode, setCustomDeliveryFeeMode] = useState(false);
+  const [customDeliveryFeeInput, setCustomDeliveryFeeInput] = useState('');
+  const [purchaseCashTier, setPurchaseCashTier] = useState<PurchaseCashTier | null>(null);
   const [gpsCoords, setGpsCoords] = useState<{ lat: number; lng: number } | null>(null);
   const [gpsStatus, setGpsStatus] = useState<
     'idle' | 'loading' | 'success' | 'denied' | 'unsupported' | 'error'
   >('idle');
+  const [gpsNoticeMessage, setGpsNoticeMessage] = useState<string | null>(null);
+  const walkingGpsAutoRequestedRef = useRef(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isSavingContact, setIsSavingContact] = useState(false);
   const [contactNotice, setContactNotice] = useState<string | null>(null);
@@ -198,6 +222,24 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
     () => new Map(state.reservations.map((r) => [r.jobId, r])),
     [state.reservations]
   );
+
+  // Sync suggested delivery fee chips when admin updates quickFeeOptions / minDeliveryFee
+  const quickFeeOptionsKey = walkingSettings.quickFeeOptions.join(',');
+  useEffect(() => {
+    if (customDeliveryFeeMode) return;
+    const opts = walkingSettings.quickFeeOptions;
+    setDeliveryFeeEgp((prev) => {
+      if (prev !== null && prev >= walkingSettings.minDeliveryFee && opts.includes(prev)) {
+        return prev;
+      }
+      return opts[1] ?? opts[0] ?? walkingSettings.minDeliveryFee;
+    });
+  }, [
+    customDeliveryFeeMode,
+    quickFeeOptionsKey,
+    walkingSettings.minDeliveryFee,
+    walkingSettings.quickFeeOptions,
+  ]);
 
   // Sync customer profile auto-fill when switching persona OR when cloud hydration fills empty fields cleanly
   useEffect(() => {
@@ -279,6 +321,8 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
     return wallet;
   }, [wallet, isViewingSignedInCustomer, cloudWalletBalance]);
 
+  const isWalkingJob = isWalkingDeliveryCategory(selectedCategory?.id);
+
   const previewSnapshot = useMemo(() => {
     if (!selectedCategory) return null;
     const parent = selectedCategory.parentId
@@ -291,9 +335,18 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
       activityType: effectiveActivity,
       feeConfigs: state.feeConfigs,
       settings: state.settings,
+      walkingDeliverySettings: walkingSettings,
       nowIso,
     });
-  }, [selectedCategory, effectiveActivity, categoryMap, state.feeConfigs, state.settings, nowIso]);
+  }, [
+    selectedCategory,
+    effectiveActivity,
+    categoryMap,
+    state.feeConfigs,
+    state.settings,
+    walkingSettings,
+    nowIso,
+  ]);
 
   const promoPreview = useMemo(() => {
     if (!previewSnapshot) return { credit: null, coverageEgp: 0, netDueEgp: 0 };
@@ -356,6 +409,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
       broadcastFanoutLimit: state.settings.broadcastFanoutLimit,
       nowIso,
       geoProviderIndex,
+      walkingDeliverySettings: walkingSettings,
     });
   }, [
     previewSnapshot,
@@ -370,6 +424,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
     state.settings.broadcastFanoutLimit,
     nowIso,
     geoProviderIndex,
+    walkingSettings,
   ]);
 
   const allMyJobs = useMemo(
@@ -399,38 +454,36 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
     [myJobs, jobsPageSize]
   );
 
-  const handleDetectGps = () => {
-    if (
-      typeof navigator === 'undefined' ||
-      !navigator.geolocation ||
-      typeof navigator.geolocation.getCurrentPosition !== 'function'
-    ) {
-      setGpsStatus('unsupported');
-      return;
-    }
+  const handleDetectGps = async () => {
     setGpsStatus('loading');
-    try {
-      navigator.geolocation.getCurrentPosition(
-        (pos) => {
-          setGpsCoords({
-            lat: Number(pos.coords.latitude.toFixed(6)),
-            lng: Number(pos.coords.longitude.toFixed(6)),
-          });
-          setGpsStatus('success');
-        },
-        (err) => {
-          if (err && err.code === 1) {
-            setGpsStatus('denied');
-          } else {
-            setGpsStatus('error');
-          }
-        },
-        { enableHighAccuracy: true, timeout: 10_000, maximumAge: 60_000 }
+    setGpsNoticeMessage(null);
+    const res = await requestOneTimeLiveGps();
+    if (res.ok) {
+      setGpsCoords(res.coords);
+      setGpsStatus('success');
+      setGpsNoticeMessage(null);
+    } else {
+      setGpsStatus(
+        res.reason === 'denied'
+          ? 'denied'
+          : res.reason === 'unsupported'
+          ? 'unsupported'
+          : 'error'
       );
-    } catch {
-      setGpsStatus('error');
+      setGpsNoticeMessage(isAr ? res.messageAr : res.messageEn);
     }
   };
+
+  useEffect(() => {
+    if (!isWalkingJob) {
+      walkingGpsAutoRequestedRef.current = false;
+      return;
+    }
+    if (!walkingGpsAutoRequestedRef.current && !gpsCoords && gpsStatus === 'idle') {
+      walkingGpsAutoRequestedRef.current = true;
+      void handleDetectGps();
+    }
+  }, [isWalkingJob, gpsCoords, gpsStatus]);
 
   const isValidContactPhone = (rawPhone: string): boolean => {
     const compact = rawPhone.trim().replace(/[\s\-().]/g, '');
@@ -511,6 +564,40 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
       );
       return;
     }
+    let resolvedDeliveryFeeEgp: number | null = null;
+    let resolvedPurchaseCashTier: PurchaseCashTier | null = null;
+    if (isWalkingJob) {
+      if (!walkingSettings.enabled) {
+        setFormError(
+          isAr
+            ? 'خدمة توصيل المشي متوقفة مؤقتاً من الإدارة حالياً.'
+            : 'Walking Delivery is temporarily disabled by platform administration.'
+        );
+        return;
+      }
+      const feeCandidate = customDeliveryFeeMode
+        ? customDeliveryFeeInput.trim() === ''
+          ? NaN
+          : Number(customDeliveryFeeInput.trim())
+        : deliveryFeeEgp;
+      const walkingCheck = validateWalkingDeliveryJobFields({
+        deliveryFeeEgp: feeCandidate,
+        purchaseCashTier,
+        settings: walkingSettings,
+      });
+      if (!walkingCheck.ok) {
+        setFormError(isAr ? walkingCheck.messageAr : walkingCheck.messageEn);
+        return;
+      }
+      if (!gpsCoords) {
+        setFormError(
+          isAr ? WALKING_DELIVERY_COPY.locationRequiredAr : WALKING_DELIVERY_COPY.locationRequiredEn
+        );
+        return;
+      }
+      resolvedDeliveryFeeEgp = walkingCheck.deliveryFeeEgp;
+      resolvedPurchaseCashTier = walkingCheck.purchaseCashTier;
+    }
     if (publishImmediately && effectiveWallet.availableBalanceEgp < promoPreview.netDueEgp) {
       setFormError(
         isAr
@@ -528,7 +615,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
       const saved = await handleSaveContactDetails();
       if (!saved) return;
     }
-    const targetCoords = gpsCoords ?? selectedRegion.center;
+    const targetCoords = isWalkingJob ? gpsCoords! : gpsCoords ?? selectedRegion.center;
     setIsSubmitting(true);
     try {
       const ok = await onCreateJob({
@@ -540,7 +627,9 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
         addressDetails: addressDetails.trim(),
         title: title.trim(),
         description: description.trim(),
-        budgetText: budgetText.trim(),
+        budgetText: isWalkingJob ? '' : budgetText.trim(),
+        deliveryFeeEgp: resolvedDeliveryFeeEgp,
+        purchaseCashTier: resolvedPurchaseCashTier,
         publishImmediately,
       });
       if (ok !== false) {
@@ -548,6 +637,9 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
         setDescription('');
         setAddressDetails(customer.defaultAddress ?? '');
         setBudgetText('');
+        setPurchaseCashTier(null);
+        setCustomDeliveryFeeMode(false);
+        setCustomDeliveryFeeInput('');
         onTabChange('jobs');
       }
     } finally {
@@ -896,7 +988,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
               )}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className={isWalkingJob ? 'space-y-4' : 'grid grid-cols-1 sm:grid-cols-2 gap-4'}>
               <div>
                 <label
                   htmlFor="job-region-select"
@@ -921,23 +1013,169 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                 </select>
               </div>
 
-              <div>
-                <label
-                  htmlFor="job-budget-input"
-                  className="block text-xs font-semibold text-stone-700 mb-1.5"
+              {!isWalkingJob ? (
+                <div>
+                  <label
+                    htmlFor="job-budget-input"
+                    className="block text-xs font-semibold text-stone-700 mb-1.5"
+                  >
+                    {isAr ? 'الميزانية التقريبية (اختياري)' : 'Estimated Budget (Optional)'}
+                  </label>
+                  <input
+                    id="job-budget-input"
+                    type="text"
+                    value={budgetText}
+                    onChange={(e) => setBudgetText(e.target.value)}
+                    disabled={isSuspended}
+                    placeholder={isAr ? 'مثال: 400 - 600 ج.م' : 'e.g. 400 - 600 EGP'}
+                    className="w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
+                  />
+                </div>
+              ) : (
+                <div
+                  data-testid="walking-delivery-fields-panel"
+                  className="space-y-4 bg-stone-50 border border-stone-200 rounded-xl p-4"
                 >
-                  {isAr ? 'الميزانية التقريبية (اختياري)' : 'Estimated Budget (Optional)'}
-                </label>
-                <input
-                  id="job-budget-input"
-                  type="text"
-                  value={budgetText}
-                  onChange={(e) => setBudgetText(e.target.value)}
-                  disabled={isSuspended}
-                  placeholder={isAr ? 'مثال: 400 - 600 ج.م' : 'e.g. 400 - 600 EGP'}
-                  className="w-full min-h-[40px] px-3 py-2 text-sm bg-white border border-stone-300 rounded-lg disabled:bg-stone-100"
-                />
-              </div>
+                  {/* Scope Notice: Purchase & Delivery Only */}
+                  <div
+                    data-testid="walking-delivery-scope-notice"
+                    className="bg-teal-50/70 border border-teal-200 rounded-lg px-3 py-2 text-xs text-teal-950 leading-relaxed"
+                  >
+                    {isAr
+                      ? WALKING_DELIVERY_COPY.scopeNoticeAr
+                      : WALKING_DELIVERY_COPY.scopeNoticeEn}
+                  </div>
+
+                  {/* Field 1: Suggested Delivery Fee (Excluding Item Cost) */}
+                  <div className="space-y-2">
+                    <p className="text-xs font-bold text-[#14171A]">
+                      {isAr
+                        ? '1. أجر التوصيل المقترح (بخلاف ثمن الطلبات)'
+                        : '1. Suggested Delivery Fee (Excluding Item Cost)'}{' '}
+                      *
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      {walkingSettings.quickFeeOptions.map((feeOpt) => {
+                        const selected = !customDeliveryFeeMode && deliveryFeeEgp === feeOpt;
+                        return (
+                          <button
+                            key={feeOpt}
+                            type="button"
+                            data-testid={`walking-fee-chip-${feeOpt}`}
+                            aria-pressed={selected}
+                            disabled={isSuspended}
+                            onClick={() => {
+                              setCustomDeliveryFeeMode(false);
+                              setDeliveryFeeEgp(feeOpt);
+                            }}
+                            className={`min-h-[38px] px-3.5 py-1.5 text-xs font-bold font-mono-num rounded-lg border transition-colors ${
+                              selected
+                                ? 'bg-[#0F766E] text-white border-[#0F766E]'
+                                : 'bg-white text-stone-700 border-stone-300 hover:bg-stone-100'
+                            }`}
+                          >
+                            {feeOpt} {isAr ? 'ج.م' : 'EGP'}
+                          </button>
+                        );
+                      })}
+                      <button
+                        type="button"
+                        data-testid="walking-fee-chip-custom"
+                        aria-pressed={customDeliveryFeeMode}
+                        disabled={isSuspended}
+                        onClick={() => {
+                          setCustomDeliveryFeeMode(true);
+                          if (!customDeliveryFeeInput && deliveryFeeEgp) {
+                            setCustomDeliveryFeeInput(String(deliveryFeeEgp));
+                          }
+                        }}
+                        className={`min-h-[38px] px-3.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors ${
+                          customDeliveryFeeMode
+                            ? 'bg-[#0F766E] text-white border-[#0F766E]'
+                            : 'bg-white text-stone-700 border-stone-300 hover:bg-stone-100'
+                        }`}
+                      >
+                        {isAr ? 'مبلغ آخر' : 'Other amount'}
+                      </button>
+                    </div>
+                    {customDeliveryFeeMode && (
+                      <div className="pt-1">
+                        <label htmlFor="walking-custom-fee-input" className="sr-only">
+                          {isAr ? 'أدخل أجر التوصيل بالجنيه' : 'Enter delivery fee in EGP'}
+                        </label>
+                        <input
+                          id="walking-custom-fee-input"
+                          data-testid="walking-custom-fee-input"
+                          type="number"
+                          min={walkingSettings.minDeliveryFee}
+                          max={5000}
+                          step={1}
+                          disabled={isSuspended}
+                          value={customDeliveryFeeInput}
+                          onChange={(e) => setCustomDeliveryFeeInput(e.target.value)}
+                          placeholder={
+                            isAr
+                              ? `الحد الأدنى ${walkingSettings.minDeliveryFee} ج.م`
+                              : `Minimum ${walkingSettings.minDeliveryFee} EGP`
+                          }
+                          className="w-full sm:w-56 min-h-[38px] px-3 py-1.5 text-sm font-mono-num bg-white border border-stone-300 rounded-lg"
+                        />
+                      </div>
+                    )}
+                    <p className="text-[11px] text-stone-500">
+                      {isAr
+                        ? WALKING_DELIVERY_COPY.feeAdvisoryAr
+                        : WALKING_DELIVERY_COPY.feeAdvisoryEn}
+                    </p>
+                  </div>
+
+                  {/* Field 2: Approximate Cash Needed for Purchases */}
+                  <div className="space-y-2 pt-3 border-t border-stone-200">
+                    <p className="text-xs font-bold text-[#14171A]">
+                      {isAr
+                        ? '2. القيمة النقدية التقريبية المطلوبة لشراء الطلبات'
+                        : '2. Approximate Cash Needed to Purchase Items'}{' '}
+                      *
+                    </p>
+                    <div className="grid grid-cols-2 gap-2">
+                      {PURCHASE_CASH_TIERS.map((tier) => {
+                        const selected = purchaseCashTier === tier.id;
+                        return (
+                          <button
+                            key={tier.id}
+                            type="button"
+                            data-testid={`walking-cash-tier-${tier.id}`}
+                            aria-pressed={selected}
+                            disabled={isSuspended}
+                            onClick={() => setPurchaseCashTier(tier.id)}
+                            className={`min-h-[40px] px-3 py-2 text-xs font-semibold rounded-lg border text-center transition-colors ${
+                              selected
+                                ? 'bg-teal-50 text-[#0F766E] border-[#0F766E] ring-1 ring-[#0F766E]/40'
+                                : 'bg-white text-stone-700 border-stone-300 hover:bg-stone-100'
+                            }`}
+                          >
+                            {isAr ? tier.labelAr : tier.labelEn}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <p className="text-[11px] text-stone-500">
+                      {isAr
+                        ? WALKING_DELIVERY_COPY.cashOnDeliveryReminderAr
+                        : WALKING_DELIVERY_COPY.cashOnDeliveryReminderEn}
+                    </p>
+                  </div>
+
+                  {gpsNoticeMessage && (
+                    <p
+                      data-testid="customer-walking-gps-notice"
+                      className="text-[11px] text-[#B45309] bg-amber-50 border border-amber-200 rounded-lg px-3 py-2"
+                    >
+                      {gpsNoticeMessage}
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
 
             <div>
@@ -1020,21 +1258,33 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
               )}
               {gpsStatus === 'denied' && (
                 <p className="text-[11px] text-[#B45309]" data-testid="customer-gps-status">
-                  {isAr
+                  {isWalkingJob
+                    ? isAr
+                      ? 'تم رفض إذن الموقع — تفعيل GPS إلزامي لنشر طلب توصيل مشي. يرجى السماح بصلاحية الموقع ثم إعادة المحاولة.'
+                      : 'Location permission was denied — live GPS is required for Walking Delivery requests. Please allow location access and retry.'
+                    : isAr
                     ? 'تم رفض إذن الموقع — تقدر تختار المنطقة وتكتب العنوان يدوياً بدون مشكلة.'
                     : 'Location permission was denied — choose your region and enter the street address manually.'}
                 </p>
               )}
               {gpsStatus === 'unsupported' && (
                 <p className="text-[11px] text-stone-500" data-testid="customer-gps-status">
-                  {isAr
+                  {isWalkingJob
+                    ? isAr
+                      ? 'المتصفح لا يدعم تحديد الموقع التلقائي (GPS) — يلزم استخدام متصفح يدعم GPS لنشر طلبات توصيل المشي.'
+                      : 'Browser geolocation is not supported — a GPS-capable browser is required to publish Walking Delivery requests.'
+                    : isAr
                     ? 'المتصفح لا يدعم تحديد الموقع التلقائي — اختار المنطقة واكتب العنوان يدوياً.'
                     : 'Browser geolocation is not supported — select your region and enter your address manually.'}
                 </p>
               )}
               {gpsStatus === 'error' && (
                 <p className="text-[11px] text-[#B45309]" data-testid="customer-gps-status">
-                  {isAr
+                  {isWalkingJob
+                    ? isAr
+                      ? 'تعذر قراءة الموقع من GPS — يلزم تحديد موقعك الحالي بنجاح قبل نشر طلب توصيل المشي.'
+                      : 'Could not read GPS signal — a live GPS fix is required before publishing a Walking Delivery request.'
+                    : isAr
                     ? 'تعذر قراءة الموقع من GPS — اختار المنطقة واكتب العنوان يدوياً.'
                     : 'Could not read GPS signal — choose your region and enter the street address manually.'}
                 </p>
@@ -1311,7 +1561,26 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                           <span>{labelActivityType(job.activityType, locale)}</span>
                           <span aria-hidden="true">·</span>
                           <span>{isAr ? reg?.nameAr : reg?.nameEn}</span>
-                          {job.budgetText && (
+                          {isWalkingDeliveryCategory(job.craftId) &&
+                            typeof job.deliveryFeeEgp === 'number' && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono-num text-[#0F766E] font-semibold">
+                                  {isAr ? 'توصيل' : 'Delivery'}:{' '}
+                                  {formatEgp(job.deliveryFeeEgp, locale)}
+                                </span>
+                              </>
+                            )}
+                          {isWalkingDeliveryCategory(job.craftId) && job.purchaseCashTier && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-stone-700 font-medium">
+                                {isAr ? 'نقدية الشراء' : 'Purchase cash'}:{' '}
+                                {formatPurchaseCashTier(job.purchaseCashTier, locale)}
+                              </span>
+                            </>
+                          )}
+                          {!isWalkingDeliveryCategory(job.craftId) && job.budgetText && (
                             <>
                               <span aria-hidden="true">·</span>
                               <span className="font-mono-num">{job.budgetText}</span>
@@ -1321,30 +1590,52 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        {job.status === 'DRAFT' && (
-                          <>
-                            <button
-                              type="button"
-                              disabled={isSuspended}
-                              onClick={() => onPublishDraft(job.id)}
-                              className="min-h-[36px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 whitespace-nowrap"
-                            >
-                              {isAr ? 'نشر الطلب الآن' : 'Publish Now'}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isSuspended}
-                              onClick={() =>
-                                setPendingAction({ type: 'delete', jobId: job.id, title: job.title })
-                              }
-                              aria-label={isAr ? 'حذف المسودة' : 'Delete draft'}
-                              className="min-h-[36px] px-3 py-2 text-xs font-semibold text-[#B91C1C] bg-white border border-red-200 hover:bg-red-50 rounded-lg disabled:opacity-40 inline-flex items-center gap-1 whitespace-nowrap"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                              <span>{isAr ? 'حذف' : 'Delete'}</span>
-                            </button>
-                          </>
-                        )}
+                        {job.status === 'DRAFT' && (() => {
+                          const isWalkingDraftPaused =
+                            isWalkingDeliveryCategory(job.craftId) && !walkingSettings.enabled;
+                          return (
+                            <>
+                              <button
+                                type="button"
+                                data-testid={`publish-draft-btn-${job.id}`}
+                                disabled={isSuspended || isWalkingDraftPaused}
+                                title={
+                                  isWalkingDraftPaused
+                                    ? isAr
+                                      ? WALKING_DELIVERY_COPY.disabledAr
+                                      : WALKING_DELIVERY_COPY.disabledEn
+                                    : undefined
+                                }
+                                onClick={() => onPublishDraft(job.id)}
+                                className="min-h-[36px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+                              >
+                                {isAr ? 'نشر الطلب الآن' : 'Publish Now'}
+                              </button>
+                              {isWalkingDraftPaused && (
+                                <span
+                                  data-testid={`walking-draft-paused-${job.id}`}
+                                  className="text-[11px] font-medium text-[#B45309] bg-amber-50 border border-amber-200 rounded-md px-2 py-1"
+                                >
+                                  {isAr
+                                    ? 'توصيل المشي متوقف مؤقتاً'
+                                    : 'Walking Delivery paused'}
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                disabled={isSuspended}
+                                onClick={() =>
+                                  setPendingAction({ type: 'delete', jobId: job.id, title: job.title })
+                                }
+                                aria-label={isAr ? 'حذف المسودة' : 'Delete draft'}
+                                className="min-h-[36px] px-3 py-2 text-xs font-semibold text-[#B91C1C] bg-white border border-red-200 hover:bg-red-50 rounded-lg disabled:opacity-40 inline-flex items-center gap-1 whitespace-nowrap"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                <span>{isAr ? 'حذف' : 'Delete'}</span>
+                              </button>
+                            </>
+                          );
+                        })()}
                         {job.status === 'OPEN' && (
                           <button
                             type="button"

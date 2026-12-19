@@ -802,10 +802,14 @@ test('P0-02.3: storageUpload.ts never calls getDownloadURL, storage.rules disabl
   assert.ok(storageRulesText.slice(kycIdx, storefrontIdx).includes('allow get, list: if false;'));
   assert.ok(storageRulesText.slice(storefrontIdx, profileIdx).includes('allow get, list: if false;'));
 
-  // firestore.rules enforces canonical owned objectPath on private KYC fields
-  assert.ok(firestoreRulesText.includes('function isValidOwnedMediaPath('));
-  assert.ok(firestoreRulesText.includes("isValidOwnedMediaPath(d.nationalIdFrontUrl, 'kyc')"));
-  assert.ok(firestoreRulesText.includes("isValidOwnedMediaPath(d.storefrontPhotoUrl, 'storefront')"));
+  // firestore.rules completely locks down direct client writes on users/{userId}/private/{docId} (AUD-R1-08)
+  const privIdx = firestoreRulesText.indexOf('match /private/{docId}');
+  const shardIdx = firestoreRulesText.indexOf('match /counter_shards/{shardId}');
+  assert.ok(privIdx > 0 && shardIdx > privIdx);
+  const privBlock = firestoreRulesText.slice(privIdx, shardIdx);
+  assert.ok(privBlock.includes('allow create, update, delete: if false;'));
+  assert.equal(privBlock.includes('allow create: if'), false);
+  assert.equal(privBlock.includes('allow update: if'), false);
 
   // ImageUploadField no longer renders a free-text URL input
   assert.equal(imageUploadFieldText.includes('type="text"'), false);

@@ -788,6 +788,7 @@ export function createApiApp(
         ok: true,
         data: {
           settings: defaults.settings,
+          walkingDeliverySettings: defaults.walkingDeliverySettings,
           feeConfigs: defaults.feeConfigs,
           categories: defaults.categories,
           regions: defaults.regions,

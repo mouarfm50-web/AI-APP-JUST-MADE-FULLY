@@ -20,6 +20,16 @@ import {
 } from './categories.ts';
 import { isMatchChatExpired } from './chatLifecycle.ts';
 import {
+  DEFAULT_WALKING_DELIVERY_SETTINGS,
+  WALKING_DELIVERY_COPY,
+  clampProviderRadiusForWalkingDelivery,
+  isWalkingDeliveryCategory,
+  validateWalkingDeliveryJobFields,
+  validateWalkingDeliverySettingsPatch,
+  type PurchaseCashTier,
+  type WalkingDeliverySettingsPatch,
+} from './walkingDelivery.ts';
+import {
   ADMIN_REPLY_MAX,
   ADMIN_REPLY_MIN,
   COMPLAINT_CATEGORIES,
@@ -222,6 +232,8 @@ export function createAndOptionallyPublishJob(
     title: string;
     description: string;
     budgetText?: string;
+    deliveryFeeEgp?: number | null;
+    purchaseCashTier?: PurchaseCashTier | null;
     publishImmediately: boolean;
     nowIso?: string;
   }
@@ -279,6 +291,37 @@ export function createAndOptionallyPublishJob(
     };
   }
 
+  const walkingSettings = state.walkingDeliverySettings ?? DEFAULT_WALKING_DELIVERY_SETTINGS;
+  const isWalkingJob = isWalkingDeliveryCategory(category.id);
+  if (isWalkingJob && !walkingSettings.enabled) {
+    return {
+      ok: false,
+      code: 'WALKING_DELIVERY_DISABLED',
+      messageAr: WALKING_DELIVERY_COPY.disabledAr,
+      messageEn: WALKING_DELIVERY_COPY.disabledEn,
+    };
+  }
+
+  let validatedDeliveryFee: number | null = null;
+  let validatedPurchaseCashTier: PurchaseCashTier | null = null;
+  if (isWalkingJob) {
+    const check = validateWalkingDeliveryJobFields({
+      deliveryFeeEgp: params.deliveryFeeEgp,
+      purchaseCashTier: params.purchaseCashTier,
+      settings: walkingSettings,
+    });
+    if (!check.ok) {
+      return {
+        ok: false,
+        code: check.code,
+        messageAr: check.messageAr,
+        messageEn: check.messageEn,
+      };
+    }
+    validatedDeliveryFee = check.deliveryFeeEgp;
+    validatedPurchaseCashTier = check.purchaseCashTier;
+  }
+
   const jobId = nextId('job');
   const geo = computeGeoFields(params.location);
   const draftJob: JobRequest = {
@@ -293,7 +336,13 @@ export function createAndOptionallyPublishJob(
     addressDetails,
     title,
     description,
-    budgetText: (params.budgetText ?? '').trim(),
+    budgetText: isWalkingJob ? '' : (params.budgetText ?? '').trim(),
+    ...(isWalkingJob
+      ? {
+          deliveryFeeEgp: validatedDeliveryFee,
+          purchaseCashTier: validatedPurchaseCashTier,
+        }
+      : {}),
     status: 'DRAFT',
     snapshot: null,
     publishedAt: null,
@@ -380,6 +429,32 @@ export function publishDraftJob(
     ? state.categories.find((c) => c.id === category.parentId) ?? null
     : null;
 
+  const walkingSettings = state.walkingDeliverySettings ?? DEFAULT_WALKING_DELIVERY_SETTINGS;
+  const isWalkingJob = isWalkingDeliveryCategory(category.id);
+  if (isWalkingJob) {
+    if (!walkingSettings.enabled) {
+      return {
+        ok: false,
+        code: 'WALKING_DELIVERY_DISABLED',
+        messageAr: WALKING_DELIVERY_COPY.disabledAr,
+        messageEn: WALKING_DELIVERY_COPY.disabledEn,
+      };
+    }
+    const fieldCheck = validateWalkingDeliveryJobFields({
+      deliveryFeeEgp: job.deliveryFeeEgp,
+      purchaseCashTier: job.purchaseCashTier,
+      settings: walkingSettings,
+    });
+    if (!fieldCheck.ok) {
+      return {
+        ok: false,
+        code: fieldCheck.code,
+        messageAr: fieldCheck.messageAr,
+        messageEn: fieldCheck.messageEn,
+      };
+    }
+  }
+
   const snapshot = createJobCommercialSnapshot({
     jobId: job.id,
     category,
@@ -387,6 +462,7 @@ export function publishDraftJob(
     activityType: job.activityType,
     feeConfigs: state.feeConfigs,
     settings: state.settings,
+    walkingDeliverySettings: walkingSettings,
     nowIso,
   });
 
@@ -425,6 +501,7 @@ export function publishDraftJob(
     reservations: state.reservations,
     promotionCredits: state.promotionCredits,
     broadcastFanoutLimit: state.settings.broadcastFanoutLimit,
+    walkingDeliverySettings: walkingSettings,
     nowIso,
   });
 
@@ -659,7 +736,7 @@ export function customerDeleteDraftJob(
  */
 export function acceptJobMatch(
   state: MarketplaceState,
-  params: { jobId: string; providerId: string; nowIso?: string }
+  params: { jobId: string; providerId: string; liveLocation?: GeoPoint | null; nowIso?: string }
 ): EngineResult<{ match: MatchRecord }> {
   const nowIso = params.nowIso ?? new Date().toISOString();
   const job = state.jobs.find((j) => j.id === params.jobId);
@@ -735,8 +812,25 @@ export function acceptJobMatch(
     };
   }
 
-  const distanceMeters = calculateDistanceMeters(provider.baseLocation, job.location);
-  if (distanceMeters > provider.customMatchRadiusMeters) {
+  const walkingSettings = state.walkingDeliverySettings ?? DEFAULT_WALKING_DELIVERY_SETTINGS;
+  const isWalkingJob = isWalkingDeliveryCategory(job.craftId);
+  const effectiveOrigin =
+    isWalkingJob && params.liveLocation ? params.liveLocation : provider.baseLocation;
+  const distanceMeters = calculateDistanceMeters(effectiveOrigin, job.location);
+  if (isWalkingJob) {
+    const walkingEffectiveMax = Math.min(
+      provider.customMatchRadiusMeters,
+      walkingSettings.maxRadiusMeters
+    );
+    if (distanceMeters > walkingEffectiveMax) {
+      return {
+        ok: false,
+        code: 'WALKING_OUTSIDE_MAX_RADIUS',
+        messageAr: WALKING_DELIVERY_COPY.outsideRadiusAr,
+        messageEn: WALKING_DELIVERY_COPY.outsideRadiusEn,
+      };
+    }
+  } else if (distanceMeters > provider.customMatchRadiusMeters) {
     return {
       ok: false,
       code: 'OUTSIDE_CUSTOM_RADIUS',
@@ -1650,10 +1744,19 @@ export function providerUpdateOperationalProfile(
     };
   }
 
+  const walkingSettings = state.walkingDeliverySettings ?? DEFAULT_WALKING_DELIVERY_SETTINGS;
   const nextRadius =
     typeof params.customMatchRadiusMeters === 'number'
-      ? Math.max(300, Math.min(5000, Math.round(params.customMatchRadiusMeters)))
-      : provider.customMatchRadiusMeters;
+      ? clampProviderRadiusForWalkingDelivery({
+          radiusMeters: params.customMatchRadiusMeters,
+          primaryCategoryId: provider.primaryCategoryId,
+          walkingSettings,
+        })
+      : clampProviderRadiusForWalkingDelivery({
+          radiusMeters: provider.customMatchRadiusMeters,
+          primaryCategoryId: provider.primaryCategoryId,
+          walkingSettings,
+        });
 
   const nextRegions =
     params.workRegionIds && params.workRegionIds.length > 0
@@ -2951,6 +3054,52 @@ export function adminReactivateCategory(
     ),
   };
   return { ok: true, state: nextState, data: undefined };
+}
+
+export function adminUpdateWalkingDeliverySettings(
+  state: MarketplaceState,
+  params: WalkingDeliverySettingsPatch & { nowIso?: string }
+): EngineResult {
+  const nowIso = params.nowIso ?? new Date().toISOString();
+  const current = state.walkingDeliverySettings ?? {
+    ...DEFAULT_WALKING_DELIVERY_SETTINGS,
+    quickFeeOptions: [...DEFAULT_WALKING_DELIVERY_SETTINGS.quickFeeOptions],
+  };
+  const validation = validateWalkingDeliverySettingsPatch(current, params);
+  if (!validation.ok) {
+    return {
+      ok: false,
+      code: validation.code,
+      messageAr: validation.messageAr,
+      messageEn: validation.messageEn,
+    };
+  }
+  const nextSettings = {
+    ...validation.next,
+    updatedAt: nowIso,
+    updatedBy: state.admin.id,
+  };
+  return {
+    ok: true,
+    state: {
+      ...state,
+      walkingDeliverySettings: nextSettings,
+      auditLogs: appendAudit(
+        state,
+        {
+          actorId: state.admin.id,
+          actorName: state.admin.fullNameEn,
+          action: 'ADMIN_UPDATE_WALKING_DELIVERY_SETTINGS',
+          targetType: 'PLATFORM_SETTINGS',
+          targetId: 'platform_settings/walking_delivery',
+          summaryAr: `تحديث إعدادات توصيل المشي: مفعّل=${nextSettings.enabled} · أقصى مسافة=${nextSettings.maxRadiusMeters}م · رسوم المطابقة=${nextSettings.matchFee} ج.م · الانتهاء=${nextSettings.autoExpireMinutes}د`,
+          summaryEn: `Updated Walking Delivery settings: enabled=${nextSettings.enabled}, maxRadius=${nextSettings.maxRadiusMeters}m, matchFee=${nextSettings.matchFee} EGP, autoExpire=${nextSettings.autoExpireMinutes}m`,
+        },
+        nowIso
+      ),
+    },
+    data: undefined,
+  };
 }
 
 export function adminUpdatePlatformSettings(

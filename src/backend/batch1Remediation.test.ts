@@ -1007,8 +1007,11 @@ test('HIGH-08, MED-02, MED-03: Manifests, IAM docs, firestore.rules job/suspensi
   assert.ok(activationDoc.includes('roles/storage.objectAdmin'));
   assert.ok(activationDoc.includes('roles/iam.serviceAccountTokenCreator'));
 
-  assert.ok(rulesText.includes('suspensionReasonVisible'));
-  assert.ok(rulesText.includes('suspensionNoteInternal'));
+  const privateStart = rulesText.indexOf('match /private/{docId}');
+  const shardsStart = rulesText.indexOf('match /counter_shards/{shardId}');
+  assert.ok(privateStart > 0 && shardsStart > privateStart);
+  const privateBlock = rulesText.slice(privateStart, shardsStart);
+  assert.ok(privateBlock.includes('allow create, update, delete: if false;'));
   assert.ok(rulesText.includes('match /jobs/{jobId}'));
   assert.equal(rulesText.includes('isOpenJobUnexpired(resource.data) && isActiveApprovedProvider()'), false);
 

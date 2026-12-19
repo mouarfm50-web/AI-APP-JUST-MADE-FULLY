@@ -174,9 +174,11 @@ test('Full 8-scenario synthetic stress qualification passes with zero unexpected
   assert.equal(sameAcc30.expectedConflicts, 29);
   assert.equal(sameAcc30.unexpectedErrors, 0);
 
-  // Verify all key composite & single-field collection-group override indexes were hit
+  // Verify all key composite & Enterprise single-field collection-group indexes were hit
   const sigs = report.verifiedIndexSignatures.map((s) => s.signature);
-  assert.ok(sigs.some((s) => s.includes('FIELD_OVERRIDE:private:email:COLLECTION_GROUP:ASCENDING')));
+  assert.ok(
+    sigs.some((s) => s.includes('ENTERPRISE_SINGLE_FIELD:private:email:COLLECTION_GROUP:ASCENDING'))
+  );
   assert.ok(sigs.some((s) => s.includes('COMPOSITE:users:COLLECTION:role:ASCENDING,kycStatus:ASCENDING')));
   assert.ok(sigs.some((s) => s.includes('COMPOSITE:users:COLLECTION:role:ASCENDING,profileReviewStatus:ASCENDING')));
   assert.ok(sigs.some((s) => s.includes('COMPOSITE:users:COLLECTION:role:ASCENDING,createdAt:DESCENDING')));

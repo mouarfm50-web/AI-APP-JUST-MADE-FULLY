@@ -2,6 +2,11 @@ import React, { useEffect, useState } from 'react';
 import { MapPin, Phone, Send, Star, X } from 'lucide-react';
 import type { AccountStatus, Locale, MarketplaceState, MatchRecord } from '../domain/types';
 import { isMatchChatExpired } from '../domain/chatLifecycle';
+import {
+  WALKING_DELIVERY_COPY,
+  formatPurchaseCashTier,
+  isWalkingDeliveryCategory,
+} from '../domain/walkingDelivery';
 import { formatDateTime, formatEgp } from '../i18n/translations';
 
 interface MatchChatModalProps {
@@ -172,6 +177,52 @@ export const MatchChatModal: React.FC<MatchChatModalProps> = ({
                 </span>
                 <span>{job.addressDetails}</span>
               </div>
+            </div>
+          )}
+
+          {isWalkingDeliveryCategory(job?.craftId ?? match.craftId) && (
+            <div className="space-y-2">
+              {(typeof job?.deliveryFeeEgp === 'number' || job?.purchaseCashTier) && (
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs bg-white border border-stone-200 rounded-lg px-3 py-2 text-stone-700">
+                  {typeof job?.deliveryFeeEgp === 'number' && (
+                    <span>
+                      {isAr ? 'أجر التوصيل المقترح:' : 'Suggested delivery fee:'}{' '}
+                      <strong className="font-mono-num text-[#14171A]">
+                        {formatEgp(job.deliveryFeeEgp, locale)}
+                      </strong>
+                    </span>
+                  )}
+                  {typeof job?.deliveryFeeEgp === 'number' && job?.purchaseCashTier && (
+                    <span aria-hidden="true">·</span>
+                  )}
+                  {job?.purchaseCashTier && (
+                    <span>
+                      {isAr ? 'نقدية الشراء التقريبية:' : 'Approx. purchase cash:'}{' '}
+                      <strong className="text-[#14171A]">
+                        {formatPurchaseCashTier(job.purchaseCashTier, locale)}
+                      </strong>
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {viewerRole === 'PROVIDER' && (
+                <div
+                  data-testid="match-chat-walking-invoice-tip"
+                  className="bg-amber-50/80 border border-amber-200 rounded-lg px-3 py-2 text-xs text-amber-950 space-y-0.5"
+                >
+                  <p className="font-bold">
+                    {isAr
+                      ? WALKING_DELIVERY_COPY.invoiceTipTitleAr
+                      : WALKING_DELIVERY_COPY.invoiceTipTitleEn}
+                  </p>
+                  <p className="text-amber-900 leading-relaxed">
+                    {isAr
+                      ? WALKING_DELIVERY_COPY.invoiceTipBodyAr
+                      : WALKING_DELIVERY_COPY.invoiceTipBodyEn}
+                  </p>
+                </div>
+              )}
             </div>
           )}
 

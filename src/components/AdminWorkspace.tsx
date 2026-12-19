@@ -78,6 +78,7 @@ import {
   fetchAdminReclassificationsFromServer,
   fetchAdminReviewsFromServer,
   fetchAdminShortfallsFromServer,
+  fetchWalkingDeliverySettingsFromServer,
   reconcileReversalShortfallViaServer,
   replyAdminComplaintViaServer,
   updateAdminPaymentConfigViaServer,
@@ -87,6 +88,13 @@ import {
   type ClientAdminShortfall,
   type ClientPersistedPromotion,
 } from '../lib/adminClient';
+import {
+  DEFAULT_WALKING_DELIVERY_SETTINGS,
+  WALKING_DELIVERY_LIMITS,
+  isWalkingDeliveryCategory,
+  validateWalkingDeliverySettingsPatch,
+} from '../domain/walkingDelivery';
+import type { WalkingDeliverySettings } from '../domain/types';
 
 export type AdminTab =
   | 'profile_review'
@@ -94,6 +102,7 @@ export type AdminTab =
   | 'kyc'
   | 'accounts'
   | 'fees'
+  | 'walking_delivery'
   | 'ops'
   | 'complaints'
   | 'audit';
@@ -204,6 +213,9 @@ interface AdminWorkspaceProps {
   > | void;
   onReactivateCategory?: (categoryId: string) => Promise<{ ok: boolean; message?: string } | void> | void;
   onUpdateSettings: (payload: Partial<PlatformSettings>) => Promise<void> | void;
+  onUpdateWalkingDeliverySettings?: (
+    payload: Partial<Omit<WalkingDeliverySettings, 'updatedAt' | 'updatedBy'>>
+  ) => Promise<boolean | void> | void;
   onDecideCategoryRequest: (
     requestId: string,
     decision: 'APPROVED' | 'REJECTED',
@@ -296,6 +308,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   onDeleteOrDeactivateCategory,
   onReactivateCategory,
   onUpdateSettings,
+  onUpdateWalkingDeliverySettings,
   onDecideCategoryRequest,
   onDecideReclassification,
   onAdminInitiateReclassification,
@@ -377,11 +390,50 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
         : []),
       { id: 'accounts' as const, ar: 'إدارة الحسابات', en: 'Account Control' },
       { id: 'fees' as const, ar: 'الفئات والرسوم', en: 'Categories & Fees' },
+      { id: 'walking_delivery' as const, ar: 'إعدادات توصيل المشي', en: 'Walking Delivery Settings' },
       { id: 'ops' as const, ar: 'الأرصدة والاعتمادات', en: 'Credits & Approvals' },
       { id: 'complaints' as const, ar: 'الشكاوى والدعم', en: 'Complaints & Support' },
       { id: 'audit' as const, ar: 'سجل التدقيق', en: 'Audit Log' },
     ];
   }, [isProfileReviewOnly, isSuperAdmin]);
+
+  // Walking Delivery Settings state (platform_settings/walking_delivery)
+  const [cloudWalkingSettings, setCloudWalkingSettings] = useState<WalkingDeliverySettings | null>(
+    null
+  );
+  const activeWalkingSettings =
+    cloudWalkingSettings ?? state.walkingDeliverySettings ?? DEFAULT_WALKING_DELIVERY_SETTINGS;
+  const [wdEnabled, setWdEnabled] = useState<boolean>(activeWalkingSettings.enabled);
+  const [wdMaxRadius, setWdMaxRadius] = useState<string>(
+    String(activeWalkingSettings.maxRadiusMeters)
+  );
+  const [wdMatchFee, setWdMatchFee] = useState<string>(String(activeWalkingSettings.matchFee));
+  const [wdQuickFees, setWdQuickFees] = useState<number[]>(activeWalkingSettings.quickFeeOptions);
+  const [wdNewChipInput, setWdNewChipInput] = useState<string>('');
+  const [wdMinDeliveryFee, setWdMinDeliveryFee] = useState<string>(
+    String(activeWalkingSettings.minDeliveryFee)
+  );
+  const [wdAutoExpireMinutes, setWdAutoExpireMinutes] = useState<string>(
+    String(activeWalkingSettings.autoExpireMinutes)
+  );
+  const [wdError, setWdError] = useState<string | null>(null);
+  const [wdSaving, setWdSaving] = useState<boolean>(false);
+
+  useEffect(() => {
+    setWdEnabled(activeWalkingSettings.enabled);
+    setWdMaxRadius(String(activeWalkingSettings.maxRadiusMeters));
+    setWdMatchFee(String(activeWalkingSettings.matchFee));
+    setWdQuickFees(activeWalkingSettings.quickFeeOptions);
+    setWdMinDeliveryFee(String(activeWalkingSettings.minDeliveryFee));
+    setWdAutoExpireMinutes(String(activeWalkingSettings.autoExpireMinutes));
+  }, [
+    activeWalkingSettings.enabled,
+    activeWalkingSettings.maxRadiusMeters,
+    activeWalkingSettings.matchFee,
+    activeWalkingSettings.quickFeeOptions,
+    activeWalkingSettings.minDeliveryFee,
+    activeWalkingSettings.autoExpireMinutes,
+  ]);
 
   // KYC Review state + search/filter
   const [selectedProviderId, setSelectedProviderId] = useState<string>(
@@ -595,6 +647,12 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
           setCloudOpenComplaintsCount(cmpRes.openCount);
         }
       }
+      if (tab === 'walking_delivery') {
+        const wdRes = await fetchWalkingDeliverySettingsFromServer();
+        if (wdRes.ok) {
+          setCloudWalkingSettings(wdRes.settings);
+        }
+      }
       if (tab === 'audit') {
         const auditRes = await fetchAdminAuditLogsFromServer(100);
         if (auditRes.ok) {
@@ -626,6 +684,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
       setCloudAccounts(null);
       setCloudFeeConfigs(null);
       setCloudCategories(null);
+      setCloudWalkingSettings(null);
       setCloudAuditLogs(null);
       setCloudPromotions(null);
       setCloudCategoryRequests(null);
@@ -2205,11 +2264,13 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                     onChange={(e) => setFeeCategoryId(e.target.value)}
                     className="w-full min-h-[38px] px-3 py-2 text-xs bg-white border border-stone-300 rounded-lg"
                   >
-                    {activeCategoriesList.map((cat) => (
-                      <option key={cat.id} value={cat.id}>
-                        {isAr ? cat.nameAr : cat.nameEn}
-                      </option>
-                    ))}
+                    {activeCategoriesList
+                      .filter((cat) => !isWalkingDeliveryCategory(cat.id))
+                      .map((cat) => (
+                        <option key={cat.id} value={cat.id}>
+                          {isAr ? cat.nameAr : cat.nameEn}
+                        </option>
+                      ))}
                   </select>
                 </div>
 
@@ -2254,6 +2315,24 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
               </div>
             )}
 
+            <div
+              data-testid="fees-walking-delivery-notice"
+              className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-lg bg-teal-50/70 border border-teal-200 text-xs text-stone-700"
+            >
+              <span>
+                {isAr
+                  ? 'ملاحظة: رسوم المطابقة وإعدادات «توصيل المشي» تُدار حصرياً من تبويب «إعدادات توصيل المشي» ولا تتأثر باستثناءات هذا الجدول.'
+                  : 'Note: Walking Delivery match fees and operational limits are managed exclusively from the "Walking Delivery Settings" tab.'}
+              </span>
+              <button
+                type="button"
+                onClick={() => onTabChange('walking_delivery')}
+                className="text-xs font-semibold text-[#0F766E] hover:underline whitespace-nowrap"
+              >
+                {isAr ? 'فتح إعدادات توصيل المشي ←' : 'Open Walking Delivery Settings →'}
+              </button>
+            </div>
+
             {customFeeExceptions.length === 0 ? (
               <div
                 data-testid="empty-fee-exceptions-state"
@@ -2269,6 +2348,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
               <div className="divide-y divide-stone-100 text-xs">
                 {customFeeExceptions.map((cfg) => {
                   const cat = cfg.categoryId ? categoryMap.get(cfg.categoryId) ?? null : null;
+                  const isWalkingRow = isWalkingDeliveryCategory(cfg.categoryId);
                   return (
                     <div
                       key={cfg.id}
@@ -2276,31 +2356,50 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                       className="py-2.5 flex flex-wrap items-center justify-between gap-3"
                     >
                       <div className="space-y-0.5">
-                        <p className="font-semibold text-[#14171A]">
-                          {labelUserRole(cfg.side, locale)} · {labelFeeScope(cfg.scope, locale)} ·{' '}
-                          <span className="text-[#0F766E]">
-                            {cat ? (isAr ? cat.nameAr : cat.nameEn) : cfg.categoryId ?? '—'}
+                        <p className="font-semibold text-[#14171A] flex flex-wrap items-center gap-2">
+                          <span>
+                            {labelUserRole(cfg.side, locale)} · {labelFeeScope(cfg.scope, locale)} ·{' '}
+                            <span className="text-[#0F766E]">
+                              {cat ? (isAr ? cat.nameAr : cat.nameEn) : cfg.categoryId ?? '—'}
+                            </span>
                           </span>
+                          {isWalkingRow && (
+                            <span className="px-2 py-0.5 text-[10px] font-semibold bg-amber-50 text-[#B45309] border border-amber-200 rounded-md">
+                              {isAr
+                                ? 'يُدار حصرياً من تبويب إعدادات توصيل المشي'
+                                : 'Managed exclusively in Walking Delivery Settings'}
+                            </span>
+                          )}
                         </p>
                       </div>
                       <div className="flex items-center gap-3 shrink-0">
                         <span className="font-mono-num font-bold text-[#14171A] text-sm">
                           {formatEgp(cfg.amountEgp, locale)}
                         </span>
-                        {onDeleteFeeConfig && (
+                        {isWalkingRow ? (
                           <button
                             type="button"
-                            data-testid={`delete-fee-exception-${cfg.id}`}
-                            onClick={() =>
-                              void Promise.resolve(onDeleteFeeConfig(cfg.id)).then(() => {
-                                if (isFullCloudAdmin) void refreshCloudAdminData('fees');
-                              })
-                            }
-                            className="min-h-[32px] px-2.5 py-1 text-xs font-semibold text-[#B91C1C] bg-white border border-red-200 hover:bg-red-50 rounded-lg inline-flex items-center gap-1 whitespace-nowrap"
+                            onClick={() => onTabChange('walking_delivery')}
+                            className="min-h-[32px] px-2.5 py-1 text-xs font-semibold text-[#0F766E] bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-lg whitespace-nowrap"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            <span>{isAr ? 'حذف الاستثناء' : 'Delete Exception'}</span>
+                            {isAr ? 'إعدادات توصيل المشي' : 'Walking Settings'}
                           </button>
+                        ) : (
+                          onDeleteFeeConfig && (
+                            <button
+                              type="button"
+                              data-testid={`delete-fee-exception-${cfg.id}`}
+                              onClick={() =>
+                                void Promise.resolve(onDeleteFeeConfig(cfg.id)).then(() => {
+                                  if (isFullCloudAdmin) void refreshCloudAdminData('fees');
+                                })
+                              }
+                              className="min-h-[32px] px-2.5 py-1 text-xs font-semibold text-[#B91C1C] bg-white border border-red-200 hover:bg-red-50 rounded-lg inline-flex items-center gap-1 whitespace-nowrap"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>{isAr ? 'حذف الاستثناء' : 'Delete Exception'}</span>
+                            </button>
+                          )
                         )}
                       </div>
                     </div>
@@ -3911,6 +4010,325 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
               </button>
             </div>
           )}
+        </section>
+      )}
+
+      {/* DEDICATED TAB: Walking Delivery Settings (platform_settings/walking_delivery) */}
+      {effectiveTab === 'walking_delivery' && !isProfileReviewOnly && (
+        <section
+          data-testid="admin-walking-delivery-panel"
+          className="space-y-5"
+        >
+          {/* Master Toggle Card */}
+          <div className="bg-white border border-stone-200 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-base font-bold text-[#14171A]">
+                  {isAr
+                    ? 'إعدادات شراء وتوصيل الطلبات سيراً على الأقدام (توصيل المشي)'
+                    : 'Walking Delivery Settings'}
+                </h2>
+                <span
+                  data-testid="wd-master-status-badge"
+                  className={`inline-flex items-center px-2.5 py-0.5 text-xs font-semibold rounded-md ${
+                    wdEnabled
+                      ? 'bg-emerald-50 text-[#15803D] border border-emerald-200'
+                      : 'bg-amber-50 text-[#B45309] border border-amber-200'
+                  }`}
+                >
+                  {wdEnabled
+                    ? isAr
+                      ? 'الخدمة مفعلة'
+                      : 'Enabled'
+                    : isAr
+                    ? 'الخدمة متوقفة مؤقتاً'
+                    : 'Paused'}
+                </span>
+              </div>
+              <p className="text-xs text-stone-500 leading-relaxed max-w-2xl">
+                {isAr
+                  ? 'قسم مستقل لإدارة جميع قواعد توصيل المشي (النطاق الجغرافي، رسوم المطابقة المستقلة، خيارات الأجر السريعة، والانتهاء التلقائي). عند إيقاف الخدمة تختفي الفئة من إنشاء الطلبات الجديدة وتسجيل المندوبين الجدد مع الاحتفاظ بكافة الإعدادات واستمرار الطلبات والمطابقات القائمة بشكل طبيعي.'
+                  : 'Dedicated panel for all Walking Delivery controls (radius cap, independent match fee, quick fee chips, and auto-expiry). Disabling hides the category from new job creation and new provider registration while preserving settings and letting existing active/matched jobs continue normally.'}
+              </p>
+            </div>
+            <label className="inline-flex items-center gap-2.5 cursor-pointer shrink-0 bg-stone-50 border border-stone-200 rounded-lg px-3.5 py-2.5">
+              <input
+                type="checkbox"
+                data-testid="wd-enabled-toggle"
+                checked={wdEnabled}
+                onChange={(e) => setWdEnabled(e.target.checked)}
+                className="w-4 h-4 accent-[#0F766E]"
+              />
+              <span className="text-xs font-bold text-[#14171A]">
+                {wdEnabled
+                  ? isAr
+                    ? 'تفعيل خدمة توصيل المشي'
+                    : 'Walking Delivery Active'
+                  : isAr
+                  ? 'الخدمة متوقفة'
+                  : 'Walking Delivery Paused'}
+              </span>
+            </label>
+          </div>
+
+          {/* Numeric Parameters & Quick Fee Chips */}
+          <div className="bg-white border border-stone-200 rounded-xl p-5 space-y-5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div>
+                <label
+                  htmlFor="wd-max-radius-input"
+                  className="block text-xs font-semibold text-stone-700 mb-1.5"
+                >
+                  {isAr ? 'أقصى نطاق للمشي (بالمتر)' : 'Max Walking Radius (meters)'}
+                </label>
+                <input
+                  id="wd-max-radius-input"
+                  data-testid="wd-max-radius-input"
+                  type="number"
+                  min={WALKING_DELIVERY_LIMITS.minRadiusMeters}
+                  max={WALKING_DELIVERY_LIMITS.maxRadiusMeters}
+                  step={50}
+                  value={wdMaxRadius}
+                  onChange={(e) => setWdMaxRadius(e.target.value)}
+                  className="w-full min-h-[38px] px-3 py-1.5 text-sm font-mono-num border border-stone-300 rounded-lg"
+                />
+                <p className="text-[11px] text-stone-400 mt-1">
+                  {isAr ? 'الافتراضي 1500 متر (300 - 5000 م)' : 'Default 1500 m (300 - 5000 m)'}
+                </p>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="wd-match-fee-input"
+                  className="block text-xs font-semibold text-stone-700 mb-1.5"
+                >
+                  {isAr ? 'رسوم المطابقة المستقلة (ج.م)' : 'Independent Match Fee (EGP)'}
+                </label>
+                <input
+                  id="wd-match-fee-input"
+                  data-testid="wd-match-fee-input"
+                  type="number"
+                  min={WALKING_DELIVERY_LIMITS.minMatchFeeEgp}
+                  max={WALKING_DELIVERY_LIMITS.maxMatchFeeEgp}
+                  step={1}
+                  value={wdMatchFee}
+                  onChange={(e) => setWdMatchFee(e.target.value)}
+                  className="w-full min-h-[38px] px-3 py-1.5 text-sm font-mono-num border border-stone-300 rounded-lg"
+                />
+                <p className="text-[11px] text-stone-400 mt-1">
+                  {isAr
+                    ? 'تُطبق على العميل والمندوب لتوصيل المشي فقط'
+                    : 'Applies to customer & courier for Walking Delivery only'}
+                </p>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="wd-min-fee-input"
+                  className="block text-xs font-semibold text-stone-700 mb-1.5"
+                >
+                  {isAr ? 'الحد الأدنى لأجر التوصيل (ج.م)' : 'Min Suggested Delivery Fee (EGP)'}
+                </label>
+                <input
+                  id="wd-min-fee-input"
+                  data-testid="wd-min-fee-input"
+                  type="number"
+                  min={WALKING_DELIVERY_LIMITS.minDeliveryFeeFloorEgp}
+                  max={WALKING_DELIVERY_LIMITS.maxDeliveryFeeEgp}
+                  step={1}
+                  value={wdMinDeliveryFee}
+                  onChange={(e) => setWdMinDeliveryFee(e.target.value)}
+                  className="w-full min-h-[38px] px-3 py-1.5 text-sm font-mono-num border border-stone-300 rounded-lg"
+                />
+                <p className="text-[11px] text-stone-400 mt-1">
+                  {isAr ? 'الافتراضي 10 ج.م' : 'Default 10 EGP'}
+                </p>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="wd-auto-expire-input"
+                  className="block text-xs font-semibold text-stone-700 mb-1.5"
+                >
+                  {isAr ? 'مدة الانتهاء التلقائي (دقيقة)' : 'Auto-Expire Window (minutes)'}
+                </label>
+                <input
+                  id="wd-auto-expire-input"
+                  data-testid="wd-auto-expire-input"
+                  type="number"
+                  min={WALKING_DELIVERY_LIMITS.minAutoExpireMinutes}
+                  max={WALKING_DELIVERY_LIMITS.maxAutoExpireMinutes}
+                  step={5}
+                  value={wdAutoExpireMinutes}
+                  onChange={(e) => setWdAutoExpireMinutes(e.target.value)}
+                  className="w-full min-h-[38px] px-3 py-1.5 text-sm font-mono-num border border-stone-300 rounded-lg"
+                />
+                <p className="text-[11px] text-stone-400 mt-1">
+                  {isAr ? 'الافتراضي 45 دقيقة (5 - 240 د)' : 'Default 45 min (5 - 240 min)'}
+                </p>
+              </div>
+            </div>
+
+            {/* Quick Suggested Delivery Fee Options Editor */}
+            <div className="pt-4 border-t border-stone-100 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs font-bold text-[#14171A]">
+                    {isAr
+                      ? 'أزرار أجر التوصيل السريعة المقترحة للعميل (ج.م)'
+                      : 'Customer Quick-Select Suggested Delivery Fee Chips (EGP)'}
+                  </p>
+                  <p className="text-[11px] text-stone-500 mt-0.5">
+                    {isAr
+                      ? 'يمكنك إضافة أو إزالة القيم السريعة التي تظهر للعميل عند إنشاء طلب توصيل مشي (بحد أقصى 8 خيارات).'
+                      : 'Add or remove quick-select fee chips shown to customers on Walking Delivery requests (up to 8 options).'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setWdQuickFees([...DEFAULT_WALKING_DELIVERY_SETTINGS.quickFeeOptions])}
+                  className="min-h-[32px] px-2.5 py-1 text-xs font-semibold text-stone-600 bg-stone-50 hover:bg-stone-100 border border-stone-200 rounded-lg"
+                >
+                  {isAr ? 'استعادة الافتراضي' : 'Reset Chips'}
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {wdQuickFees.map((chip) => (
+                  <span
+                    key={chip}
+                    data-testid={`wd-admin-chip-${chip}`}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-teal-50 border border-teal-200 text-[#0F766E] rounded-lg text-xs font-bold font-mono-num"
+                  >
+                    <span>
+                      {chip} {isAr ? 'ج.م' : 'EGP'}
+                    </span>
+                    {wdQuickFees.length > 1 && (
+                      <button
+                        type="button"
+                        aria-label={isAr ? `إزالة ${chip}` : `Remove ${chip}`}
+                        onClick={() => setWdQuickFees((prev) => prev.filter((v) => v !== chip))}
+                        className="text-teal-700 hover:text-rose-700 font-bold ms-0.5"
+                      >
+                        ×
+                      </button>
+                    )}
+                  </span>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="number"
+                  data-testid="wd-new-chip-input"
+                  min={1}
+                  max={WALKING_DELIVERY_LIMITS.maxDeliveryFeeEgp}
+                  step={1}
+                  value={wdNewChipInput}
+                  onChange={(e) => setWdNewChipInput(e.target.value)}
+                  placeholder={isAr ? 'إضافة قيمة جديدة (مثلاً 35)' : 'Add new chip (e.g. 35)'}
+                  className="w-52 min-h-[36px] px-3 py-1.5 text-xs font-mono-num border border-stone-300 rounded-lg"
+                />
+                <button
+                  type="button"
+                  data-testid="wd-add-chip-btn"
+                  disabled={wdQuickFees.length >= WALKING_DELIVERY_LIMITS.maxQuickFeeOptions}
+                  onClick={() => {
+                    const parsed = Math.round(Number(wdNewChipInput));
+                    if (!Number.isFinite(parsed) || parsed < 1 || parsed > WALKING_DELIVERY_LIMITS.maxDeliveryFeeEgp) {
+                      return;
+                    }
+                    setWdQuickFees((prev) =>
+                      Array.from(new Set([...prev, parsed])).sort((a, b) => a - b)
+                    );
+                    setWdNewChipInput('');
+                  }}
+                  className="min-h-[36px] px-3.5 py-1.5 text-xs font-semibold text-[#0F766E] bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg disabled:opacity-40"
+                >
+                  {isAr ? 'إضافة خيار' : 'Add Option'}
+                </button>
+              </div>
+            </div>
+
+            {wdError && (
+              <p
+                role="alert"
+                data-testid="wd-settings-error"
+                className="text-xs font-medium text-[#B91C1C] bg-red-50 border border-red-200 rounded-lg px-3 py-2"
+              >
+                {wdError}
+              </p>
+            )}
+
+            <div className="pt-3 border-t border-stone-100 flex flex-wrap items-center justify-between gap-3">
+              <p className="text-[11px] text-stone-400 font-mono-num">
+                {activeWalkingSettings.updatedAt
+                  ? `${isAr ? 'آخر تحديث:' : 'Last updated:'} ${formatDateTime(
+                      activeWalkingSettings.updatedAt,
+                      locale
+                    )}`
+                  : isAr
+                  ? 'الإعدادات الافتراضية المبدئية'
+                  : 'Initial default settings'}
+              </p>
+              <button
+                type="button"
+                data-testid="wd-save-settings-btn"
+                disabled={wdSaving || !onUpdateWalkingDeliverySettings}
+                onClick={async () => {
+                  if (!onUpdateWalkingDeliverySettings || wdSaving) return;
+                  setWdError(null);
+                  if (
+                    wdMaxRadius.trim() === '' ||
+                    wdMatchFee.trim() === '' ||
+                    wdMinDeliveryFee.trim() === '' ||
+                    wdAutoExpireMinutes.trim() === ''
+                  ) {
+                    setWdError(
+                      isAr
+                        ? 'يرجى تعبئة جميع الحقول الرقمية بقيم صالحة قبل الحفظ.'
+                        : 'Please fill in all numeric fields with valid values before saving.'
+                    );
+                    return;
+                  }
+                  const candidate = {
+                    enabled: wdEnabled,
+                    maxRadiusMeters: Number(wdMaxRadius.trim()),
+                    matchFee: Number(wdMatchFee.trim()),
+                    quickFeeOptions: wdQuickFees,
+                    minDeliveryFee: Number(wdMinDeliveryFee.trim()),
+                    autoExpireMinutes: Number(wdAutoExpireMinutes.trim()),
+                  };
+                  const validation = validateWalkingDeliverySettingsPatch(
+                    activeWalkingSettings,
+                    candidate
+                  );
+                  if (!validation.ok) {
+                    setWdError(isAr ? validation.messageAr : validation.messageEn);
+                    return;
+                  }
+                  setWdSaving(true);
+                  try {
+                    const ok = await onUpdateWalkingDeliverySettings(candidate);
+                    if (ok !== false && isFullCloudAdmin) {
+                      await refreshCloudAdminData('walking_delivery');
+                    }
+                  } finally {
+                    setWdSaving(false);
+                  }
+                }}
+                className="min-h-[40px] px-5 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-50"
+              >
+                {wdSaving
+                  ? isAr
+                    ? 'جارٍ الحفظ...'
+                    : 'Saving...'
+                  : isAr
+                  ? 'حفظ إعدادات توصيل المشي'
+                  : 'Save Walking Delivery Settings'}
+              </button>
+            </div>
+          </div>
         </section>
       )}
 

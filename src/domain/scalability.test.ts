@@ -647,30 +647,38 @@ test('firestore.indexes.json, firebase-blueprint.json, and firestore.rules stay 
   };
   const rulesText = readFileSync(resolve(root, 'firestore.rules'), 'utf8');
 
-  assert.equal(indexesJson.indexes.length, 34, 'Expected 34 verified composite indexes');
+  assert.equal(indexesJson.indexes.length, 35, 'Expected 34 composite indexes + 1 Enterprise private.email collection-group index');
   assert.ok(
-    Array.isArray(indexesJson.fieldOverrides) && indexesJson.fieldOverrides.length >= 1,
-    'Expected fieldOverrides entry for private.email collection-group lookup'
+    Array.isArray(indexesJson.fieldOverrides) && indexesJson.fieldOverrides.length === 0,
+    'Expected empty fieldOverrides for Firestore Enterprise Edition compatibility'
   );
-  const privateEmailOverride = indexesJson.fieldOverrides.find(
-    (ov) => ov.collectionGroup === 'private' && ov.fieldPath === 'email'
-  );
-  assert.ok(privateEmailOverride, 'Expected fieldOverrides entry for collectionGroup "private" fieldPath "email"');
-  assert.ok(
-    privateEmailOverride.indexes.some((i) => i.queryScope === 'COLLECTION' && i.order === 'ASCENDING')
-  );
-  assert.ok(
-    privateEmailOverride.indexes.some((i) => i.queryScope === 'COLLECTION' && i.order === 'DESCENDING')
+  const privateEmailIndex = indexesJson.indexes.find(
+    (idx) =>
+      idx.collectionGroup === 'private' &&
+      idx.queryScope === 'COLLECTION_GROUP' &&
+      idx.fields.length === 1 &&
+      idx.fields[0].fieldPath === 'email' &&
+      idx.fields[0].order === 'ASCENDING'
   );
   assert.ok(
-    privateEmailOverride.indexes.some(
-      (i) => i.queryScope === 'COLLECTION_GROUP' && i.order === 'ASCENDING'
-    )
+    privateEmailIndex,
+    'Expected Enterprise COLLECTION_GROUP index on collectionGroup "private" fieldPath "email" ASCENDING'
   );
 
   // Every composite index must end with __name__ whose order matches the preceding sort field (or ASCENDING)
   const uniqueSignatures = new Set<string>();
   for (const idx of indexesJson.indexes) {
+    const sig = `${idx.collectionGroup}:${idx.queryScope}:${idx.fields.map((f) => `${f.fieldPath}:${f.order}`).join(',')}`;
+    assert.equal(uniqueSignatures.has(sig), false, `Duplicate index detected: ${sig}`);
+    uniqueSignatures.add(sig);
+    if (
+      idx.collectionGroup === 'private' &&
+      idx.queryScope === 'COLLECTION_GROUP' &&
+      idx.fields.length === 1 &&
+      idx.fields[0].fieldPath === 'email'
+    ) {
+      continue;
+    }
     assert.ok(idx.fields.length >= 2);
     const last = idx.fields[idx.fields.length - 1];
     assert.equal(last.fieldPath, '__name__', `Index on ${idx.collectionGroup} must end with __name__`);
@@ -678,9 +686,6 @@ test('firestore.indexes.json, firebase-blueprint.json, and firestore.rules stay 
     if (prev.order === 'DESCENDING') {
       assert.equal(last.order, 'DESCENDING', `__name__ order must match preceding DESC field on ${idx.collectionGroup}`);
     }
-    const sig = `${idx.collectionGroup}:${idx.queryScope}:${idx.fields.map((f) => `${f.fieldPath}:${f.order}`).join(',')}`;
-    assert.equal(uniqueSignatures.has(sig), false, `Duplicate composite index detected: ${sig}`);
-    uniqueSignatures.add(sig);
   }
 
   // Verify geohash5 composite indexes exist for jobs and users

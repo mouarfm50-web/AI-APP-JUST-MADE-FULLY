@@ -19,6 +19,7 @@ import type {
   ProviderServiceListing,
   ProviderType,
   ServiceCategory,
+  WalkingDeliverySettings,
 } from '../domain/types';
 import {
   isJsonContentType,
@@ -30,6 +31,7 @@ export type AccountApiResult<T> = ({ ok: true; data: T }) | ServerApiFailure;
 
 export interface ClientPublicMarketplaceConfig {
   settings: PlatformSettings;
+  walkingDeliverySettings?: WalkingDeliverySettings;
   feeConfigs: MatchFeeConfig[];
   categories: ServiceCategory[];
   regions: AdminRegion[];

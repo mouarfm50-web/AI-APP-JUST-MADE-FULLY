@@ -11,6 +11,15 @@ import {
 } from '../domain/categories';
 import { buildGeoSpatialJobIndex } from '../domain/geohash';
 import { isMatchChatExpired } from '../domain/chatLifecycle';
+import {
+  DEFAULT_WALKING_DELIVERY_SETTINGS,
+  WALKING_DELIVERY_COPY,
+  clampProviderRadiusForWalkingDelivery,
+  formatApproxDistanceLabel,
+  formatPurchaseCashTier,
+  isWalkingDeliveryCategory,
+} from '../domain/walkingDelivery';
+import { requestOneTimeLiveGps, type LiveGeoCoords } from '../lib/liveLocation';
 import type {
   ActivityType,
   CategoryRequestType,
@@ -53,7 +62,8 @@ interface ProviderWorkspaceProps {
   onTabChange: (tab: ProviderTab) => void;
   locale: Locale;
   nowMs: number;
-  onAcceptJob: (jobId: string) => void;
+  onAcceptJob: (jobId: string, liveLocation?: LiveGeoCoords | null) => void;
+  onRefreshOpenJobsWithLiveLocation?: (liveLocation: LiveGeoCoords | null) => Promise<void> | void;
   onUpdateProfile: (payload: {
     isAvailable?: boolean;
     customMatchRadiusMeters?: number;
@@ -122,7 +132,7 @@ interface ProviderWorkspaceProps {
     storefrontPhotoUrl?: string;
   }) => Promise<{ ok: boolean; message?: string }>;
   onSwitchToSignedInProvider?: () => void;
-  onRefreshCloudState?: () => Promise<void> | void;
+  onRefreshCloudState?: (liveLocation?: LiveGeoCoords | null) => Promise<void> | void;
   onSignOut?: () => Promise<void> | void;
   onSignInRequested?: () => Promise<void> | void;
   complaints?: ComplaintRecord[];
@@ -144,6 +154,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
   locale,
   nowMs,
   onAcceptJob,
+  onRefreshOpenJobsWithLiveLocation,
   onUpdateProfile,
   onHandleCorrection,
   onSubmitCategoryRequest,
@@ -235,10 +246,42 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
   const [isUpdatingAvailability, setIsUpdatingAvailability] = useState<boolean>(false);
   const availabilityUpdateInFlightRef = useRef<boolean>(false);
 
+  const walkingSettings = state.walkingDeliverySettings ?? DEFAULT_WALKING_DELIVERY_SETTINGS;
+  const providerServesWalkingDelivery =
+    isWalkingDeliveryCategory(provider.primaryCategoryId) ||
+    provider.secondaryCategoryIds.some((id) => isWalkingDeliveryCategory(id));
+
+  const [liveProviderCoords, setLiveProviderCoords] = useState<LiveGeoCoords | null>(null);
+  const [liveGpsStatus, setLiveGpsStatus] = useState<'idle' | 'loading' | 'success' | 'error'>('idle');
+  const [liveGpsMessage, setLiveGpsMessage] = useState<string | null>(null);
+  const [acceptingJobId, setAcceptingJobId] = useState<string | null>(null);
+  const feedGpsAutoRequestedRef = useRef(false);
+
   const activeOnboardingCategories = useMemo(
-    () => filterActiveCategoriesForSelection(state.categories),
-    [state.categories]
+    () =>
+      filterActiveCategoriesForSelection(state.categories).filter(
+        (cat) => walkingSettings.enabled || !isWalkingDeliveryCategory(cat.id)
+      ),
+    [state.categories, walkingSettings.enabled]
   );
+
+  const isOnboardingWalking = isWalkingDeliveryCategory(onbPrimaryCatId);
+  const maxOnbRadiusMeters = isOnboardingWalking ? walkingSettings.maxRadiusMeters : 5000;
+  const maxProfileRadiusMeters = providerServesWalkingDelivery
+    ? walkingSettings.maxRadiusMeters
+    : 5000;
+
+  useEffect(() => {
+    if (isOnboardingWalking && onbRadius > walkingSettings.maxRadiusMeters) {
+      setOnbRadius(walkingSettings.maxRadiusMeters);
+    }
+  }, [isOnboardingWalking, onbRadius, walkingSettings.maxRadiusMeters]);
+
+  useEffect(() => {
+    if (providerServesWalkingDelivery && draftRadius > walkingSettings.maxRadiusMeters) {
+      setDraftRadius(walkingSettings.maxRadiusMeters);
+    }
+  }, [providerServesWalkingDelivery, draftRadius, walkingSettings.maxRadiusMeters]);
 
   useEffect(() => {
     if (
@@ -309,18 +352,22 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
   const availablePrimaryTargets = useMemo(
     () =>
       filterActiveCategoriesForSelection(state.categories).filter(
-        (c) => c.id !== provider.primaryCategoryId
+        (c) =>
+          c.id !== provider.primaryCategoryId &&
+          (walkingSettings.enabled || !isWalkingDeliveryCategory(c.id))
       ),
-    [state.categories, provider.primaryCategoryId]
+    [state.categories, provider.primaryCategoryId, walkingSettings.enabled]
   );
 
   const availableAddSecondaryTargets = useMemo(
     () =>
       filterActiveCategoriesForSelection(state.categories).filter(
         (c) =>
-          c.id !== provider.primaryCategoryId && !provider.secondaryCategoryIds.includes(c.id)
+          c.id !== provider.primaryCategoryId &&
+          !provider.secondaryCategoryIds.includes(c.id) &&
+          (walkingSettings.enabled || !isWalkingDeliveryCategory(c.id))
       ),
-    [state.categories, provider.primaryCategoryId, provider.secondaryCategoryIds]
+    [state.categories, provider.primaryCategoryId, provider.secondaryCategoryIds, walkingSettings.enabled]
   );
 
   useEffect(() => {
@@ -401,6 +448,46 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
 
   const geoJobIndex = useMemo(() => buildGeoSpatialJobIndex(state.jobs), [state.jobs]);
 
+  const handleCaptureLiveFeedGps = useCallback(async () => {
+    setLiveGpsStatus('loading');
+    setLiveGpsMessage(null);
+    const res = await requestOneTimeLiveGps();
+    if (res.ok) {
+      setLiveProviderCoords(res.coords);
+      setLiveGpsStatus('success');
+      setLiveGpsMessage(null);
+      if (onRefreshOpenJobsWithLiveLocation) {
+        await onRefreshOpenJobsWithLiveLocation(res.coords);
+      }
+      return res.coords;
+    }
+    setLiveGpsStatus('error');
+    setLiveGpsMessage(isAr ? res.messageAr : res.messageEn);
+    return null;
+  }, [isAr, onRefreshOpenJobsWithLiveLocation]);
+
+  // One-time live GPS request when a Walking Delivery provider opens the live job feed
+  useEffect(() => {
+    if (
+      activeTab !== 'feed' ||
+      !providerServesWalkingDelivery ||
+      provider.kycStatus !== 'APPROVED' ||
+      !provider.isAvailable
+    ) {
+      return;
+    }
+    if (!feedGpsAutoRequestedRef.current) {
+      feedGpsAutoRequestedRef.current = true;
+      void handleCaptureLiveFeedGps();
+    }
+  }, [
+    activeTab,
+    providerServesWalkingDelivery,
+    provider.kycStatus,
+    provider.isAvailable,
+    handleCaptureLiveFeedGps,
+  ]);
+
   // Spatial-partitioned O(local_cells) Live Broadcast Discovery Feed reusing effective wallet
   const feedItems = useMemo(
     () =>
@@ -414,19 +501,81 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
         nowMs,
         walletSummary: effectiveWallet,
         geoJobIndex,
+        liveLocation: liveProviderCoords,
+        walkingDeliverySettings: walkingSettings,
       }),
-    [provider, state.jobs, state.ledgers, state.reservations, state.promotionCredits, nowIso, nowMs, effectiveWallet, geoJobIndex]
+    [
+      provider,
+      state.jobs,
+      state.ledgers,
+      state.reservations,
+      state.promotionCredits,
+      nowIso,
+      nowMs,
+      effectiveWallet,
+      geoJobIndex,
+      liveProviderCoords,
+      walkingSettings,
+    ]
   );
 
+  const liveProviderCoordsRef = useRef<LiveGeoCoords | null>(liveProviderCoords);
+  useEffect(() => {
+    liveProviderCoordsRef.current = liveProviderCoords;
+  }, [liveProviderCoords]);
+
+  const handleAcceptFeedJob = async (jobId: string, craftId: string) => {
+    if (acceptingJobId) return;
+    if (!isWalkingDeliveryCategory(craftId)) {
+      onAcceptJob(jobId);
+      return;
+    }
+    setAcceptingJobId(jobId);
+    try {
+      const freshCoords = await handleCaptureLiveFeedGps();
+      if (!freshCoords) {
+        setLiveGpsStatus('error');
+        setLiveGpsMessage((prev) =>
+          prev ||
+          (isAr
+            ? 'يلزم تحديث موقعك اللحظي (GPS) بنجاح قبل قبول طلب توصيل المشي. يرجى تفعيل الموقع وإعادة المحاولة.'
+            : 'A fresh live GPS location fix is required before accepting a Walking Delivery request. Please enable location access and try again.')
+        );
+        return;
+      }
+      onAcceptJob(jobId, freshCoords);
+    } finally {
+      setAcceptingJobId(null);
+    }
+  };
+
   const handleRefreshFeed = useCallback(async () => {
-    if (!onRefreshCloudState || isRefreshingFeed) return;
+    if (isRefreshingFeed) return;
     setIsRefreshingFeed(true);
     try {
-      await onRefreshCloudState();
+      let coordsForSync: LiveGeoCoords | null = liveProviderCoordsRef.current;
+      if (providerServesWalkingDelivery) {
+        const coords = await handleCaptureLiveFeedGps();
+        if (coords) {
+          coordsForSync = coords;
+          if (onRefreshOpenJobsWithLiveLocation && !onRefreshCloudState) {
+            return;
+          }
+        }
+      }
+      if (onRefreshCloudState) {
+        await onRefreshCloudState(providerServesWalkingDelivery ? coordsForSync : undefined);
+      }
     } finally {
       setIsRefreshingFeed(false);
     }
-  }, [onRefreshCloudState, isRefreshingFeed]);
+  }, [
+    onRefreshCloudState,
+    onRefreshOpenJobsWithLiveLocation,
+    isRefreshingFeed,
+    providerServesWalkingDelivery,
+    handleCaptureLiveFeedGps,
+  ]);
 
   // Periodic visibility-gated 30s auto-refresh ONLY while viewing Live Job Feed as an APPROVED, AVAILABLE signed-in provider
   useEffect(() => {
@@ -441,7 +590,8 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
     }
     const intervalId = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        void onRefreshCloudState();
+        const coords = providerServesWalkingDelivery ? liveProviderCoordsRef.current : undefined;
+        void onRefreshCloudState(coords);
       }
     }, 30_000);
     return () => window.clearInterval(intervalId);
@@ -450,6 +600,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
     isViewingSignedInProvider,
     provider.kycStatus,
     provider.isAvailable,
+    providerServesWalkingDelivery,
     onRefreshCloudState,
   ]);
 
@@ -882,18 +1033,38 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                 </div>
                 <div>
                   <label htmlFor="onb-radius" className="block text-xs font-semibold text-stone-700 mb-1">
-                    {isAr ? `نطاق التغطية (${onbRadius} م)` : `Match Radius (${onbRadius} m)`}
+                    {isAr
+                      ? `نطاق التغطية (${Math.min(onbRadius, maxOnbRadiusMeters)} م)`
+                      : `Match Radius (${Math.min(onbRadius, maxOnbRadiusMeters)} m)`}
                   </label>
                   <input
                     id="onb-radius"
                     type="range"
                     min={300}
-                    max={5000}
+                    max={maxOnbRadiusMeters}
                     step={100}
-                    value={onbRadius}
-                    onChange={(e) => setOnbRadius(Number(e.target.value))}
+                    value={Math.min(onbRadius, maxOnbRadiusMeters)}
+                    onChange={(e) =>
+                      setOnbRadius(
+                        clampProviderRadiusForWalkingDelivery({
+                          radiusMeters: Number(e.target.value),
+                          primaryCategoryId: onbPrimaryCatId,
+                          walkingSettings,
+                        })
+                      )
+                    }
                     className="w-full mt-2 accent-[#0F766E]"
                   />
+                  {isOnboardingWalking && (
+                    <p
+                      data-testid="onb-walking-radius-cap"
+                      className="text-[11px] text-[#0F766E] font-medium mt-1"
+                    >
+                      {isAr
+                        ? `الحد الأقصى لنطاق توصيل المشي حالياً: ${walkingSettings.maxRadiusMeters} متر.`
+                        : `Current Walking Delivery maximum radius cap: ${walkingSettings.maxRadiusMeters} m.`}
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -1779,89 +1950,200 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
             </div>
           ) : (
             <div className="space-y-4">
+              {providerServesWalkingDelivery && (
+                <div
+                  data-testid="provider-walking-gps-bar"
+                  className="bg-stone-50 border border-stone-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
+                >
+                  <div className="space-y-0.5">
+                    <p className="font-semibold text-[#14171A]">
+                      {liveGpsStatus === 'success' && liveProviderCoords
+                        ? isAr
+                          ? 'تم التحقق من موقعك اللحظي (GPS) لطلبات توصيل المشي'
+                          : 'Live GPS verified for Walking Delivery requests'
+                        : isAr
+                        ? `نطاق توصيل المشي مقيد حالياً بحد أقصى ${walkingSettings.maxRadiusMeters} متر من موقعك المباشر`
+                        : `Walking Delivery requests are filtered within ${walkingSettings.maxRadiusMeters} m of your live GPS`}
+                    </p>
+                    {liveGpsMessage && (
+                      <p data-testid="provider-walking-gps-error" className="text-[#B45309]">
+                        {liveGpsMessage}
+                      </p>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="provider-walking-gps-refresh-btn"
+                    disabled={liveGpsStatus === 'loading'}
+                    onClick={() => void handleCaptureLiveFeedGps()}
+                    className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-[#0F766E] bg-white hover:bg-teal-50 border border-[#0F766E]/30 rounded-lg inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50"
+                  >
+                    {liveGpsStatus === 'loading' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Crosshair className="w-3.5 h-3.5" />
+                    )}
+                    <span>{isAr ? 'تحديث موقعي اللحظي (GPS)' : 'Refresh Live GPS'}</span>
+                  </button>
+                </div>
+              )}
+
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                {visibleFeedItems.map(({ job, distanceBucketMeters, grossFeeEgp, promotionCoverageEgp, netFeeEgp }) => {
-                  const cat = categoryMap.get(job.craftId);
-                  const reg = regionMap.get(job.regionId);
-                  return (
-                    <article
-                      key={job.id}
-                      data-testid={`provider-feed-job-${job.id}`}
-                      className="bg-white border border-stone-200 rounded-xl p-5 flex flex-col justify-between gap-4"
-                    >
-                      <div className="space-y-2">
-                        <div className="flex items-start justify-between gap-3">
-                          <h3 className="text-base font-bold text-[#14171A]">{job.title}</h3>
-                          <span className="text-xs font-mono-num font-semibold text-[#B45309] shrink-0">
-                            {formatRemainingMinutes(job.expiresAt, nowMs, locale)}
-                          </span>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500">
-                          <span>{cat ? (isAr ? cat.nameAr : cat.nameEn) : job.craftId}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>{labelActivityType(job.activityType, locale)}</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="inline-flex items-center gap-1">
-                            <MapPin className="w-3.5 h-3.5" />
-                            {isAr ? reg?.nameAr : reg?.nameEn}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono-num text-stone-700 font-semibold">
-                            ~{distanceBucketMeters}m
-                          </span>
-                        </div>
-
-                        <p className="text-sm text-stone-600 leading-relaxed">{job.description}</p>
-                        {cat && (
-                          <TradeGuidanceCard
-                            category={cat}
-                            locale={locale}
-                            compact
-                            testId={`provider-feed-guidance-${job.id}`}
-                          />
-                        )}
-                        {job.budgetText && (
-                          <p className="text-xs text-stone-500">
-                            {isAr ? 'الميزانية التقديرية' : 'Customer budget'}:{' '}
-                            <span className="font-mono-num text-stone-800">{job.budgetText}</span>
-                          </p>
-                        )}
-                      </div>
-
-                      <div className="pt-3 border-t border-stone-100 flex flex-wrap items-center justify-between gap-3">
-                        <div className="text-xs text-stone-600 space-y-0.5">
-                          <div>
-                            {isAr ? 'رسوم المطابقة' : 'Match Fee'}:{' '}
-                            <strong className="font-mono-num text-[#14171A]">
-                              {formatEgp(netFeeEgp, locale)}
-                            </strong>
-                            {promotionCoverageEgp > 0 && (
-                              <span className="text-[#15803D] ms-1.5">
-                                ({isAr ? 'بعد خصم' : 'after'} {formatEgp(promotionCoverageEgp, locale)}{' '}
-                                {isAr ? 'من' : 'off'} {formatEgp(grossFeeEgp, locale)})
-                              </span>
-                            )}
+                {visibleFeedItems.map(
+                  ({
+                    job,
+                    distanceBucketMeters,
+                    approximateDistanceMeters,
+                    grossFeeEgp,
+                    promotionCoverageEgp,
+                    netFeeEgp,
+                  }) => {
+                    const cat = categoryMap.get(job.craftId);
+                    const reg = regionMap.get(job.regionId);
+                    const isWalkingJob = isWalkingDeliveryCategory(job.craftId);
+                    const approxMeters =
+                      job.approximateDistanceMeters ??
+                      approximateDistanceMeters ??
+                      distanceBucketMeters;
+                    return (
+                      <article
+                        key={job.id}
+                        data-testid={`provider-feed-job-${job.id}`}
+                        className="bg-white border border-stone-200 rounded-xl p-5 flex flex-col justify-between gap-4"
+                      >
+                        <div className="space-y-2.5">
+                          <div className="flex items-start justify-between gap-3">
+                            <h3 className="text-base font-bold text-[#14171A]">{job.title}</h3>
+                            <span className="text-xs font-mono-num font-semibold text-[#B45309] shrink-0">
+                              {formatRemainingMinutes(job.expiresAt, nowMs, locale)}
+                            </span>
                           </div>
-                          <p className="text-[11px] text-stone-400">
-                            {isAr
-                              ? 'أول قبول مؤهل يفوز بالمطابقة فوراً — غير الفائزين يدفعون 0 ج.م'
-                              : 'First valid acceptance wins atomically — others pay 0 EGP'}
-                          </p>
+
+                          <div className="flex flex-wrap items-center gap-2 text-xs text-stone-500">
+                            <span>{cat ? (isAr ? cat.nameAr : cat.nameEn) : job.craftId}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{labelActivityType(job.activityType, locale)}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="inline-flex items-center gap-1">
+                              <MapPin className="w-3.5 h-3.5" />
+                              {isAr ? reg?.nameAr : reg?.nameEn}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span
+                              data-testid={`provider-feed-distance-${job.id}`}
+                              className="font-mono-num text-[#0F766E] font-semibold"
+                            >
+                              {formatApproxDistanceLabel(approxMeters, locale)}
+                            </span>
+                          </div>
+
+                          {isWalkingJob && (
+                            <div
+                              data-testid={`provider-feed-walking-summary-${job.id}`}
+                              className="grid grid-cols-1 sm:grid-cols-2 gap-2 bg-stone-50 border border-stone-200 rounded-lg p-3 text-xs"
+                            >
+                              <div>
+                                <p className="text-stone-500">
+                                  {isAr ? 'أجر التوصيل المقترح' : 'Suggested Delivery Fee'}
+                                </p>
+                                <p className="font-mono-num font-bold text-[#14171A] mt-0.5">
+                                  {typeof job.deliveryFeeEgp === 'number'
+                                    ? formatEgp(job.deliveryFeeEgp, locale)
+                                    : isAr
+                                    ? 'بالاتفاق المباشر'
+                                    : 'Agreed directly'}
+                                </p>
+                              </div>
+                              <div>
+                                <p className="text-stone-500">
+                                  {isAr ? 'نقدية شراء الطلبات التقريبية' : 'Approx. Purchase Cash'}
+                                </p>
+                                <p className="font-bold text-[#14171A] mt-0.5">
+                                  {job.purchaseCashTier
+                                    ? formatPurchaseCashTier(job.purchaseCashTier, locale)
+                                    : isAr
+                                    ? 'غير محدد'
+                                    : 'Not specified'}
+                                </p>
+                              </div>
+                            </div>
+                          )}
+
+                          <p className="text-sm text-stone-600 leading-relaxed">{job.description}</p>
+
+                          {isWalkingJob && (
+                            <div
+                              data-testid={`provider-feed-invoice-tip-${job.id}`}
+                              className="bg-amber-50/80 border border-amber-200 rounded-lg px-3 py-2 text-xs text-amber-950 space-y-0.5"
+                            >
+                              <p className="font-bold">
+                                {isAr
+                                  ? WALKING_DELIVERY_COPY.invoiceTipTitleAr
+                                  : WALKING_DELIVERY_COPY.invoiceTipTitleEn}
+                              </p>
+                              <p className="text-amber-900 leading-relaxed">
+                                {isAr
+                                  ? WALKING_DELIVERY_COPY.invoiceTipBodyAr
+                                  : WALKING_DELIVERY_COPY.invoiceTipBodyEn}
+                              </p>
+                            </div>
+                          )}
+
+                          {cat && (
+                            <TradeGuidanceCard
+                              category={cat}
+                              locale={locale}
+                              compact
+                              testId={`provider-feed-guidance-${job.id}`}
+                            />
+                          )}
+                          {!isWalkingJob && job.budgetText && (
+                            <p className="text-xs text-stone-500">
+                              {isAr ? 'الميزانية التقديرية' : 'Customer budget'}:{' '}
+                              <span className="font-mono-num text-stone-800">{job.budgetText}</span>
+                            </p>
+                          )}
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={() => onAcceptJob(job.id)}
-                          className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                        >
-                          <CheckCircle2 className="w-4 h-4" />
-                          <span>{isAr ? 'قبول الطلب الآن' : 'Accept Job'}</span>
-                        </button>
-                      </div>
-                    </article>
-                  );
-                })}
+                        <div className="pt-3 border-t border-stone-100 flex flex-wrap items-center justify-between gap-3">
+                          <div className="text-xs text-stone-600 space-y-0.5">
+                            <div>
+                              {isAr ? 'رسوم المطابقة' : 'Match Fee'}:{' '}
+                              <strong className="font-mono-num text-[#14171A]">
+                                {formatEgp(netFeeEgp, locale)}
+                              </strong>
+                              {promotionCoverageEgp > 0 && (
+                                <span className="text-[#15803D] ms-1.5">
+                                  ({isAr ? 'بعد خصم' : 'after'} {formatEgp(promotionCoverageEgp, locale)}{' '}
+                                  {isAr ? 'من' : 'off'} {formatEgp(grossFeeEgp, locale)})
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-stone-400">
+                              {isAr
+                                ? 'أول قبول مؤهل يفوز بالمطابقة فوراً — غير الفائزين يدفعون 0 ج.م'
+                                : 'First valid acceptance wins atomically — others pay 0 EGP'}
+                            </p>
+                          </div>
+
+                          <button
+                            type="button"
+                            disabled={acceptingJobId === job.id}
+                            onClick={() => void handleAcceptFeedJob(job.id, job.craftId)}
+                            className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50"
+                          >
+                            {acceptingJobId === job.id ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <CheckCircle2 className="w-4 h-4" />
+                            )}
+                            <span>{isAr ? 'قبول الطلب الآن' : 'Accept Job'}</span>
+                          </button>
+                        </div>
+                      </article>
+                    );
+                  }
+                )}
               </div>
               {feedItems.length > visibleFeedItems.length && (
                 <div className="flex justify-center pt-2">
@@ -1939,6 +2221,45 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                         <span aria-hidden="true">·</span>
                         <span className="font-mono-num">{formatDateTime(match.createdAt, locale)}</span>
                       </div>
+                      {isWalkingDeliveryCategory(job?.craftId ?? match.craftId) && (
+                        <div className="space-y-1.5 pt-1">
+                          {(typeof job?.deliveryFeeEgp === 'number' || job?.purchaseCashTier) && (
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-stone-700">
+                              {typeof job?.deliveryFeeEgp === 'number' && (
+                                <span>
+                                  {isAr ? 'أجر التوصيل المقترح:' : 'Suggested delivery fee:'}{' '}
+                                  <strong className="font-mono-num text-[#14171A]">
+                                    {formatEgp(job.deliveryFeeEgp, locale)}
+                                  </strong>
+                                </span>
+                              )}
+                              {job?.purchaseCashTier && (
+                                <span>
+                                  {isAr ? 'نقدية الشراء:' : 'Purchase cash:'}{' '}
+                                  <strong className="text-[#14171A]">
+                                    {formatPurchaseCashTier(job.purchaseCashTier, locale)}
+                                  </strong>
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          <div
+                            data-testid={`provider-match-invoice-tip-${match.id}`}
+                            className="bg-amber-50/80 border border-amber-200 rounded-lg px-3 py-2 text-xs text-amber-950 space-y-0.5"
+                          >
+                            <p className="font-bold">
+                              {isAr
+                                ? WALKING_DELIVERY_COPY.invoiceTipTitleAr
+                                : WALKING_DELIVERY_COPY.invoiceTipTitleEn}
+                            </p>
+                            <p className="text-amber-900 leading-relaxed">
+                              {isAr
+                                ? WALKING_DELIVERY_COPY.invoiceTipBodyAr
+                                : WALKING_DELIVERY_COPY.invoiceTipBodyEn}
+                            </p>
+                          </div>
+                        </div>
+                      )}
                       {matchCat && (
                         <TradeGuidanceCard
                           category={matchCat}
@@ -2043,7 +2364,11 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                     {isAr ? 'نطاق المطابقة ومناطق العمل' : 'Match Radius & Work Areas'}
                   </h2>
                   <p className="text-xs text-stone-500 mt-1">
-                    {isAr
+                    {providerServesWalkingDelivery
+                      ? isAr
+                        ? `نطاق التغطية الجغرافي مقيد لخدمة توصيل المشي بين 300 متر و ${maxProfileRadiusMeters} متر من موقعك الأساسي.`
+                        : `Walking Delivery discovery radius is locked between 300m and ${maxProfileRadiusMeters}m from your base location.`
+                      : isAr
                       ? 'نطاق التغطية الجغرافي المخصص بين 300 متر و 5000 متر من موقعك الأساسي.'
                       : 'Custom geodesic discovery radius between 300m and 5000m from your base location.'}
                   </p>
@@ -2055,44 +2380,48 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                       {isAr ? 'نطاق المطابقة المخصص' : 'Custom Match Radius'}
                     </label>
                     <span className="font-mono-num font-bold text-[#0F766E]">
-                      {draftRadius} m
+                      {Math.min(draftRadius, maxProfileRadiusMeters)} m
                     </span>
                   </div>
                   <input
                     id="provider-radius-slider"
                     type="range"
                     min={300}
-                    max={5000}
+                    max={maxProfileRadiusMeters}
                     step={100}
                     disabled={isSuspended}
-                    value={draftRadius}
-                    onChange={(e) => setDraftRadius(Number(e.target.value))}
+                    value={Math.min(draftRadius, maxProfileRadiusMeters)}
+                    onChange={(e) => setDraftRadius(Math.min(Number(e.target.value), maxProfileRadiusMeters))}
                     onMouseUp={() => {
-                      if (draftRadius !== provider.customMatchRadiusMeters) {
-                        void onUpdateProfile({ customMatchRadiusMeters: draftRadius });
+                      const nextVal = Math.min(draftRadius, maxProfileRadiusMeters);
+                      if (nextVal !== provider.customMatchRadiusMeters) {
+                        void onUpdateProfile({ customMatchRadiusMeters: nextVal });
                       }
                     }}
                     onTouchEnd={() => {
-                      if (draftRadius !== provider.customMatchRadiusMeters) {
-                        void onUpdateProfile({ customMatchRadiusMeters: draftRadius });
+                      const nextVal = Math.min(draftRadius, maxProfileRadiusMeters);
+                      if (nextVal !== provider.customMatchRadiusMeters) {
+                        void onUpdateProfile({ customMatchRadiusMeters: nextVal });
                       }
                     }}
                     onKeyUp={() => {
-                      if (draftRadius !== provider.customMatchRadiusMeters) {
-                        void onUpdateProfile({ customMatchRadiusMeters: draftRadius });
+                      const nextVal = Math.min(draftRadius, maxProfileRadiusMeters);
+                      if (nextVal !== provider.customMatchRadiusMeters) {
+                        void onUpdateProfile({ customMatchRadiusMeters: nextVal });
                       }
                     }}
                     onBlur={() => {
-                      if (draftRadius !== provider.customMatchRadiusMeters) {
-                        void onUpdateProfile({ customMatchRadiusMeters: draftRadius });
+                      const nextVal = Math.min(draftRadius, maxProfileRadiusMeters);
+                      if (nextVal !== provider.customMatchRadiusMeters) {
+                        void onUpdateProfile({ customMatchRadiusMeters: nextVal });
                       }
                     }}
                     className="w-full accent-[#0F766E]"
                   />
                   <div className="flex justify-between text-[11px] font-mono-num text-stone-400">
                     <span>300m</span>
-                    <span>2500m</span>
-                    <span>5000m</span>
+                    <span>{Math.round((300 + maxProfileRadiusMeters) / 2)}m</span>
+                    <span>{maxProfileRadiusMeters}m</span>
                   </div>
                 </div>
 

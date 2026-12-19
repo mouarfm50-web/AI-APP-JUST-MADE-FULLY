@@ -23,7 +23,7 @@
 
 import crypto from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { encodeGeohash, isValidCoordinate } from '../domain/geohash.ts';
+import { encodeGeohash, getGeohashNeighbors, isValidCoordinate } from '../domain/geohash.ts';
 import { calculateDistanceMeters, isActivityCompatible } from '../domain/eligibility.ts';
 import { isJobActivityAllowedForCategory } from '../domain/categories.ts';
 import { isMatchChatExpired } from '../domain/chatLifecycle.ts';
@@ -35,8 +35,20 @@ import type {
   JobActivityType,
   MatchFeeConfig,
   PlatformSettings,
+  PurchaseCashTier,
   ServiceCategory,
 } from '../domain/types.ts';
+import {
+  WALKING_DELIVERY_CATEGORY_ID,
+  WALKING_DELIVERY_COPY,
+  WALKING_DELIVERY_GPS_LIMITS,
+  WALKING_DELIVERY_SETTINGS_DOC_PATH,
+  isValidPurchaseCashTier,
+  isWalkingDeliveryCategory,
+  normalizeWalkingDeliverySettings,
+  roundDistanceToNearest50m,
+  validateWalkingDeliveryJobFields,
+} from '../domain/walkingDelivery.ts';
 import {
   classifyFirestoreError,
   type FirestoreTimestampFactory,
@@ -287,6 +299,8 @@ export interface PublishJobInput {
   description: string;
   addressDetails?: string;
   budgetText?: string;
+  deliveryFeeEgp?: number | null;
+  purchaseCashTier?: PurchaseCashTier | null;
   lat?: number;
   lng?: number;
   idempotencyKey: string;
@@ -303,6 +317,8 @@ export interface SaveDraftJobInput {
   description: string;
   addressDetails?: string;
   budgetText?: string;
+  deliveryFeeEgp?: number | null;
+  purchaseCashTier?: PurchaseCashTier | null;
   lat?: number;
   lng?: number;
   nowIso?: string;
@@ -318,6 +334,9 @@ export interface PublishedJobSummary {
   description: string;
   addressDetails?: string;
   budgetText?: string;
+  deliveryFeeEgp?: number;
+  purchaseCashTier?: PurchaseCashTier;
+  approximateDistanceMeters?: number;
   lat?: number;
   lng?: number;
   geohash5?: string;
@@ -655,6 +674,18 @@ export class FirestoreJobService {
 
     let lat: number | undefined;
     let lng: number | undefined;
+    const draftJobIdRaw = clampString(input.draftJobId, 128);
+    if (draftJobIdRaw && !VALID_ID_REGEX.test(draftJobIdRaw)) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        code: 'INVALID_JOB_ID',
+        messageEn: 'Invalid draftJobId.',
+        messageAr: 'معرف المسودة غير صالح.',
+      };
+    }
+
+    const isWalkingCraft = isWalkingDeliveryCategory(craftId);
     let geohash5: string | undefined;
     let geohash6: string | undefined;
 
@@ -681,6 +712,19 @@ export class FirestoreJobService {
       lng = input.lng;
       geohash5 = encodeGeohash(lat, lng, 5);
       geohash6 = encodeGeohash(lat, lng, 6);
+    } else if (isWalkingCraft) {
+      // Walking Delivery strictly requires real GPS coordinates — NEVER fall back to region center.
+      // When publishing a previously saved draft, we check inside the transaction if the draft
+      // already holds real saved GPS coordinates; otherwise reject immediately before any writes.
+      if (!draftJobIdRaw) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: 'WALKING_LOCATION_REQUIRED',
+          messageEn: WALKING_DELIVERY_COPY.locationRequiredEn,
+          messageAr: WALKING_DELIVERY_COPY.locationRequiredAr,
+        };
+      }
     } else {
       const regionSnap = await this.db.doc(`regions/${regionId}`).get();
       const rd = regionSnap.exists ? regionSnap.data() : undefined;
@@ -721,17 +765,6 @@ export class FirestoreJobService {
       }
     }
 
-    const draftJobIdRaw = clampString(input.draftJobId, 128);
-    if (draftJobIdRaw && !VALID_ID_REGEX.test(draftJobIdRaw)) {
-      return {
-        ok: false,
-        httpStatus: 400,
-        code: 'INVALID_JOB_ID',
-        messageEn: 'Invalid draftJobId.',
-        messageAr: 'معرف المسودة غير صالح.',
-      };
-    }
-
     const addressDetails = clampString(input.addressDetails, 240) || undefined;
 
     // Canonical payload digest so duplicate key with altered payload returns 409
@@ -746,6 +779,8 @@ export class FirestoreJobService {
         description,
         addressDetails: addressDetails ?? null,
         budgetText: budgetText ?? null,
+        deliveryFeeEgp: input.deliveryFeeEgp ?? null,
+        purchaseCashTier: input.purchaseCashTier ?? null,
         lat: lat ?? null,
         lng: lng ?? null,
       }),
@@ -761,6 +796,7 @@ export class FirestoreJobService {
     const catLockRef = this.db.doc(`category_deletion_locks/${craftId}`);
     const tombRef = this.db.doc('platform_settings/category_tombstones');
     const settingsRef = this.db.doc('platform_settings/global');
+    const walkingSettingsRef = this.db.doc(WALKING_DELIVERY_SETTINGS_DOC_PATH);
 
     const actKey = input.activityType.toLowerCase();
     const custCatFeeRef = this.db.doc(`fee_configs/fee_customer_category_override_${craftId}_all`);
@@ -807,6 +843,7 @@ export class FirestoreJobService {
               catLockSnap,
               tombSnap,
               settingsSnap,
+              walkingSettingsSnap,
               custCatFeeSnap,
               custActFeeSnap,
               custGenFeeSnap,
@@ -824,6 +861,7 @@ export class FirestoreJobService {
               tx.get(catLockRef),
               tx.get(tombRef),
               tx.get(settingsRef),
+              tx.get(walkingSettingsRef),
               tx.get(custCatFeeRef),
               tx.get(custActFeeRef),
               tx.get(custGenFeeRef),
@@ -986,6 +1024,83 @@ export class FirestoreJobService {
                 messageAr: 'هذه الفئة معطلة حالياً ولا تقبل طلبات جديدة.',
               };
             }
+            const walkingSettings = normalizeWalkingDeliverySettings(
+              walkingSettingsSnap.exists ? walkingSettingsSnap.data() ?? undefined : undefined
+            );
+            const isWalkingJob = isWalkingDeliveryCategory(craftId);
+            let validatedDeliveryFee: number | undefined;
+            let validatedPurchaseCashTier: PurchaseCashTier | undefined;
+            let effectiveLat = lat;
+            let effectiveLng = lng;
+            let effectiveGeohash5 = geohash5;
+            let effectiveGeohash6 = geohash6;
+
+            if (isWalkingJob) {
+              if (!walkingSettings.enabled) {
+                return {
+                  ok: false as const,
+                  httpStatus: 403,
+                  code: 'WALKING_DELIVERY_DISABLED',
+                  messageEn: WALKING_DELIVERY_COPY.disabledEn,
+                  messageAr: WALKING_DELIVERY_COPY.disabledAr,
+                };
+              }
+              const draftDataForWalk =
+                existingTargetJobSnap?.exists && existingTargetJobSnap.data()
+                  ? existingTargetJobSnap.data()!
+                  : undefined;
+              // Never silently fall back to draft values when caller explicitly supplied null/invalid values
+              const rawDeliveryFee =
+                input.deliveryFeeEgp !== undefined
+                  ? input.deliveryFeeEgp
+                  : draftDataForWalk?.deliveryFeeEgp;
+              const rawCashTier =
+                input.purchaseCashTier !== undefined
+                  ? input.purchaseCashTier
+                  : draftDataForWalk?.purchaseCashTier;
+              const walkCheck = validateWalkingDeliveryJobFields({
+                deliveryFeeEgp: rawDeliveryFee,
+                purchaseCashTier: rawCashTier,
+                settings: walkingSettings,
+              });
+              if (!walkCheck.ok) {
+                return {
+                  ok: false as const,
+                  httpStatus: 400,
+                  code: walkCheck.code,
+                  messageEn: walkCheck.messageEn,
+                  messageAr: walkCheck.messageAr,
+                };
+              }
+              if (
+                (effectiveLat === undefined || effectiveLng === undefined) &&
+                draftDataForWalk &&
+                typeof draftDataForWalk.lat === 'number' &&
+                typeof draftDataForWalk.lng === 'number' &&
+                isValidCoordinate({ lat: draftDataForWalk.lat, lng: draftDataForWalk.lng })
+              ) {
+                effectiveLat = draftDataForWalk.lat;
+                effectiveLng = draftDataForWalk.lng;
+                effectiveGeohash5 = encodeGeohash(effectiveLat, effectiveLng, 5);
+                effectiveGeohash6 = encodeGeohash(effectiveLat, effectiveLng, 6);
+              }
+              if (
+                effectiveLat === undefined ||
+                effectiveLng === undefined ||
+                !isValidCoordinate({ lat: effectiveLat, lng: effectiveLng })
+              ) {
+                return {
+                  ok: false as const,
+                  httpStatus: 400,
+                  code: 'WALKING_LOCATION_REQUIRED',
+                  messageEn: WALKING_DELIVERY_COPY.locationRequiredEn,
+                  messageAr: WALKING_DELIVERY_COPY.locationRequiredAr,
+                };
+              }
+              validatedDeliveryFee = walkCheck.deliveryFeeEgp;
+              validatedPurchaseCashTier = walkCheck.purchaseCashTier;
+            }
+
             if (
               !isJobActivityAllowedForCategory(
                 input.activityType,
@@ -1141,6 +1256,7 @@ export class FirestoreJobService {
               activityType: input.activityType,
               feeConfigs,
               settings: resolvedPlatformSettings,
+              walkingDeliverySettings: walkingSettings,
             });
             const resolvedProviderFee = resolveMatchFee({
               side: 'PROVIDER',
@@ -1149,11 +1265,13 @@ export class FirestoreJobService {
               activityType: input.activityType,
               feeConfigs,
               settings: resolvedPlatformSettings,
+              walkingDeliverySettings: walkingSettings,
             });
             const resolvedOpenWindow = resolveJobOpenWindow({
               category: resolvedCategory,
               parentCategory: resolvedParentCategory,
               settings: resolvedPlatformSettings,
+              walkingDeliverySettings: walkingSettings,
             });
 
             const customerFeeCents = toCents(resolvedCustomerFee.amountEgp);
@@ -1296,12 +1414,16 @@ export class FirestoreJobService {
               updatedAt: this.toTimestamp(nowIso),
             };
             if (addressDetails) jobDoc.addressDetails = addressDetails;
-            if (budgetText) jobDoc.budgetText = budgetText;
-            if (lat !== undefined && lng !== undefined) {
-              jobDoc.lat = lat;
-              jobDoc.lng = lng;
-              if (geohash5) jobDoc.geohash5 = geohash5;
-              if (geohash6) jobDoc.geohash6 = geohash6;
+            if (!isWalkingJob && budgetText) jobDoc.budgetText = budgetText;
+            if (isWalkingJob && validatedDeliveryFee !== undefined && validatedPurchaseCashTier) {
+              jobDoc.deliveryFeeEgp = validatedDeliveryFee;
+              jobDoc.purchaseCashTier = validatedPurchaseCashTier;
+            }
+            if (effectiveLat !== undefined && effectiveLng !== undefined) {
+              jobDoc.lat = effectiveLat;
+              jobDoc.lng = effectiveLng;
+              if (effectiveGeohash5) jobDoc.geohash5 = effectiveGeohash5;
+              if (effectiveGeohash6) jobDoc.geohash6 = effectiveGeohash6;
             }
 
             const reservationDoc: Record<string, unknown> = {
@@ -1374,7 +1496,13 @@ export class FirestoreJobService {
               title,
               description,
               addressDetails,
-              budgetText,
+              budgetText: isWalkingJob ? undefined : budgetText,
+              ...(isWalkingJob && validatedDeliveryFee !== undefined && validatedPurchaseCashTier
+                ? {
+                    deliveryFeeEgp: validatedDeliveryFee,
+                    purchaseCashTier: validatedPurchaseCashTier,
+                  }
+                : {}),
               lat,
               lng,
               geohash5,
@@ -1820,6 +1948,9 @@ export class FirestoreJobService {
   async acceptJobForMatch(params: {
     provider: JobActorIdentity | null | undefined;
     jobId: string;
+    liveLat?: number;
+    liveLng?: number;
+    liveGpsCapturedAtMs?: unknown;
     nowIso?: string;
   }): Promise<
     JobServiceResult<{
@@ -1875,6 +2006,28 @@ export class FirestoreJobService {
       };
     }
 
+    let hasValidLiveCoords = false;
+    let liveLatNum: number | undefined;
+    let liveLngNum: number | undefined;
+    if (params.liveLat !== undefined || params.liveLng !== undefined) {
+      if (
+        typeof params.liveLat !== 'number' ||
+        typeof params.liveLng !== 'number' ||
+        !isValidCoordinate({ lat: params.liveLat, lng: params.liveLng })
+      ) {
+        return {
+          ok: false,
+          httpStatus: 400,
+          code: 'INVALID_LIVE_COORDINATES',
+          messageEn: 'Provided live GPS coordinates are invalid.',
+          messageAr: 'إحداثيات الموقع اللحظي (GPS) غير صالحة.',
+        };
+      }
+      hasValidLiveCoords = true;
+      liveLatNum = params.liveLat;
+      liveLngNum = params.liveLng;
+    }
+
     const jobRef = this.db.doc(`jobs/${jobId}`);
     const resvRef = this.db.doc(`job_reservations/${jobId}`);
     const matchRef = this.db.doc(`matches/${jobId}`);
@@ -1882,6 +2035,7 @@ export class FirestoreJobService {
     const providerPrivateRef = this.db.doc(`users/${providerId}/private/info`);
     const providerWalletRef = this.db.doc(`wallets/${providerId}`);
     const settingsRef = this.db.doc('platform_settings/global');
+    const walkingSettingsRef = this.db.doc(WALKING_DELIVERY_SETTINGS_DOC_PATH);
 
     let failureStage: 'lookup' | 'transaction' = 'lookup';
     try {
@@ -1933,6 +2087,7 @@ export class FirestoreJobService {
             providerPrivateSnap,
             providerWalletSnap,
             settingsSnap,
+            walkingSettingsSnap,
           ] = await Promise.all([
             tx.get(jobRef),
             tx.get(resvRef),
@@ -1941,6 +2096,7 @@ export class FirestoreJobService {
             tx.get(providerPrivateRef),
             tx.get(providerWalletRef),
             tx.get(settingsRef),
+            tx.get(walkingSettingsRef),
           ]);
 
           if (!jobSnap.exists || !jobSnap.data()) {
@@ -2070,13 +2226,20 @@ export class FirestoreJobService {
           }
 
           // P1-06B: Authoritative region, coordinate validity & Haversine geodesic distance
+          const walkingSettings = normalizeWalkingDeliverySettings(
+            walkingSettingsSnap.exists ? walkingSettingsSnap.data() ?? undefined : undefined
+          );
+          const isWalkingJob = isWalkingDeliveryCategory(craftId);
+
           const jobRegionId = clampString(jd.regionId, 128);
           const workRegionIds =
             Array.isArray(pPriv.workRegionIds)
               ? normalizeStringArray(pPriv.workRegionIds)
               : normalizeStringArray(pd.workRegionIds);
 
-          if (!jobRegionId || !workRegionIds.includes(jobRegionId)) {
+          // Walking Delivery uses real-time geodesic proximity across administrative boundaries;
+          // standard trade categories remain bound to approved workRegionIds.
+          if (!isWalkingJob && (!jobRegionId || !workRegionIds.includes(jobRegionId))) {
             return {
               ok: false as const,
               httpStatus: 403,
@@ -2094,7 +2257,44 @@ export class FirestoreJobService {
           if (
             typeof jobLat !== 'number' ||
             typeof jobLng !== 'number' ||
-            !isValidCoordinate({ lat: jobLat, lng: jobLng }) ||
+            !isValidCoordinate({ lat: jobLat, lng: jobLng })
+          ) {
+            return {
+              ok: false as const,
+              httpStatus: 400,
+              code: 'INVALID_MATCH_COORDINATES',
+              messageEn:
+                'Valid geographic coordinates for the job are required to verify match eligibility.',
+              messageAr: 'يلزم توفر إحداثيات موقع صالحة للطلب للتحقق من أهلية المطابقة.',
+            };
+          }
+
+          if (isWalkingJob) {
+            if (!hasValidLiveCoords || liveLatNum === undefined || liveLngNum === undefined) {
+              return {
+                ok: false as const,
+                httpStatus: 400,
+                code: 'WALKING_LIVE_GPS_REQUIRED',
+                messageEn: WALKING_DELIVERY_COPY.liveGpsRequiredEn,
+                messageAr: WALKING_DELIVERY_COPY.liveGpsRequiredAr,
+              };
+            }
+            const capturedAtMs = params.liveGpsCapturedAtMs;
+            if (
+              typeof capturedAtMs !== 'number' ||
+              !Number.isFinite(capturedAtMs) ||
+              nowMs - capturedAtMs > WALKING_DELIVERY_GPS_LIMITS.maxAgeMs ||
+              capturedAtMs - nowMs > WALKING_DELIVERY_GPS_LIMITS.maxFutureSkewMs
+            ) {
+              return {
+                ok: false as const,
+                httpStatus: 400,
+                code: 'WALKING_GPS_STALE',
+                messageEn: WALKING_DELIVERY_COPY.gpsStaleEn,
+                messageAr: WALKING_DELIVERY_COPY.gpsStaleAr,
+              };
+            }
+          } else if (
             typeof provLat !== 'number' ||
             typeof provLng !== 'number' ||
             !isValidCoordinate({ lat: provLat, lng: provLng })
@@ -2130,11 +2330,29 @@ export class FirestoreJobService {
             );
           }
 
-          const distanceMeters = calculateDistanceMeters(
-            { lat: provLat, lng: provLng },
-            { lat: jobLat, lng: jobLng }
-          );
-          if (distanceMeters > providerRadiusMeters) {
+          const effectiveOrigin = isWalkingJob
+            ? { lat: liveLatNum!, lng: liveLngNum! }
+            : { lat: provLat as number, lng: provLng as number };
+
+          const distanceMeters = calculateDistanceMeters(effectiveOrigin, {
+            lat: jobLat,
+            lng: jobLng,
+          });
+          if (isWalkingJob) {
+            const effectiveWalkingMax = Math.min(
+              providerRadiusMeters,
+              walkingSettings.maxRadiusMeters
+            );
+            if (distanceMeters > effectiveWalkingMax) {
+              return {
+                ok: false as const,
+                httpStatus: 403,
+                code: 'WALKING_OUTSIDE_MAX_RADIUS',
+                messageEn: WALKING_DELIVERY_COPY.outsideRadiusEn,
+                messageAr: WALKING_DELIVERY_COPY.outsideRadiusAr,
+              };
+            }
+          } else if (distanceMeters > providerRadiusMeters) {
             return {
               ok: false as const,
               httpStatus: 403,
@@ -3099,18 +3317,27 @@ export class FirestoreJobService {
     const categoryRef = this.db.doc(`categories/${craftId}`);
     const catLockRef = this.db.doc(`category_deletion_locks/${craftId}`);
     const tombRef = this.db.doc('platform_settings/category_tombstones');
+    const walkingSettingsRef = this.db.doc(WALKING_DELIVERY_SETTINGS_DOC_PATH);
 
     const retryRes = await runWithContentionRetry(() =>
       this.db.runTransaction(async (tx) => {
-        const [userSnap, privateSnap, existingSnap, categorySnap, catLockSnap, tombSnap] =
-          await Promise.all([
-            tx.get(userRef),
-            tx.get(privateRef),
-            tx.get(jobRef),
-            tx.get(categoryRef),
-            tx.get(catLockRef),
-            tx.get(tombRef),
-          ]);
+        const [
+          userSnap,
+          privateSnap,
+          existingSnap,
+          categorySnap,
+          catLockSnap,
+          tombSnap,
+          walkingSettingsSnap,
+        ] = await Promise.all([
+          tx.get(userRef),
+          tx.get(privateRef),
+          tx.get(jobRef),
+          tx.get(categoryRef),
+          tx.get(catLockRef),
+          tx.get(tombRef),
+          tx.get(walkingSettingsRef),
+        ]);
         if (!userSnap.exists || !userSnap.data()) {
           return {
             ok: false as const,
@@ -3222,6 +3449,40 @@ export class FirestoreJobService {
           }
         }
 
+        const walkingSettings = normalizeWalkingDeliverySettings(
+          walkingSettingsSnap.exists ? walkingSettingsSnap.data() ?? undefined : undefined
+        );
+        const isWalkingJob = isWalkingDeliveryCategory(craftId);
+        let validatedDeliveryFee: number | undefined;
+        let validatedPurchaseCashTier: PurchaseCashTier | undefined;
+        if (isWalkingJob) {
+          if (!walkingSettings.enabled) {
+            return {
+              ok: false as const,
+              httpStatus: 403,
+              code: 'WALKING_DELIVERY_DISABLED',
+              messageEn: WALKING_DELIVERY_COPY.disabledEn,
+              messageAr: WALKING_DELIVERY_COPY.disabledAr,
+            };
+          }
+          const walkCheck = validateWalkingDeliveryJobFields({
+            deliveryFeeEgp: input.deliveryFeeEgp,
+            purchaseCashTier: input.purchaseCashTier,
+            settings: walkingSettings,
+          });
+          if (!walkCheck.ok) {
+            return {
+              ok: false as const,
+              httpStatus: 400,
+              code: walkCheck.code,
+              messageEn: walkCheck.messageEn,
+              messageAr: walkCheck.messageAr,
+            };
+          }
+          validatedDeliveryFee = walkCheck.deliveryFeeEgp;
+          validatedPurchaseCashTier = walkCheck.purchaseCashTier;
+        }
+
         const nowTs = this.toTimestamp(nowIso);
         const createdAtTs =
           existingSnap.exists && existingSnap.data()?.createdAt
@@ -3238,12 +3499,18 @@ export class FirestoreJobService {
           status: 'DRAFT',
           customerGrossFee: 0,
           providerGrossFee: 0,
-          openWindowMinutes: DEFAULT_OPEN_WINDOW_MINUTES,
+          openWindowMinutes: isWalkingJob
+            ? walkingSettings.autoExpireMinutes
+            : DEFAULT_OPEN_WINDOW_MINUTES,
           createdAt: createdAtTs,
           updatedAt: nowTs,
         };
         if (addressDetails) jobDoc.addressDetails = addressDetails;
-        if (budgetText) jobDoc.budgetText = budgetText;
+        if (!isWalkingJob && budgetText) jobDoc.budgetText = budgetText;
+        if (isWalkingJob && validatedDeliveryFee !== undefined && validatedPurchaseCashTier) {
+          jobDoc.deliveryFeeEgp = validatedDeliveryFee;
+          jobDoc.purchaseCashTier = validatedPurchaseCashTier;
+        }
         if (lat !== undefined && lng !== undefined) {
           jobDoc.lat = lat;
           jobDoc.lng = lng;
@@ -3559,6 +3826,8 @@ export class FirestoreJobService {
     actor: JobActorIdentity | null | undefined;
     regionId?: string;
     craftId?: string;
+    liveLat?: number;
+    liveLng?: number;
     limit?: number;
     nowIso?: string;
   }): Promise<JobServiceResult<{ jobs: PublishedJobSummary[] }>> {
@@ -3583,11 +3852,15 @@ export class FirestoreJobService {
     }
 
     const actorUid = params.actor.uid.trim();
-    const [userSnap, ownershipSnap, adminSnap] = await Promise.all([
+    const [userSnap, ownershipSnap, adminSnap, walkingSettingsSnap] = await Promise.all([
       this.db.doc(`users/${actorUid}`).get(),
       this.db.doc(FOUNDER_OWNERSHIP_DOC_PATH).get(),
       this.db.doc(`admins/${actorUid}`).get(),
+      this.db.doc(WALKING_DELIVERY_SETTINGS_DOC_PATH).get(),
     ]);
+    const walkingSettings = normalizeWalkingDeliverySettings(
+      walkingSettingsSnap.exists ? walkingSettingsSnap.data() ?? undefined : undefined
+    );
 
     const userData = userSnap.exists && userSnap.data() ? userSnap.data()! : null;
     const isApprovedActiveProvider = Boolean(
@@ -3638,19 +3911,6 @@ export class FirestoreJobService {
       };
     }
 
-    let baseQuery = this.db.collection('jobs').where('status', '==', 'OPEN');
-    if (regionId) {
-      baseQuery = baseQuery.where('regionId', '==', regionId);
-      if (craftId) {
-        baseQuery = baseQuery.where('craftId', '==', craftId);
-      }
-      baseQuery = baseQuery.orderBy('createdAt', 'desc').orderBy('__name__', 'desc');
-    } else {
-      // Single-field automatic index on `status` + implicit `__name__` ASC order supports
-      // deterministic cursor pagination without requiring any new composite index.
-      baseQuery = baseQuery.orderBy('__name__', 'asc');
-    }
-
     // Bounded cursor-paginated scan (P1-04A): prevents expired OPEN jobs or unmatched
     // `craftId` docs from consuming `safeLimit` and hiding valid unexpired jobs while
     // keeping read fan-out strictly bounded.
@@ -3658,61 +3918,237 @@ export class FirestoreJobService {
     const MAX_SCANNED_DOCS = 500;
     const batchSize = Math.min(50, Math.max(safeLimit, 25));
 
-    const jobs: PublishedJobSummary[] = [];
-    let scannedDocs = 0;
-    let cursorArgs: unknown[] | null = null;
-    let lastCursorDocId: string | null = null;
+    const hasLiveOrigin =
+      typeof params.liveLat === 'number' &&
+      typeof params.liveLng === 'number' &&
+      isValidCoordinate({ lat: params.liveLat, lng: params.liveLng });
+    const providerOrigin =
+      hasLiveOrigin && params.liveLat !== undefined && params.liveLng !== undefined
+        ? { lat: params.liveLat, lng: params.liveLng }
+        : userData &&
+            typeof userData.lat === 'number' &&
+            typeof userData.lng === 'number' &&
+            isValidCoordinate({ lat: userData.lat, lng: userData.lng })
+          ? { lat: userData.lat, lng: userData.lng }
+          : null;
+    const providerRadiusMeters =
+      userData &&
+      typeof userData.customMatchRadiusMeters === 'number' &&
+      Number.isFinite(userData.customMatchRadiusMeters)
+        ? Math.min(
+            MAX_MATCH_RADIUS_METERS,
+            Math.max(MIN_MATCH_RADIUS_METERS, Math.round(userData.customMatchRadiusMeters))
+          )
+        : MAX_MATCH_RADIUS_METERS;
 
-    for (let page = 0; page < MAX_SCAN_PAGES && jobs.length < safeLimit && scannedDocs < MAX_SCANNED_DOCS; page += 1) {
-      let pageQuery = baseQuery;
-      if (cursorArgs && pageQuery.startAfter) {
-        pageQuery = pageQuery.startAfter(...cursorArgs);
-      }
-      const snap = await pageQuery.limit(batchSize).get();
-      if (snap.docs.length === 0) {
-        break;
-      }
-      scannedDocs += snap.docs.length;
+    const stripPreMatchPrivateFields = (job: PublishedJobSummary): PublishedJobSummary => {
+      delete job.addressDetails;
+      delete job.lat;
+      delete job.lng;
+      delete job.geohash5;
+      delete job.geohash6;
+      return job;
+    };
 
-      for (const d of snap.docs) {
-        if (jobs.length >= safeLimit) break;
-        const raw = (d.data() ?? {}) as Record<string, unknown>;
-        const expiryMs = parseStrictExpiryMs(raw.expiresAt);
-        if (expiryMs === null || expiryMs <= nowMs) {
-          continue;
+    const walkingJobs: PublishedJobSummary[] = [];
+    const regularJobs: PublishedJobSummary[] = [];
+    const seenIds = new Set<string>();
+
+    const isWalkingOnlyFilter = isWalkingDeliveryCategory(craftId);
+    const providerDeclaredCrafts = userData
+      ? Array.from(
+          new Set([
+            ...normalizeStringArray(userData.craftIds),
+            ...(typeof userData.primaryCategoryId === 'string' && userData.primaryCategoryId.trim()
+              ? [userData.primaryCategoryId.trim()]
+              : []),
+            ...normalizeStringArray(userData.secondaryCategoryIds),
+          ])
+        )
+      : [];
+    const providerMayReceiveWalking =
+      isWalkingOnlyFilter ||
+      (!craftId &&
+        (providerDeclaredCrafts.length === 0 ||
+          providerDeclaredCrafts.includes(WALKING_DELIVERY_CATEGORY_ID)));
+
+    const runWalkingNeighborQuery =
+      isApprovedActiveProvider && providerOrigin !== null && providerMayReceiveWalking;
+
+    // 1) Indexed 9-cell geohash5 neighbor query for Walking Delivery (cross-region & cross-cell).
+    // Reuses existing composite index: jobs(status ASC, geohash5 ASC, craftId ASC, createdAt DESC, __name__ DESC).
+    if (runWalkingNeighborQuery && providerOrigin) {
+      const centerHash5 = encodeGeohash(providerOrigin.lat, providerOrigin.lng, 5);
+      const neighborCells = Array.from(new Set(getGeohashNeighbors(centerHash5)));
+      const effectiveWalkingMax = Math.min(providerRadiusMeters, walkingSettings.maxRadiusMeters);
+
+      const walkBaseQuery = this.db
+        .collection('jobs')
+        .where('status', '==', 'OPEN')
+        .where('craftId', '==', WALKING_DELIVERY_CATEGORY_ID)
+        .where('geohash5', 'in', neighborCells)
+        .orderBy('createdAt', 'desc')
+        .orderBy('__name__', 'desc');
+
+      let walkScanned = 0;
+      let walkCursorArgs: unknown[] | null = null;
+      let walkLastCursorDocId: string | null = null;
+
+      for (
+        let page = 0;
+        page < MAX_SCAN_PAGES && walkingJobs.length < safeLimit && walkScanned < MAX_SCANNED_DOCS;
+        page += 1
+      ) {
+        let pageQuery = walkBaseQuery;
+        if (walkCursorArgs && pageQuery.startAfter) {
+          pageQuery = pageQuery.startAfter(...walkCursorArgs);
         }
-        const job = this.deserializeJob(d.id, raw, nowIso);
-        delete job.addressDetails;
-        const deserializedExpiryMs = Date.parse(job.expiresAt);
-        if (!Number.isFinite(deserializedExpiryMs) || deserializedExpiryMs <= nowMs) {
-          continue;
+        const snap = await pageQuery.limit(batchSize).get();
+        if (snap.docs.length === 0) break;
+        walkScanned += snap.docs.length;
+
+        for (const d of snap.docs) {
+          if (walkingJobs.length >= safeLimit) break;
+          if (seenIds.has(d.id)) continue;
+          const raw = (d.data() ?? {}) as Record<string, unknown>;
+          const expiryMs = parseStrictExpiryMs(raw.expiresAt);
+          if (expiryMs === null || expiryMs <= nowMs) continue;
+          const job = this.deserializeJob(d.id, raw, nowIso);
+          const deserializedExpiryMs = Date.parse(job.expiresAt);
+          if (!Number.isFinite(deserializedExpiryMs) || deserializedExpiryMs <= nowMs) continue;
+
+          const hasJobCoords =
+            typeof job.lat === 'number' &&
+            typeof job.lng === 'number' &&
+            isValidCoordinate({ lat: job.lat, lng: job.lng });
+          if (!hasJobCoords) continue;
+
+          const distMeters = calculateDistanceMeters(providerOrigin, {
+            lat: job.lat!,
+            lng: job.lng!,
+          });
+          if (distMeters > effectiveWalkingMax) continue;
+
+          job.approximateDistanceMeters = roundDistanceToNearest50m(distMeters);
+          seenIds.add(d.id);
+          walkingJobs.push(stripPreMatchPrivateFields(job));
         }
-        if (craftId && !regionId && job.craftId !== craftId) {
-          continue;
-        }
-        jobs.push(job);
-      }
 
-      if (snap.docs.length < batchSize || !baseQuery.startAfter) {
-        break;
-      }
-
-      const lastDoc = snap.docs[snap.docs.length - 1];
-      if (!lastDoc || lastDoc.id === lastCursorDocId) {
-        break;
-      }
-      lastCursorDocId = lastDoc.id;
-
-      if (regionId) {
+        if (snap.docs.length < batchSize || !walkBaseQuery.startAfter) break;
+        const lastDoc = snap.docs[snap.docs.length - 1];
+        if (!lastDoc || lastDoc.id === walkLastCursorDocId) break;
+        walkLastCursorDocId = lastDoc.id;
         const lastRaw = (lastDoc.data() ?? {}) as Record<string, unknown>;
-        if (lastRaw.createdAt === undefined || lastRaw.createdAt === null) {
-          break;
-        }
-        cursorArgs = [lastRaw.createdAt, lastDoc.id];
-      } else {
-        cursorArgs = [lastDoc.id];
+        if (lastRaw.createdAt === undefined || lastRaw.createdAt === null) break;
+        walkCursorArgs = [lastRaw.createdAt, lastDoc.id];
       }
     }
+
+    // 2) Standard open jobs scan for non-walking jobs (or admin browsing when !isApprovedActiveProvider)
+    if (!isWalkingOnlyFilter || !isApprovedActiveProvider) {
+      let baseQuery = this.db.collection('jobs').where('status', '==', 'OPEN');
+      if (regionId) {
+        baseQuery = baseQuery.where('regionId', '==', regionId);
+        if (craftId) {
+          baseQuery = baseQuery.where('craftId', '==', craftId);
+        }
+        baseQuery = baseQuery.orderBy('createdAt', 'desc').orderBy('__name__', 'desc');
+      } else {
+        // Single-field automatic index on `status` + implicit `__name__` ASC order supports
+        // deterministic cursor pagination without requiring any new composite index.
+        baseQuery = baseQuery.orderBy('__name__', 'asc');
+      }
+
+      let scannedDocs = 0;
+      let cursorArgs: unknown[] | null = null;
+      let lastCursorDocId: string | null = null;
+
+      for (
+        let page = 0;
+        page < MAX_SCAN_PAGES && regularJobs.length < safeLimit && scannedDocs < MAX_SCANNED_DOCS;
+        page += 1
+      ) {
+        let pageQuery = baseQuery;
+        if (cursorArgs && pageQuery.startAfter) {
+          pageQuery = pageQuery.startAfter(...cursorArgs);
+        }
+        const snap = await pageQuery.limit(batchSize).get();
+        if (snap.docs.length === 0) {
+          break;
+        }
+        scannedDocs += snap.docs.length;
+
+        for (const d of snap.docs) {
+          if (regularJobs.length >= safeLimit) break;
+          if (seenIds.has(d.id)) continue;
+          const raw = (d.data() ?? {}) as Record<string, unknown>;
+          const expiryMs = parseStrictExpiryMs(raw.expiresAt);
+          if (expiryMs === null || expiryMs <= nowMs) {
+            continue;
+          }
+          const job = this.deserializeJob(d.id, raw, nowIso);
+          const deserializedExpiryMs = Date.parse(job.expiresAt);
+          if (!Number.isFinite(deserializedExpiryMs) || deserializedExpiryMs <= nowMs) {
+            continue;
+          }
+          if (craftId && !regionId && job.craftId !== craftId) {
+            continue;
+          }
+          if (isApprovedActiveProvider) {
+            if (isWalkingDeliveryCategory(job.craftId)) {
+              // Walking Delivery for providers is strictly handled by the indexed 9-cell neighbor query above
+              continue;
+            }
+            const hasJobCoords =
+              typeof job.lat === 'number' &&
+              typeof job.lng === 'number' &&
+              isValidCoordinate({ lat: job.lat, lng: job.lng });
+            if (providerOrigin && hasJobCoords) {
+              const distMeters = calculateDistanceMeters(providerOrigin, {
+                lat: job.lat!,
+                lng: job.lng!,
+              });
+              job.approximateDistanceMeters = roundDistanceToNearest50m(distMeters);
+            }
+          }
+          seenIds.add(d.id);
+          regularJobs.push(stripPreMatchPrivateFields(job));
+        }
+
+        if (snap.docs.length < batchSize || !baseQuery.startAfter) {
+          break;
+        }
+
+        const lastDoc = snap.docs[snap.docs.length - 1];
+        if (!lastDoc || lastDoc.id === lastCursorDocId) {
+          break;
+        }
+        lastCursorDocId = lastDoc.id;
+
+        if (regionId) {
+          const lastRaw = (lastDoc.data() ?? {}) as Record<string, unknown>;
+          if (lastRaw.createdAt === undefined || lastRaw.createdAt === null) {
+            break;
+          }
+          cursorArgs = [lastRaw.createdAt, lastDoc.id];
+        } else {
+          cursorArgs = [lastDoc.id];
+        }
+      }
+    }
+
+    const jobs =
+      walkingJobs.length > 0 && regularJobs.length > 0
+        ? [...walkingJobs, ...regularJobs]
+            .sort((a, b) => {
+              const dt = Date.parse(b.createdAt) - Date.parse(a.createdAt);
+              if (Number.isFinite(dt) && dt !== 0) return dt;
+              return b.id.localeCompare(a.id);
+            })
+            .slice(0, safeLimit)
+        : walkingJobs.length > 0
+          ? walkingJobs.slice(0, safeLimit)
+          : regularJobs.slice(0, safeLimit);
 
     return {
       ok: true,
@@ -3736,6 +4172,13 @@ export class FirestoreJobService {
       description: String(d.description ?? ''),
       addressDetails: typeof d.addressDetails === 'string' ? d.addressDetails : undefined,
       budgetText: typeof d.budgetText === 'string' ? d.budgetText : undefined,
+      deliveryFeeEgp:
+        typeof d.deliveryFeeEgp === 'number' && Number.isFinite(d.deliveryFeeEgp)
+          ? d.deliveryFeeEgp
+          : undefined,
+      purchaseCashTier: isValidPurchaseCashTier(d.purchaseCashTier)
+        ? d.purchaseCashTier
+        : undefined,
       lat: typeof d.lat === 'number' ? d.lat : undefined,
       lng: typeof d.lng === 'number' ? d.lng : undefined,
       geohash5: typeof d.geohash5 === 'string' ? d.geohash5 : undefined,
@@ -3834,10 +4277,20 @@ export function createJobsRouter(
       const regionId = typeof req.query.regionId === 'string' ? req.query.regionId : undefined;
       const craftId = typeof req.query.craftId === 'string' ? req.query.craftId : undefined;
       const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+      const liveLatRaw =
+        typeof req.query.lat === 'string' && req.query.lat.trim() !== ''
+          ? Number(req.query.lat)
+          : undefined;
+      const liveLngRaw =
+        typeof req.query.lng === 'string' && req.query.lng.trim() !== ''
+          ? Number(req.query.lng)
+          : undefined;
       const result = await service.listOpenJobs({
         actor,
         regionId,
         craftId,
+        liveLat: liveLatRaw,
+        liveLng: liveLngRaw,
         limit: limitRaw,
       });
       if (!result.ok) {
@@ -3853,6 +4306,18 @@ export function createJobsRouter(
     asyncRoute(async (req, res) => {
       const actor = await options.resolveActor(req);
       const body = (req.body ?? {}) as Record<string, unknown>;
+      if (
+        body.deliveryFeeEgp !== undefined &&
+        (typeof body.deliveryFeeEgp !== 'number' || !Number.isFinite(body.deliveryFeeEgp))
+      ) {
+        res.status(400).json({
+          ok: false,
+          code: 'INVALID_WALKING_DELIVERY_FEE',
+          messageEn: 'deliveryFeeEgp must be a valid finite number.',
+          messageAr: 'أجر التوصيل المقترح يجب أن يكون رقماً صالحاً.',
+        });
+        return;
+      }
       const result = await service.saveDraftJob({
         actor,
         draftJobId: typeof body.draftJobId === 'string' ? body.draftJobId : undefined,
@@ -3864,6 +4329,11 @@ export function createJobsRouter(
         description: typeof body.description === 'string' ? body.description : '',
         addressDetails: typeof body.addressDetails === 'string' ? body.addressDetails : undefined,
         budgetText: typeof body.budgetText === 'string' ? body.budgetText : undefined,
+        deliveryFeeEgp:
+          typeof body.deliveryFeeEgp === 'number' ? body.deliveryFeeEgp : undefined,
+        purchaseCashTier: isValidPurchaseCashTier(body.purchaseCashTier)
+          ? body.purchaseCashTier
+          : undefined,
         lat: body.lat !== undefined ? (body.lat as number) : undefined,
         lng: body.lng !== undefined ? (body.lng as number) : undefined,
       });
@@ -3896,6 +4366,18 @@ export function createJobsRouter(
     asyncRoute(async (req, res) => {
       const actor = await options.resolveActor(req);
       const body = (req.body ?? {}) as Record<string, unknown>;
+      if (
+        body.deliveryFeeEgp !== undefined &&
+        (typeof body.deliveryFeeEgp !== 'number' || !Number.isFinite(body.deliveryFeeEgp))
+      ) {
+        res.status(400).json({
+          ok: false,
+          code: 'INVALID_WALKING_DELIVERY_FEE',
+          messageEn: 'deliveryFeeEgp must be a valid finite number.',
+          messageAr: 'أجر التوصيل المقترح يجب أن يكون رقماً صالحاً.',
+        });
+        return;
+      }
       const headerIdem =
         typeof req.headers['x-idempotency-key'] === 'string'
           ? req.headers['x-idempotency-key'].trim()
@@ -3914,6 +4396,12 @@ export function createJobsRouter(
         description: typeof body.description === 'string' ? body.description : '',
         addressDetails: typeof body.addressDetails === 'string' ? body.addressDetails : undefined,
         budgetText: typeof body.budgetText === 'string' ? body.budgetText : undefined,
+        deliveryFeeEgp:
+          typeof body.deliveryFeeEgp === 'number' ? body.deliveryFeeEgp : undefined,
+        purchaseCashTier:
+          body.purchaseCashTier !== undefined
+            ? (body.purchaseCashTier as PurchaseCashTier)
+            : undefined,
         lat: body.lat !== undefined ? (body.lat as number) : undefined,
         lng: body.lng !== undefined ? (body.lng as number) : undefined,
         idempotencyKey,
@@ -3948,9 +4436,17 @@ export function createJobsRouter(
     '/:jobId/accept',
     asyncRoute(async (req, res) => {
       const actor = await options.resolveActor(req);
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const rawLat = body.liveLat !== undefined ? body.liveLat : body.lat;
+      const rawLng = body.liveLng !== undefined ? body.liveLng : body.lng;
+      const rawCapturedAtMs =
+        body.liveGpsCapturedAtMs !== undefined ? body.liveGpsCapturedAtMs : body.capturedAtMs;
       const result = await service.acceptJobForMatch({
         provider: actor,
         jobId: String(req.params.jobId ?? ''),
+        liveLat: rawLat !== undefined ? (rawLat as number) : undefined,
+        liveLng: rawLng !== undefined ? (rawLng as number) : undefined,
+        liveGpsCapturedAtMs: rawCapturedAtMs,
       });
 
       if (!result.ok) {

@@ -663,25 +663,22 @@ test('14 & 16. Firestore security rules enforce strict isolation & append-only l
   assert.ok(paymentsBlock.includes('allow create, update, delete: if false;'));
   assert.equal(paymentsBlock.includes('isProfileReviewAdmin()'), false);
 
-  // Admins collection & role history strictly locked to isSuperAdmin() with no self-assignment
+  // Admins, role history, profile reviews & internal notes strictly forbid ALL client SDK writes (AUD-R1-02)
   const adminsIdx = rulesText.indexOf('match /admins/{adminId}');
   const historyIdx = rulesText.indexOf('match /admin_role_history/{entryId}');
   const reviewsIdx = rulesText.indexOf('match /profile_reviews/{reviewId}');
   const adminsBlock = rulesText.slice(adminsIdx, historyIdx);
   const roleHistoryBlock = rulesText.slice(historyIdx, reviewsIdx);
-  assert.ok(adminsBlock.includes('adminId != request.auth.uid'));
-  assert.ok(adminsBlock.includes("request.resource.data.adminRole == 'PROFILE_REVIEW_ADMIN'"));
-  assert.ok(adminsBlock.includes('allow delete: if false;'));
-  assert.ok(roleHistoryBlock.includes('allow update, delete: if false;'));
+  assert.ok(adminsBlock.includes('allow list: if isSuperAdmin();'));
+  assert.ok(adminsBlock.includes('allow create, update, delete: if false;'));
+  assert.ok(roleHistoryBlock.includes('allow create, update, delete: if false;'));
 
-  // Append-only guarantees on profile_reviews and profile_review_notes
   const notesIdx = rulesText.indexOf('match /profile_review_notes/{noteId}');
   const usersIdx = rulesText.indexOf('match /users/{userId}');
   const profileReviewsBlock = rulesText.slice(reviewsIdx, notesIdx);
   const profileNotesBlock = rulesText.slice(notesIdx, usersIdx);
-  assert.ok(profileReviewsBlock.includes('allow update, delete: if false;'));
-  assert.ok(profileReviewsBlock.includes('d.newVersion == d.previousVersion + 1'));
-  assert.ok(profileNotesBlock.includes('allow update, delete: if false;'));
+  assert.ok(profileReviewsBlock.includes('allow create, update, delete: if false;'));
+  assert.ok(profileNotesBlock.includes('allow create, update, delete: if false;'));
 
   // Domain-level validation: pure functions enforce unverified & suspended target blocks
   const baseState = createInitialMarketplaceState(BASE_NOW_ISO);

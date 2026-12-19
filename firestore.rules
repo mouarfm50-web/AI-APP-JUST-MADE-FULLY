@@ -85,314 +85,46 @@ service cloud.firestore {
     // -------------------------------------------------------------------------
     // Collection Match Blocks (Exhaustive to firebase-blueprint.json)
     // -------------------------------------------------------------------------
+    // Admin RBAC records — owner/SUPER_ADMIN read, strictly trusted backend Admin SDK writes only (AUD-R1-02)
     match /admins/{adminId} {
-      function isValidAdminRecord(d) {
-        return d.keys().hasAll(['uid', 'email', 'adminRole', 'status', 'grantedAt']) &&
-          d.keys().hasOnly([
-            'uid', 'email', 'adminRole', 'status', 'grantedBy', 'grantedAt',
-            'revokedBy', 'revokedAt', 'revokeReason', 'updatedAt'
-          ]) &&
-          isValidId(d.uid) &&
-          d.email is string && d.email.size() >= 3 && d.email.size() <= 200 &&
-          d.adminRole in ['SUPER_ADMIN', 'ADMIN', 'PROFILE_REVIEW_ADMIN'] &&
-          d.status in ['ACTIVE', 'REVOKED'] &&
-          (!('grantedBy' in d) || isValidId(d.grantedBy)) &&
-          d.grantedAt is timestamp &&
-          (!('revokedBy' in d) || isValidId(d.revokedBy)) &&
-          (!('revokedAt' in d) || d.revokedAt is timestamp) &&
-          (!('revokeReason' in d) || (d.revokeReason is string && d.revokeReason.size() >= 3 && d.revokeReason.size() <= 300)) &&
-          (!('updatedAt' in d) || d.updatedAt is timestamp);
-      }
-
-      // Only the account owner can check their own role doc; listing & writing is SUPER_ADMIN ONLY
       allow get: if isValidId(adminId) && (isOwner(adminId) || isSuperAdmin());
       allow list: if isSuperAdmin();
-      allow create: if isValidId(adminId) && isSuperAdmin() &&
-        adminId != request.auth.uid &&
-        isValidAdminRecord(request.resource.data) &&
-        request.resource.data.uid == adminId &&
-        request.resource.data.adminRole == 'PROFILE_REVIEW_ADMIN' &&
-        request.resource.data.status == 'ACTIVE' &&
-        request.resource.data.grantedAt == request.time &&
-        (!('grantedBy' in request.resource.data) || request.resource.data.grantedBy == request.auth.uid) &&
-        (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt == request.time);
-      allow update: if isValidId(adminId) && isSuperAdmin() &&
-        adminId != request.auth.uid &&
-        isValidAdminRecord(request.resource.data) &&
-        request.resource.data.uid == resource.data.uid &&
-        request.resource.data.email == resource.data.email &&
-        request.resource.data.adminRole == 'PROFILE_REVIEW_ADMIN' &&
-        request.resource.data.grantedAt == resource.data.grantedAt &&
-        (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt == request.time) &&
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'status', 'revokedBy', 'revokedAt', 'revokeReason', 'updatedAt'
-        ]);
-      allow delete: if false;
+      allow create, update, delete: if false;
     }
 
+    // Admin Role History — SUPER_ADMIN read, strictly trusted backend Admin SDK writes only (AUD-R1-02)
     match /admin_role_history/{entryId} {
-      function isValidAdminRoleHistory(d) {
-        return d.keys().hasAll([
-            'id', 'action', 'targetUserId', 'targetEmail', 'previousRole',
-            'newRole', 'actorId', 'actorRole', 'reason', 'createdAt'
-          ]) &&
-          d.keys().hasOnly([
-            'id', 'action', 'targetUserId', 'targetEmail', 'previousRole',
-            'newRole', 'actorId', 'actorRole', 'reason', 'createdAt'
-          ]) &&
-          isValidId(d.id) &&
-          d.action in ['ASSIGNED', 'REVOKED'] &&
-          isValidId(d.targetUserId) &&
-          d.targetEmail is string && d.targetEmail.size() >= 3 && d.targetEmail.size() <= 200 &&
-          d.previousRole in ['NONE', 'SUPER_ADMIN', 'ADMIN', 'PROFILE_REVIEW_ADMIN'] &&
-          d.newRole in ['NONE', 'SUPER_ADMIN', 'ADMIN', 'PROFILE_REVIEW_ADMIN'] &&
-          isValidId(d.actorId) &&
-          d.actorRole == 'SUPER_ADMIN' &&
-          d.reason is string && d.reason.size() >= 3 && d.reason.size() <= 300 &&
-          d.createdAt is timestamp;
-      }
-
       allow get: if isValidId(entryId) && isSuperAdmin();
       allow list: if isSuperAdmin();
-      allow create: if isValidId(entryId) && isSuperAdmin() &&
-        isValidAdminRoleHistory(request.resource.data) &&
-        request.resource.data.id == entryId &&
-        request.resource.data.actorId == request.auth.uid &&
-        request.resource.data.createdAt == request.time;
-      allow update, delete: if false;
+      allow create, update, delete: if false;
     }
 
+    // Profile Review Decisions — authorized reviewers read, strictly trusted backend Admin SDK writes only (AUD-R1-02)
     match /profile_reviews/{reviewId} {
-      function isValidProfileReviewRecord(d) {
-        return d.keys().hasAll([
-            'id', 'profileId', 'profileOwnerId', 'profileType', 'reviewerId',
-            'reviewerRole', 'previousStatus', 'newStatus', 'decisionType',
-            'reviewRound', 'previousVersion', 'newVersion', 'createdAt'
-          ]) &&
-          d.keys().hasOnly([
-            'id', 'profileId', 'profileOwnerId', 'profileType', 'reviewerId',
-            'reviewerRole', 'previousStatus', 'newStatus', 'decisionType',
-            'reason', 'internalNote', 'reviewRound', 'previousVersion',
-            'newVersion', 'createdAt'
-          ]) &&
-          isValidId(d.id) &&
-          isValidId(d.profileId) &&
-          isValidId(d.profileOwnerId) &&
-          d.profileType in ['CUSTOMER', 'PROVIDER'] &&
-          isValidId(d.reviewerId) &&
-          d.reviewerRole in ['SUPER_ADMIN', 'ADMIN', 'PROFILE_REVIEW_ADMIN'] &&
-          d.previousStatus in ['DRAFT', 'PENDING_REVIEW', 'APPROVED', 'REJECTED', 'SUSPENDED'] &&
-          d.newStatus in ['DRAFT', 'PENDING_REVIEW', 'APPROVED', 'REJECTED', 'SUSPENDED'] &&
-          d.decisionType in ['APPROVED', 'REJECTED', 'CHANGES_REQUESTED'] &&
-          (
-            d.decisionType == 'APPROVED' ||
-            ('reason' in d && d.reason is string && d.reason.size() >= 3 && d.reason.size() <= 500)
-          ) &&
-          (!('reason' in d) || (d.reason is string && d.reason.size() <= 500)) &&
-          (!('internalNote' in d) || (d.internalNote is string && d.internalNote.size() <= 1000)) &&
-          d.reviewRound is int && d.reviewRound >= 1 && d.reviewRound <= 1000 &&
-          d.previousVersion is int && d.previousVersion >= 1 &&
-          d.newVersion is int && d.newVersion == d.previousVersion + 1 &&
-          d.createdAt is timestamp;
-      }
-
       allow get: if isValidId(reviewId) && canReviewProfiles();
       allow list: if canReviewProfiles();
-      allow create: if isValidId(reviewId) && canReviewProfiles() &&
-        isValidProfileReviewRecord(request.resource.data) &&
-        request.resource.data.id == reviewId &&
-        request.resource.data.reviewerId == request.auth.uid &&
-        request.resource.data.createdAt == request.time &&
-        (
-          (isProfileReviewAdmin() && request.resource.data.reviewerRole == 'PROFILE_REVIEW_ADMIN') ||
-          (isFullAdmin() && request.resource.data.reviewerRole in ['ADMIN', 'SUPER_ADMIN'])
-        );
-      allow update, delete: if false;
+      allow create, update, delete: if false;
     }
 
+    // Internal Profile Review Notes — authorized reviewers read, strictly trusted backend Admin SDK writes only (AUD-R1-02)
     match /profile_review_notes/{noteId} {
-      function isValidProfileReviewNote(d) {
-        return d.keys().hasAll([
-            'id', 'profileId', 'profileOwnerId', 'profileType',
-            'reviewerId', 'reviewerRole', 'note', 'createdAt'
-          ]) &&
-          d.keys().hasOnly([
-            'id', 'profileId', 'profileOwnerId', 'profileType',
-            'reviewerId', 'reviewerRole', 'note', 'createdAt'
-          ]) &&
-          isValidId(d.id) &&
-          isValidId(d.profileId) &&
-          isValidId(d.profileOwnerId) &&
-          d.profileType in ['CUSTOMER', 'PROVIDER'] &&
-          isValidId(d.reviewerId) &&
-          d.reviewerRole in ['SUPER_ADMIN', 'ADMIN', 'PROFILE_REVIEW_ADMIN'] &&
-          d.note is string && d.note.size() >= 3 && d.note.size() <= 1000 &&
-          d.createdAt is timestamp;
-      }
-
       // Strictly internal — NEVER readable by regular customers or providers
       allow get: if isValidId(noteId) && canReviewProfiles();
       allow list: if canReviewProfiles();
-      allow create: if isValidId(noteId) && canReviewProfiles() &&
-        isValidProfileReviewNote(request.resource.data) &&
-        request.resource.data.id == noteId &&
-        request.resource.data.reviewerId == request.auth.uid &&
-        request.resource.data.createdAt == request.time &&
-        (
-          (isProfileReviewAdmin() && request.resource.data.reviewerRole == 'PROFILE_REVIEW_ADMIN') ||
-          (isFullAdmin() && request.resource.data.reviewerRole in ['ADMIN', 'SUPER_ADMIN'])
-        );
-      allow update, delete: if false;
+      allow create, update, delete: if false;
     }
 
+    // User Profiles — owner/reviewers read; all writes go through trusted backend Admin SDK APIs (/api/me/*, /api/admin/*) (AUD-R1-02)
     match /users/{userId} {
-      function isValidUserProfile(d) {
-        return d.keys().hasAll(['uid', 'displayName', 'role', 'accountStatus', 'createdAt', 'updatedAt']) &&
-          d.keys().hasOnly([
-            'uid', 'displayName', 'role', 'accountStatus', 'kycStatus',
-            'profileReviewStatus', 'kycRejectionReason', 'reviewRound', 'reviewVersion',
-            'providerType', 'activityType', 'isAvailable', 'customMatchRadiusMeters',
-            'lat', 'lng', 'geohash5', 'geohash6',
-            'createdAt', 'updatedAt'
-          ]) &&
-          isValidId(d.uid) &&
-          d.displayName is string && d.displayName.size() >= 2 && d.displayName.size() <= 120 &&
-          d.role in ['CUSTOMER', 'PROVIDER', 'ADMIN'] &&
-          d.accountStatus in ['ACTIVE', 'SUSPENDED', 'PENDING_DELETION', 'DELETION_PROCESSING', 'DELETION_BLOCKED', 'DELETED'] &&
-          (!('kycStatus' in d) || d.kycStatus in ['DRAFT', 'PENDING_REVIEW', 'APPROVED', 'REJECTED', 'SUSPENDED']) &&
-          (!('profileReviewStatus' in d) || d.profileReviewStatus in ['DRAFT', 'PENDING_REVIEW', 'APPROVED', 'REJECTED', 'SUSPENDED']) &&
-          (!('kycRejectionReason' in d) || (d.kycRejectionReason is string && d.kycRejectionReason.size() <= 500)) &&
-          (!('reviewRound' in d) || (d.reviewRound is int && d.reviewRound >= 1 && d.reviewRound <= 1000)) &&
-          (!('reviewVersion' in d) || (d.reviewVersion is int && d.reviewVersion >= 1 && d.reviewVersion <= 1000000)) &&
-          (!('providerType' in d) || d.providerType in ['CRAFTSMAN', 'SHOP_STORE', 'TRADER_MERCHANT', 'SERVICE_PROVIDER', 'HYBRID']) &&
-          (!('activityType' in d) || d.activityType in ['SERVICES', 'PRODUCTS_AND_GOODS', 'BOTH']) &&
-          (!('isAvailable' in d) || d.isAvailable is bool) &&
-          (!('customMatchRadiusMeters' in d) || (d.customMatchRadiusMeters is number && d.customMatchRadiusMeters >= 300 && d.customMatchRadiusMeters <= 5000)) &&
-          (!('lat' in d) || (d.lat is number && d.lat >= -90 && d.lat <= 90)) &&
-          (!('lng' in d) || (d.lng is number && d.lng >= -180 && d.lng <= 180)) &&
-          (!('geohash5' in d) || (d.geohash5 is string && d.geohash5.matches('^[0-9b-hjkmnp-z]{5}$'))) &&
-          (!('geohash6' in d) || (d.geohash6 is string && d.geohash6.matches('^[0-9b-hjkmnp-z]{6}$'))) &&
-          d.createdAt is timestamp &&
-          d.updatedAt is timestamp;
-      }
-
       allow get: if isValidId(userId) && (isOwner(userId) || canReviewProfiles());
       allow list: if canReviewProfiles();
-      allow create: if isValidId(userId) && isVerified() && isOwner(userId) &&
-        isValidUserProfile(request.resource.data) &&
-        request.resource.data.uid == request.auth.uid &&
-        request.resource.data.role in ['CUSTOMER', 'PROVIDER'] &&
-        request.resource.data.accountStatus == 'ACTIVE' &&
-        (!('kycStatus' in request.resource.data) || request.resource.data.kycStatus in ['DRAFT', 'PENDING_REVIEW']) &&
-        (!('profileReviewStatus' in request.resource.data) || request.resource.data.profileReviewStatus in ['DRAFT', 'PENDING_REVIEW']) &&
-        (!('reviewVersion' in request.resource.data) || request.resource.data.reviewVersion == 1) &&
-        (!('isAvailable' in request.resource.data) || request.resource.data.isAvailable == false) &&
-        request.resource.data.createdAt == request.time &&
-        request.resource.data.updatedAt == request.time;
-      allow update: if isValidId(userId) && isVerified() && isValidUserProfile(request.resource.data) &&
-        request.resource.data.uid == resource.data.uid &&
-        request.resource.data.createdAt == resource.data.createdAt &&
-        request.resource.data.updatedAt == request.time && (
-          isFullAdmin() ||
-          (
-            isProfileReviewAdmin() &&
-            request.resource.data.role == resource.data.role &&
-            request.resource.data.accountStatus == resource.data.accountStatus &&
-            (!('kycStatus' in request.resource.data) || request.resource.data.kycStatus in ['PENDING_REVIEW', 'APPROVED', 'REJECTED']) &&
-            (!('profileReviewStatus' in request.resource.data) || request.resource.data.profileReviewStatus in ['PENDING_REVIEW', 'APPROVED', 'REJECTED']) &&
-            'reviewVersion' in request.resource.data &&
-            (
-              (!('reviewVersion' in resource.data) && request.resource.data.reviewVersion == 2) ||
-              ('reviewVersion' in resource.data && request.resource.data.reviewVersion == resource.data.reviewVersion + 1)
-            ) &&
-            (!('isAvailable' in request.resource.data) || request.resource.data.isAvailable == false || ('isAvailable' in resource.data && request.resource.data.isAvailable == resource.data.isAvailable)) &&
-            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-              'kycStatus', 'profileReviewStatus', 'kycRejectionReason', 'reviewRound', 'reviewVersion', 'isAvailable', 'updatedAt'
-            ])
-          ) ||
-          (
-            isOwner(userId) &&
-            resource.data.accountStatus == 'ACTIVE' &&
-            request.resource.data.role == resource.data.role &&
-            request.resource.data.accountStatus == resource.data.accountStatus &&
-            (!('isAvailable' in request.resource.data) || request.resource.data.isAvailable == false || (resource.data.kycStatus == 'APPROVED' && resource.data.accountStatus == 'ACTIVE')) &&
-            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-              'displayName', 'isAvailable', 'customMatchRadiusMeters', 'updatedAt'
-            ])
-          )
-        );
-      allow delete: if false;
+      allow create, update, delete: if false;
 
-      // Isolated PII Subcollection (read-only for Profile Review Admins; write owner or Full Admin)
+      // Isolated PII Subcollection — owner/reviewers get only; strictly trusted backend Admin SDK writes only (AUD-R1-08)
       match /private/{docId} {
-        function isValidOwnedMediaPath(val, allowedCategoryRegex) {
-          return val is string &&
-            val.size() >= 12 &&
-            val.size() <= 320 &&
-            val.matches('^users/' + userId + '/' + allowedCategoryRegex + '/[a-zA-Z0-9_\\-]{1,120}\\.(jpg|jpeg|png|webp|JPG|JPEG|PNG|WEBP)$');
-        }
-
-        function isValidUserPrivateInfo(d) {
-          return d.keys().hasAll(['uid', 'updatedAt']) &&
-            d.keys().hasOnly([
-              'uid', 'email', 'phone', 'baseAddress', 'defaultAddress',
-              'nationalIdFrontUrl', 'nationalIdBackUrl',
-              'storefrontPhotoUrl', 'profilePhotoUrl', 'verificationDocUrl',
-              'suspensionReasonVisible', 'suspensionNoteInternal',
-              'updatedAt'
-            ]) &&
-            isValidId(d.uid) &&
-            (!('email' in d) || (d.email is string && d.email.size() <= 200)) &&
-            (!('phone' in d) || (d.phone is string && d.phone.size() <= 32)) &&
-            (!('baseAddress' in d) || (d.baseAddress is string && d.baseAddress.size() <= 300)) &&
-            (!('defaultAddress' in d) || (d.defaultAddress is string && d.defaultAddress.size() <= 300)) &&
-            (!('nationalIdFrontUrl' in d) || isValidOwnedMediaPath(d.nationalIdFrontUrl, 'kyc')) &&
-            (!('nationalIdBackUrl' in d) || isValidOwnedMediaPath(d.nationalIdBackUrl, 'kyc')) &&
-            (!('storefrontPhotoUrl' in d) || isValidOwnedMediaPath(d.storefrontPhotoUrl, 'storefront')) &&
-            (!('profilePhotoUrl' in d) || isValidOwnedMediaPath(d.profilePhotoUrl, 'profile')) &&
-            (!('verificationDocUrl' in d) || isValidOwnedMediaPath(d.verificationDocUrl, '(kyc|profile)')) &&
-            (!('suspensionReasonVisible' in d) || d.suspensionReasonVisible == null || (d.suspensionReasonVisible is string && d.suspensionReasonVisible.size() <= 300)) &&
-            (!('suspensionNoteInternal' in d) || d.suspensionNoteInternal == null || (d.suspensionNoteInternal is string && d.suspensionNoteInternal.size() <= 500)) &&
-            d.updatedAt is timestamp;
-        }
-
         allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || canReviewProfiles());
         allow list: if false;
-        allow create: if isValidId(userId) && isValidId(docId) && isVerified() &&
-          (
-            (isOwner(userId) && isActiveAccount() &&
-              !('suspensionReasonVisible' in request.resource.data) &&
-              !('suspensionNoteInternal' in request.resource.data) &&
-              !('nationalIdFrontUrl' in request.resource.data) &&
-              !('nationalIdBackUrl' in request.resource.data) &&
-              !('storefrontPhotoUrl' in request.resource.data) &&
-              !('verificationDocUrl' in request.resource.data)) ||
-            isFullAdmin()
-          ) &&
-          isValidUserPrivateInfo(request.resource.data) &&
-          request.resource.data.uid == userId &&
-          request.resource.data.updatedAt == request.time;
-        allow update: if isValidId(userId) && isValidId(docId) && isVerified() &&
-          isValidUserPrivateInfo(request.resource.data) &&
-          request.resource.data.uid == resource.data.uid &&
-          request.resource.data.updatedAt == request.time &&
-          (
-            (isOwner(userId) && isActiveAccount() &&
-              request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-                'email', 'phone', 'baseAddress', 'defaultAddress',
-                'profilePhotoUrl',
-                'updatedAt'
-              ])) ||
-            (isFullAdmin() &&
-              request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-                'email', 'phone', 'baseAddress', 'defaultAddress',
-                'nationalIdFrontUrl', 'nationalIdBackUrl',
-                'storefrontPhotoUrl', 'profilePhotoUrl', 'verificationDocUrl',
-                'suspensionReasonVisible', 'suspensionNoteInternal',
-                'updatedAt'
-              ]))
-          );
-        allow delete: if false;
+        allow create, update, delete: if false;
       }
 
       // Distributed Counter Shards (strictly trusted backend Admin SDK writes only)
@@ -421,7 +153,8 @@ service cloud.firestore {
           d.keys().hasOnly([
             'id', 'customerId', 'craftId', 'activityType', 'regionId',
             'lat', 'lng', 'geohash5', 'geohash6',
-            'title', 'description', 'budgetText', 'status', 'customerGrossFee',
+            'title', 'description', 'budgetText', 'deliveryFeeEgp', 'purchaseCashTier',
+            'status', 'customerGrossFee',
             'providerGrossFee', 'openWindowMinutes', 'expiresAt',
             'reservationReconciliationRequired', 'createdAt', 'updatedAt'
           ]) &&
@@ -437,6 +170,8 @@ service cloud.firestore {
           d.title is string && d.title.size() >= 3 && d.title.size() <= 140 &&
           d.description is string && d.description.size() >= 5 && d.description.size() <= 1500 &&
           (!('budgetText' in d) || (d.budgetText is string && d.budgetText.size() <= 80)) &&
+          (!('deliveryFeeEgp' in d) || (d.deliveryFeeEgp is number && d.deliveryFeeEgp >= 1 && d.deliveryFeeEgp <= 5000)) &&
+          (!('purchaseCashTier' in d) || d.purchaseCashTier in ['UNDER_100', '100_TO_250', '250_TO_500', 'OVER_500']) &&
           d.status in ['DRAFT', 'OPEN', 'MATCHED', 'EXPIRED'] &&
           d.customerGrossFee is number && d.customerGrossFee >= 0 && d.customerGrossFee <= 10000 &&
           d.providerGrossFee is number && d.providerGrossFee >= 0 && d.providerGrossFee <= 10000 &&
@@ -492,7 +227,7 @@ service cloud.firestore {
             request.resource.data.providerGrossFee == resource.data.providerGrossFee &&
             request.resource.data.openWindowMinutes == resource.data.openWindowMinutes &&
             request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-              'title', 'description', 'budgetText',
+              'title', 'description', 'budgetText', 'deliveryFeeEgp', 'purchaseCashTier',
               'lat', 'lng', 'geohash5', 'geohash6', 'updatedAt'
             ])
           )
@@ -638,48 +373,24 @@ service cloud.firestore {
     }
 
     // Platform commercial settings — signed-in read, strictly trusted backend Admin SDK writes only
+    // Includes `platform_settings/global`, `platform_settings/walking_delivery`,
+    // `platform_settings/payment_config`, and `platform_settings/category_tombstones`.
+    // Writes are strictly server-only via Admin SDK.
     match /platform_settings/{settingId} {
       allow get: if isValidId(settingId) && isSignedIn();
       allow list: if false;
       allow create, update, delete: if false;
     }
 
+    // Immutable Audit Logs — scoped admin read, strictly trusted backend Admin SDK writes only (AUD-R1-02)
     match /audit_logs/{logId} {
-      function isValidAuditLog(d) {
-        return d.keys().hasAll(['id', 'actorId', 'action', 'targetType', 'targetId', 'summary', 'createdAt']) &&
-          d.keys().hasOnly(['id', 'actorId', 'action', 'targetType', 'targetId', 'summary', 'createdAt']) &&
-          isValidId(d.id) &&
-          isValidId(d.actorId) &&
-          d.action is string && d.action.size() >= 2 && d.action.size() <= 80 &&
-          d.targetType is string && d.targetType.size() >= 2 && d.targetType.size() <= 60 &&
-          d.targetId is string && d.targetId.size() >= 1 && d.targetId.size() <= 128 &&
-          d.summary is string && d.summary.size() >= 2 && d.summary.size() <= 400 &&
-          d.createdAt is timestamp;
-      }
-
       allow get: if isValidId(logId) && (
         isFullAdmin() ||
         (isProfileReviewAdmin() && resource.data.targetType in ['CUSTOMER', 'PROVIDER', 'PROFILE_REVIEW'])
       );
       allow list: if isFullAdmin() ||
         (isProfileReviewAdmin() && resource.data.targetType in ['CUSTOMER', 'PROVIDER', 'PROFILE_REVIEW']);
-      allow create: if isValidId(logId) && isValidAuditLog(request.resource.data) &&
-        request.resource.data.id == logId &&
-        request.resource.data.actorId == request.auth.uid &&
-        request.resource.data.createdAt == request.time && (
-          isFullAdmin() ||
-          (
-            isProfileReviewAdmin() &&
-            request.resource.data.action in [
-              'PROFILE_REVIEW_APPROVED',
-              'PROFILE_REVIEW_REJECTED',
-              'PROFILE_REVIEW_CHANGES_REQUESTED',
-              'PROFILE_REVIEW_NOTE_ADDED'
-            ] &&
-            request.resource.data.targetType in ['CUSTOMER', 'PROVIDER', 'PROFILE_REVIEW']
-          )
-        );
-      allow update, delete: if false;
+      allow create, update, delete: if false;
     }
 
     // Paymob Payment Transactions — owner/full-admin read, strictly trusted backend Admin SDK writes only
@@ -693,6 +404,11 @@ service cloud.firestore {
         isFullAdmin()
       );
       allow create, update, delete: if false;
+    }
+
+    // Global Paymob Transaction Settlement Lock — strictly trusted backend Admin SDK only (AUD-R1-01 / AUD-R1-02)
+    match /paymob_transactions/{txId} {
+      allow read, write: if false;
     }
 
     // Durable Fee Configurations — signed-in read, strictly trusted backend Admin SDK writes only

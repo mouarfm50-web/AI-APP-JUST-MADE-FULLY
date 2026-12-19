@@ -11,6 +11,7 @@ import {
   adminToggleReviewVisibility,
   adminUpdateCategoryConfig,
   adminUpdatePlatformSettings,
+  adminUpdateWalkingDeliverySettings,
   adminUpsertFeeConfig,
   decideReclassificationRequest,
   replyComplaintInState,
@@ -824,6 +825,68 @@ export class ProfileReviewAdminService {
     if (!res.ok) return toServiceFailure(res);
     this.state = res.state;
     return { ok: true, httpStatus: 200, data: { updated: true, settings: res.state.settings } };
+  }
+
+  async getWalkingDeliverySettings(params: {
+    actor: AdminActorIdentity | null | undefined;
+  }): Promise<AdminServiceResult<{ settings: unknown }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.getWalkingDeliverySettings({ actor: params.actor });
+    }
+
+    const authz = await this.authorize(params.actor, 'settings:manage');
+    if (!authz.ok) return authz;
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: { settings: this.state.walkingDeliverySettings },
+    };
+  }
+
+  async updateWalkingDeliverySettings(params: {
+    actor: AdminActorIdentity | null | undefined;
+    patch?: Record<string, unknown>;
+    nowIso?: string;
+  }): Promise<AdminServiceResult<{ updated: boolean; settings: unknown }>> {
+    if (this.adminOps) {
+      if (!params.actor) {
+        return {
+          ok: false,
+          httpStatus: 401,
+          code: 'UNAUTHENTICATED',
+          messageEn: 'Authentication is required.',
+          messageAr: 'يجب تسجيل الدخول.',
+        };
+      }
+      return this.adminOps.updateWalkingDeliverySettings({
+        actor: params.actor,
+        patch: params.patch,
+        nowIso: params.nowIso,
+      });
+    }
+
+    const authz = await this.authorize(params.actor, 'settings:manage');
+    if (!authz.ok) return authz;
+    const res = adminUpdateWalkingDeliverySettings(this.state, {
+      ...(params.patch ?? {}),
+      nowIso: params.nowIso,
+    });
+    if (!res.ok) return toServiceFailure(res);
+    this.state = res.state;
+    return {
+      ok: true,
+      httpStatus: 200,
+      data: { updated: true, settings: res.state.walkingDeliverySettings },
+    };
   }
 
   async getPaymentConfig(params: {
@@ -2831,6 +2894,47 @@ export function createAdminRouter(
             typeof body.defaultCommercialFeeEgp === 'number'
               ? body.defaultCommercialFeeEgp
               : undefined,
+        })
+      );
+    })
+  );
+
+  router.get(
+    '/walking-delivery-settings',
+    requirePermission('settings:manage'),
+    asyncRoute(async (req, res) => {
+      sendResult(
+        res,
+        await service.getWalkingDeliverySettings({ actor: req.resolvedActor })
+      );
+    })
+  );
+
+  router.post(
+    '/walking-delivery-settings',
+    requirePermission('settings:manage'),
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      sendResult(
+        res,
+        await service.updateWalkingDeliverySettings({
+          actor: req.resolvedActor,
+          patch: body,
+        })
+      );
+    })
+  );
+
+  router.patch(
+    '/walking-delivery-settings',
+    requirePermission('settings:manage'),
+    asyncRoute(async (req, res) => {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      sendResult(
+        res,
+        await service.updateWalkingDeliverySettings({
+          actor: req.resolvedActor,
+          patch: body,
         })
       );
     })

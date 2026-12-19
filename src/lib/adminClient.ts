@@ -31,7 +31,9 @@ import type {
   ProviderType,
   ServiceCategory,
   UserRole,
+  WalkingDeliverySettings,
 } from '../domain/types';
+import type { WalkingDeliverySettingsPatch } from '../domain/walkingDelivery';
 import {
   isJsonContentType,
   isPersistenceUnavailableResponse,
@@ -417,6 +419,26 @@ export function updatePlatformSettingsViaServer(
   localDevActor?: AdminActorIdentity
 ): Promise<AdminApiResult<{ settings?: Record<string, unknown> }>> {
   return requestAdminJson('/settings', {
+    method: 'POST',
+    localDevActor,
+    body: payload,
+  });
+}
+
+export function fetchWalkingDeliverySettingsFromServer(
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ settings: WalkingDeliverySettings }>> {
+  return requestAdminJson('/walking-delivery-settings', {
+    method: 'GET',
+    localDevActor,
+  });
+}
+
+export function updateWalkingDeliverySettingsViaServer(
+  payload: WalkingDeliverySettingsPatch,
+  localDevActor?: AdminActorIdentity
+): Promise<AdminApiResult<{ updated: boolean; settings: WalkingDeliverySettings }>> {
+  return requestAdminJson('/walking-delivery-settings', {
     method: 'POST',
     localDevActor,
     body: payload,
