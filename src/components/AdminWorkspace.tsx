@@ -42,18 +42,22 @@ import type {
 } from '../domain/types';
 import type { AdminActorIdentity } from '../domain/profileReview';
 import {
+  complaintStatusChipClass,
   formatDateTime,
   formatEgp,
   labelAccountStatus,
   labelActivityType,
+  labelAuditAction,
   labelCategoryRequestType,
   labelComplaintCategory,
   labelComplaintStatus,
   labelCorrectionField,
   labelFeeScope,
   labelKycStatus,
+  labelLedgerType,
   labelPromoStatus,
   labelProviderType,
+  labelShortfallStatus,
   labelUserRole,
   labelWorkflowStatus,
   statusColorClass,
@@ -684,7 +688,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
               action: l.action,
               targetType: l.targetType,
               targetId: l.targetId,
-              summaryAr: l.summary,
+              summaryAr: '',
               summaryEn: l.summary,
               createdAt: l.createdAt,
             }))
@@ -957,11 +961,12 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
     return activeAuditLogsList.filter(
       (log) =>
         log.action.toLowerCase().includes(q) ||
+        labelAuditAction(log.action, locale).toLowerCase().includes(q) ||
         log.summaryEn.toLowerCase().includes(q) ||
         log.summaryAr.toLowerCase().includes(q) ||
         log.targetId.toLowerCase().includes(q)
     );
-  }, [activeAuditLogsList, auditQuery]);
+  }, [activeAuditLogsList, auditQuery, locale]);
 
   const visibleAudit = useMemo(
     () => filteredAudit.slice(0, auditPageSize),
@@ -1179,8 +1184,8 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
       onNotify?.(
         'success',
         isAr
-          ? `تم تسجيل القيد المالي (${ledgerEntryType}) بنجاح.`
-          : `Ledger entry (${ledgerEntryType}) recorded successfully.`
+          ? `تم تسجيل القيد المالي (${labelLedgerType(ledgerEntryType, locale)}) بنجاح.`
+          : `Ledger entry (${labelLedgerType(ledgerEntryType, locale)}) recorded successfully.`
       );
       await refreshCloudAdminData('ops');
     } finally {
@@ -1459,7 +1464,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div
           data-testid="admin-subnav"
-          className="flex flex-wrap items-center gap-1 p-1 bg-stone-200/70 rounded-lg w-fit max-w-full"
+          className="flex flex-nowrap sm:flex-wrap items-center gap-1 p-1.5 bg-stone-200/70 rounded-lg w-fit max-w-full overflow-x-auto"
         >
           {visibleTabs.map((tab) => {
             const openComplaintsCount =
@@ -1476,7 +1481,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                 type="button"
                 data-testid={`admin-tab-${tab.id}`}
                 onClick={() => onTabChange(tab.id)}
-                className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap inline-flex items-center gap-1.5 ${
+                className={`shrink-0 min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap inline-flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E]/40 ${
                   effectiveTab === tab.id
                     ? 'bg-white text-[#14171A] shadow-xs'
                     : 'text-stone-600 hover:text-[#14171A]'
@@ -3630,8 +3635,22 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                     {isAr ? 'إعدادات بوابة الدفع Paymob' : 'Paymob Payment Gateway Config'}
                   </h3>
                   {cloudPaymentConfig && (
-                    <span className="text-[11px] font-mono-num text-stone-500">
-                      {cloudPaymentConfig.cardEnabled ? 'CARD' : 'NO-CARD'} · {cloudPaymentConfig.walletEnabled ? 'WALLET' : 'NO-WALLET'}
+                    <span className="text-[11px] font-medium text-stone-500">
+                      {cloudPaymentConfig.cardEnabled
+                        ? isAr
+                          ? 'البطاقات مفعّلة'
+                          : 'Card Enabled'
+                        : isAr
+                          ? 'البطاقات معطلة'
+                          : 'Card Disabled'}{' '}
+                      ·{' '}
+                      {cloudPaymentConfig.walletEnabled
+                        ? isAr
+                          ? 'المحافظ مفعّلة'
+                          : 'Wallets Enabled'
+                        : isAr
+                          ? 'المحافظ معطلة'
+                          : 'Wallets Disabled'}
                     </span>
                   )}
                 </div>
@@ -3725,7 +3744,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                             <strong className="font-mono-num text-[#B91C1C]">
                               {formatEgp(sf.outstandingAmountEgp, locale)}
                             </strong>{' '}
-                            · {sf.status}
+                            · {labelShortfallStatus(sf.status, locale)}
                           </p>
                         </div>
                         {sf.status !== 'RECOVERED' ? (
@@ -4089,7 +4108,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex flex-wrap items-center gap-1.5">
                               <span
-                                className={`px-2 py-0.5 text-[11px] font-bold rounded-md border border-stone-200 bg-stone-50 ${statusColorClass(
+                                className={`px-2 py-0.5 text-[11px] font-bold rounded-md border ${complaintStatusChipClass(
                                   cmp.status
                                 )}`}
                               >
@@ -4118,7 +4137,9 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                               <strong className="text-[#14171A]">{cmp.userName || cmp.uid}</strong>
                             </span>
                             {cmp.userPhone && (
-                              <span className="font-mono-num">{cmp.userPhone}</span>
+                              <span dir="ltr" className="font-mono-num">
+                                {cmp.userPhone}
+                              </span>
                             )}
                             {cmp.relatedJobSummary && (
                               <span className="text-[#0F766E] font-medium">
@@ -4278,22 +4299,38 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-stone-100">
-                {visibleAudit.map((entry) => (
-                  <tr key={entry.id} className="hover:bg-stone-50/60">
-                    <td className="py-2.5 px-4 font-mono-num font-semibold text-[#14171A] whitespace-nowrap">
-                      {entry.action}
-                    </td>
-                    <td className="py-2.5 px-4 text-stone-700">
-                      {isAr ? entry.summaryAr : entry.summaryEn}
-                    </td>
-                    <td className="py-2.5 px-4 font-mono-num text-stone-500 whitespace-nowrap">
-                      {entry.targetId}
-                    </td>
-                    <td className="py-2.5 px-4 font-mono-num text-stone-500 text-end whitespace-nowrap">
-                      {formatDateTime(entry.createdAt, locale)}
-                    </td>
-                  </tr>
-                ))}
+                {visibleAudit.map((entry) => {
+                  const hasArabicSummary = Boolean(entry.summaryAr && entry.summaryAr.trim());
+                  return (
+                    <tr key={entry.id} className="hover:bg-stone-50/60">
+                      <td
+                        className="py-2.5 px-4 font-semibold text-[#14171A] whitespace-nowrap"
+                        title={entry.action}
+                      >
+                        {labelAuditAction(entry.action, locale)}
+                      </td>
+                      <td className="py-2.5 px-4 text-stone-700">
+                        {isAr ? (
+                          hasArabicSummary ? (
+                            entry.summaryAr
+                          ) : (
+                            <span dir="ltr" className="inline-block text-start">
+                              {entry.summaryEn}
+                            </span>
+                          )
+                        ) : (
+                          entry.summaryEn
+                        )}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono-num text-stone-500 whitespace-nowrap">
+                        {entry.targetId}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono-num text-stone-500 text-end whitespace-nowrap">
+                        {formatDateTime(entry.createdAt, locale)}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -4713,9 +4750,9 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
           role="dialog"
           aria-modal="true"
           data-testid="category-reference-conflict-modal"
-          className="fixed inset-0 z-50 bg-stone-900/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-stone-900/50 backdrop-blur-[1px] flex items-center justify-center p-4 overscroll-contain"
         >
-          <div className="bg-white border border-stone-200 rounded-xl shadow-xl max-w-md w-full p-5 space-y-4">
+          <div className="bg-white border border-stone-200 rounded-xl shadow-xl max-w-md w-full max-h-[90dvh] overflow-y-auto overscroll-contain p-5 space-y-4">
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h3 className="text-base font-bold text-[#14171A]">

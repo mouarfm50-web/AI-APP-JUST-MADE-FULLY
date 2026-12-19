@@ -791,12 +791,12 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
       {showUnifiedQueues && (
         <div
           data-testid="unified-review-tabs"
-          className="flex flex-wrap items-center gap-1 p-1 bg-stone-200/70 rounded-lg w-fit max-w-full"
+          className="flex flex-nowrap sm:flex-wrap items-center gap-1 p-1.5 bg-stone-200/70 rounded-lg w-fit max-w-full overflow-x-auto"
         >
           <button
             type="button"
             onClick={() => setQueueSection('ALL')}
-            className={`min-h-[34px] px-3 py-1 text-xs font-semibold rounded-md whitespace-nowrap ${
+            className={`shrink-0 min-h-[34px] px-3 py-1 text-xs font-semibold rounded-md whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E]/40 ${
               queueSection === 'ALL'
                 ? 'bg-white text-[#14171A] shadow-xs'
                 : 'text-stone-600 hover:text-[#14171A]'
@@ -808,7 +808,7 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
           <button
             type="button"
             onClick={() => setQueueSection('KYC')}
-            className={`min-h-[34px] px-3 py-1 text-xs font-semibold rounded-md whitespace-nowrap ${
+            className={`shrink-0 min-h-[34px] px-3 py-1 text-xs font-semibold rounded-md whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E]/40 ${
               queueSection === 'KYC'
                 ? 'bg-white text-[#14171A] shadow-xs'
                 : 'text-stone-600 hover:text-[#14171A]'
@@ -820,7 +820,7 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
           <button
             type="button"
             onClick={() => setQueueSection('CATEGORIES')}
-            className={`min-h-[34px] px-3 py-1 text-xs font-semibold rounded-md whitespace-nowrap ${
+            className={`shrink-0 min-h-[34px] px-3 py-1 text-xs font-semibold rounded-md whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E]/40 ${
               queueSection === 'CATEGORIES'
                 ? 'bg-white text-[#14171A] shadow-xs'
                 : 'text-stone-600 hover:text-[#14171A]'
@@ -832,7 +832,7 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
           <button
             type="button"
             onClick={() => setQueueSection('RECLASS')}
-            className={`min-h-[34px] px-3 py-1 text-xs font-semibold rounded-md whitespace-nowrap ${
+            className={`shrink-0 min-h-[34px] px-3 py-1 text-xs font-semibold rounded-md whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E]/40 ${
               queueSection === 'RECLASS'
                 ? 'bg-white text-[#14171A] shadow-xs'
                 : 'text-stone-600 hover:text-[#14171A]'

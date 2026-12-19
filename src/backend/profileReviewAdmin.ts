@@ -131,6 +131,11 @@ export interface ProfileReviewAdminServiceOptions {
   persistence?: ProfileReviewPersistenceBackend;
   adminOps?: FirestoreAdminOperationsBackend;
   founderOwnership?: FirestoreFounderOwnershipService;
+  /**
+   * When true (production/staging runtimes), strictly forbids silently falling back to an
+   * in-memory demo MarketplaceState if a durable Firestore persistence adapter is absent.
+   */
+  requirePersistence?: boolean;
 }
 
 function mapEngineErrorToHttpStatus(code: string): number {
@@ -189,7 +194,8 @@ function isServiceOptions(
       ('persistence' in input ||
         'adminOps' in input ||
         'founderOwnership' in input ||
-        'initialState' in input) &&
+        'initialState' in input ||
+        'requirePersistence' in input) &&
       !('customers' in input)
   );
 }
@@ -221,6 +227,11 @@ export class ProfileReviewAdminService {
 
   constructor(input?: MarketplaceState | ProfileReviewAdminServiceOptions) {
     if (isServiceOptions(input)) {
+      if (input.requirePersistence && !input.persistence) {
+        throw new Error(
+          'ADMIN_PERSISTENCE_REQUIRED: ProfileReviewAdminService cannot initialize with an in-memory fallback store when durable Firestore persistence is required.'
+        );
+      }
       this.state = input.initialState ?? createInitialMarketplaceState();
       this.persistence = input.persistence;
       this.adminOps =

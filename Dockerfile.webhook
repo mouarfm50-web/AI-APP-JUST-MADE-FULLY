@@ -13,8 +13,12 @@ FROM node:22-slim AS runtime
 WORKDIR /app
 
 # Minimal production dependencies needed for webhook-only Express server + Cloud Run ADC Firestore
-COPY package.json package-lock.json ./
-RUN npm ci --omit=dev --no-audit --no-fund \
+COPY package.json package-lock.json* ./
+RUN if [ -f package-lock.json ]; then \
+      npm ci --omit=dev --no-audit --no-fund; \
+    else \
+      npm install --omit=dev --no-audit --no-fund; \
+    fi \
   && npm cache clean --force
 
 # Copy ONLY backend server, Paymob adapter/service, contention retry helper, and Firebase target metadata (never frontend bundle or .env)

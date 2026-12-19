@@ -98,6 +98,10 @@ import {
 import { backfillGeohashesInState, computeGeoFields } from './domain/geohash';
 import { marketplaceListenerManager } from './lib/realtimeStore';
 import { labelAdminRole, labelKycStatus } from './i18n/translations';
+import {
+  mergeOpenJobsIntoList,
+  shouldApplyOpenJobsPollResult,
+} from './lib/openJobsSync';
 import { fetchPaymobPaymentStatus } from './lib/paymobClient';
 import {
   acceptJobViaServer,
@@ -321,6 +325,8 @@ export default function App() {
   const activeAuthUidRef = useRef<string | null>(null);
   const firebaseUserRef = useRef<User | null>(null);
   const cloudSyncSeqRef = useRef<number>(0);
+  const openJobsPollSeqRef = useRef<number>(0);
+  const bootstrappedSessionRef = useRef<string | null>(null);
   const serverAuthRoleResolvedRef = useRef<string | null>(null);
   const hadAuthenticatedUserRef = useRef<boolean>(false);
   const sessionRefs = useMemo(
@@ -460,14 +466,20 @@ export default function App() {
         syncSeq === cloudSyncSeqRef.current;
 
       try {
-        const bootstrapRes = await bootstrapMeViaServer(user.displayName ?? undefined);
-        if (!isSyncStillValid()) return;
-        if (!bootstrapRes.ok && bootstrapRes.code === 'ACCOUNT_DELETED') {
-          setDeletedAccountNotice(true);
-          setCloudAccount(null);
-          setIsCloudAdmin(false);
-          setCloudAdminRole(null);
-          return;
+        const sessionKey = `${expectedUid}:${sessionGen}`;
+        if (bootstrappedSessionRef.current !== sessionKey) {
+          const bootstrapRes = await bootstrapMeViaServer(user.displayName ?? undefined);
+          if (!isSyncStillValid()) return;
+          if (!bootstrapRes.ok && bootstrapRes.code === 'ACCOUNT_DELETED') {
+            setDeletedAccountNotice(true);
+            setCloudAccount(null);
+            setIsCloudAdmin(false);
+            setCloudAdminRole(null);
+            return;
+          }
+          if (bootstrapRes.ok) {
+            bootstrappedSessionRef.current = sessionKey;
+          }
         }
         const meRes = await fetchMeStateFromServer();
         if (!isSyncStillValid()) return;
@@ -1523,6 +1535,8 @@ export default function App() {
       if (adminTab === 'kyc') return isAr ? 'مراجعة التوثيق' : 'KYC Review Queue';
       if (adminTab === 'accounts') return isAr ? 'إدارة الحسابات' : 'Account Control';
       if (adminTab === 'fees') return isAr ? 'الفئات والرسوم' : 'Categories & Fees';
+      if (adminTab === 'walking_delivery')
+        return isAr ? 'إعدادات توصيل المشي' : 'Walking Delivery Settings';
       if (adminTab === 'ops') return isAr ? 'الأرصدة والاعتمادات' : 'Credits & Approvals';
       if (adminTab === 'complaints') return isAr ? 'الشكاوى والدعم' : 'Complaints & Support';
       return isAr ? 'سجل التدقيق' : 'Audit Log';
@@ -2771,85 +2785,32 @@ export default function App() {
                 if (!firebaseUser || !firebaseUser.emailVerified) return;
                 const reqSessionGen = authSessionGenRef.current;
                 const reqUid = firebaseUser.uid;
+                const syncSeqAtStart = cloudSyncSeqRef.current;
+                const pollSeqAtStart = ++openJobsPollSeqRef.current;
                 const openRes = await fetchOpenJobsFromServer({
                   limit: 50,
                   lat: liveLocation?.lat,
                   lng: liveLocation?.lng,
                 });
-                if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
-                if (!openRes.ok || !Array.isArray(openRes.jobs)) return;
-                setState((prev) => {
-                  const keptNonOpen = prev.jobs.filter((j) => j.status !== 'OPEN' || j.customerId === reqUid);
-                  const mergedMap = new Map<string, JobRequest>(keptNonOpen.map((j) => [j.id, j]));
-                  for (const rawJob of openRes.jobs) {
-                    const hasExactCoords =
-                      typeof rawJob.lat === 'number' &&
-                      Number.isFinite(rawJob.lat) &&
-                      typeof rawJob.lng === 'number' &&
-                      Number.isFinite(rawJob.lng);
-                    const geo = hasExactCoords
-                      ? computeGeoFields({ lat: rawJob.lat as number, lng: rawJob.lng as number })
-                      : null;
-                    const createdAt =
-                      typeof rawJob.createdAt === 'string' ? rawJob.createdAt : new Date().toISOString();
-                    const expiresAt =
-                      typeof rawJob.expiresAt === 'string' ? rawJob.expiresAt : createdAt;
-                    mergedMap.set(rawJob.id, {
-                      id: rawJob.id,
-                      customerId: typeof rawJob.customerId === 'string' ? rawJob.customerId : '',
-                      craftId: typeof rawJob.craftId === 'string' ? rawJob.craftId : 'cat_plumbing',
-                      activityType:
-                        rawJob.activityType === 'PRODUCTS_AND_GOODS'
-                          ? 'PRODUCTS_AND_GOODS'
-                          : 'SERVICES',
-                      regionId: typeof rawJob.regionId === 'string' ? rawJob.regionId : 'reg_maadi',
-                      location: hasExactCoords
-                        ? { lat: rawJob.lat as number, lng: rawJob.lng as number }
-                        : { lat: 0, lng: 0 },
-                      geohash5:
-                        typeof rawJob.geohash5 === 'string' ? rawJob.geohash5 : geo?.geohash5,
-                      geohash6:
-                        typeof rawJob.geohash6 === 'string' ? rawJob.geohash6 : geo?.geohash6,
-                      coordinatesRedacted: !hasExactCoords,
-                      addressDetails: '',
-                      title: typeof rawJob.title === 'string' ? rawJob.title : '',
-                      description: typeof rawJob.description === 'string' ? rawJob.description : '',
-                      budgetText: typeof rawJob.budgetText === 'string' ? rawJob.budgetText : '',
-                      deliveryFeeEgp:
-                        typeof rawJob.deliveryFeeEgp === 'number' &&
-                        Number.isFinite(rawJob.deliveryFeeEgp)
-                          ? rawJob.deliveryFeeEgp
-                          : null,
-                      purchaseCashTier: isValidPurchaseCashTier(rawJob.purchaseCashTier)
-                        ? rawJob.purchaseCashTier
-                        : null,
-                      approximateDistanceMeters:
-                        typeof rawJob.approximateDistanceMeters === 'number' &&
-                        Number.isFinite(rawJob.approximateDistanceMeters)
-                          ? rawJob.approximateDistanceMeters
-                          : null,
-                      status: 'OPEN',
-                      expiredReason: null,
-                      eligibleProviderCountAtPublish: Number(rawJob.eligibleProviderCountAtPublish ?? 0),
-                      snapshot: {
-                        jobId: rawJob.id,
-                        currency: 'EGP',
-                        customerGrossFeeEgp: Number(rawJob.customerGrossFee ?? 20),
-                        providerGrossFeeEgp: Number(rawJob.providerGrossFee ?? 20),
-                        customerResolverScope: 'GENERAL_DEFAULT',
-                        providerResolverScope: 'GENERAL_DEFAULT',
-                        openWindowMinutes: Number(rawJob.openWindowMinutes ?? 15),
-                        openWindowSource: 'GLOBAL_DEFAULT',
-                        capturedAt: createdAt,
-                      },
-                      publishedAt: createdAt,
-                      expiresAt,
-                      createdAt,
-                      updatedAt: typeof rawJob.updatedAt === 'string' ? rawJob.updatedAt : createdAt,
-                    });
-                  }
-                  return { ...prev, jobs: Array.from(mergedMap.values()) };
-                });
+                const openJobsPayload = openRes.ok ? openRes.jobs : null;
+                if (
+                  !shouldApplyOpenJobsPollResult({
+                    isSessionActive: isSessionActiveFor(sessionRefs, reqSessionGen, reqUid),
+                    syncSeqAtStart,
+                    currentSyncSeq: cloudSyncSeqRef.current,
+                    pollSeqAtStart,
+                    currentPollSeq: openJobsPollSeqRef.current,
+                    ok: openRes.ok,
+                    jobs: openJobsPayload,
+                  }) ||
+                  !openJobsPayload
+                ) {
+                  return;
+                }
+                setState((prev) => ({
+                  ...prev,
+                  jobs: mergeOpenJobsIntoList(prev.jobs, openJobsPayload, reqUid),
+                }));
               }}
               onAcceptJob={async (jobId, liveLocation) => {
                 const runLocalAccept = (): boolean => {

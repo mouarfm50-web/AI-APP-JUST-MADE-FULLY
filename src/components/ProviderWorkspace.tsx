@@ -594,21 +594,26 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
     handleCaptureLiveFeedGps,
   ]);
 
-  // Periodic visibility-gated 30s auto-refresh ONLY while viewing Live Job Feed as an APPROVED, AVAILABLE signed-in provider
+  // Periodic visibility-gated 30s auto-refresh ONLY while viewing Live Job Feed as an APPROVED, AVAILABLE signed-in provider.
+  // Routes to lightweight /api/jobs/open polling (instead of full /api/me/state) to minimize Firestore reads.
   useEffect(() => {
     if (
       activeTab !== 'feed' ||
       !isViewingSignedInProvider ||
       provider.kycStatus !== 'APPROVED' ||
       !provider.isAvailable ||
-      !onRefreshCloudState
+      (!onRefreshOpenJobsWithLiveLocation && !onRefreshCloudState)
     ) {
       return;
     }
     const intervalId = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        const coords = providerServesWalkingDelivery ? liveProviderCoordsRef.current : undefined;
-        void onRefreshCloudState(coords);
+        const coords = providerServesWalkingDelivery ? liveProviderCoordsRef.current : null;
+        if (onRefreshOpenJobsWithLiveLocation) {
+          void onRefreshOpenJobsWithLiveLocation(coords);
+        } else if (onRefreshCloudState) {
+          void onRefreshCloudState(coords ?? undefined);
+        }
       }
     }, 30_000);
     return () => window.clearInterval(intervalId);
@@ -618,6 +623,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
     provider.kycStatus,
     provider.isAvailable,
     providerServesWalkingDelivery,
+    onRefreshOpenJobsWithLiveLocation,
     onRefreshCloudState,
   ]);
 
@@ -1841,7 +1847,8 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
             <span>{isAr ? primaryCat?.nameAr : primaryCat?.nameEn}</span>
             <span aria-hidden="true">·</span>
             <span className="font-mono-num">
-              {isAr ? 'نطاق' : 'Radius'} {provider.customMatchRadiusMeters}m
+              {isAr ? 'نطاق' : 'Radius'} {provider.customMatchRadiusMeters}
+              {isAr ? ' م' : 'm'}
             </span>
             {provider.ratingCount > 0 && (
               <>
@@ -1957,11 +1964,14 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
       </div>
 
       {/* Tabs */}
-      <div className="flex flex-wrap items-center gap-1 p-1 bg-stone-200/70 rounded-lg w-fit max-w-full">
+      <div
+        data-testid="provider-subnav"
+        className="flex flex-nowrap sm:flex-wrap items-center gap-1 p-1.5 bg-stone-200/70 rounded-lg w-fit max-w-full overflow-x-auto"
+      >
         <button
           type="button"
           onClick={() => onTabChange('feed')}
-          className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+          className={`shrink-0 min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E]/40 ${
             activeTab === 'feed'
               ? 'bg-white text-[#14171A] shadow-xs'
               : 'text-stone-600 hover:text-[#14171A]'
@@ -1973,7 +1983,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
         <button
           type="button"
           onClick={() => onTabChange('matches')}
-          className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+          className={`shrink-0 min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E]/40 ${
             activeTab === 'matches'
               ? 'bg-white text-[#14171A] shadow-xs'
               : 'text-stone-600 hover:text-[#14171A]'
@@ -1985,7 +1995,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
         <button
           type="button"
           onClick={() => onTabChange('profile')}
-          className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+          className={`shrink-0 min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E]/40 ${
             activeTab === 'profile'
               ? 'bg-white text-[#14171A] shadow-xs'
               : 'text-stone-600 hover:text-[#14171A]'
@@ -1996,7 +2006,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
         <button
           type="button"
           onClick={() => onTabChange('wallet')}
-          className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+          className={`shrink-0 min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E]/40 ${
             activeTab === 'wallet'
               ? 'bg-white text-[#14171A] shadow-xs'
               : 'text-stone-600 hover:text-[#14171A]'
@@ -2008,7 +2018,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
           type="button"
           data-testid="provider-tab-account"
           onClick={() => onTabChange('account')}
-          className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+          className={`shrink-0 min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E]/40 ${
             activeTab === 'account'
               ? 'bg-white text-[#14171A] shadow-xs'
               : 'text-stone-600 hover:text-[#14171A]'
@@ -2020,7 +2030,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
           type="button"
           data-testid="provider-tab-support"
           onClick={() => onTabChange('support')}
-          className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+          className={`shrink-0 min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E]/40 ${
             activeTab === 'support'
               ? 'bg-white text-[#14171A] shadow-xs'
               : 'text-stone-600 hover:text-[#14171A]'
@@ -2453,12 +2463,15 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
       {activeTab === 'profile' && (
         <div className="space-y-5">
           {/* Sub-Tab Selector */}
-          <div className="flex flex-wrap items-center gap-1.5 p-1 bg-stone-100 border border-stone-200 rounded-lg w-fit max-w-full">
+          <div
+            data-testid="provider-profile-subnav"
+            className="flex flex-nowrap sm:flex-wrap items-center gap-1.5 p-1.5 bg-stone-100 border border-stone-200 rounded-lg w-fit max-w-full overflow-x-auto"
+          >
             <button
               type="button"
               data-testid="provider-subtab-area"
               onClick={() => setProfileSubTab('area')}
-              className={`min-h-[34px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap transition-colors ${
+              className={`shrink-0 min-h-[34px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E]/40 ${
                 profileSubTab === 'area'
                   ? 'bg-white text-[#14171A] shadow-xs'
                   : 'text-stone-600 hover:text-[#14171A]'
@@ -2470,7 +2483,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
               type="button"
               data-testid="provider-subtab-specialties"
               onClick={() => setProfileSubTab('specialties')}
-              className={`min-h-[34px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap transition-colors ${
+              className={`shrink-0 min-h-[34px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E]/40 ${
                 profileSubTab === 'specialties'
                   ? 'bg-white text-[#14171A] shadow-xs'
                   : 'text-stone-600 hover:text-[#14171A]'
@@ -2482,7 +2495,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
               type="button"
               data-testid="provider-subtab-account-type"
               onClick={() => setProfileSubTab('account_type')}
-              className={`min-h-[34px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap transition-colors ${
+              className={`shrink-0 min-h-[34px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E]/40 ${
                 profileSubTab === 'account_type'
                   ? 'bg-white text-[#14171A] shadow-xs'
                   : 'text-stone-600 hover:text-[#14171A]'
@@ -2517,7 +2530,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                       {isAr ? 'نطاق المطابقة المخصص' : 'Custom Match Radius'}
                     </label>
                     <span className="font-mono-num font-bold text-[#0F766E]">
-                      {Math.min(draftRadius, maxProfileRadiusMeters)} m
+                      {Math.min(draftRadius, maxProfileRadiusMeters)} {isAr ? 'م' : 'm'}
                     </span>
                   </div>
                   <input
@@ -2556,9 +2569,15 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                     className="w-full accent-[#0F766E]"
                   />
                   <div className="flex justify-between text-[11px] font-mono-num text-stone-400">
-                    <span>300m</span>
-                    <span>{Math.round((300 + maxProfileRadiusMeters) / 2)}m</span>
-                    <span>{maxProfileRadiusMeters}m</span>
+                    <span>300{isAr ? ' م' : 'm'}</span>
+                    <span>
+                      {Math.round((300 + maxProfileRadiusMeters) / 2)}
+                      {isAr ? ' م' : 'm'}
+                    </span>
+                    <span>
+                      {maxProfileRadiusMeters}
+                      {isAr ? ' م' : 'm'}
+                    </span>
                   </div>
                 </div>
 
@@ -3214,7 +3233,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                   >
                     {isAr
                       ? 'تنبيه: إرسال مستندات جديدة سيعيد حالة التوثيق إلى «قيد المراجعة» ويوقف استقبال الطلبات مؤقتاً لحين موافقة الإدارة.'
-                      : 'Notice: Submitting updated KYC documents resets verification status to PENDING_REVIEW and pauses job availability until Admin re-approves.'}
+                      : 'Notice: Submitting updated KYC documents resets verification status to "Pending Review" and pauses job availability until Admin re-approves.'}
                   </div>
                 )}
 

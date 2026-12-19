@@ -69,24 +69,54 @@ export interface AdminRuntimeSecurityConfig {
 }
 
 /**
+ * Detects whether the backend is running in a genuine hosted production/staging runtime
+ * (never treating local development, unit tests, or AI Studio dev/preview containers as prod).
+ */
+export function isProductionAdminRuntime(
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  const nodeEnv = (env.NODE_ENV ?? 'development').trim().toLowerCase();
+  const appEnv = (env.APP_ENV ?? '').trim().toLowerCase();
+  if (nodeEnv === 'production' || appEnv === 'production' || appEnv === 'staging') {
+    return true;
+  }
+
+  const kService = (env.K_SERVICE ?? '').trim();
+  if (!kService) return false;
+  if (nodeEnv === 'test' || appEnv === 'development' || appEnv === 'preview') {
+    return false;
+  }
+
+  const appUrl = (env.APP_URL ?? '').trim().toLowerCase();
+  if (
+    nodeEnv === 'development' &&
+    (!appUrl || /^https?:\/\/ais-(dev|pre)-[a-z0-9.-]+\.run\.app(?:[:/]|$)/.test(appUrl))
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+/**
  * Resolves the active authentication mode for `/api/admin/*` with strict fail-closed
  * production separation:
- * - `ADMIN_AUTH_MODE=local_dev` is strictly rejected when `NODE_ENV=production`.
- * - When `ADMIN_AUTH_MODE` is unset, `NODE_ENV=production` or
+ * - `ADMIN_AUTH_MODE=local_dev` is strictly rejected in production/staging runtimes.
+ * - When `ADMIN_AUTH_MODE` is unset, production/staging or
  *   `ENABLE_FIRESTORE_PERSISTENCE=true` automatically forces `'firebase'`.
  */
 export function resolveAdminAuthMode(
   env: Record<string, string | undefined> = process.env
 ): AdminAuthMode {
-  const nodeEnv = (env.NODE_ENV ?? 'development').trim().toLowerCase();
+  const isProdRuntime = isProductionAdminRuntime(env);
   const explicit = (env.ADMIN_AUTH_MODE ?? '').trim().toLowerCase();
   const persistenceEnabled =
     (env.ENABLE_FIRESTORE_PERSISTENCE ?? 'false').trim().toLowerCase() === 'true';
 
   if (explicit === 'local_dev') {
-    if (nodeEnv === 'production') {
+    if (isProdRuntime) {
       throw new Error(
-        'INSECURE_AUTH_CONFIG: ADMIN_AUTH_MODE=local_dev is forbidden when NODE_ENV=production. Use ADMIN_AUTH_MODE=firebase.'
+        'INSECURE_AUTH_CONFIG: ADMIN_AUTH_MODE=local_dev is forbidden in production/staging runtimes. Use ADMIN_AUTH_MODE=firebase.'
       );
     }
     return 'local_dev';
@@ -102,7 +132,7 @@ export function resolveAdminAuthMode(
     );
   }
 
-  if (nodeEnv === 'production' || persistenceEnabled) {
+  if (isProdRuntime || persistenceEnabled) {
     return 'firebase';
   }
 
@@ -117,7 +147,7 @@ export function validateAdminRuntimeSecurityConfig(
   env: Record<string, string | undefined> = process.env,
   configPath?: string
 ): AdminRuntimeSecurityConfig {
-  const nodeEnv = (env.NODE_ENV ?? 'development').trim().toLowerCase();
+  const isProdRuntime = isProductionAdminRuntime(env);
   const authMode = resolveAdminAuthMode(env);
   const persistenceEnabled =
     (env.ENABLE_FIRESTORE_PERSISTENCE ?? 'false').trim().toLowerCase() === 'true';
@@ -126,7 +156,7 @@ export function validateAdminRuntimeSecurityConfig(
 
   const target = resolveFirestoreRuntimeTarget(env, configPath);
 
-  if (nodeEnv === 'production') {
+  if (isProdRuntime) {
     if (authMode !== 'firebase') {
       throw new Error(
         'INSECURE_AUTH_CONFIG: Production backend requires ADMIN_AUTH_MODE=firebase.'

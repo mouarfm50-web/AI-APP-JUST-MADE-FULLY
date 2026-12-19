@@ -736,11 +736,14 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
 
       {/* Workspace Section Tabs */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-stone-200 pb-3">
-        <div className="flex flex-wrap items-center gap-1 p-1 bg-stone-200/70 rounded-lg max-w-full">
+        <div
+          data-testid="customer-subnav"
+          className="flex flex-nowrap sm:flex-wrap items-center gap-1 p-1.5 bg-stone-200/70 rounded-lg max-w-full overflow-x-auto"
+        >
           <button
             type="button"
             onClick={() => onTabChange('request')}
-            className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+            className={`shrink-0 min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E]/40 ${
               activeTab === 'request'
                 ? 'bg-white text-[#14171A] shadow-xs'
                 : 'text-stone-600 hover:text-[#14171A]'
@@ -751,7 +754,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
           <button
             type="button"
             onClick={() => onTabChange('jobs')}
-            className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+            className={`shrink-0 min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E]/40 ${
               activeTab === 'jobs'
                 ? 'bg-white text-[#14171A] shadow-xs'
                 : 'text-stone-600 hover:text-[#14171A]'
@@ -763,7 +766,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
           <button
             type="button"
             onClick={() => onTabChange('wallet')}
-            className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+            className={`shrink-0 min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E]/40 ${
               activeTab === 'wallet'
                 ? 'bg-white text-[#14171A] shadow-xs'
                 : 'text-stone-600 hover:text-[#14171A]'
@@ -775,7 +778,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
             type="button"
             data-testid="customer-tab-account"
             onClick={() => onTabChange('account')}
-            className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+            className={`shrink-0 min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E]/40 ${
               activeTab === 'account'
                 ? 'bg-white text-[#14171A] shadow-xs'
                 : 'text-stone-600 hover:text-[#14171A]'
@@ -787,7 +790,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
             type="button"
             data-testid="customer-tab-support"
             onClick={() => onTabChange('support')}
-            className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap ${
+            className={`shrink-0 min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E]/40 ${
               activeTab === 'support'
                 ? 'bg-white text-[#14171A] shadow-xs'
                 : 'text-stone-600 hover:text-[#14171A]'

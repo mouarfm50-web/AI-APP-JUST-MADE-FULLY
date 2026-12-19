@@ -257,6 +257,119 @@ export function labelComplaintStatus(status: ComplaintStatus, locale: Locale): s
   return map[status][locale];
 }
 
+export function complaintStatusChipClass(status: ComplaintStatus): string {
+  switch (status) {
+    case 'REPLIED':
+      return 'border-emerald-200 bg-emerald-50 text-[#15803D]';
+    case 'OPEN':
+      return 'border-amber-200 bg-amber-50 text-[#B45309]';
+    case 'CLOSED':
+    default:
+      return 'border-stone-200 bg-stone-100 text-stone-600';
+  }
+}
+
+export function labelShortfallStatus(status: string, locale: Locale): string {
+  const normalized = String(status || '').trim().toUpperCase();
+  const map: Record<string, { ar: string; en: string }> = {
+    OPEN_SHORTFALL: { ar: 'عجز مفتوح', en: 'Open Shortfall' },
+    PARTIALLY_RECOVERED: { ar: 'مسترد جزئياً', en: 'Partially Recovered' },
+    RECOVERED: { ar: 'تمت التسوية بالكامل', en: 'Recovered' },
+  };
+  const matched = map[normalized];
+  if (matched) return matched[locale];
+  return normalized
+    ? normalized
+        .toLowerCase()
+        .split('_')
+        .map((part) => (part ? part[0].toUpperCase() + part.slice(1) : ''))
+        .join(' ')
+    : locale === 'ar'
+      ? 'غير محدد'
+      : 'Unknown';
+}
+
+const AUDIT_ACTION_LABELS: Record<string, { ar: string; en: string }> = {
+  ACCOUNT_DELETION_REQUESTED: { ar: 'طلب حذف حساب', en: 'Account Deletion Requested' },
+  ACCOUNT_DELETION_CANCELLED: { ar: 'إلغاء طلب حذف حساب', en: 'Account Deletion Cancelled' },
+  ACCOUNT_DELETION_BLOCKED: { ar: 'تعليق تنفيذ حذف حساب', en: 'Account Deletion Blocked' },
+  ACCOUNT_DELETION_COMPLETED: { ar: 'اكتمال حذف حساب', en: 'Account Deletion Completed' },
+  PROVIDER_KYC_SUBMITTED: { ar: 'تقديم مستندات توثيق', en: 'Provider KYC Submitted' },
+  PROVIDER_KYC_RESUBMITTED: { ar: 'إعادة تقديم مستندات توثيق', en: 'Provider KYC Resubmitted' },
+  ADMIN_FEE_CONFIG_UPDATE: { ar: 'تحديث إعدادات الرسوم', en: 'Fee Config Updated' },
+  ADMIN_FEE_EXCEPTION_DELETED: { ar: 'حذف استثناء رسوم', en: 'Fee Exception Deleted' },
+  ADMIN_FEE_EXCEPTIONS_RESET: { ar: 'إعادة ضبط استثناءات الرسوم', en: 'Fee Exceptions Reset' },
+  WALKING_DELIVERY_SETTINGS_UPDATED: { ar: 'تحديث إعدادات توصيل المشي', en: 'Walking Delivery Settings Updated' },
+  ADMIN_PLATFORM_SETTINGS_UPDATE: { ar: 'تحديث إعدادات المنصة', en: 'Platform Settings Updated' },
+  ADMIN_PAYMENT_CONFIG_UPDATE: { ar: 'تحديث إعدادات الدفع', en: 'Payment Config Updated' },
+  ADMIN_WALLET_ADJUST: { ar: 'تعديل رصيد محفظة', en: 'Admin Wallet Adjustment' },
+  ADMIN_LEDGER_ENTRY_CREATE: { ar: 'تسجيل قيد مالي مباشر', en: 'Direct Ledger Entry' },
+  ADMIN_ACCOUNT_SUSPEND: { ar: 'إيقاف حساب', en: 'Account Suspended' },
+  ADMIN_ACCOUNT_REACTIVATE: { ar: 'إعادة تفعيل حساب', en: 'Account Reactivated' },
+  ADMIN_MAINTENANCE_RUN: { ar: 'تشغيل صيانة يدوي', en: 'Admin Maintenance Run' },
+  SCHEDULED_MAINTENANCE_RUN: { ar: 'تشغيل صيانة مجدول', en: 'Scheduled Maintenance Run' },
+  PROMOTION_GRANTED: { ar: 'منح رصيد ترويجي', en: 'Promotion Granted' },
+  CATEGORY_CREATED: { ar: 'إنشاء فئة خدمة', en: 'Category Created' },
+  CATEGORY_CONFIG_UPDATED: { ar: 'تحديث فئة خدمة', en: 'Category Updated' },
+  CATEGORY_DEACTIVATED: { ar: 'تعطيل فئة خدمة', en: 'Category Deactivated' },
+  CATEGORY_DELETED: { ar: 'حذف فئة خدمة', en: 'Category Deleted' },
+  CATEGORY_REQUEST_APPROVED: { ar: 'اعتماد طلب تخصص', en: 'Category Request Approved' },
+  CATEGORY_REQUEST_REJECTED: { ar: 'رفض طلب تخصص', en: 'Category Request Rejected' },
+  RECLASSIFICATION_INITIATED: { ar: 'بدء إعادة تصنيف مقدم خدمة', en: 'Reclassification Initiated' },
+  RECLASSIFICATION_APPROVED: { ar: 'اعتماد إعادة التصنيف', en: 'Reclassification Approved' },
+  RECLASSIFICATION_REJECTED: { ar: 'رفض إعادة التصنيف', en: 'Reclassification Rejected' },
+  RECLASSIFICATION_PROVIDER_ACCEPTED: { ar: 'موافقة مقدم الخدمة على إعادة التصنيف', en: 'Provider Accepted Reclassification' },
+  RECLASSIFICATION_PROVIDER_DECLINED: { ar: 'رفض مقدم الخدمة لإعادة التصنيف', en: 'Provider Declined Reclassification' },
+  FOUNDER_OWNERSHIP_BOOTSTRAPPED: { ar: 'تهيئة ملكية المؤسس', en: 'Founder Ownership Bootstrapped' },
+  FOUNDER_TRANSFER_INITIATED: { ar: 'بدء نقل ملكية المؤسس', en: 'Founder Transfer Initiated' },
+  FOUNDER_TRANSFER_COMPLETED: { ar: 'اكتمال نقل ملكية المؤسس', en: 'Founder Transfer Completed' },
+  FOUNDER_TRANSFER_CANCELLED: { ar: 'إلغاء نقل ملكية المؤسس', en: 'Founder Transfer Cancelled' },
+  JOB_PUBLISHED_ATOMIC: { ar: 'نشر طلب خدمة', en: 'Job Published' },
+  JOB_CANCELLED_AND_RELEASED: { ar: 'إلغاء طلب وفك الحجز', en: 'Job Cancelled & Released' },
+  JOB_MATCH_ACCEPTED: { ar: 'قبول مطابقة طلب', en: 'Job Match Accepted' },
+  MATCH_REVIEW_SUBMITTED: { ar: 'إرسال تقييم مطابقة', en: 'Match Review Submitted' },
+  REVIEW_HIDDEN: { ar: 'إخفاء تقييم', en: 'Review Hidden' },
+  REVIEW_RESTORED: { ar: 'استعادة تقييم', en: 'Review Restored' },
+  COMPLAINT_REPLIED: { ar: 'الرد على شكوى', en: 'Complaint Replied' },
+  COMPLAINT_CLOSED: { ar: 'إغلاق شكوى', en: 'Complaint Closed' },
+  PROFILE_REVIEW_APPROVED: { ar: 'اعتماد ملف التوثيق', en: 'Profile Review Approved' },
+  PROFILE_REVIEW_REJECTED: { ar: 'رفض ملف التوثيق', en: 'Profile Review Rejected' },
+  PROFILE_REVIEW_CHANGES_REQUESTED: { ar: 'طلب تعديلات على الملف', en: 'Profile Review Changes Requested' },
+  PROFILE_REVIEW_NOTE_ADDED: { ar: 'إضافة ملاحظة مراجعة ملف', en: 'Profile Review Note Added' },
+  ADMIN_ROLE_ASSIGNED: { ar: 'تعيين صلاحية إدارية', en: 'Admin Role Assigned' },
+  ADMIN_ROLE_REVOKED: { ar: 'سحب صلاحية إدارية', en: 'Admin Role Revoked' },
+  PAYMOB_PARTIAL_REFUND_REJECTED: { ar: 'رفض استرداد جزئي من Paymob', en: 'Paymob Partial Refund Rejected' },
+  PAYMOB_POST_SETTLEMENT_REVERSAL: { ar: 'عكس دفعة Paymob بعد التسوية', en: 'Paymob Post-Settlement Reversal' },
+  PAYMOB_REVERSAL_WITH_SHORTFALL: { ar: 'عكس دفعة Paymob بعجز رصيد', en: 'Paymob Reversal With Shortfall' },
+  REVERSAL_SHORTFALL_RECOVERED: { ar: 'تسوية عجز الاسترداد بالكامل', en: 'Reversal Shortfall Recovered' },
+  REVERSAL_SHORTFALL_PARTIALLY_RECOVERED: { ar: 'استرداد جزئي لعجز الرصيد', en: 'Reversal Shortfall Partially Recovered' },
+  RESERVATION_RELEASE_RECONCILIATION_REQUIRED: { ar: 'مطلوب تسوية فك حجز مالي', en: 'Reservation Release Reconciliation Required' },
+  KYC_APPROVED: { ar: 'اعتماد التوثيق', en: 'KYC Approved' },
+  KYC_REJECTED: { ar: 'رفض التوثيق', en: 'KYC Rejected' },
+  KYC_CORRECTION_REQUESTED: { ar: 'طلب تصحيح التوثيق', en: 'KYC Correction Requested' },
+  FEE_CONFIG_UPDATE: { ar: 'تحديث رسوم المطابقة', en: 'Fee Config Updated' },
+  CREDIT_GRANTED: { ar: 'منح رصيد ترويجي', en: 'Promotion Credit Granted' },
+  ACCOUNT_STATUS_UPDATE: { ar: 'تحديث حالة الحساب', en: 'Account Status Updated' },
+  CATEGORY_UPDATE: { ar: 'تحديث فئة', en: 'Category Updated' },
+  MAINTENANCE_RUN: { ar: 'تشغيل صيانة', en: 'Maintenance Run' },
+  PAYMENT_CONFIG_UPDATE: { ar: 'تحديث إعدادات الدفع', en: 'Payment Config Updated' },
+  WALLET_LEDGER_ENTRY: { ar: 'قيد محفظة إداري', en: 'Wallet Ledger Entry' },
+};
+
+export function labelAuditAction(action: string, locale: Locale): string {
+  const normalized = String(action || '').trim().toUpperCase();
+  const matched = AUDIT_ACTION_LABELS[normalized];
+  if (matched) return matched[locale];
+  if (!normalized) return locale === 'ar' ? 'إجراء إداري' : 'Admin Action';
+  const humanizedEn = normalized
+    .toLowerCase()
+    .split('_')
+    .filter(Boolean)
+    .map((word) => word[0].toUpperCase() + word.slice(1))
+    .join(' ');
+  return locale === 'ar' ? `إجراء (${humanizedEn})` : humanizedEn;
+}
+
 export function statusColorClass(status: string): string {
   switch (status) {
     case 'ACTIVE':

@@ -4012,7 +4012,8 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
       accountsCount,
       openJobsCount,
       activePromoDocs,
-      shortfallDocs,
+      openShortfallCount,
+      partiallyRecoveredShortfallCount,
       pendingCategoryRequestsCount,
       pendingReclassReviewCount,
       pendingReclassConfirmCount,
@@ -4027,7 +4028,12 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
       paginateAllCollectionDocs(() =>
         this.db.collection('promotions').where('status', '==', 'ACTIVE')
       ),
-      paginateAllCollectionDocs(() => this.db.collection('reversal_shortfalls')),
+      countQueryDocs(() =>
+        this.db.collection('reversal_shortfalls').where('status', '==', 'OPEN_SHORTFALL')
+      ),
+      countQueryDocs(() =>
+        this.db.collection('reversal_shortfalls').where('status', '==', 'PARTIALLY_RECOVERED')
+      ),
       countQueryDocs(() =>
         this.db.collection('category_requests').where('status', '==', 'PENDING_REVIEW')
       ),
@@ -4097,10 +4103,7 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
       updatedBy: typeof pd.updatedBy === 'string' ? pd.updatedBy : 'system',
     };
 
-    const openShortfalls = shortfallDocs.filter((d) => {
-      const st = d.data()?.status;
-      return st === 'OPEN_SHORTFALL' || st === 'PARTIALLY_RECOVERED';
-    }).length;
+    const openShortfalls = openShortfallCount + partiallyRecoveredShortfallCount;
     const activePromotions = activePromoDocs.filter(
       (d) => d.data()?.discountType === 'FREE_MATCH'
     ).length;

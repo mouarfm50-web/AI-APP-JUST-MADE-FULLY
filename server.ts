@@ -806,6 +806,8 @@ export function createApiApp(
   app.use('/api/payments/paymob', createPaymobRouter(service, options?.paymobOptions));
   if (options?.adminRouter) {
     app.use('/api/admin', rateLimiters.admin, options.adminRouter);
+  } else {
+    app.use('/api/admin', createPersistenceRequiredRouter('admin'));
   }
   if (options?.jobsRouter) {
     app.get('/api/jobs/mine', rateLimiters.jobsMine);
@@ -933,6 +935,7 @@ async function startServer(): Promise<void> {
       createFirebaseAdminIdTokenVerifier,
       createFirebaseBearerActorResolver,
       createLocalDevActorResolver,
+      isProductionAdminRuntime,
       validateAdminRuntimeSecurityConfig,
     },
     { createLazyProfileReviewFirestoreAdapterFromEnv },
@@ -961,8 +964,7 @@ async function startServer(): Promise<void> {
     import('./src/backend/scheduledMaintenance.ts'),
   ]);
 
-  const nodeEnv = (process.env.NODE_ENV ?? 'development').trim().toLowerCase();
-  const isProduction = nodeEnv === 'production';
+  const isProduction = isProductionAdminRuntime(process.env);
 
   let adminConfig: Awaited<ReturnType<typeof validateAdminRuntimeSecurityConfig>> | null = null;
   let persistenceBlockedInProd = false;
@@ -1051,8 +1053,16 @@ async function startServer(): Promise<void> {
       resolveActor = createLocalDevActorResolver();
     }
 
+    if (isProduction && !profileReviewPersistence) {
+      console.error(
+        'ADMIN_PERSISTENCE_REQUIRED: Durable Firestore persistence adapter failed to initialize in production; refusing to start with an in-memory admin store.'
+      );
+      process.exit(1);
+    }
+
     const adminService = new ProfileReviewAdminService({
       persistence: profileReviewPersistence,
+      requirePersistence: isProduction,
     });
     adminPersistenceMode = adminService.hasPersistentAdapter() ? 'firestore' : 'memory';
     adminAuthModeLabel = adminConfig.authMode;

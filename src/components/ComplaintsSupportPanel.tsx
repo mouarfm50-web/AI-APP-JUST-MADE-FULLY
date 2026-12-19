@@ -15,10 +15,10 @@ import type {
   MarketplaceState,
 } from '../domain/types';
 import {
+  complaintStatusChipClass,
   formatDateTime,
   labelComplaintCategory,
   labelComplaintStatus,
-  statusColorClass,
 } from '../i18n/translations';
 
 interface ComplaintsSupportPanelProps {
@@ -38,18 +38,6 @@ interface ComplaintsSupportPanelProps {
 }
 
 type SupportSubTab = 'submit' | 'history';
-
-function statusChipClass(status: ComplaintRecord['status']): string {
-  switch (status) {
-    case 'REPLIED':
-      return 'border-emerald-200 bg-emerald-50';
-    case 'OPEN':
-      return 'border-amber-200 bg-amber-50';
-    case 'CLOSED':
-    default:
-      return 'border-stone-200 bg-stone-100';
-  }
-}
 
 export const ComplaintsSupportPanel: React.FC<ComplaintsSupportPanelProps> = ({
   state,
@@ -419,9 +407,9 @@ export const ComplaintsSupportPanel: React.FC<ComplaintsSupportPanelProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span
-                      className={`px-2 py-0.5 text-[11px] font-bold rounded-md border ${statusChipClass(
+                      className={`px-2 py-0.5 text-[11px] font-bold rounded-md border ${complaintStatusChipClass(
                         cmp.status
-                      )} ${statusColorClass(cmp.status)}`}
+                      )}`}
                     >
                       {labelComplaintStatus(cmp.status, locale)}
                     </span>

@@ -1001,8 +1001,9 @@ export const AdminRolesPanel: React.FC<AdminRolesPanelProps> = ({
                       <p className="font-semibold text-[#14171A]">{h.targetName}</p>
                       <p className="text-[11px] font-mono-num text-stone-500">{h.targetEmail}</p>
                     </td>
-                    <td className="py-2.5 pe-3 font-mono-num whitespace-nowrap text-stone-600">
-                      {h.previousRole} → {h.newRole}
+                    <td className="py-2.5 pe-3 whitespace-nowrap text-stone-600">
+                      {labelAdminRole(h.previousRole, locale)} {isAr ? '←' : '→'}{' '}
+                      {labelAdminRole(h.newRole, locale)}
                     </td>
                     <td className="py-2.5 pe-3 text-stone-700 max-w-xs">{h.reason}</td>
                     <td className="py-2.5 font-mono-num whitespace-nowrap text-stone-500">

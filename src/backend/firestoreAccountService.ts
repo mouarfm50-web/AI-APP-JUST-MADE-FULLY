@@ -627,6 +627,21 @@ export class FirestoreAccountService {
     displayName?: string;
     nowIso?: string;
   }): Promise<AccountServiceResult<CloudAccountProfileSnapshot>> {
+    const internalRes = await this.bootstrapAccountInternal(params);
+    if (!internalRes.ok) return internalRes;
+    return { ok: true, httpStatus: internalRes.httpStatus, data: internalRes.data.snapshot };
+  }
+
+  private async bootstrapAccountInternal(params: {
+    actor: AccountActorIdentity | null | undefined;
+    displayName?: string;
+    nowIso?: string;
+  }): Promise<
+    AccountServiceResult<{
+      snapshot: CloudAccountProfileSnapshot;
+      pendingFounderTransferId: string | null;
+    }>
+  > {
     const actorRes = this.validateActor(params.actor);
     if (!actorRes.ok) return actorRes;
     const actor = actorRes.data;
@@ -650,7 +665,12 @@ export class FirestoreAccountService {
     const founderRef = this.db.doc(FOUNDER_OWNERSHIP_DOC_PATH);
 
     const retryRes = await runWithContentionRetry(() =>
-      this.db.runTransaction<AccountServiceResult<CloudAccountProfileSnapshot>>(async (tx) => {
+      this.db.runTransaction<
+        AccountServiceResult<{
+          snapshot: CloudAccountProfileSnapshot;
+          pendingFounderTransferId: string | null;
+        }>
+      >(async (tx) => {
         const [userSnap, privateSnap, walletSnap, adminSnap, founderSnap] = await Promise.all([
           tx.get(userRef),
           tx.get(privateRef),
@@ -795,10 +815,34 @@ export class FirestoreAccountService {
           nowIso,
         });
 
-        return { ok: true, httpStatus: 200, data: snapshot };
+        const pendingFounderTransferId =
+          founderSnap.exists &&
+          founderSnap.data() &&
+          typeof founderSnap.data()!.pendingTransferId === 'string'
+            ? String(founderSnap.data()!.pendingTransferId).trim() || null
+            : null;
+
+        return {
+          ok: true,
+          httpStatus: 200,
+          data: { snapshot, pendingFounderTransferId },
+        };
       })
     );
-    return this.attachProviderCountersIfNeeded(retryRes.value, nowIso);
+    if (!retryRes.value.ok) return retryRes.value;
+    const hydrated = await this.attachProviderCountersIfNeeded(
+      { ok: true, httpStatus: retryRes.value.httpStatus, data: retryRes.value.data.snapshot },
+      nowIso
+    );
+    if (!hydrated.ok) return hydrated;
+    return {
+      ok: true,
+      httpStatus: hydrated.httpStatus,
+      data: {
+        snapshot: hydrated.data,
+        pendingFounderTransferId: retryRes.value.data.pendingFounderTransferId,
+      },
+    };
   }
 
   /**
@@ -1212,12 +1256,18 @@ export class FirestoreAccountService {
     actor: AccountActorIdentity | null | undefined;
     nowIso?: string;
   }): Promise<AccountServiceResult<CloudAccountStateSnapshot>> {
-    const bootRes = await this.bootstrapAccount({
+    const bootInternal = await this.bootstrapAccountInternal({
       actor: params.actor,
       nowIso: params.nowIso,
     });
-    if (!bootRes.ok) return bootRes;
+    if (!bootInternal.ok) return bootInternal;
 
+    const bootRes = {
+      ok: true as const,
+      httpStatus: bootInternal.httpStatus,
+      data: bootInternal.data.snapshot,
+    };
+    const pendingTransferId = bootInternal.data.pendingFounderTransferId;
     const uid = bootRes.data.uid;
     const nowIso = params.nowIso ?? new Date().toISOString();
     const nowMs = Date.parse(nowIso);
@@ -1229,7 +1279,6 @@ export class FirestoreAccountService {
       customerMatchDocs,
       providerMatchDocs,
       promotionDocs,
-      founderSnap,
       marketplaceConfig,
       catReqDocs,
       reclassReqDocs,
@@ -1237,6 +1286,7 @@ export class FirestoreAccountService {
       customerReviewDocs,
       providerReviewDocs,
       profileReviewDocs,
+      pendingTransferSnap,
     ] = await Promise.all([
       paginateAllSingleQueryDocs(() => this.db.collection(`wallets/${uid}/ledgers`)),
       paginateAllSingleQueryDocs(() =>
@@ -1255,7 +1305,6 @@ export class FirestoreAccountService {
       paginateAllSingleQueryDocs(() =>
         this.db.collection('promotions').where('targetUserId', '==', uid)
       ),
-      this.db.doc(FOUNDER_OWNERSHIP_DOC_PATH).get(),
       this.getPublicMarketplaceConfig(nowIso),
       paginateAllSingleQueryDocs(() =>
         this.db.collection('category_requests').where('providerId', '==', uid)
@@ -1275,45 +1324,39 @@ export class FirestoreAccountService {
       paginateAllSingleQueryDocs(() =>
         this.db.collection('profile_reviews').where('profileOwnerId', '==', uid)
       ),
+      pendingTransferId && VALID_ID_REGEX.test(pendingTransferId)
+        ? this.db.doc(`founder_transfers/${pendingTransferId}`).get()
+        : Promise.resolve(null),
     ]);
 
     let incomingFounderTransfer: FounderTransferRecord | null = null;
-    if (founderSnap.exists && founderSnap.data()) {
-      const pendingId =
-        typeof founderSnap.data()!.pendingTransferId === 'string'
-          ? String(founderSnap.data()!.pendingTransferId).trim()
-          : '';
-      if (pendingId && VALID_ID_REGEX.test(pendingId)) {
-        const transferSnap = await this.db.doc(`founder_transfers/${pendingId}`).get();
-        if (transferSnap.exists && transferSnap.data()) {
-          const td = transferSnap.data()!;
-          const expiresAtIso = toIsoString(td.expiresAt, '');
-          const expiresMs = Date.parse(expiresAtIso);
-          if (
-            td.toUid === uid &&
-            td.status === 'PENDING' &&
-            Number.isFinite(expiresMs) &&
-            expiresMs > nowMs
-          ) {
-            incomingFounderTransfer = {
-              id: transferSnap.id,
-              fromUid: String(td.fromUid ?? ''),
-              fromEmail: String(td.fromEmail ?? ''),
-              toUid: String(td.toUid ?? ''),
-              toEmail: String(td.toEmail ?? ''),
-              status: 'PENDING',
-              reason: typeof td.reason === 'string' ? td.reason : '',
-              idempotencyKey: typeof td.idempotencyKey === 'string' ? td.idempotencyKey : '',
-              expiresAt: expiresAtIso,
-              createdAt: toIsoString(td.createdAt ?? td.initiatedAt, nowIso),
-              updatedAt: toIsoString(td.updatedAt ?? td.createdAt ?? td.initiatedAt, nowIso),
-              completedAt: null,
-              cancelledAt: null,
-              cancelledBy: null,
-              cancelReason: null,
-            };
-          }
-        }
+    if (pendingTransferSnap && pendingTransferSnap.exists && pendingTransferSnap.data()) {
+      const td = pendingTransferSnap.data()!;
+      const expiresAtIso = toIsoString(td.expiresAt, '');
+      const expiresMs = Date.parse(expiresAtIso);
+      if (
+        td.toUid === uid &&
+        td.status === 'PENDING' &&
+        Number.isFinite(expiresMs) &&
+        expiresMs > nowMs
+      ) {
+        incomingFounderTransfer = {
+          id: pendingTransferSnap.id,
+          fromUid: String(td.fromUid ?? ''),
+          fromEmail: String(td.fromEmail ?? ''),
+          toUid: String(td.toUid ?? ''),
+          toEmail: String(td.toEmail ?? ''),
+          status: 'PENDING',
+          reason: typeof td.reason === 'string' ? td.reason : '',
+          idempotencyKey: typeof td.idempotencyKey === 'string' ? td.idempotencyKey : '',
+          expiresAt: expiresAtIso,
+          createdAt: toIsoString(td.createdAt ?? td.initiatedAt, nowIso),
+          updatedAt: toIsoString(td.updatedAt ?? td.createdAt ?? td.initiatedAt, nowIso),
+          completedAt: null,
+          cancelledAt: null,
+          cancelledBy: null,
+          cancelReason: null,
+        };
       }
     }
 

@@ -711,7 +711,7 @@ export const AccountDeletionPanel: React.FC<AccountDeletionPanelProps> = ({
               </li>
               <li>
                 {isAr
-                  ? 'تُستبدل هويتك الظاهرة بـ "Deleted Account" دون كشف بياناتك الشخصية.'
+                  ? 'تُستبدل هويتك الظاهرة بـ «حساب محذوف» دون كشف بياناتك الشخصية.'
                   : 'Your display identity is scrubbed to "Deleted Account" with no personal PII exposed.'}
               </li>
             </ul>
