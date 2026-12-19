@@ -2482,9 +2482,9 @@ export default function App() {
                 });
                 return false;
               }}
-              onPublishDraft={(jobId) => {
+              onPublishDraft={async (jobId) => {
                 const draft = workspaceState.jobs.find((j) => j.id === jobId);
-                const runLocalPublishAndSync = () => {
+                const runLocalPublishAndSync = (): boolean => {
                   const res = publishDraftJob(state, {
                     jobId,
                     customerId: activeCustomer.id,
@@ -2498,11 +2498,11 @@ export default function App() {
                       ? 'No eligible providers found — job expired and hold released.'
                       : 'Draft published and fee reserved.'
                   );
+                  return res.ok;
                 };
 
                 if (!firebaseUser) {
-                  runLocalPublishAndSync();
-                  return;
+                  return runLocalPublishAndSync();
                 }
                 if (!firebaseUser.emailVerified) {
                   setToast({
@@ -2511,14 +2511,14 @@ export default function App() {
                       ? 'يجب توثيق البريد الإلكتروني قبل نشر المسودة على الخادم.'
                       : 'Please verify your email address before publishing this draft.',
                   });
-                  return;
+                  return false;
                 }
                 if (!draft) {
                   setToast({
                     kind: 'error',
                     text: isAr ? 'المسودة المطلوبة غير موجودة.' : 'Draft job was not found.',
                   });
-                  return;
+                  return false;
                 }
 
                 const reqSessionGen = authSessionGenRef.current;
@@ -2529,22 +2529,23 @@ export default function App() {
                   Number.isFinite(draft.location.lat) &&
                   Number.isFinite(draft.location.lng) &&
                   (draft.location.lat !== 0 || draft.location.lng !== 0);
-                void publishJobViaServer({
-                  draftJobId: jobId,
-                  craftId: draft.craftId,
-                  activityType: draft.activityType,
-                  regionId: draft.regionId,
-                  title: draft.title,
-                  description: draft.description,
-                  budgetText: draft.budgetText,
-                  deliveryFeeEgp: draft.deliveryFeeEgp,
-                  purchaseCashTier: draft.purchaseCashTier,
-                  addressDetails: draft.addressDetails,
-                  lat: hasValidDraftCoords ? draft.location.lat : undefined,
-                  lng: hasValidDraftCoords ? draft.location.lng : undefined,
-                  idempotencyKey: `draftpub_${jobId}`,
-                }).then((srv) => {
-                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+                try {
+                  const srv = await publishJobViaServer({
+                    draftJobId: jobId,
+                    craftId: draft.craftId,
+                    activityType: draft.activityType,
+                    regionId: draft.regionId,
+                    title: draft.title,
+                    description: draft.description,
+                    budgetText: draft.budgetText,
+                    deliveryFeeEgp: draft.deliveryFeeEgp,
+                    purchaseCashTier: draft.purchaseCashTier,
+                    addressDetails: draft.addressDetails,
+                    lat: hasValidDraftCoords ? draft.location.lat : undefined,
+                    lng: hasValidDraftCoords ? draft.location.lng : undefined,
+                    idempotencyKey: `draftpub_${jobId}`,
+                  });
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return false;
                   if (srv.ok) {
                     setState((prev) => ({
                       ...prev,
@@ -2558,7 +2559,7 @@ export default function App() {
                         isDraft: true,
                       })
                     );
-                    return;
+                    return true;
                   }
                   if (
                     canFallbackToDemoMutation({
@@ -2566,14 +2567,24 @@ export default function App() {
                       persistenceUnavailable: srv.persistenceUnavailable,
                     })
                   ) {
-                    runLocalPublishAndSync();
-                    return;
+                    return runLocalPublishAndSync();
                   }
                   setToast({
                     kind: 'error',
                     text: isAr ? srv.messageAr : srv.messageEn,
                   });
-                });
+                  return false;
+                } catch {
+                  if (isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) {
+                    setToast({
+                      kind: 'error',
+                      text: isAr
+                        ? 'تعذر الاتصال بالخادم أثناء نشر المسودة. يرجى المحاولة مرة أخرى.'
+                        : 'Unable to reach the server while publishing draft. Please try again.',
+                    });
+                  }
+                  return false;
+                }
               }}
               onCancelOpenJob={(jobId) => {
                 const runLocalCancel = () => {
@@ -2840,8 +2851,8 @@ export default function App() {
                   return { ...prev, jobs: Array.from(mergedMap.values()) };
                 });
               }}
-              onAcceptJob={(jobId, liveLocation) => {
-                const runLocalAccept = () => {
+              onAcceptJob={async (jobId, liveLocation) => {
+                const runLocalAccept = (): boolean => {
                   const res = acceptJobMatch(state, {
                     jobId,
                     providerId: activeProvider.id,
@@ -2854,12 +2865,13 @@ export default function App() {
                   );
                   if (data) {
                     setOpenMatchId(data.match.id);
+                    return true;
                   }
+                  return false;
                 };
 
                 if (!firebaseUser) {
-                  runLocalAccept();
-                  return;
+                  return runLocalAccept();
                 }
                 if (!firebaseUser.emailVerified) {
                   setToast({
@@ -2868,16 +2880,17 @@ export default function App() {
                       ? 'يجب توثيق البريد الإلكتروني قبل قبول الطلب على الخادم.'
                       : 'Please verify your email address before accepting jobs.',
                   });
-                  return;
+                  return false;
                 }
 
                 const reqSessionGen = authSessionGenRef.current;
                 const reqUid = firebaseUser.uid;
-                void acceptJobViaServer(jobId, liveLocation).then(async (srv) => {
-                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+                try {
+                  const srv = await acceptJobViaServer(jobId, liveLocation);
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return false;
                   if (srv.ok) {
                     await syncCloudAccountFromServer(firebaseUser, reqSessionGen);
-                    if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+                    if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return false;
                     setOpenMatchId(srv.matchId);
                     setToast({
                       kind: 'success',
@@ -2885,7 +2898,7 @@ export default function App() {
                         ? 'تم قبول الطلب وتأكيد المطابقة على الخادم بنجاح.'
                         : 'Job accepted atomically on the server! Match created.',
                     });
-                    return;
+                    return true;
                   }
                   if (
                     canFallbackToDemoMutation({
@@ -2893,14 +2906,24 @@ export default function App() {
                       persistenceUnavailable: srv.persistenceUnavailable,
                     })
                   ) {
-                    runLocalAccept();
-                    return;
+                    return runLocalAccept();
                   }
                   setToast({
                     kind: 'error',
                     text: isAr ? srv.messageAr : srv.messageEn,
                   });
-                });
+                  return false;
+                } catch {
+                  if (isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) {
+                    setToast({
+                      kind: 'error',
+                      text: isAr
+                        ? 'تعذر الاتصال بالخادم أثناء قبول الطلب. يرجى المحاولة مرة أخرى.'
+                        : 'Unable to reach the server while accepting the job. Please try again.',
+                    });
+                  }
+                  return false;
+                }
               }}
               onUpdateProfile={async (payload) => {
                 const payloadKeys = Object.keys(payload).filter(
@@ -3072,7 +3095,7 @@ export default function App() {
 
                 return runLocalCorrection();
               }}
-              onSubmitCategoryRequest={(payload) => {
+              onSubmitCategoryRequest={async (payload) => {
                 if (!firebaseUser) {
                   const res = submitCategoryChangeRequest(state, {
                     providerId: activeProvider.id,
@@ -3083,12 +3106,13 @@ export default function App() {
                     'تم تسجيل طلب تعديل الفئة بنجاح.',
                     'Category change request submitted.'
                   );
-                  return;
+                  return res.ok;
                 }
                 const reqSessionGen = authSessionGenRef.current;
                 const reqUid = firebaseUser.uid;
-                void submitCategoryRequestViaServer(payload).then((srv) => {
-                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+                try {
+                  const srv = await submitCategoryRequestViaServer(payload);
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return false;
                   if (srv.ok) {
                     void syncCloudAccountFromServer(firebaseUser, reqSessionGen);
                     setToast({
@@ -3097,10 +3121,21 @@ export default function App() {
                         ? 'تم إرسال طلب تعديل الفئة إلى الخادم للمراجعة الإدارية.'
                         : 'Category change request submitted to the server for Admin review.',
                     });
-                    return;
+                    return true;
                   }
                   setToast({ kind: 'error', text: isAr ? srv.messageAr : srv.messageEn });
-                });
+                  return false;
+                } catch {
+                  if (isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) {
+                    setToast({
+                      kind: 'error',
+                      text: isAr
+                        ? 'تعذر الاتصال بالخادم أثناء إرسال طلب الفئة.'
+                        : 'Unable to reach the server while submitting the category request.',
+                    });
+                  }
+                  return false;
+                }
               }}
               onToggleServiceListing={(serviceId, isActive) => {
                 if (!firebaseUser) {
@@ -3137,7 +3172,7 @@ export default function App() {
                   setToast({ kind: 'error', text: isAr ? srv.messageAr : srv.messageEn });
                 });
               }}
-              onSubmitReclassification={(payload) => {
+              onSubmitReclassification={async (payload) => {
                 if (!firebaseUser) {
                   const res = submitReclassificationRequest(state, {
                     providerId: activeProvider.id,
@@ -3149,12 +3184,13 @@ export default function App() {
                     'تم تقديم طلب إعادة التصنيف للمراجعة الإدارية.',
                     'Reclassification request submitted for review.'
                   );
-                  return;
+                  return res.ok;
                 }
                 const reqSessionGen = authSessionGenRef.current;
                 const reqUid = firebaseUser.uid;
-                void submitReclassificationViaServer(payload).then((srv) => {
-                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+                try {
+                  const srv = await submitReclassificationViaServer(payload);
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return false;
                   if (srv.ok) {
                     void syncCloudAccountFromServer(firebaseUser, reqSessionGen);
                     setToast({
@@ -3163,12 +3199,23 @@ export default function App() {
                         ? 'تم تقديم طلب إعادة التصنيف على الخادم بنجاح.'
                         : 'Reclassification request submitted on the server.',
                     });
-                    return;
+                    return true;
                   }
                   setToast({ kind: 'error', text: isAr ? srv.messageAr : srv.messageEn });
-                });
+                  return false;
+                } catch {
+                  if (isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) {
+                    setToast({
+                      kind: 'error',
+                      text: isAr
+                        ? 'تعذر الاتصال بالخادم أثناء إرسال طلب إعادة التصنيف.'
+                        : 'Unable to reach the server while submitting the reclassification request.',
+                    });
+                  }
+                  return false;
+                }
               }}
-              onRespondReclassification={(requestId, action, storefrontPhotoUrl) => {
+              onRespondReclassification={async (requestId, action, storefrontPhotoUrl) => {
                 if (!firebaseUser) {
                   const res = decideReclassificationRequest(state, {
                     requestId,
@@ -3185,16 +3232,17 @@ export default function App() {
                       ? 'Reclassification confirmed and sent for final approval.'
                       : 'Reclassification proposal declined.'
                   );
-                  return;
+                  return res.ok;
                 }
                 const reqSessionGen = authSessionGenRef.current;
                 const reqUid = firebaseUser.uid;
-                void respondReclassificationViaServer({
-                  requestId,
-                  accept: action === 'CONFIRM',
-                  storefrontPhotoUrl,
-                }).then((srv) => {
-                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+                try {
+                  const srv = await respondReclassificationViaServer({
+                    requestId,
+                    accept: action === 'CONFIRM',
+                    storefrontPhotoUrl,
+                  });
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return false;
                   if (srv.ok) {
                     void syncCloudAccountFromServer(firebaseUser, reqSessionGen);
                     setToast({
@@ -3208,10 +3256,21 @@ export default function App() {
                           ? 'تم رفض مقترح إعادة التصنيف على الخادم.'
                           : 'Reclassification proposal declined on the server.',
                     });
-                    return;
+                    return true;
                   }
                   setToast({ kind: 'error', text: isAr ? srv.messageAr : srv.messageEn });
-                });
+                  return false;
+                } catch {
+                  if (isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) {
+                    setToast({
+                      kind: 'error',
+                      text: isAr
+                        ? 'تعذر الاتصال بالخادم أثناء الرد على طلب إعادة التصنيف.'
+                        : 'Unable to reach the server while responding to the reclassification request.',
+                    });
+                  }
+                  return false;
+                }
               }}
               onTopUp={(amount, idemKey) => handleTopUp(activeProvider.id, amount, idemKey)}
               onOpenMatch={(match) => setOpenMatchId(match.id)}
@@ -3259,8 +3318,8 @@ export default function App() {
                 setCloudProfileRefreshNonce((n) => n + 1);
               }}
               onNotify={(kind, text) => setToast({ kind, text })}
-              onDecideProfileReview={(payload) => {
-                const runLocalAndDirectSync = () => {
+              onDecideProfileReview={async (payload) => {
+                const runLocalAndDirectSync = (): boolean => {
                   const res = decideProfileReview(state, {
                     actor: activeAdminActor,
                     ...payload,
@@ -3278,11 +3337,11 @@ export default function App() {
                       ? 'Profile rejected and reason recorded in audit trail.'
                       : 'Change request sent to profile owner and recorded in review history.'
                   );
+                  return res.ok;
                 };
 
                 if (!firebaseUser) {
-                  runLocalAndDirectSync();
-                  return;
+                  return runLocalAndDirectSync();
                 }
                 if (!firebaseUser.emailVerified || !cloudAdminRole) {
                   setToast({
@@ -3291,22 +3350,23 @@ export default function App() {
                       ? 'لا تملك صلاحية إدارية نشطة لتسجيل قرار مراجعة.'
                       : 'You do not hold an active administrative role to record a review decision.',
                   });
-                  return;
+                  return false;
                 }
 
                 const reqSessionGen = authSessionGenRef.current;
                 const reqUid = firebaseUser.uid;
                 const reqActor = activeAdminActor;
-                void decideProfileReviewViaServer({
-                  profileId: payload.profileId,
-                  profileType: payload.profileType,
-                  decisionType: payload.decisionType,
-                  reason: payload.reason,
-                  internalNote: payload.internalNote,
-                  requestedFields: payload.requestedFields,
-                  expectedVersion: payload.expectedVersion,
-                }).then((srv) => {
-                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+                try {
+                  const srv = await decideProfileReviewViaServer({
+                    profileId: payload.profileId,
+                    profileType: payload.profileType,
+                    decisionType: payload.decisionType,
+                    reason: payload.reason,
+                    internalNote: payload.internalNote,
+                    requestedFields: payload.requestedFields,
+                    expectedVersion: payload.expectedVersion,
+                  });
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return false;
                   if (srv.ok) {
                     setState((prev) => {
                       const localRes = decideProfileReview(prev, {
@@ -3323,7 +3383,7 @@ export default function App() {
                         ? 'تم تسجيل قرار المراجعة واعتماده على الخادم بنجاح.'
                         : 'Profile review decision recorded on the backend server.',
                     });
-                    return;
+                    return true;
                   }
                   if (
                     canFallbackToDemoMutation({
@@ -3331,17 +3391,27 @@ export default function App() {
                       persistenceUnavailable: srv.persistenceUnavailable,
                     })
                   ) {
-                    runLocalAndDirectSync();
-                    return;
+                    return runLocalAndDirectSync();
                   }
                   setToast({
                     kind: 'error',
                     text: isAr ? srv.messageAr : srv.messageEn,
                   });
-                });
+                  return false;
+                } catch {
+                  if (isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) {
+                    setToast({
+                      kind: 'error',
+                      text: isAr
+                        ? 'تعذر الاتصال بالخادم أثناء تسجيل قرار المراجعة.'
+                        : 'Unable to reach the server while recording the review decision.',
+                    });
+                  }
+                  return false;
+                }
               }}
-              onAddProfileNote={(payload) => {
-                const runLocalAndDirectSync = () => {
+              onAddProfileNote={async (payload) => {
+                const runLocalAndDirectSync = (): boolean => {
                   const res = addProfileInternalReviewNote(state, {
                     actor: activeAdminActor,
                     ...payload,
@@ -3351,11 +3421,11 @@ export default function App() {
                     'تم حفظ الملاحظة الداخلية في سجل المراجعة.',
                     'Internal review note saved (reviewers only).'
                   );
+                  return res.ok;
                 };
 
                 if (!firebaseUser) {
-                  runLocalAndDirectSync();
-                  return;
+                  return runLocalAndDirectSync();
                 }
                 if (!firebaseUser.emailVerified || !cloudAdminRole) {
                   setToast({
@@ -3364,18 +3434,19 @@ export default function App() {
                       ? 'لا تملك صلاحية إدارية نشطة لإضافة ملاحظة مراجعة.'
                       : 'You do not hold an active administrative role to add a review note.',
                   });
-                  return;
+                  return false;
                 }
 
                 const reqSessionGen = authSessionGenRef.current;
                 const reqUid = firebaseUser.uid;
                 const reqActor = activeAdminActor;
-                void addProfileNoteViaServer({
-                  profileId: payload.profileId,
-                  profileType: payload.profileType,
-                  note: payload.note,
-                }).then((srv) => {
-                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+                try {
+                  const srv = await addProfileNoteViaServer({
+                    profileId: payload.profileId,
+                    profileType: payload.profileType,
+                    note: payload.note,
+                  });
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return false;
                   if (srv.ok) {
                     setState((prev) => {
                       const localRes = addProfileInternalReviewNote(prev, {
@@ -3391,7 +3462,7 @@ export default function App() {
                         ? 'تم حفظ الملاحظة الداخلية على الخادم بنجاح.'
                         : 'Internal review note saved on the server.',
                     });
-                    return;
+                    return true;
                   }
                   if (
                     canFallbackToDemoMutation({
@@ -3399,17 +3470,27 @@ export default function App() {
                       persistenceUnavailable: srv.persistenceUnavailable,
                     })
                   ) {
-                    runLocalAndDirectSync();
-                    return;
+                    return runLocalAndDirectSync();
                   }
                   setToast({
                     kind: 'error',
                     text: isAr ? srv.messageAr : srv.messageEn,
                   });
-                });
+                  return false;
+                } catch {
+                  if (isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) {
+                    setToast({
+                      kind: 'error',
+                      text: isAr
+                        ? 'تعذر الاتصال بالخادم أثناء حفظ الملاحظة الداخلية.'
+                        : 'Unable to reach the server while saving the internal note.',
+                    });
+                  }
+                  return false;
+                }
               }}
-              onAssignProfileReviewAdmin={(payload) => {
-                const runLocalAndDirectSync = () => {
+              onAssignProfileReviewAdmin={async (payload) => {
+                const runLocalAndDirectSync = (): boolean => {
                   const res = assignProfileReviewAdminRole(state, {
                     actor: activeAdminActor,
                     targetIdentifier: payload.targetIdentifier,
@@ -3420,11 +3501,11 @@ export default function App() {
                     'تم تعيين دور مشرف مراجعة الملفات (PROFILE_REVIEW_ADMIN) بنجاح.',
                     'PROFILE_REVIEW_ADMIN role assigned successfully.'
                   );
+                  return res.ok;
                 };
 
                 if (!firebaseUser) {
-                  runLocalAndDirectSync();
-                  return;
+                  return runLocalAndDirectSync();
                 }
                 if (!firebaseUser.emailVerified || cloudAdminRole !== 'SUPER_ADMIN') {
                   setToast({
@@ -3433,17 +3514,18 @@ export default function App() {
                       ? 'تعيين مشرفي المراجعة مقتصر على حساب المؤسس (SUPER_ADMIN) فقط.'
                       : 'Assigning review admins is restricted to the active Founder (SUPER_ADMIN).',
                   });
-                  return;
+                  return false;
                 }
 
                 const reqSessionGen = authSessionGenRef.current;
                 const reqUid = firebaseUser.uid;
                 const reqActor = activeAdminActor;
-                void assignProfileReviewAdminViaServer({
-                  targetIdentifier: payload.targetIdentifier,
-                  reason: payload.reason ?? '',
-                }).then((srv) => {
-                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+                try {
+                  const srv = await assignProfileReviewAdminViaServer({
+                    targetIdentifier: payload.targetIdentifier,
+                    reason: payload.reason ?? '',
+                  });
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return false;
                   if (srv.ok) {
                     setState((prev) => {
                       const localRes = assignProfileReviewAdminRole(prev, {
@@ -3460,7 +3542,7 @@ export default function App() {
                         ? 'تم تعيين مشرف المراجعة عبر الخادم بنجاح.'
                         : 'PROFILE_REVIEW_ADMIN role assigned via backend server.',
                     });
-                    return;
+                    return true;
                   }
                   if (
                     canFallbackToDemoMutation({
@@ -3468,17 +3550,27 @@ export default function App() {
                       persistenceUnavailable: srv.persistenceUnavailable,
                     })
                   ) {
-                    runLocalAndDirectSync();
-                    return;
+                    return runLocalAndDirectSync();
                   }
                   setToast({
                     kind: 'error',
                     text: isAr ? srv.messageAr : srv.messageEn,
                   });
-                });
+                  return false;
+                } catch {
+                  if (isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) {
+                    setToast({
+                      kind: 'error',
+                      text: isAr
+                        ? 'تعذر الاتصال بالخادم أثناء تعيين مشرف المراجعة.'
+                        : 'Unable to reach the server while assigning the review admin role.',
+                    });
+                  }
+                  return false;
+                }
               }}
-              onRevokeProfileReviewAdmin={(payload) => {
-                const runLocalAndDirectSync = () => {
+              onRevokeProfileReviewAdmin={async (payload) => {
+                const runLocalAndDirectSync = (): boolean => {
                   const res = revokeProfileReviewAdminRole(state, {
                     actor: activeAdminActor,
                     targetUserId: payload.targetUserId,
@@ -3489,11 +3581,11 @@ export default function App() {
                     'تم سحب صلاحية مشرف مراجعة الملفات بأثر فوري.',
                     'PROFILE_REVIEW_ADMIN role revoked with immediate effect.'
                   );
+                  return res.ok;
                 };
 
                 if (!firebaseUser) {
-                  runLocalAndDirectSync();
-                  return;
+                  return runLocalAndDirectSync();
                 }
                 if (!firebaseUser.emailVerified || cloudAdminRole !== 'SUPER_ADMIN') {
                   setToast({
@@ -3502,17 +3594,18 @@ export default function App() {
                       ? 'سحب صلاحيات المشرفين مقتصر على حساب المؤسس (SUPER_ADMIN) فقط.'
                       : 'Revoking review admin roles is restricted to the active Founder (SUPER_ADMIN).',
                   });
-                  return;
+                  return false;
                 }
 
                 const reqSessionGen = authSessionGenRef.current;
                 const reqUid = firebaseUser.uid;
                 const reqActor = activeAdminActor;
-                void revokeProfileReviewAdminViaServer({
-                  targetUserId: payload.targetUserId,
-                  reason: payload.reason,
-                }).then((srv) => {
-                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+                try {
+                  const srv = await revokeProfileReviewAdminViaServer({
+                    targetUserId: payload.targetUserId,
+                    reason: payload.reason,
+                  });
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return false;
                   if (srv.ok) {
                     setState((prev) => {
                       const localRes = revokeProfileReviewAdminRole(prev, {
@@ -3529,7 +3622,7 @@ export default function App() {
                         ? 'تم سحب الصلاحية على الخادم بأثر فوري.'
                         : 'PROFILE_REVIEW_ADMIN role revoked on the server.',
                     });
-                    return;
+                    return true;
                   }
                   if (
                     canFallbackToDemoMutation({
@@ -3537,14 +3630,24 @@ export default function App() {
                       persistenceUnavailable: srv.persistenceUnavailable,
                     })
                   ) {
-                    runLocalAndDirectSync();
-                    return;
+                    return runLocalAndDirectSync();
                   }
                   setToast({
                     kind: 'error',
                     text: isAr ? srv.messageAr : srv.messageEn,
                   });
-                });
+                  return false;
+                } catch {
+                  if (isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) {
+                    setToast({
+                      kind: 'error',
+                      text: isAr
+                        ? 'تعذر الاتصال بالخادم أثناء سحب الصلاحية.'
+                        : 'Unable to reach the server while revoking the review admin role.',
+                    });
+                  }
+                  return false;
+                }
               }}
               onReviewKyc={(payload) => {
                 const guard = guardCloudOnlyLocalMutation({
@@ -3566,8 +3669,8 @@ export default function App() {
                   'KYC review decision recorded and audited.'
                 );
               }}
-              onSetAccountStatus={(payload) => {
-                const runLocalStatus = () => {
+              onSetAccountStatus={async (payload) => {
+                const runLocalStatus = (): boolean => {
                   const res = adminSetAccountStatus(state, payload);
                   applyResult(
                     res,
@@ -3578,11 +3681,11 @@ export default function App() {
                       ? 'Account suspended and user notified.'
                       : 'Account reactivated successfully.'
                   );
+                  return res.ok;
                 };
 
                 if (!firebaseUser) {
-                  runLocalStatus();
-                  return;
+                  return runLocalStatus();
                 }
                 if (!firebaseUser.emailVerified || !isCloudAdmin) {
                   setToast({
@@ -3591,24 +3694,26 @@ export default function App() {
                       ? 'تغيير حالة الحسابات مقتصر على مسؤولي المنصة المعتمدين.'
                       : 'Updating account status requires an authorized platform administrator.',
                   });
-                  return;
+                  return false;
                 }
 
                 const reqSessionGen = authSessionGenRef.current;
                 const reqUid = firebaseUser.uid;
-                void updateAccountStatusViaServer({
-                  userId: payload.userId,
-                  targetRole: payload.targetRole,
-                  nextStatus: payload.nextStatus,
-                  visibleReason: payload.visibleReason,
-                  internalNote: payload.internalNote,
-                }).then((srv) => {
-                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+                try {
+                  const srv = await updateAccountStatusViaServer({
+                    userId: payload.userId,
+                    targetRole: payload.targetRole,
+                    nextStatus: payload.nextStatus,
+                    visibleReason: payload.visibleReason,
+                    internalNote: payload.internalNote,
+                  });
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return false;
                   if (srv.ok) {
                     setState((prev) => {
                       const localRes = adminSetAccountStatus(prev, payload);
                       return localRes.ok ? localRes.state : prev;
                     });
+                    setCloudProfileRefreshNonce((n) => n + 1);
                     setToast({
                       kind: 'success',
                       text:
@@ -3620,7 +3725,7 @@ export default function App() {
                           ? 'تمت إعادة تفعيل الحساب على الخادم بنجاح.'
                           : 'Account reactivated on the server.',
                     });
-                    return;
+                    return true;
                   }
                   if (
                     canFallbackToDemoMutation({
@@ -3628,28 +3733,38 @@ export default function App() {
                       persistenceUnavailable: srv.persistenceUnavailable,
                     })
                   ) {
-                    runLocalStatus();
-                    return;
+                    return runLocalStatus();
                   }
                   setToast({
                     kind: 'error',
                     text: isAr ? srv.messageAr : srv.messageEn,
                   });
-                });
+                  return false;
+                } catch {
+                  if (isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) {
+                    setToast({
+                      kind: 'error',
+                      text: isAr
+                        ? 'تعذر الاتصال بالخادم أثناء تحديث حالة الحساب.'
+                        : 'Unable to reach the server while updating account status.',
+                    });
+                  }
+                  return false;
+                }
               }}
-              onUpsertFeeConfig={(payload) => {
-                const runLocalFees = () => {
+              onUpsertFeeConfig={async (payload) => {
+                const runLocalFees = (): boolean => {
                   const res = adminUpsertFeeConfig(state, payload);
                   applyResult(
                     res,
                     'تم تحديث قاعدة التسعير (تُطبق على الطلبات الجديدة فقط).',
                     'Match fee rule saved (applies to future jobs only).'
                   );
+                  return res.ok;
                 };
 
                 if (!firebaseUser) {
-                  runLocalFees();
-                  return;
+                  return runLocalFees();
                 }
                 if (!firebaseUser.emailVerified || !isCloudAdmin) {
                   setToast({
@@ -3658,13 +3773,14 @@ export default function App() {
                       ? 'تعديل قواعد الرسوم مقتصر على مسؤولي المنصة المعتمدين.'
                       : 'Updating match fee rules requires an authorized platform administrator.',
                   });
-                  return;
+                  return false;
                 }
 
                 const reqSessionGen = authSessionGenRef.current;
                 const reqUid = firebaseUser.uid;
-                void upsertFeeConfigViaServer(payload).then((srv) => {
-                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+                try {
+                  const srv = await upsertFeeConfigViaServer(payload);
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return false;
                   if (srv.ok) {
                     setState((prev) => {
                       const localRes = adminUpsertFeeConfig(prev, payload);
@@ -3677,7 +3793,7 @@ export default function App() {
                         ? 'تم حفظ قاعدة التسعير على الخادم بنجاح.'
                         : 'Match fee rule saved on the backend server.',
                     });
-                    return;
+                    return true;
                   }
                   if (
                     canFallbackToDemoMutation({
@@ -3685,14 +3801,24 @@ export default function App() {
                       persistenceUnavailable: srv.persistenceUnavailable,
                     })
                   ) {
-                    runLocalFees();
-                    return;
+                    return runLocalFees();
                   }
                   setToast({
                     kind: 'error',
                     text: isAr ? srv.messageAr : srv.messageEn,
                   });
-                });
+                  return false;
+                } catch {
+                  if (isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) {
+                    setToast({
+                      kind: 'error',
+                      text: isAr
+                        ? 'تعذر الاتصال بالخادم أثناء حفظ قاعدة التسعير.'
+                        : 'Unable to reach the server while saving the match fee rule.',
+                    });
+                  }
+                  return false;
+                }
               }}
               onDeleteFeeConfig={async (feeId) => {
                 if (!firebaseUser) {
@@ -4072,19 +4198,19 @@ export default function App() {
                 setToast({ kind: 'error', text: isAr ? srv.messageAr : srv.messageEn });
                 return false;
               }}
-              onUpdateSettings={(payload) => {
-                const runLocalSettings = () => {
+              onUpdateSettings={async (payload) => {
+                const runLocalSettings = (): boolean => {
                   const res = adminUpdatePlatformSettings(state, payload);
                   applyResult(
                     res,
                     'تم تحديث إعدادات المنصة العالمية.',
                     'Global platform settings updated.'
                   );
+                  return res.ok;
                 };
 
                 if (!firebaseUser) {
-                  runLocalSettings();
-                  return;
+                  return runLocalSettings();
                 }
                 if (!firebaseUser.emailVerified || !isCloudAdmin) {
                   setToast({
@@ -4093,21 +4219,22 @@ export default function App() {
                       ? 'تحديث إعدادات المنصة مقتصر على مسؤولي المنصة المعتمدين.'
                       : 'Updating platform settings requires an authorized platform administrator.',
                   });
-                  return;
+                  return false;
                 }
 
                 const reqSessionGen = authSessionGenRef.current;
                 const reqUid = firebaseUser.uid;
-                void updatePlatformSettingsViaServer({
-                  jobOpenWindowMinutes: payload.jobOpenWindowMinutes,
-                  maxOpenWindowMinutes: payload.maxOpenWindowMinutes,
-                  communicationWindowHours: payload.communicationWindowHours,
-                  minTopUpEgp: payload.minTopUpEgp,
-                  defaultCustomerFeeEgp: payload.defaultCustomerFeeEgp,
-                  defaultProviderFeeEgp: payload.defaultProviderFeeEgp,
-                  defaultCommercialFeeEgp: payload.defaultCommercialFeeEgp,
-                }).then((srv) => {
-                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+                try {
+                  const srv = await updatePlatformSettingsViaServer({
+                    jobOpenWindowMinutes: payload.jobOpenWindowMinutes,
+                    maxOpenWindowMinutes: payload.maxOpenWindowMinutes,
+                    communicationWindowHours: payload.communicationWindowHours,
+                    minTopUpEgp: payload.minTopUpEgp,
+                    defaultCustomerFeeEgp: payload.defaultCustomerFeeEgp,
+                    defaultProviderFeeEgp: payload.defaultProviderFeeEgp,
+                    defaultCommercialFeeEgp: payload.defaultCommercialFeeEgp,
+                  });
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return false;
                   if (srv.ok) {
                     setState((prev) => {
                       const localRes = adminUpdatePlatformSettings(prev, payload);
@@ -4121,7 +4248,7 @@ export default function App() {
                         ? 'تم تحديث إعدادات المنصة على الخادم بنجاح.'
                         : 'Platform settings updated on the server.',
                     });
-                    return;
+                    return true;
                   }
                   if (
                     canFallbackToDemoMutation({
@@ -4129,16 +4256,26 @@ export default function App() {
                       persistenceUnavailable: srv.persistenceUnavailable,
                     })
                   ) {
-                    runLocalSettings();
-                    return;
+                    return runLocalSettings();
                   }
                   setToast({
                     kind: 'error',
                     text: isAr ? srv.messageAr : srv.messageEn,
                   });
-                });
+                  return false;
+                } catch {
+                  if (isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) {
+                    setToast({
+                      kind: 'error',
+                      text: isAr
+                        ? 'تعذر الاتصال بالخادم أثناء حفظ إعدادات المنصة.'
+                        : 'Unable to reach the server while saving platform settings.',
+                    });
+                  }
+                  return false;
+                }
               }}
-              onDecideCategoryRequest={(requestId, decision, adminNote) => {
+              onDecideCategoryRequest={async (requestId, decision, adminNote) => {
                 if (!firebaseUser) {
                   const res = adminDecideCategoryChangeRequest(state, {
                     requestId,
@@ -4150,7 +4287,7 @@ export default function App() {
                     'تم تنفيذ قرار طلب الفئة وتحديث ملف مقدم الخدمة.',
                     'Category request decision applied.'
                   );
-                  return;
+                  return res.ok;
                 }
                 if (!firebaseUser.emailVerified || !isCloudAdmin) {
                   setToast({
@@ -4159,16 +4296,17 @@ export default function App() {
                       ? 'البت في طلبات الفئات مقتصر على مسؤولي المنصة المعتمدين.'
                       : 'Deciding category change requests requires an authorized platform administrator.',
                   });
-                  return;
+                  return false;
                 }
                 const reqSessionGen = authSessionGenRef.current;
                 const reqUid = firebaseUser.uid;
-                void decideCategoryRequestViaServer({
-                  requestId,
-                  approve: decision === 'APPROVED',
-                  adminNote,
-                }).then((srv) => {
-                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+                try {
+                  const srv = await decideCategoryRequestViaServer({
+                    requestId,
+                    approve: decision === 'APPROVED',
+                    adminNote,
+                  });
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return false;
                   if (srv.ok) {
                     setCloudProfileRefreshNonce((n) => n + 1);
                     void syncCloudAccountFromServer(firebaseUser, reqSessionGen);
@@ -4178,12 +4316,23 @@ export default function App() {
                         ? 'تم اعتماد قرار طلب الفئة على الخادم بنجاح.'
                         : 'Category request decision applied on the server.',
                     });
-                    return;
+                    return true;
                   }
                   setToast({ kind: 'error', text: isAr ? srv.messageAr : srv.messageEn });
-                });
+                  return false;
+                } catch {
+                  if (isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) {
+                    setToast({
+                      kind: 'error',
+                      text: isAr
+                        ? 'تعذر الاتصال بالخادم أثناء تنفيذ قرار طلب الفئة.'
+                        : 'Unable to reach the server while deciding the category request.',
+                    });
+                  }
+                  return false;
+                }
               }}
-              onDecideReclassification={(requestId, action, note) => {
+              onDecideReclassification={async (requestId, action, note) => {
                 if (!firebaseUser) {
                   const res = decideReclassificationRequest(state, {
                     requestId,
@@ -4196,7 +4345,7 @@ export default function App() {
                     'تم تنفيذ قرار إعادة التصنيف بنجاح.',
                     'Reclassification decision applied.'
                   );
-                  return;
+                  return res.ok;
                 }
                 if (!firebaseUser.emailVerified || !isCloudAdmin) {
                   setToast({
@@ -4205,16 +4354,17 @@ export default function App() {
                       ? 'البت في طلبات إعادة التصنيف مقتصر على مسؤولي المنصة المعتمدين.'
                       : 'Deciding reclassification requests requires an authorized platform administrator.',
                   });
-                  return;
+                  return false;
                 }
                 const reqSessionGen = authSessionGenRef.current;
                 const reqUid = firebaseUser.uid;
-                void decideReclassificationViaServer({
-                  requestId,
-                  approve: action === 'APPROVE',
-                  adminNote: note,
-                }).then((srv) => {
-                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+                try {
+                  const srv = await decideReclassificationViaServer({
+                    requestId,
+                    approve: action === 'APPROVE',
+                    adminNote: note,
+                  });
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return false;
                   if (srv.ok) {
                     setCloudProfileRefreshNonce((n) => n + 1);
                     void syncCloudAccountFromServer(firebaseUser, reqSessionGen);
@@ -4224,12 +4374,23 @@ export default function App() {
                         ? 'تم تنفيذ قرار إعادة التصنيف على الخادم بنجاح.'
                         : 'Reclassification decision applied on the server.',
                     });
-                    return;
+                    return true;
                   }
                   setToast({ kind: 'error', text: isAr ? srv.messageAr : srv.messageEn });
-                });
+                  return false;
+                } catch {
+                  if (isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) {
+                    setToast({
+                      kind: 'error',
+                      text: isAr
+                        ? 'تعذر الاتصال بالخادم أثناء تنفيذ قرار إعادة التصنيف.'
+                        : 'Unable to reach the server while deciding the reclassification request.',
+                    });
+                  }
+                  return false;
+                }
               }}
-              onAdminInitiateReclassification={(payload) => {
+              onAdminInitiateReclassification={async (payload) => {
                 if (!firebaseUser) {
                   const res = submitReclassificationRequest(state, {
                     ...payload,
@@ -4240,7 +4401,7 @@ export default function App() {
                     'تم إرسال مقترح إعادة التصنيف بانتظار تأكيد مقدم الخدمة.',
                     'Reclassification proposed — awaiting provider confirmation.'
                   );
-                  return;
+                  return res.ok;
                 }
                 if (!firebaseUser.emailVerified || !isCloudAdmin) {
                   setToast({
@@ -4249,12 +4410,13 @@ export default function App() {
                       ? 'إرسال مقترحات إعادة التصنيف مقتصر على مسؤولي المنصة المعتمدين.'
                       : 'Initiating reclassification requires an authorized platform administrator.',
                   });
-                  return;
+                  return false;
                 }
                 const reqSessionGen = authSessionGenRef.current;
                 const reqUid = firebaseUser.uid;
-                void initiateReclassificationViaServer(payload).then((srv) => {
-                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+                try {
+                  const srv = await initiateReclassificationViaServer(payload);
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return false;
                   if (srv.ok) {
                     setCloudProfileRefreshNonce((n) => n + 1);
                     setToast({
@@ -4263,10 +4425,21 @@ export default function App() {
                         ? 'تم إرسال مقترح إعادة التصنيف على الخادم بنجاح.'
                         : 'Reclassification proposal sent on the server.',
                     });
-                    return;
+                    return true;
                   }
                   setToast({ kind: 'error', text: isAr ? srv.messageAr : srv.messageEn });
-                });
+                  return false;
+                } catch {
+                  if (isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) {
+                    setToast({
+                      kind: 'error',
+                      text: isAr
+                        ? 'تعذر الاتصال بالخادم أثناء إرسال مقترح إعادة التصنيف.'
+                        : 'Unable to reach the server while proposing reclassification.',
+                    });
+                  }
+                  return false;
+                }
               }}
               onGrantPromo={async (payload) => {
                 if (!firebaseUser) {
@@ -4349,7 +4522,7 @@ export default function App() {
                   },
                 });
               }}
-              onToggleReviewVisibility={(reviewId, hide, note) => {
+              onToggleReviewVisibility={async (reviewId, hide, note) => {
                 if (!firebaseUser) {
                   const res = adminToggleReviewVisibility(state, { reviewId, hide, note });
                   applyResult(
@@ -4357,7 +4530,7 @@ export default function App() {
                     hide ? 'تم إخفاء التقييم.' : 'تمت استعادة التقييم.',
                     hide ? 'Review hidden.' : 'Review restored.'
                   );
-                  return;
+                  return res.ok;
                 }
                 if (!firebaseUser.emailVerified || !isCloudAdmin) {
                   setToast({
@@ -4366,16 +4539,17 @@ export default function App() {
                       ? 'إدارة التقييمات مقتصرة على مسؤولي المنصة المعتمدين.'
                       : 'Moderating reviews requires an authorized platform administrator.',
                   });
-                  return;
+                  return false;
                 }
                 const reqSessionGen = authSessionGenRef.current;
                 const reqUid = firebaseUser.uid;
-                void toggleReviewVisibilityViaServer({
-                  reviewId,
-                  hide,
-                  moderationNote: note,
-                }).then((srv) => {
-                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+                try {
+                  const srv = await toggleReviewVisibilityViaServer({
+                    reviewId,
+                    hide,
+                    moderationNote: note,
+                  });
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return false;
                   if (srv.ok) {
                     setCloudProfileRefreshNonce((n) => n + 1);
                     setToast({
@@ -4388,13 +4562,24 @@ export default function App() {
                         ? 'تمت استعادة التقييم على الخادم.'
                         : 'Review restored on the server.',
                     });
-                    return;
+                    return true;
                   }
                   setToast({ kind: 'error', text: isAr ? srv.messageAr : srv.messageEn });
-                });
+                  return false;
+                } catch {
+                  if (isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) {
+                    setToast({
+                      kind: 'error',
+                      text: isAr
+                        ? 'تعذر الاتصال بالخادم أثناء تحديث حالة التقييم.'
+                        : 'Unable to reach the server while updating review visibility.',
+                    });
+                  }
+                  return false;
+                }
               }}
-              onRunMaintenance={() => {
-                const runLocalMaintenance = () => {
+              onRunMaintenance={async () => {
+                const runLocalMaintenance = (): boolean => {
                   const res = runFinancialMaintenance(state);
                   if (res.ok) {
                     applyResult(
@@ -4402,12 +4587,14 @@ export default function App() {
                       `اكتملت الصيانة المالية: إنهاء ${res.data.expiredJobsCount} طلبات، فك ${res.data.releasedReservationsCount} حجوزات، وإنهاء ${res.data.expiredCreditsCount} أرصدة منتهية.`,
                       `Maintenance completed: ${res.data.expiredJobsCount} jobs expired, ${res.data.releasedReservationsCount} holds released, ${res.data.expiredCreditsCount} credits expired.`
                     );
+                    return true;
                   }
+                  applyResult(res, '', '');
+                  return false;
                 };
 
                 if (!firebaseUser) {
-                  runLocalMaintenance();
-                  return;
+                  return runLocalMaintenance();
                 }
                 if (!firebaseUser.emailVerified || !isCloudAdmin) {
                   setToast({
@@ -4416,25 +4603,27 @@ export default function App() {
                       ? 'تشغيل الصيانة المالية مقتصر على مسؤولي المنصة المعتمدين.'
                       : 'Running financial maintenance requires an authorized platform administrator.',
                   });
-                  return;
+                  return false;
                 }
 
                 const reqSessionGen = authSessionGenRef.current;
                 const reqUid = firebaseUser.uid;
-                void runMaintenanceViaServer().then((srv) => {
-                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return;
+                try {
+                  const srv = await runMaintenanceViaServer();
+                  if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return false;
                   if (srv.ok) {
                     setState((prev) => {
                       const localRes = runFinancialMaintenance(prev);
                       return localRes.ok ? localRes.state : prev;
                     });
+                    setCloudProfileRefreshNonce((n) => n + 1);
                     setToast({
                       kind: 'success',
                       text: isAr
                         ? `اكتملت الصيانة المالية على الخادم: إنهاء ${srv.expiredJobsCount} طلبات وفك ${srv.releasedReservationsCount} حجوزات.`
                         : `Server maintenance completed: ${srv.expiredJobsCount} jobs expired, ${srv.releasedReservationsCount} holds released.`,
                     });
-                    return;
+                    return true;
                   }
                   if (
                     canFallbackToDemoMutation({
@@ -4442,14 +4631,24 @@ export default function App() {
                       persistenceUnavailable: srv.persistenceUnavailable,
                     })
                   ) {
-                    runLocalMaintenance();
-                    return;
+                    return runLocalMaintenance();
                   }
                   setToast({
                     kind: 'error',
                     text: isAr ? srv.messageAr : srv.messageEn,
                   });
-                });
+                  return false;
+                } catch {
+                  if (isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) {
+                    setToast({
+                      kind: 'error',
+                      text: isAr
+                        ? 'تعذر الاتصال بالخادم أثناء تشغيل الصيانة المالية.'
+                        : 'Unable to reach the server while running financial maintenance.',
+                    });
+                  }
+                  return false;
+                }
               }}
               onDemoReplyComplaint={(payload) => {
                 const res = replyComplaintInState(state, {

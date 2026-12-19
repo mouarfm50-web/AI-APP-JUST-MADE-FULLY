@@ -20,6 +20,7 @@ import {
   isWalkingDeliveryCategory,
 } from '../domain/walkingDelivery';
 import { requestOneTimeLiveGps, type LiveGeoCoords } from '../lib/liveLocation';
+import { settleBooleanMutation, shouldClearBusyToken } from '../lib/batch3AsyncHelpers';
 import type {
   ActivityType,
   CategoryRequestType,
@@ -62,7 +63,7 @@ interface ProviderWorkspaceProps {
   onTabChange: (tab: ProviderTab) => void;
   locale: Locale;
   nowMs: number;
-  onAcceptJob: (jobId: string, liveLocation?: LiveGeoCoords | null) => void;
+  onAcceptJob: (jobId: string, liveLocation?: LiveGeoCoords | null) => Promise<boolean>;
   onRefreshOpenJobsWithLiveLocation?: (liveLocation: LiveGeoCoords | null) => Promise<void> | void;
   onUpdateProfile: (payload: {
     isAvailable?: boolean;
@@ -93,19 +94,19 @@ interface ProviderWorkspaceProps {
       newCategoryId?: string;
     }>;
     reason: string;
-  }) => void;
+  }) => Promise<boolean>;
   onToggleServiceListing: (serviceId: string, isActive: boolean) => void;
   onSubmitReclassification: (payload: {
     targetProviderType: ProviderType;
     targetActivityType: ActivityType;
     storefrontPhotoUrl: string;
     reason: string;
-  }) => void;
+  }) => Promise<boolean>;
   onRespondReclassification: (
     requestId: string,
     action: 'CONFIRM' | 'DECLINE',
     storefrontPhotoUrl?: string
-  ) => void;
+  ) => Promise<boolean>;
   onTopUp: (amountEgp: number, idempotencyKey: string) => void;
   onOpenMatch: (match: MatchRecord) => void;
   signedInUser?: { uid: string; email: string; displayName: string; emailVerified?: boolean } | null;
@@ -221,6 +222,19 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
   const [reclassError, setReclassError] = useState<string | null>(null);
   const [feedPageSize, setFeedPageSize] = useState(24);
   const [matchesPageSize, setMatchesPageSize] = useState(25);
+
+  // Batch 3 (AUD-R2-03 & AUD-R2-09): Independent in-flight busy locks & monotonic tokens
+  const acceptTokenRef = useRef(0);
+  const [isSubmittingPrimaryChange, setIsSubmittingPrimaryChange] = useState(false);
+  const primaryChangeTokenRef = useRef(0);
+  const [isSubmittingAddSecondary, setIsSubmittingAddSecondary] = useState(false);
+  const addSecondaryTokenRef = useRef(0);
+  const [removingSecondaryId, setRemovingSecondaryId] = useState<string | null>(null);
+  const removeSecondaryTokenRef = useRef(0);
+  const [isSubmittingReclass, setIsSubmittingReclass] = useState(false);
+  const reclassTokenRef = useRef(0);
+  const [respondingReclassId, setRespondingReclassId] = useState<string | null>(null);
+  const respondReclassTokenRef = useRef(0);
 
   // Cloud Provider KYC Activation / Onboarding state (for signed-in users without a provider profile yet)
   const [showOnboardingForm, setShowOnboardingForm] = useState<boolean>(false);
@@ -526,12 +540,13 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
 
   const handleAcceptFeedJob = async (jobId: string, craftId: string) => {
     if (acceptingJobId) return;
-    if (!isWalkingDeliveryCategory(craftId)) {
-      onAcceptJob(jobId);
-      return;
-    }
+    const token = ++acceptTokenRef.current;
     setAcceptingJobId(jobId);
     try {
+      if (!isWalkingDeliveryCategory(craftId)) {
+        await settleBooleanMutation(() => onAcceptJob(jobId));
+        return;
+      }
       const freshCoords = await handleCaptureLiveFeedGps();
       if (!freshCoords) {
         setLiveGpsStatus('error');
@@ -543,9 +558,11 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
         );
         return;
       }
-      onAcceptJob(jobId, freshCoords);
+      await settleBooleanMutation(() => onAcceptJob(jobId, freshCoords));
     } finally {
-      setAcceptingJobId(null);
+      if (shouldClearBusyToken(acceptTokenRef.current, token)) {
+        setAcceptingJobId(null);
+      }
     }
   };
 
@@ -706,9 +723,9 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
     }
   };
 
-  const handleSubmitPrimaryChange = () => {
+  const handleSubmitPrimaryChange = async () => {
     setPrimaryError(null);
-    if (pendingCategoryRequest) return;
+    if (pendingCategoryRequest || isSubmittingPrimaryChange) return;
     if (!primaryTargetCatId) {
       setPrimaryError(
         isAr ? 'لا توجد فئة رئيسية متاحة للاختيار.' : 'No eligible primary category available.'
@@ -723,25 +740,37 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
       );
       return;
     }
-    onSubmitCategoryRequest({
-      requestType: 'CHANGE_PRIMARY',
-      targetCategoryId: primaryTargetCatId,
-      retainOldPrimaryAsSecondary: retainOldPrimary,
-      reconciliationPlan: !retainOldPrimary
-        ? myActivePrimaryServices.map((s) => ({
-            serviceId: s.id,
-            action: reconcileActions[s.id] ?? 'REMAP',
-            newCategoryId: primaryTargetCatId,
-          }))
-        : [],
-      reason: primaryReason.trim(),
-    });
-    setPrimaryReason('');
+    const token = ++primaryChangeTokenRef.current;
+    setIsSubmittingPrimaryChange(true);
+    try {
+      const ok = await settleBooleanMutation(() =>
+        onSubmitCategoryRequest({
+          requestType: 'CHANGE_PRIMARY',
+          targetCategoryId: primaryTargetCatId,
+          retainOldPrimaryAsSecondary: retainOldPrimary,
+          reconciliationPlan: !retainOldPrimary
+            ? myActivePrimaryServices.map((s) => ({
+                serviceId: s.id,
+                action: reconcileActions[s.id] ?? 'REMAP',
+                newCategoryId: primaryTargetCatId,
+              }))
+            : [],
+          reason: primaryReason.trim(),
+        })
+      );
+      if (ok) {
+        setPrimaryReason('');
+      }
+    } finally {
+      if (shouldClearBusyToken(primaryChangeTokenRef.current, token)) {
+        setIsSubmittingPrimaryChange(false);
+      }
+    }
   };
 
-  const handleSubmitAddSecondary = () => {
+  const handleSubmitAddSecondary = async () => {
     setSecondaryError(null);
-    if (pendingCategoryRequest) return;
+    if (pendingCategoryRequest || isSubmittingAddSecondary) return;
     if (!addSecondaryTargetId) {
       setSecondaryError(
         isAr ? 'لا توجد فئات ثانوية متاحة للإضافة.' : 'No eligible secondary categories to add.'
@@ -756,40 +785,64 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
       );
       return;
     }
-    onSubmitCategoryRequest({
-      requestType: 'ADD_SECONDARY',
-      targetCategoryId: addSecondaryTargetId,
-      retainOldPrimaryAsSecondary: false,
-      reconciliationPlan: [],
-      reason: secondaryReason.trim(),
-    });
-    setSecondaryReason('');
+    const token = ++addSecondaryTokenRef.current;
+    setIsSubmittingAddSecondary(true);
+    try {
+      const ok = await settleBooleanMutation(() =>
+        onSubmitCategoryRequest({
+          requestType: 'ADD_SECONDARY',
+          targetCategoryId: addSecondaryTargetId,
+          retainOldPrimaryAsSecondary: false,
+          reconciliationPlan: [],
+          reason: secondaryReason.trim(),
+        })
+      );
+      if (ok) {
+        setSecondaryReason('');
+      }
+    } finally {
+      if (shouldClearBusyToken(addSecondaryTokenRef.current, token)) {
+        setIsSubmittingAddSecondary(false);
+      }
+    }
   };
 
-  const handleSubmitRemoveSecondary = (categoryId: string) => {
+  const handleSubmitRemoveSecondary = async (categoryId: string) => {
     setSecondaryError(null);
-    if (pendingCategoryRequest) return;
+    if (pendingCategoryRequest || removingSecondaryId) return;
     const reasonText =
       secondaryReason.trim().length >= 3
         ? secondaryReason.trim()
         : isAr
         ? 'طلب إزالة تخصص ثانوي لم يعد ضمن نطاق العمل'
         : 'Request to remove secondary category no longer offered';
-    onSubmitCategoryRequest({
-      requestType: 'REMOVE_SECONDARY',
-      targetCategoryId: categoryId,
-      retainOldPrimaryAsSecondary: false,
-      reconciliationPlan: [],
-      reason: reasonText,
-    });
-    setSecondaryReason('');
+    const token = ++removeSecondaryTokenRef.current;
+    setRemovingSecondaryId(categoryId);
+    try {
+      const ok = await settleBooleanMutation(() =>
+        onSubmitCategoryRequest({
+          requestType: 'REMOVE_SECONDARY',
+          targetCategoryId: categoryId,
+          retainOldPrimaryAsSecondary: false,
+          reconciliationPlan: [],
+          reason: reasonText,
+        })
+      );
+      if (ok) {
+        setSecondaryReason('');
+      }
+    } finally {
+      if (shouldClearBusyToken(removeSecondaryTokenRef.current, token)) {
+        setRemovingSecondaryId(null);
+      }
+    }
   };
 
   const reclassRequiresStorefront = requiresStorefrontForProviderType(targetProvType);
 
-  const handleSubmitReclass = () => {
+  const handleSubmitReclass = async () => {
     setReclassError(null);
-    if (pendingReclassRequest) return;
+    if (pendingReclassRequest || isSubmittingReclass) return;
     if (reclassReason.trim().length < 3) {
       setReclassError(
         isAr
@@ -806,13 +859,44 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
       );
       return;
     }
-    onSubmitReclassification({
-      targetProviderType: targetProvType,
-      targetActivityType: targetActType,
-      storefrontPhotoUrl: storefrontUrl.trim(),
-      reason: reclassReason.trim(),
-    });
-    setReclassReason('');
+    const token = ++reclassTokenRef.current;
+    setIsSubmittingReclass(true);
+    try {
+      const ok = await settleBooleanMutation(() =>
+        onSubmitReclassification({
+          targetProviderType: targetProvType,
+          targetActivityType: targetActType,
+          storefrontPhotoUrl: storefrontUrl.trim(),
+          reason: reclassReason.trim(),
+        })
+      );
+      if (ok) {
+        setReclassReason('');
+      }
+    } finally {
+      if (shouldClearBusyToken(reclassTokenRef.current, token)) {
+        setIsSubmittingReclass(false);
+      }
+    }
+  };
+
+  const handleRespondReclassificationClick = async (
+    requestId: string,
+    action: 'CONFIRM' | 'DECLINE',
+    storefrontPhotoUrl?: string
+  ) => {
+    if (respondingReclassId) return;
+    const token = ++respondReclassTokenRef.current;
+    setRespondingReclassId(requestId);
+    try {
+      await settleBooleanMutation(() =>
+        onRespondReclassification(requestId, action, storefrontPhotoUrl)
+      );
+    } finally {
+      if (shouldClearBusyToken(respondReclassTokenRef.current, token)) {
+        setRespondingReclassId(null);
+      }
+    }
   };
 
   const onbRequiresStorefront = requiresStorefrontForProviderType(onbProviderType);
@@ -1661,9 +1745,9 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  disabled={missingRequiredStorefront}
+                  disabled={missingRequiredStorefront || Boolean(respondingReclassId)}
                   onClick={() =>
-                    onRespondReclassification(
+                    void handleRespondReclassificationClick(
                       req.id,
                       'CONFIRM',
                       effectiveReclassStorefront || undefined
@@ -1671,12 +1755,19 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                   }
                   className="min-h-[36px] px-3.5 py-1.5 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg whitespace-nowrap disabled:opacity-40"
                 >
-                  {isAr ? 'تأكيد وإرسال للاعتماد' : 'Confirm'}
+                  {respondingReclassId === req.id
+                    ? isAr
+                      ? 'جارٍ الإرسال...'
+                      : 'Submitting...'
+                    : isAr
+                    ? 'تأكيد وإرسال للاعتماد'
+                    : 'Confirm'}
                 </button>
                 <button
                   type="button"
-                  onClick={() => onRespondReclassification(req.id, 'DECLINE')}
-                  className="min-h-[36px] px-3.5 py-1.5 text-xs font-semibold text-[#B91C1C] bg-white border border-red-200 hover:bg-red-50 rounded-lg whitespace-nowrap"
+                  disabled={Boolean(respondingReclassId)}
+                  onClick={() => void handleRespondReclassificationClick(req.id, 'DECLINE')}
+                  className="min-h-[36px] px-3.5 py-1.5 text-xs font-semibold text-[#B91C1C] bg-white border border-red-200 hover:bg-red-50 rounded-lg whitespace-nowrap disabled:opacity-40"
                 >
                   {isAr ? 'رفض' : 'Decline'}
                 </button>
@@ -2166,7 +2257,7 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
 
                           <button
                             type="button"
-                            disabled={acceptingJobId === job.id}
+                            disabled={Boolean(acceptingJobId)}
                             onClick={() => void handleAcceptFeedJob(job.id, job.craftId)}
                             className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50"
                           >
@@ -2175,7 +2266,15 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                             ) : (
                               <CheckCircle2 className="w-4 h-4" />
                             )}
-                            <span>{isAr ? 'قبول الطلب الآن' : 'Accept Job'}</span>
+                            <span>
+                              {acceptingJobId === job.id
+                                ? isAr
+                                  ? 'جارٍ قبول الطلب...'
+                                  : 'Accepting...'
+                                : isAr
+                                ? 'قبول الطلب الآن'
+                                : 'Accept Job'}
+                            </span>
                           </button>
                         </div>
                       </article>
@@ -2705,12 +2804,19 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                       disabled={
                         isSuspended ||
                         Boolean(pendingCategoryRequest) ||
-                        availablePrimaryTargets.length === 0
+                        availablePrimaryTargets.length === 0 ||
+                        isSubmittingPrimaryChange
                       }
-                      onClick={handleSubmitPrimaryChange}
+                      onClick={() => void handleSubmitPrimaryChange()}
                       className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#14171A] hover:bg-stone-800 rounded-lg disabled:opacity-40 whitespace-nowrap shrink-0"
                     >
-                      {isAr ? 'طلب تغيير الرئيسي' : 'Request Primary Change'}
+                      {isSubmittingPrimaryChange
+                        ? isAr
+                          ? 'جارٍ الإرسال...'
+                          : 'Submitting...'
+                        : isAr
+                        ? 'طلب تغيير الرئيسي'
+                        : 'Request Primary Change'}
                     </button>
                   </div>
                 </section>
@@ -2751,11 +2857,21 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                               </span>
                               <button
                                 type="button"
-                                disabled={isSuspended || Boolean(pendingCategoryRequest)}
-                                onClick={() => handleSubmitRemoveSecondary(secId)}
+                                disabled={
+                                  isSuspended ||
+                                  Boolean(pendingCategoryRequest) ||
+                                  Boolean(removingSecondaryId)
+                                }
+                                onClick={() => void handleSubmitRemoveSecondary(secId)}
                                 className="min-h-[30px] px-2.5 py-1 text-[11px] font-semibold text-[#B91C1C] bg-white border border-red-200 hover:bg-red-50 rounded-md disabled:opacity-40 whitespace-nowrap"
                               >
-                                {isAr ? 'طلب إزالة' : 'Request Removal'}
+                                {removingSecondaryId === secId
+                                  ? isAr
+                                    ? 'جارٍ الإرسال...'
+                                    : 'Submitting...'
+                                  : isAr
+                                  ? 'طلب إزالة'
+                                  : 'Request Removal'}
                               </button>
                             </div>
                           );
@@ -2837,12 +2953,19 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                         disabled={
                           isSuspended ||
                           Boolean(pendingCategoryRequest) ||
-                          availableAddSecondaryTargets.length === 0
+                          availableAddSecondaryTargets.length === 0 ||
+                          isSubmittingAddSecondary
                         }
-                        onClick={handleSubmitAddSecondary}
+                        onClick={() => void handleSubmitAddSecondary()}
                         className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 whitespace-nowrap shrink-0"
                       >
-                        {isAr ? 'طلب إضافة ثانوي' : 'Request Add Secondary'}
+                        {isSubmittingAddSecondary
+                          ? isAr
+                            ? 'جارٍ الإرسال...'
+                            : 'Submitting...'
+                          : isAr
+                          ? 'طلب إضافة ثانوي'
+                          : 'Request Add Secondary'}
                       </button>
                     </div>
                   </div>
@@ -3032,12 +3155,19 @@ export const ProviderWorkspace: React.FC<ProviderWorkspaceProps> = ({
                   disabled={
                     isSuspended ||
                     Boolean(pendingReclassRequest) ||
-                    allowedReclassModes.length === 0
+                    allowedReclassModes.length === 0 ||
+                    isSubmittingReclass
                   }
-                  onClick={handleSubmitReclass}
+                  onClick={() => void handleSubmitReclass()}
                   className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 whitespace-nowrap"
                 >
-                  {isAr ? 'تقديم طلب تعديل نوع الحساب' : 'Request Account Mode Change'}
+                  {isSubmittingReclass
+                    ? isAr
+                      ? 'جارٍ الإرسال...'
+                      : 'Submitting...'
+                    : isAr
+                    ? 'تقديم طلب تعديل نوع الحساب'
+                    : 'Request Account Mode Change'}
                 </button>
               </section>
 

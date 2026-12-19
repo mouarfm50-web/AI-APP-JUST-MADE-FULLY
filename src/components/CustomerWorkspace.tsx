@@ -67,6 +67,11 @@ import type {
   ComplaintRecord,
   ComplaintUserRoleContext,
 } from '../domain/types';
+import {
+  computeNextAddressDetailsOnSync,
+  settleBooleanMutation,
+  shouldClearBusyToken,
+} from '../lib/batch3AsyncHelpers';
 
 export type CustomerTab = 'request' | 'jobs' | 'wallet' | 'account' | 'support';
 
@@ -91,7 +96,7 @@ interface CustomerWorkspaceProps {
     purchaseCashTier?: PurchaseCashTier | null;
     publishImmediately: boolean;
   }) => Promise<boolean> | boolean | void;
-  onPublishDraft: (jobId: string) => void;
+  onPublishDraft: (jobId: string) => Promise<boolean>;
   onCancelOpenJob: (jobId: string) => void;
   onDeleteDraftJob: (jobId: string) => void;
   signedInUid?: string | null;
@@ -188,6 +193,8 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
   const [gpsNoticeMessage, setGpsNoticeMessage] = useState<string | null>(null);
   const walkingGpsAutoRequestedRef = useRef(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [publishingDraftId, setPublishingDraftId] = useState<string | null>(null);
+  const publishDraftTokenRef = useRef(0);
   const [isSavingContact, setIsSavingContact] = useState(false);
   const [contactNotice, setContactNotice] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<'ALL' | JobStatus>('ALL');
@@ -250,7 +257,14 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
       setRegionId(customer.regionId || state.regions[0]?.id || 'reg_maadi');
       setContactName(isAr ? customer.fullNameAr : customer.fullNameEn);
       setContactPhone(customer.phone || '');
-      setAddressDetails(customer.defaultAddress ?? '');
+      setAddressDetails(
+        computeNextAddressDetailsOnSync({
+          currentAddress: '',
+          defaultAddress: customer.defaultAddress,
+          isDirty: false,
+          switchedCustomer: true,
+        })
+      );
       setGpsCoords(null);
       setGpsStatus('idle');
       setJobsPageSize(25);
@@ -261,9 +275,14 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
     if (!contactDirtyRef.current) {
       setContactName(isAr ? customer.fullNameAr : customer.fullNameEn);
       setContactPhone(customer.phone || '');
-      if (!addressDetails && customer.defaultAddress) {
-        setAddressDetails(customer.defaultAddress);
-      }
+      setAddressDetails((prev) =>
+        computeNextAddressDetailsOnSync({
+          currentAddress: prev,
+          defaultAddress: customer.defaultAddress,
+          isDirty: contactDirtyRef.current,
+          switchedCustomer: false,
+        })
+      );
     }
   }, [
     customer.id,
@@ -274,7 +293,6 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
     customer.defaultAddress,
     state.regions,
     isAr,
-    addressDetails,
   ]);
 
   // Keep selected category pointed at an active category for new requests
@@ -633,6 +651,7 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
         publishImmediately,
       });
       if (ok !== false) {
+        contactDirtyRef.current = false;
         setTitle('');
         setDescription('');
         setAddressDetails(customer.defaultAddress ?? '');
@@ -644,6 +663,19 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
       }
     } finally {
       setIsSubmitting(false);
+    }
+  };
+
+  const handlePublishDraftClick = async (jobId: string) => {
+    if (publishingDraftId) return;
+    const token = ++publishDraftTokenRef.current;
+    setPublishingDraftId(jobId);
+    try {
+      await settleBooleanMutation(() => onPublishDraft(jobId));
+    } finally {
+      if (shouldClearBusyToken(publishDraftTokenRef.current, token)) {
+        setPublishingDraftId(null);
+      }
     }
   };
 
@@ -1240,7 +1272,10 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                 data-testid="job-address-input"
                 type="text"
                 value={addressDetails}
-                onChange={(e) => setAddressDetails(e.target.value)}
+                onChange={(e) => {
+                  contactDirtyRef.current = true;
+                  setAddressDetails(e.target.value);
+                }}
                 disabled={isSuspended}
                 placeholder={
                   isAr
@@ -1598,7 +1633,11 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                               <button
                                 type="button"
                                 data-testid={`publish-draft-btn-${job.id}`}
-                                disabled={isSuspended || isWalkingDraftPaused}
+                                disabled={
+                                  isSuspended ||
+                                  isWalkingDraftPaused ||
+                                  Boolean(publishingDraftId)
+                                }
                                 title={
                                   isWalkingDraftPaused
                                     ? isAr
@@ -1606,10 +1645,16 @@ export const CustomerWorkspace: React.FC<CustomerWorkspaceProps> = ({
                                       : WALKING_DELIVERY_COPY.disabledEn
                                     : undefined
                                 }
-                                onClick={() => onPublishDraft(job.id)}
+                                onClick={() => void handlePublishDraftClick(job.id)}
                                 className="min-h-[36px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
                               >
-                                {isAr ? 'نشر الطلب الآن' : 'Publish Now'}
+                                {publishingDraftId === job.id
+                                  ? isAr
+                                    ? 'جارٍ النشر...'
+                                    : 'Publishing...'
+                                  : isAr
+                                  ? 'نشر الطلب الآن'
+                                  : 'Publish Now'}
                               </button>
                               {isWalkingDraftPaused && (
                                 <span

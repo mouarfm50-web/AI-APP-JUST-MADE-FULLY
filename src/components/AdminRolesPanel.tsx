@@ -1,10 +1,16 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Crown, History, KeyRound, RefreshCw, Search, ShieldAlert, ShieldCheck, UserMinus, UserPlus } from 'lucide-react';
 import {
   searchAssignableAccounts,
   type AdminActorIdentity,
   type AssignableAccountSummary,
 } from '../domain/profileReview';
+import {
+  isLatestRequest,
+  resolveRoleAssignTargetIdentifier,
+  settleBooleanMutation,
+  shouldClearBusyToken,
+} from '../lib/batch3AsyncHelpers';
 import type {
   AdminRole,
   AdminRoleAssignment,
@@ -46,16 +52,17 @@ interface AdminRolesPanelProps {
   actor: AdminActorIdentity;
   locale: Locale;
   cloudAccount?: CloudAccountInfo | null;
+  cloudProfileRefreshNonce?: number;
   onRefreshCloudRole?: () => Promise<void> | void;
   onNotify?: (kind: 'success' | 'error', text: string) => void;
   onAssignProfileReviewAdmin: (payload: {
     targetIdentifier: string;
     reason?: string;
-  }) => Promise<void> | void;
+  }) => Promise<boolean>;
   onRevokeProfileReviewAdmin: (payload: {
     targetUserId: string;
     reason: string;
-  }) => Promise<void> | void;
+  }) => Promise<boolean>;
 }
 
 export const AdminRolesPanel: React.FC<AdminRolesPanelProps> = ({
@@ -63,6 +70,7 @@ export const AdminRolesPanel: React.FC<AdminRolesPanelProps> = ({
   actor,
   locale,
   cloudAccount,
+  cloudProfileRefreshNonce = 0,
   onRefreshCloudRole,
   onNotify,
   onAssignProfileReviewAdmin,
@@ -78,6 +86,12 @@ export const AdminRolesPanel: React.FC<AdminRolesPanelProps> = ({
     assignment: AdminRoleAssignment;
     reason: string;
   } | null>(null);
+  const [assigningUserId, setAssigningUserId] = useState<string | null>(null);
+  const [isRevokingRole, setIsRevokingRole] = useState(false);
+  const assignTokenRef = useRef(0);
+  const revokeTokenRef = useRef(0);
+  const rolesFetchSeqRef = useRef(0);
+  const searchFetchSeqRef = useRef(0);
 
   const [founderBusy, setFounderBusy] = useState(false);
   const [founderInitialized, setFounderInitialized] = useState<boolean | null>(null);
@@ -99,29 +113,51 @@ export const AdminRolesPanel: React.FC<AdminRolesPanelProps> = ({
 
   const refreshCloudRoles = useCallback(async () => {
     if (!isCloudSuperAdmin) return;
+    const reqSeq = ++rolesFetchSeqRef.current;
     setRolesBusy(true);
     setRolesError(null);
     try {
       const res = await fetchAdminRolesFromServer();
+      if (!isLatestRequest(rolesFetchSeqRef.current, reqSeq)) return;
       if (res.ok) {
         setCloudAssignments(res.allAssignments);
         setCloudRoleHistory(res.history);
       } else if (!res.persistenceUnavailable) {
         setRolesError(isAr ? res.messageAr : res.messageEn);
       }
+    } catch {
+      if (!isLatestRequest(rolesFetchSeqRef.current, reqSeq)) return;
+      setRolesError(
+        isAr
+          ? 'تعذر تحميل قائمة المشرفين من الخادم.'
+          : 'Unable to load admin roles from the server.'
+      );
     } finally {
-      setRolesBusy(false);
+      if (isLatestRequest(rolesFetchSeqRef.current, reqSeq)) {
+        setRolesBusy(false);
+      }
     }
   }, [isCloudSuperAdmin, isAr]);
 
   const refreshCloudSearch = useCallback(
     async (queryText: string) => {
       if (!isCloudSuperAdmin) return;
-      const res = await searchAssignableAdminAccountsFromServer(queryText);
-      if (res.ok) {
-        setCloudSearchResults(res.accounts);
-      } else if (!res.persistenceUnavailable) {
-        setRolesError(isAr ? res.messageAr : res.messageEn);
+      const reqSeq = ++searchFetchSeqRef.current;
+      try {
+        const res = await searchAssignableAdminAccountsFromServer(queryText);
+        if (!isLatestRequest(searchFetchSeqRef.current, reqSeq)) return;
+        if (res.ok) {
+          setCloudSearchResults(res.accounts);
+        } else if (!res.persistenceUnavailable) {
+          setRolesError(isAr ? res.messageAr : res.messageEn);
+        }
+      } catch {
+        if (!isLatestRequest(searchFetchSeqRef.current, reqSeq)) return;
+        setRolesError(
+          isAr
+            ? 'تعذر البحث في الحسابات القابلة للتعيين.'
+            : 'Unable to search assignable accounts.'
+        );
       }
     },
     [isCloudSuperAdmin, isAr]
@@ -165,19 +201,27 @@ export const AdminRolesPanel: React.FC<AdminRolesPanelProps> = ({
     if (isCloudSuperAdmin) {
       void refreshCloudRoles();
     } else {
+      rolesFetchSeqRef.current += 1;
+      searchFetchSeqRef.current += 1;
       setCloudAssignments(null);
       setCloudRoleHistory(null);
       setCloudSearchResults(null);
     }
-  }, [isCloudSuperAdmin, refreshCloudRoles]);
+    return () => {
+      rolesFetchSeqRef.current += 1;
+    };
+  }, [isCloudSuperAdmin, cloudProfileRefreshNonce, refreshCloudRoles]);
 
   useEffect(() => {
     if (!isCloudSuperAdmin) return;
     const timer = window.setTimeout(() => {
       void refreshCloudSearch(searchQuery);
     }, 200);
-    return () => window.clearTimeout(timer);
-  }, [isCloudSuperAdmin, searchQuery, refreshCloudSearch]);
+    return () => {
+      window.clearTimeout(timer);
+      searchFetchSeqRef.current += 1;
+    };
+  }, [isCloudSuperAdmin, searchQuery, cloudProfileRefreshNonce, refreshCloudSearch]);
 
   const handleBootstrapFounder = async () => {
     setFounderError(null);
@@ -351,19 +395,58 @@ export const AdminRolesPanel: React.FC<AdminRolesPanelProps> = ({
     setPendingRevoke({ assignment, reason });
   };
 
+  const handleAssignRole = async (acc: AssignableAccountSummary) => {
+    if (assigningUserId) return;
+    const targetIdentifier = resolveRoleAssignTargetIdentifier(acc);
+    if (!targetIdentifier) return;
+    const token = ++assignTokenRef.current;
+    setAssigningUserId(acc.userId);
+    try {
+      const ok = await settleBooleanMutation(() =>
+        onAssignProfileReviewAdmin({
+          targetIdentifier,
+          reason: assignNote.trim() || undefined,
+        })
+      );
+      if (ok) {
+        setAssignNote('');
+        if (isCloudSuperAdmin) {
+          await Promise.all([refreshCloudRoles(), refreshCloudSearch(searchQuery)]);
+        }
+      }
+    } finally {
+      if (shouldClearBusyToken(assignTokenRef.current, token)) {
+        setAssigningUserId(null);
+      }
+    }
+  };
+
   const handleConfirmRevoke = async () => {
-    if (!pendingRevoke) return;
-    await onRevokeProfileReviewAdmin({
-      targetUserId: pendingRevoke.assignment.userId,
-      reason: pendingRevoke.reason,
-    });
-    setRevokeReasonByUser((prev) => ({
-      ...prev,
-      [pendingRevoke.assignment.userId]: '',
-    }));
-    setPendingRevoke(null);
-    if (isCloudSuperAdmin) {
-      await Promise.all([refreshCloudRoles(), refreshCloudSearch(searchQuery)]);
+    if (!pendingRevoke || isRevokingRole) return;
+    const targetRevoke = pendingRevoke;
+    const token = ++revokeTokenRef.current;
+    setIsRevokingRole(true);
+    try {
+      const ok = await settleBooleanMutation(() =>
+        onRevokeProfileReviewAdmin({
+          targetUserId: targetRevoke.assignment.userId,
+          reason: targetRevoke.reason,
+        })
+      );
+      if (ok) {
+        setRevokeReasonByUser((prev) => ({
+          ...prev,
+          [targetRevoke.assignment.userId]: '',
+        }));
+        setPendingRevoke(null);
+        if (isCloudSuperAdmin) {
+          await Promise.all([refreshCloudRoles(), refreshCloudSearch(searchQuery)]);
+        }
+      }
+    } finally {
+      if (shouldClearBusyToken(revokeTokenRef.current, token)) {
+        setIsRevokingRole(false);
+      }
     }
   };
 
@@ -731,30 +814,26 @@ export const AdminRolesPanel: React.FC<AdminRolesPanelProps> = ({
 
                   <button
                     type="button"
-                    disabled={disabled}
+                    disabled={
+                      disabled ||
+                      Boolean(assigningUserId) ||
+                      !resolveRoleAssignTargetIdentifier(acc)
+                    }
                     data-testid={`btn-assign-role-${acc.userId}`}
-                    onClick={() => {
-                      void Promise.resolve(
-                        onAssignProfileReviewAdmin({
-                          targetIdentifier: acc.email,
-                          reason: assignNote.trim() || undefined,
-                        })
-                      ).then(() => {
-                        setAssignNote('');
-                        if (isCloudSuperAdmin) {
-                          void Promise.all([refreshCloudRoles(), refreshCloudSearch(searchQuery)]);
-                        }
-                      });
-                    }}
+                    onClick={() => void handleAssignRole(acc)}
                     className={`min-h-[36px] px-3.5 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap ${
                       alreadyAssigned
                         ? 'bg-emerald-50 text-[#15803D] border border-emerald-200 cursor-default'
-                        : disabled
+                        : disabled || Boolean(assigningUserId) || !resolveRoleAssignTargetIdentifier(acc)
                         ? 'bg-stone-100 text-stone-400 border border-stone-200 cursor-not-allowed'
                         : 'bg-[#0F766E] hover:bg-[#0D655E] text-white'
                     }`}
                   >
-                    {alreadyAssigned
+                    {assigningUserId === acc.userId
+                      ? isAr
+                        ? 'جارٍ التعيين...'
+                        : 'Assigning...'
+                      : alreadyAssigned
                       ? isAr
                         ? 'مُعيّن بالفعل'
                         : 'Already Assigned'
@@ -949,8 +1028,19 @@ export const AdminRolesPanel: React.FC<AdminRolesPanelProps> = ({
               : `This will immediately revoke PROFILE_REVIEW_ADMIN from "${pendingRevoke.assignment.fullNameEn}" (${pendingRevoke.assignment.email}). Reason: "${pendingRevoke.reason}".`
             : ''
         }
-        confirmLabel={isAr ? 'تأكيد السحب الفوري' : 'Confirm Revocation'}
-        onCancel={() => setPendingRevoke(null)}
+        confirmLabel={
+          isRevokingRole
+            ? isAr
+              ? 'جارٍ السحب...'
+              : 'Revoking...'
+            : isAr
+            ? 'تأكيد السحب الفوري'
+            : 'Confirm Revocation'
+        }
+        busy={isRevokingRole}
+        onCancel={() => {
+          if (!isRevokingRole) setPendingRevoke(null);
+        }}
         onConfirm={() => void handleConfirmRevoke()}
       />
     </div>

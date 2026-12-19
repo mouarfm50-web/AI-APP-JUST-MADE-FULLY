@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Gift,
   Plus,
@@ -63,6 +63,7 @@ import { ProfileReviewPanel } from './ProfileReviewPanel';
 import { AdminRolesPanel } from './AdminRolesPanel';
 import { isCustomFeeException } from '../domain/fees';
 import { MAX_CATEGORY_NOTICE_LENGTH } from '../domain/categories';
+import { settleBooleanMutation, shouldClearBusyToken } from '../lib/batch3AsyncHelpers';
 import { canAccessAdminConsole, isSyntheticDemoAccountId } from '../lib/clientSessionGuard';
 import {
   adjustWalletViaServer,
@@ -140,20 +141,20 @@ interface AdminWorkspaceProps {
     internalNote?: string;
     requestedFields?: Partial<Record<CorrectionFieldKey, string>>;
     expectedVersion: number;
-  }) => void;
+  }) => Promise<boolean>;
   onAddProfileNote: (payload: {
     profileId: string;
     profileType: ProfileTargetType;
     note: string;
-  }) => void;
+  }) => Promise<boolean>;
   onAssignProfileReviewAdmin: (payload: {
     targetIdentifier: string;
     reason?: string;
-  }) => void;
+  }) => Promise<boolean>;
   onRevokeProfileReviewAdmin: (payload: {
     targetUserId: string;
     reason: string;
-  }) => void;
+  }) => Promise<boolean>;
   onReviewKyc: (payload: {
     providerId: string;
     action: AdminKycAction;
@@ -166,14 +167,14 @@ interface AdminWorkspaceProps {
     nextStatus: AccountStatus;
     visibleReason: string;
     internalNote: string;
-  }) => void;
+  }) => Promise<boolean>;
   onUpsertFeeConfig: (payload: {
     side: FeeSide;
     scope: FeeResolverScope;
     categoryId: string | null;
     activityType: JobActivityType | null;
     amountEgp: number;
-  }) => Promise<void> | void;
+  }) => Promise<boolean>;
   onDeleteFeeConfig?: (feeId: string) => Promise<void> | void;
   onResetFeeExceptions?: (defaults?: {
     defaultCustomerFeeEgp?: number;
@@ -213,7 +214,7 @@ interface AdminWorkspaceProps {
     | void
   > | void;
   onReactivateCategory?: (categoryId: string) => Promise<{ ok: boolean; message?: string } | void> | void;
-  onUpdateSettings: (payload: Partial<PlatformSettings>) => Promise<void> | void;
+  onUpdateSettings: (payload: Partial<PlatformSettings>) => Promise<boolean>;
   onUpdateWalkingDeliverySettings?: (
     payload: Partial<Omit<WalkingDeliverySettings, 'updatedAt' | 'updatedBy'>>
   ) => Promise<boolean | void> | void;
@@ -221,18 +222,18 @@ interface AdminWorkspaceProps {
     requestId: string,
     decision: 'APPROVED' | 'REJECTED',
     adminNote: string
-  ) => void;
+  ) => Promise<boolean>;
   onDecideReclassification: (
     requestId: string,
     action: 'APPROVE' | 'REJECT',
     note: string
-  ) => void;
+  ) => Promise<boolean>;
   onAdminInitiateReclassification: (payload: {
     providerId: string;
     targetProviderType: ProviderType;
     targetActivityType: ActivityType;
     reason: string;
-  }) => void;
+  }) => Promise<boolean>;
   onGrantPromo: (payload: {
     userId: string;
     audience: PromotionAudience;
@@ -243,8 +244,8 @@ interface AdminWorkspaceProps {
     titleAr?: string;
     titleEn?: string;
   }) => Promise<boolean | void> | void;
-  onToggleReviewVisibility: (reviewId: string, hide: boolean, note: string) => Promise<void> | void;
-  onRunMaintenance: () => Promise<void> | void;
+  onToggleReviewVisibility: (reviewId: string, hide: boolean, note: string) => Promise<boolean>;
+  onRunMaintenance: () => Promise<boolean>;
   onDemoReplyComplaint?: (payload: {
     complaintId: string;
     reply?: string;
@@ -583,6 +584,20 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
 
   const [reconcileNoteByPayment, setReconcileNoteByPayment] = useState<Record<string, string>>({});
   const [reconcilingPaymentId, setReconcilingPaymentId] = useState<string | null>(null);
+
+  // Batch 3 (AUD-R2-02): Per-action in-flight busy states & monotonic tokens
+  const [confirmActionBusy, setConfirmActionBusy] = useState(false);
+  const confirmActionTokenRef = useRef(0);
+  const [reactivatingAccountId, setReactivatingAccountId] = useState<string | null>(null);
+  const reactivateTokenRef = useRef(0);
+  const [isSavingSettings, setIsSavingSettings] = useState(false);
+  const settingsTokenRef = useRef(0);
+  const [isSavingFeeException, setIsSavingFeeException] = useState(false);
+  const feeExceptionTokenRef = useRef(0);
+  const [isRunningMaintenance, setIsRunningMaintenance] = useState(false);
+  const maintenanceTokenRef = useRef(0);
+  const [togglingReviewId, setTogglingReviewId] = useState<string | null>(null);
+  const reviewToggleTokenRef = useRef(0);
 
   const refreshCloudAdminData = useCallback(async (tab: AdminTab) => {
     if (!isFullCloudAdmin) return;
@@ -1279,61 +1294,80 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
   };
 
   const executeConfirmedAction = async () => {
-    if (!pendingConfirm) return;
-    if (pendingConfirm.kind === 'KYC_DANGER') {
-      onReviewKyc({
-        providerId: pendingConfirm.providerId,
-        action: pendingConfirm.action,
-        reason: pendingConfirm.reason,
-      });
-      setKycReason('');
-    } else if (pendingConfirm.kind === 'SUSPEND_ACCOUNT') {
-      onSetAccountStatus({
-        targetRole: pendingConfirm.targetRole,
-        userId: pendingConfirm.userId,
-        nextStatus: 'SUSPENDED',
-        visibleReason: pendingConfirm.visibleReason,
-        internalNote: pendingConfirm.internalNote,
-      });
-      setAcpReason('');
-      setAcpInternalNote('');
-    } else if (pendingConfirm.kind === 'RESET_FEE_EXCEPTIONS') {
-      if (onResetFeeExceptions) {
-        await onResetFeeExceptions({
-          defaultCustomerFeeEgp: Number(defaultCustFeeInput),
-          defaultProviderFeeEgp: Number(defaultProvFeeInput),
-          defaultCommercialFeeEgp: Number(defaultCommFeeInput),
+    if (!pendingConfirm || confirmActionBusy) return;
+    const actionTarget = pendingConfirm;
+    const token = ++confirmActionTokenRef.current;
+    setConfirmActionBusy(true);
+    try {
+      if (actionTarget.kind === 'KYC_DANGER') {
+        onReviewKyc({
+          providerId: actionTarget.providerId,
+          action: actionTarget.action,
+          reason: actionTarget.reason,
         });
-        if (isFullCloudAdmin) {
-          await refreshCloudAdminData('fees');
+        setKycReason('');
+        setPendingConfirm(null);
+      } else if (actionTarget.kind === 'SUSPEND_ACCOUNT') {
+        const ok = await settleBooleanMutation(() =>
+          onSetAccountStatus({
+            targetRole: actionTarget.targetRole,
+            userId: actionTarget.userId,
+            nextStatus: 'SUSPENDED',
+            visibleReason: actionTarget.visibleReason,
+            internalNote: actionTarget.internalNote,
+          })
+        );
+        if (ok) {
+          setAcpReason('');
+          setAcpInternalNote('');
+          setPendingConfirm(null);
+          if (isFullCloudAdmin) {
+            await refreshCloudAdminData('accounts');
+          }
         }
-      }
-    } else if (pendingConfirm.kind === 'DELETE_CATEGORY') {
-      if (onDeleteOrDeactivateCategory) {
-        setCatCrudBusy(true);
-        try {
-          const res = await onDeleteOrDeactivateCategory({
-            categoryId: pendingConfirm.categoryId,
-            mode: 'delete',
+      } else if (actionTarget.kind === 'RESET_FEE_EXCEPTIONS') {
+        if (onResetFeeExceptions) {
+          await onResetFeeExceptions({
+            defaultCustomerFeeEgp: Number(defaultCustFeeInput),
+            defaultProviderFeeEgp: Number(defaultProvFeeInput),
+            defaultCommercialFeeEgp: Number(defaultCommFeeInput),
           });
-          if (res && !res.ok && res.references) {
-            const cat = activeCategoriesList.find((c) => c.id === pendingConfirm.categoryId);
-            if (cat) {
-              setCatConflictModal({
-                category: cat,
-                references: res.references,
-                message: res.message,
-              });
-            }
-          } else if (isFullCloudAdmin) {
+          if (isFullCloudAdmin) {
             await refreshCloudAdminData('fees');
           }
-        } finally {
-          setCatCrudBusy(false);
         }
+        setPendingConfirm(null);
+      } else if (actionTarget.kind === 'DELETE_CATEGORY') {
+        if (onDeleteOrDeactivateCategory) {
+          setCatCrudBusy(true);
+          try {
+            const res = await onDeleteOrDeactivateCategory({
+              categoryId: actionTarget.categoryId,
+              mode: 'delete',
+            });
+            if (res && !res.ok && res.references) {
+              const cat = activeCategoriesList.find((c) => c.id === actionTarget.categoryId);
+              if (cat) {
+                setCatConflictModal({
+                  category: cat,
+                  references: res.references,
+                  message: res.message,
+                });
+              }
+            } else if (isFullCloudAdmin) {
+              await refreshCloudAdminData('fees');
+            }
+          } finally {
+            setCatCrudBusy(false);
+          }
+        }
+        setPendingConfirm(null);
+      }
+    } finally {
+      if (shouldClearBusyToken(confirmActionTokenRef.current, token)) {
+        setConfirmActionBusy(false);
       }
     }
-    setPendingConfirm(null);
   };
 
   if (!isAuthorizedAdminSession) {
@@ -1531,6 +1565,7 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
           actor={activeAdminActor}
           locale={locale}
           cloudAccount={cloudAccount}
+          cloudProfileRefreshNonce={cloudProfileRefreshNonce}
           onRefreshCloudRole={onRefreshCloudRole}
           onNotify={onNotify}
           onAssignProfileReviewAdmin={onAssignProfileReviewAdmin}
@@ -1997,8 +2032,9 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                           {acc.status === 'ACTIVE' ? (
                             <button
                               type="button"
+                              disabled={confirmActionBusy || Boolean(reactivatingAccountId)}
                               onClick={() => triggerSuspendAccount(acc)}
-                              className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-[#B91C1C] bg-red-50 border border-red-200 hover:bg-red-100 rounded-lg inline-flex items-center gap-1"
+                              className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-[#B91C1C] bg-red-50 border border-red-200 hover:bg-red-100 rounded-lg inline-flex items-center gap-1 disabled:opacity-40"
                             >
                               <ShieldOff className="w-3.5 h-3.5" />
                               <span>{isAr ? 'تعليق الحساب' : 'Suspend'}</span>
@@ -2006,19 +2042,45 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                           ) : acc.status === 'SUSPENDED' ? (
                             <button
                               type="button"
-                              onClick={() =>
-                                onSetAccountStatus({
-                                  targetRole: acc.role,
-                                  userId: acc.id,
-                                  nextStatus: 'ACTIVE',
-                                  visibleReason: '',
-                                  internalNote: acpInternalNote,
-                                })
-                              }
-                              className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-[#15803D] bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-lg inline-flex items-center gap-1"
+                              disabled={Boolean(reactivatingAccountId) || confirmActionBusy}
+                              onClick={async () => {
+                                if (reactivatingAccountId) return;
+                                const token = ++reactivateTokenRef.current;
+                                setReactivatingAccountId(acc.id);
+                                try {
+                                  const ok = await settleBooleanMutation(() =>
+                                    onSetAccountStatus({
+                                      targetRole: acc.role,
+                                      userId: acc.id,
+                                      nextStatus: 'ACTIVE',
+                                      visibleReason: '',
+                                      internalNote: acpInternalNote,
+                                    })
+                                  );
+                                  if (ok) {
+                                    setAcpInternalNote('');
+                                    if (isFullCloudAdmin) {
+                                      await refreshCloudAdminData('accounts');
+                                    }
+                                  }
+                                } finally {
+                                  if (shouldClearBusyToken(reactivateTokenRef.current, token)) {
+                                    setReactivatingAccountId(null);
+                                  }
+                                }
+                              }}
+                              className="min-h-[34px] px-3 py-1.5 text-xs font-semibold text-[#15803D] bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-lg inline-flex items-center gap-1 disabled:opacity-40"
                             >
                               <ShieldCheck className="w-3.5 h-3.5" />
-                              <span>{isAr ? 'إعادة التفعيل' : 'Reactivate'}</span>
+                              <span>
+                                {reactivatingAccountId === acc.id
+                                  ? isAr
+                                    ? 'جارٍ التفعيل...'
+                                    : 'Reactivating...'
+                                  : isAr
+                                  ? 'إعادة التفعيل'
+                                  : 'Reactivate'}
+                              </span>
                             </button>
                           ) : (
                             <span
@@ -2287,23 +2349,42 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                     return;
                   }
                   setGlobalSettingsError(null);
-                  void Promise.resolve(
-                    onUpdateSettings({
-                      defaultCustomerFeeEgp: custFee,
-                      defaultProviderFeeEgp: provFee,
-                      defaultCommercialFeeEgp: commFee,
-                      jobOpenWindowMinutes: openWin,
-                      maxOpenWindowMinutes: maxWin,
-                      communicationWindowHours: commWin,
-                      minTopUpEgp: minTopUp,
-                    })
-                  ).then(() => {
-                    if (isFullCloudAdmin) void refreshCloudAdminData('fees');
-                  });
+                  if (isSavingSettings) return;
+                  const token = ++settingsTokenRef.current;
+                  setIsSavingSettings(true);
+                  void (async () => {
+                    try {
+                      const ok = await settleBooleanMutation(() =>
+                        onUpdateSettings({
+                          defaultCustomerFeeEgp: custFee,
+                          defaultProviderFeeEgp: provFee,
+                          defaultCommercialFeeEgp: commFee,
+                          jobOpenWindowMinutes: openWin,
+                          maxOpenWindowMinutes: maxWin,
+                          communicationWindowHours: commWin,
+                          minTopUpEgp: minTopUp,
+                        })
+                      );
+                      if (ok && isFullCloudAdmin) {
+                        await refreshCloudAdminData('fees');
+                      }
+                    } finally {
+                      if (shouldClearBusyToken(settingsTokenRef.current, token)) {
+                        setIsSavingSettings(false);
+                      }
+                    }
+                  })();
                 }}
-                className="min-h-[38px] px-5 py-2 text-xs font-semibold text-white bg-[#14171A] hover:bg-stone-800 rounded-lg whitespace-nowrap"
+                disabled={isSavingSettings}
+                className="min-h-[38px] px-5 py-2 text-xs font-semibold text-white bg-[#14171A] hover:bg-stone-800 rounded-lg whitespace-nowrap disabled:opacity-50"
               >
-                {isAr ? 'حفظ الأسعار والإعدادات الافتراضية' : 'Save Default Pricing & Settings'}
+                {isSavingSettings
+                  ? isAr
+                    ? 'جارٍ الحفظ...'
+                    : 'Saving...'
+                  : isAr
+                  ? 'حفظ الأسعار والإعدادات الافتراضية'
+                  : 'Save Default Pricing & Settings'}
               </button>
             </div>
           </section>
@@ -2412,7 +2493,9 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                   <button
                     type="button"
                     data-testid="save-fee-exception-btn"
-                    onClick={() => {
+                    disabled={isSavingFeeException}
+                    onClick={async () => {
+                      if (isSavingFeeException) return;
                       const trimmed = feeAmount.trim();
                       const parsed = Number(trimmed);
                       if (
@@ -2437,22 +2520,39 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                         return;
                       }
                       setFeeFormError(null);
-                      void Promise.resolve(
-                        onUpsertFeeConfig({
-                          side: feeSide,
-                          scope: feeScope,
-                          categoryId: feeCategoryId.trim(),
-                          activityType: null,
-                          amountEgp: parsed,
-                        })
-                      ).then(() => {
-                        setShowAddExceptionForm(false);
-                        if (isFullCloudAdmin) void refreshCloudAdminData('fees');
-                      });
+                      const token = ++feeExceptionTokenRef.current;
+                      setIsSavingFeeException(true);
+                      try {
+                        const ok = await settleBooleanMutation(() =>
+                          onUpsertFeeConfig({
+                            side: feeSide,
+                            scope: feeScope,
+                            categoryId: feeCategoryId.trim(),
+                            activityType: null,
+                            amountEgp: parsed,
+                          })
+                        );
+                        if (ok) {
+                          setShowAddExceptionForm(false);
+                          if (isFullCloudAdmin) {
+                            await refreshCloudAdminData('fees');
+                          }
+                        }
+                      } finally {
+                        if (shouldClearBusyToken(feeExceptionTokenRef.current, token)) {
+                          setIsSavingFeeException(false);
+                        }
+                      }
                     }}
-                    className="min-h-[38px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg whitespace-nowrap shrink-0"
+                    className="min-h-[38px] px-3.5 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg whitespace-nowrap shrink-0 disabled:opacity-50"
                   >
-                    {isAr ? 'حفظ' : 'Save'}
+                    {isSavingFeeException
+                      ? isAr
+                        ? 'جارٍ الحفظ...'
+                        : 'Saving...'
+                      : isAr
+                      ? 'حفظ'
+                      : 'Save'}
                   </button>
                 </div>
                 {feeFormError && (
@@ -3678,11 +3778,34 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
             </div>
             <button
               type="button"
-              onClick={() => void onRunMaintenance()}
-              className="min-h-[40px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
+              disabled={isRunningMaintenance}
+              onClick={async () => {
+                if (isRunningMaintenance) return;
+                const token = ++maintenanceTokenRef.current;
+                setIsRunningMaintenance(true);
+                try {
+                  const ok = await settleBooleanMutation(() => onRunMaintenance());
+                  if (ok && isFullCloudAdmin) {
+                    await refreshCloudAdminData('ops');
+                  }
+                } finally {
+                  if (shouldClearBusyToken(maintenanceTokenRef.current, token)) {
+                    setIsRunningMaintenance(false);
+                  }
+                }
+              }}
+              className="min-h-[40px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#115E59] rounded-lg inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-50"
             >
-              <RefreshCw className="w-4 h-4" />
-              <span>{isAr ? 'تشغيل الصيانة المالية الآن' : 'Run Financial Maintenance'}</span>
+              <RefreshCw className={`w-4 h-4 ${isRunningMaintenance ? 'animate-spin' : ''}`} />
+              <span>
+                {isRunningMaintenance
+                  ? isAr
+                    ? 'جارٍ تشغيل الصيانة...'
+                    : 'Running Maintenance...'
+                  : isAr
+                  ? 'تشغيل الصيانة المالية الآن'
+                  : 'Run Financial Maintenance'}
+              </span>
             </button>
           </section>
 
@@ -3727,20 +3850,35 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
                       </div>
                       <button
                         type="button"
-                        onClick={() =>
-                          void Promise.resolve(
-                            onToggleReviewVisibility(
-                              rev.id,
-                              !rev.isHidden,
-                              rev.isHidden ? 'Restored' : 'Policy moderation'
-                            )
-                          ).then(() => {
-                            if (isFullCloudAdmin) void refreshCloudAdminData('ops');
-                          })
-                        }
-                        className="min-h-[30px] px-2.5 py-1 text-xs font-semibold text-[#0F766E] hover:bg-teal-50 rounded-md whitespace-nowrap shrink-0"
+                        disabled={Boolean(togglingReviewId)}
+                        onClick={async () => {
+                          if (togglingReviewId) return;
+                          const token = ++reviewToggleTokenRef.current;
+                          setTogglingReviewId(rev.id);
+                          try {
+                            const ok = await settleBooleanMutation(() =>
+                              onToggleReviewVisibility(
+                                rev.id,
+                                !rev.isHidden,
+                                rev.isHidden ? 'Restored' : 'Policy moderation'
+                              )
+                            );
+                            if (ok && isFullCloudAdmin) {
+                              await refreshCloudAdminData('ops');
+                            }
+                          } finally {
+                            if (shouldClearBusyToken(reviewToggleTokenRef.current, token)) {
+                              setTogglingReviewId(null);
+                            }
+                          }
+                        }}
+                        className="min-h-[30px] px-2.5 py-1 text-xs font-semibold text-[#0F766E] hover:bg-teal-50 rounded-md whitespace-nowrap shrink-0 disabled:opacity-40"
                       >
-                        {rev.isHidden
+                        {togglingReviewId === rev.id
+                          ? isAr
+                            ? 'جارٍ التحديث...'
+                            : 'Updating...'
+                          : rev.isHidden
                           ? isAr
                             ? 'إظهار'
                             : 'Restore'
@@ -4553,8 +4691,19 @@ export const AdminWorkspace: React.FC<AdminWorkspaceProps> = ({
             ? [`${isAr ? 'التخصص:' : 'Category:'} ${pendingConfirm.categoryName}`]
             : undefined
         }
-        confirmLabel={isAr ? 'تأكيد التنفيذ' : 'Confirm Action'}
-        onCancel={() => setPendingConfirm(null)}
+        confirmLabel={
+          confirmActionBusy
+            ? isAr
+              ? 'جارٍ التنفيذ...'
+              : 'Processing...'
+            : isAr
+            ? 'تأكيد التنفيذ'
+            : 'Confirm Action'
+        }
+        busy={confirmActionBusy}
+        onCancel={() => {
+          if (!confirmActionBusy) setPendingConfirm(null);
+        }}
         onConfirm={() => void executeConfirmedAction()}
       />
 

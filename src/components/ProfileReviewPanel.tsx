@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Clock,
@@ -9,6 +9,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  ShieldAlert,
   UserCheck,
   XCircle,
 } from 'lucide-react';
@@ -18,6 +19,11 @@ import {
   type AdminActorIdentity,
   type ReviewableProfileSummary,
 } from '../domain/profileReview';
+import {
+  isSelfProfileReview,
+  settleBooleanMutation,
+  shouldClearBusyToken,
+} from '../lib/batch3AsyncHelpers';
 import type {
   ActivityType,
   AdminRole,
@@ -71,12 +77,12 @@ interface ProfileReviewPanelProps {
     internalNote?: string;
     requestedFields?: Partial<Record<CorrectionFieldKey, string>>;
     expectedVersion: number;
-  }) => void;
+  }) => Promise<boolean>;
   onAddProfileNote: (payload: {
     profileId: string;
     profileType: ProfileTargetType;
     note: string;
-  }) => void;
+  }) => Promise<boolean>;
   canManageCategoryAndReclass?: boolean;
   categoryRequests?: CategoryChangeRequest[];
   reclassificationRequests?: ProviderReclassificationRequest[];
@@ -86,18 +92,18 @@ interface ProfileReviewPanelProps {
     requestId: string,
     decision: 'APPROVED' | 'REJECTED',
     adminNote: string
-  ) => void;
+  ) => Promise<boolean>;
   onDecideReclassification?: (
     requestId: string,
     action: 'APPROVE' | 'REJECT',
     note: string
-  ) => void;
+  ) => Promise<boolean>;
   onAdminInitiateReclassification?: (payload: {
     providerId: string;
     targetProviderType: ProviderType;
     targetActivityType: ActivityType;
     reason: string;
-  }) => void;
+  }) => Promise<boolean>;
 }
 
 const PROVIDER_CORRECTION_FIELDS: CorrectionFieldKey[] = [
@@ -149,6 +155,16 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
   const [localRefreshTick, setLocalRefreshTick] = useState<number>(0);
   const [catNotes, setCatNotes] = useState<Record<string, string>>({});
   const [reclassNotes, setReclassNotes] = useState<Record<string, string>>({});
+  const [isSubmittingDecision, setIsSubmittingDecision] = useState(false);
+  const decisionTokenRef = useRef(0);
+  const [isSubmittingNote, setIsSubmittingNote] = useState(false);
+  const noteTokenRef = useRef(0);
+  const [decidingCatReqId, setDecidingCatReqId] = useState<string | null>(null);
+  const catReqTokenRef = useRef(0);
+  const [decidingReclassReqId, setDecidingReclassReqId] = useState<string | null>(null);
+  const reclassReqTokenRef = useRef(0);
+  const [isProposingReclass, setIsProposingReclass] = useState(false);
+  const proposeReclassTokenRef = useRef(0);
   const [catReqSearch, setCatReqSearch] = useState('');
   const [catReqStatusFilter, setCatReqStatusFilter] = useState<'ALL' | 'PENDING_REVIEW' | 'APPROVED' | 'REJECTED'>('ALL');
   const [catReqPageSize, setCatReqPageSize] = useState(25);
@@ -410,22 +426,43 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
       ? PROVIDER_CORRECTION_FIELDS
       : CUSTOMER_CORRECTION_FIELDS;
 
-  const handleApprove = () => {
-    if (!selectedProfile) return;
+  // AUD-R2-05 / AUD-R1-03: Segregation of Duties UI guard
+  const isSelfReview = useMemo(
+    () => isSelfProfileReview(selectedProfile, actor),
+    [selectedProfile, actor]
+  );
+
+  const handleApprove = async () => {
+    if (!selectedProfile || isSelfReview || isSubmittingDecision) return;
     setInlineError(null);
-    onDecideProfileReview({
-      profileId: selectedProfile.profileId,
-      profileType: selectedProfile.profileType,
-      decisionType: 'APPROVED',
-      internalNote: decisionInternalNote.trim() || undefined,
-      expectedVersion: selectedProfile.reviewVersion,
-    });
-    setDecisionReason('');
-    setDecisionInternalNote('');
+    const targetProfile = selectedProfile;
+    const internalNote = decisionInternalNote.trim() || undefined;
+    const token = ++decisionTokenRef.current;
+    setIsSubmittingDecision(true);
+    try {
+      const ok = await settleBooleanMutation(() =>
+        onDecideProfileReview({
+          profileId: targetProfile.profileId,
+          profileType: targetProfile.profileType,
+          decisionType: 'APPROVED',
+          internalNote,
+          expectedVersion: targetProfile.reviewVersion,
+        })
+      );
+      if (ok) {
+        setDecisionReason('');
+        setDecisionInternalNote('');
+        setSelectedCorrFields({});
+      }
+    } finally {
+      if (shouldClearBusyToken(decisionTokenRef.current, token)) {
+        setIsSubmittingDecision(false);
+      }
+    }
   };
 
-  const handleRequestChanges = () => {
-    if (!selectedProfile) return;
+  const handleRequestChanges = async () => {
+    if (!selectedProfile || isSelfReview || isSubmittingDecision) return;
     const trimmed = decisionReason.trim();
     if (trimmed.length < 3) {
       setInlineError(
@@ -436,28 +473,42 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
       return;
     }
     setInlineError(null);
+    const targetProfile = selectedProfile;
+    const internalNote = decisionInternalNote.trim() || undefined;
     const requestedFields: Partial<Record<CorrectionFieldKey, string>> = {};
     for (const key of correctionFieldOptions) {
       if (selectedCorrFields[key]) {
         requestedFields[key] = trimmed;
       }
     }
-    onDecideProfileReview({
-      profileId: selectedProfile.profileId,
-      profileType: selectedProfile.profileType,
-      decisionType: 'CHANGES_REQUESTED',
-      reason: trimmed,
-      internalNote: decisionInternalNote.trim() || undefined,
-      requestedFields: Object.keys(requestedFields).length > 0 ? requestedFields : undefined,
-      expectedVersion: selectedProfile.reviewVersion,
-    });
-    setDecisionReason('');
-    setDecisionInternalNote('');
-    setSelectedCorrFields({});
+    const token = ++decisionTokenRef.current;
+    setIsSubmittingDecision(true);
+    try {
+      const ok = await settleBooleanMutation(() =>
+        onDecideProfileReview({
+          profileId: targetProfile.profileId,
+          profileType: targetProfile.profileType,
+          decisionType: 'CHANGES_REQUESTED',
+          reason: trimmed,
+          internalNote,
+          requestedFields: Object.keys(requestedFields).length > 0 ? requestedFields : undefined,
+          expectedVersion: targetProfile.reviewVersion,
+        })
+      );
+      if (ok) {
+        setDecisionReason('');
+        setDecisionInternalNote('');
+        setSelectedCorrFields({});
+      }
+    } finally {
+      if (shouldClearBusyToken(decisionTokenRef.current, token)) {
+        setIsSubmittingDecision(false);
+      }
+    }
   };
 
   const handleRejectClick = () => {
-    if (!selectedProfile) return;
+    if (!selectedProfile || isSelfReview || isSubmittingDecision) return;
     const trimmed = decisionReason.trim();
     if (trimmed.length < 3) {
       setInlineError(
@@ -471,24 +522,40 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
     setConfirmRejectOpen(true);
   };
 
-  const handleConfirmReject = () => {
-    if (!selectedProfile) return;
-    onDecideProfileReview({
-      profileId: selectedProfile.profileId,
-      profileType: selectedProfile.profileType,
-      decisionType: 'REJECTED',
-      reason: decisionReason.trim(),
-      internalNote: decisionInternalNote.trim() || undefined,
-      expectedVersion: selectedProfile.reviewVersion,
-    });
-    setConfirmRejectOpen(false);
-    setDecisionReason('');
-    setDecisionInternalNote('');
+  const handleConfirmReject = async () => {
+    if (!selectedProfile || isSelfReview || isSubmittingDecision) return;
+    const targetProfile = selectedProfile;
+    const reason = decisionReason.trim();
+    const internalNote = decisionInternalNote.trim() || undefined;
+    const token = ++decisionTokenRef.current;
+    setIsSubmittingDecision(true);
+    try {
+      const ok = await settleBooleanMutation(() =>
+        onDecideProfileReview({
+          profileId: targetProfile.profileId,
+          profileType: targetProfile.profileType,
+          decisionType: 'REJECTED',
+          reason,
+          internalNote,
+          expectedVersion: targetProfile.reviewVersion,
+        })
+      );
+      if (ok) {
+        setConfirmRejectOpen(false);
+        setDecisionReason('');
+        setDecisionInternalNote('');
+        setSelectedCorrFields({});
+      }
+    } finally {
+      if (shouldClearBusyToken(decisionTokenRef.current, token)) {
+        setIsSubmittingDecision(false);
+      }
+    }
   };
 
-  const handleAddNoteSubmit = (e: React.FormEvent) => {
+  const handleAddNoteSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedProfile) return;
+    if (!selectedProfile || isSubmittingNote) return;
     const trimmed = standaloneNote.trim();
     if (trimmed.length < 3) {
       setNoteError(
@@ -499,12 +566,25 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
       return;
     }
     setNoteError(null);
-    onAddProfileNote({
-      profileId: selectedProfile.profileId,
-      profileType: selectedProfile.profileType,
-      note: trimmed,
-    });
-    setStandaloneNote('');
+    const targetProfile = selectedProfile;
+    const token = ++noteTokenRef.current;
+    setIsSubmittingNote(true);
+    try {
+      const ok = await settleBooleanMutation(() =>
+        onAddProfileNote({
+          profileId: targetProfile.profileId,
+          profileType: targetProfile.profileType,
+          note: trimmed,
+        })
+      );
+      if (ok) {
+        setStandaloneNote('');
+      }
+    } finally {
+      if (shouldClearBusyToken(noteTokenRef.current, token)) {
+        setIsSubmittingNote(false);
+      }
+    }
   };
 
   const activeCatList = categories ?? state.categories;
@@ -597,8 +677,8 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
     }
   }, [cloudAdminEnabled, pendingTotal, onCloudPendingCountChange]);
 
-  const handleProposeReclassSubmit = () => {
-    if (!onAdminInitiateReclassification) return;
+  const handleProposeReclassSubmit = async () => {
+    if (!onAdminInitiateReclassification || isProposingReclass) return;
     setProposeError(null);
     if (!proposeProviderId) {
       setProposeError(isAr ? 'اختر مقدم الخدمة أولاً.' : 'Select a provider first.');
@@ -610,14 +690,78 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
       );
       return;
     }
-    onAdminInitiateReclassification({
-      providerId: proposeProviderId,
-      targetProviderType: proposeProvType,
-      targetActivityType: proposeActType,
-      reason: proposeReason.trim(),
-    });
-    setProposeReason('');
-    setShowProposeReclass(false);
+    const token = ++proposeReclassTokenRef.current;
+    setIsProposingReclass(true);
+    try {
+      const ok = await settleBooleanMutation(() =>
+        onAdminInitiateReclassification({
+          providerId: proposeProviderId,
+          targetProviderType: proposeProvType,
+          targetActivityType: proposeActType,
+          reason: proposeReason.trim(),
+        })
+      );
+      if (ok) {
+        setProposeReason('');
+        setShowProposeReclass(false);
+      }
+    } finally {
+      if (shouldClearBusyToken(proposeReclassTokenRef.current, token)) {
+        setIsProposingReclass(false);
+      }
+    }
+  };
+
+  const handleDecideCategoryRequestClick = async (
+    requestId: string,
+    decision: 'APPROVED' | 'REJECTED',
+    adminNote: string
+  ) => {
+    if (!onDecideCategoryRequest || decidingCatReqId) return;
+    const token = ++catReqTokenRef.current;
+    setDecidingCatReqId(requestId);
+    try {
+      const ok = await settleBooleanMutation(() =>
+        onDecideCategoryRequest(requestId, decision, adminNote)
+      );
+      if (ok) {
+        setCatNotes((prev) => {
+          const next = { ...prev };
+          delete next[requestId];
+          return next;
+        });
+      }
+    } finally {
+      if (shouldClearBusyToken(catReqTokenRef.current, token)) {
+        setDecidingCatReqId(null);
+      }
+    }
+  };
+
+  const handleDecideReclassificationClick = async (
+    requestId: string,
+    action: 'APPROVE' | 'REJECT',
+    note: string
+  ) => {
+    if (!onDecideReclassification || decidingReclassReqId) return;
+    const token = ++reclassReqTokenRef.current;
+    setDecidingReclassReqId(requestId);
+    try {
+      const ok = await settleBooleanMutation(() =>
+        onDecideReclassification(requestId, action, note)
+      );
+      if (ok) {
+        setReclassNotes((prev) => {
+          const next = { ...prev };
+          delete next[requestId];
+          return next;
+        });
+      }
+    } finally {
+      if (shouldClearBusyToken(reclassReqTokenRef.current, token)) {
+        setDecidingReclassReqId(null);
+      }
+    }
   };
 
   return (
@@ -1162,6 +1306,28 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
                     />
                   </div>
 
+                  {isSelfReview && (
+                    <div
+                      role="status"
+                      data-testid="self-review-guard-banner"
+                      className="p-3 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-900 flex items-start gap-2"
+                    >
+                      <ShieldAlert className="w-4 h-4 text-[#B45309] shrink-0 mt-0.5" />
+                      <div className="space-y-0.5">
+                        <p className="font-bold">
+                          {isAr
+                            ? 'الفصل بين المهام — لا يمكنك مراجعة ملفك الشخصي'
+                            : 'Segregation of Duties — Self-Review Restricted'}
+                        </p>
+                        <p className="text-[11px] text-amber-800">
+                          {isAr
+                            ? 'هذا الملف يخص حسابك المسجّل حالياً. تم تعطيل أزرار الاعتماد وطلب التعديلات والرفض، ويجب أن يقوم مشرف آخر باتخاذ القرار.'
+                            : 'This profile belongs to your currently signed-in account. Approve, Request Changes, and Reject actions are disabled; another reviewer must decide on this profile.'}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
                   {inlineError && (
                     <p
                       role="alert"
@@ -1176,28 +1342,47 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
                     <button
                       type="button"
                       data-testid="btn-approve-profile"
-                      onClick={handleApprove}
-                      className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#0D655E] rounded-lg inline-flex items-center gap-1.5"
+                      disabled={isSelfReview || isSubmittingDecision}
+                      onClick={() => void handleApprove()}
+                      className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#0F766E] hover:bg-[#0D655E] rounded-lg inline-flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                       <CheckCircle2 className="w-4 h-4" />
-                      <span>{isAr ? 'اعتماد الملف' : 'Approve Profile'}</span>
+                      <span>
+                        {isSubmittingDecision
+                          ? isAr
+                            ? 'جارٍ التنفيذ...'
+                            : 'Submitting...'
+                          : isAr
+                          ? 'اعتماد الملف'
+                          : 'Approve Profile'}
+                      </span>
                     </button>
 
                     <button
                       type="button"
                       data-testid="btn-request-changes-profile"
-                      onClick={handleRequestChanges}
-                      className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#B45309] hover:bg-[#92400E] rounded-lg inline-flex items-center gap-1.5"
+                      disabled={isSelfReview || isSubmittingDecision}
+                      onClick={() => void handleRequestChanges()}
+                      className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#B45309] hover:bg-[#92400E] rounded-lg inline-flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                       <RotateCcw className="w-4 h-4" />
-                      <span>{isAr ? 'طلب تعديلات' : 'Request Changes'}</span>
+                      <span>
+                        {isSubmittingDecision
+                          ? isAr
+                            ? 'جارٍ التنفيذ...'
+                            : 'Submitting...'
+                          : isAr
+                          ? 'طلب تعديلات'
+                          : 'Request Changes'}
+                      </span>
                     </button>
 
                     <button
                       type="button"
                       data-testid="btn-reject-profile"
+                      disabled={isSelfReview || isSubmittingDecision}
                       onClick={handleRejectClick}
-                      className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#B91C1C] hover:bg-[#991B1B] rounded-lg inline-flex items-center gap-1.5"
+                      className="min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-[#B91C1C] hover:bg-[#991B1B] rounded-lg inline-flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                       <XCircle className="w-4 h-4" />
                       <span>{isAr ? 'رفض الملف' : 'Reject Profile'}</span>
@@ -1219,11 +1404,12 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
                   </span>
                 </div>
 
-                <form onSubmit={handleAddNoteSubmit} className="flex flex-col sm:flex-row gap-2">
+                <form onSubmit={(e) => void handleAddNoteSubmit(e)} className="flex flex-col sm:flex-row gap-2">
                   <input
                     type="text"
                     value={standaloneNote}
                     data-testid="internal-note-input"
+                    disabled={isSubmittingNote}
                     onChange={(e) => {
                       setStandaloneNote(e.target.value);
                       if (noteError) setNoteError(null);
@@ -1233,14 +1419,21 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
                         ? 'أضف ملاحظة داخلية دائمة حول هذا الملف...'
                         : 'Add an append-only internal note for this profile...'
                     }
-                    className="flex-1 min-h-[38px] px-3 py-1.5 text-xs border border-stone-300 rounded-lg"
+                    className="flex-1 min-h-[38px] px-3 py-1.5 text-xs border border-stone-300 rounded-lg disabled:bg-stone-100"
                   />
                   <button
                     type="submit"
                     data-testid="btn-add-internal-note"
-                    className="min-h-[38px] px-4 py-1.5 text-xs font-semibold text-[#14171A] bg-stone-100 hover:bg-stone-200 border border-stone-300 rounded-lg whitespace-nowrap"
+                    disabled={isSubmittingNote}
+                    className="min-h-[38px] px-4 py-1.5 text-xs font-semibold text-[#14171A] bg-stone-100 hover:bg-stone-200 border border-stone-300 rounded-lg whitespace-nowrap disabled:opacity-50"
                   >
-                    {isAr ? 'حفظ الملاحظة' : 'Add Note'}
+                    {isSubmittingNote
+                      ? isAr
+                        ? 'جارٍ الحفظ...'
+                        : 'Saving...'
+                      : isAr
+                      ? 'حفظ الملاحظة'
+                      : 'Add Note'}
                   </button>
                 </form>
 
@@ -1441,28 +1634,36 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
                               <div className="flex items-center gap-2">
                                 <button
                                   type="button"
+                                  disabled={Boolean(decidingCatReqId)}
                                   onClick={() =>
-                                    onDecideCategoryRequest(
+                                    void handleDecideCategoryRequestClick(
                                       req.id,
                                       'APPROVED',
                                       noteVal.trim() || (isAr ? 'معتمد من الإدارة' : 'Approved')
                                     )
                                   }
-                                  className="min-h-[32px] px-3 py-1 text-xs font-semibold text-white bg-[#0F766E] rounded-md"
+                                  className="min-h-[32px] px-3 py-1 text-xs font-semibold text-white bg-[#0F766E] rounded-md disabled:opacity-40"
                                 >
-                                  {isAr ? 'اعتماد' : 'Approve'}
+                                  {decidingCatReqId === req.id
+                                    ? isAr
+                                      ? 'جارٍ التنفيذ...'
+                                      : 'Saving...'
+                                    : isAr
+                                    ? 'اعتماد'
+                                    : 'Approve'}
                                 </button>
                                 <button
                                   type="button"
+                                  disabled={Boolean(decidingCatReqId)}
                                   onClick={() =>
-                                    onDecideCategoryRequest(
+                                    void handleDecideCategoryRequestClick(
                                       req.id,
                                       'REJECTED',
                                       noteVal.trim() ||
                                         (isAr ? 'مرفوض لعدم استيفاء الشروط' : 'Rejected')
                                     )
                                   }
-                                  className="min-h-[32px] px-3 py-1 text-xs font-semibold text-[#B91C1C] border border-red-200 rounded-md"
+                                  className="min-h-[32px] px-3 py-1 text-xs font-semibold text-[#B91C1C] border border-red-200 rounded-md disabled:opacity-40"
                                 >
                                   {isAr ? 'رفض' : 'Reject'}
                                 </button>
@@ -1589,10 +1790,17 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
                     />
                     <button
                       type="button"
-                      onClick={handleProposeReclassSubmit}
-                      className="min-h-[34px] px-3 py-1 text-xs font-semibold text-white bg-[#0F766E] rounded-lg whitespace-nowrap"
+                      disabled={isProposingReclass}
+                      onClick={() => void handleProposeReclassSubmit()}
+                      className="min-h-[34px] px-3 py-1 text-xs font-semibold text-white bg-[#0F766E] rounded-lg whitespace-nowrap disabled:opacity-50"
                     >
-                      {isAr ? 'إرسال المقترح' : 'Send Proposal'}
+                      {isProposingReclass
+                        ? isAr
+                          ? 'جارٍ الإرسال...'
+                          : 'Sending...'
+                        : isAr
+                        ? 'إرسال المقترح'
+                        : 'Send Proposal'}
                     </button>
                   </div>
                   {proposeError && (
@@ -1693,28 +1901,36 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
                               <div className="flex items-center gap-2">
                                 <button
                                   type="button"
+                                  disabled={Boolean(decidingReclassReqId)}
                                   onClick={() =>
-                                    onDecideReclassification(
+                                    void handleDecideReclassificationClick(
                                       req.id,
                                       'APPROVE',
                                       noteVal.trim() || (isAr ? 'تم التحقق والاعتماد' : 'Verified')
                                     )
                                   }
-                                  className="min-h-[32px] px-3 py-1 text-xs font-semibold text-white bg-[#0F766E] rounded-md"
+                                  className="min-h-[32px] px-3 py-1 text-xs font-semibold text-white bg-[#0F766E] rounded-md disabled:opacity-40"
                                 >
-                                  {isAr ? 'اعتماد' : 'Approve'}
+                                  {decidingReclassReqId === req.id
+                                    ? isAr
+                                      ? 'جارٍ التنفيذ...'
+                                      : 'Saving...'
+                                    : isAr
+                                    ? 'اعتماد'
+                                    : 'Approve'}
                                 </button>
                                 <button
                                   type="button"
+                                  disabled={Boolean(decidingReclassReqId)}
                                   onClick={() =>
-                                    onDecideReclassification(
+                                    void handleDecideReclassificationClick(
                                       req.id,
                                       'REJECT',
                                       noteVal.trim() ||
                                         (isAr ? 'المستندات غير مكتملة' : 'Missing evidence')
                                     )
                                   }
-                                  className="min-h-[32px] px-3 py-1 text-xs font-semibold text-[#B91C1C] border border-red-200 rounded-md"
+                                  className="min-h-[32px] px-3 py-1 text-xs font-semibold text-[#B91C1C] border border-red-200 rounded-md disabled:opacity-40"
                                 >
                                   {isAr ? 'رفض' : 'Reject'}
                                 </button>
@@ -1759,9 +1975,20 @@ export const ProfileReviewPanel: React.FC<ProfileReviewPanelProps> = ({
               : `This will reject "${selectedProfile.fullNameEn}", record the decision in the append-only audit history, and notify the user. Reason: "${decisionReason.trim()}".`
             : ''
         }
-        confirmLabel={isAr ? 'تأكيد الرفض' : 'Confirm Reject'}
-        onCancel={() => setConfirmRejectOpen(false)}
-        onConfirm={handleConfirmReject}
+        confirmLabel={
+          isSubmittingDecision
+            ? isAr
+              ? 'جارٍ الرفض...'
+              : 'Rejecting...'
+            : isAr
+            ? 'تأكيد الرفض'
+            : 'Confirm Reject'
+        }
+        busy={isSubmittingDecision}
+        onCancel={() => {
+          if (!isSubmittingDecision) setConfirmRejectOpen(false);
+        }}
+        onConfirm={() => void handleConfirmReject()}
       />
     </div>
   );

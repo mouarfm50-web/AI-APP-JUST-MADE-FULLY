@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Clock,
@@ -25,6 +25,7 @@ import {
   isConfirmationPhraseValid,
   requestAccountDeletionViaServer,
 } from '../lib/accountDeletionClient';
+import { isLatestRequest } from '../lib/batch3AsyncHelpers';
 
 interface AccountDeletionPanelProps {
   locale: Locale;
@@ -67,34 +68,94 @@ export const AccountDeletionPanel: React.FC<AccountDeletionPanelProps> = ({
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
 
-  const loadStatus = useCallback(async () => {
-    if (!signedInUser || forcedDeletedNotice) return;
-    setLoading(true);
-    setLoadError(null);
-    setPersistenceUnavailable(false);
-    try {
-      const res = await fetchAccountDeletionStatus();
-      if (!res.ok) {
-        if (res.persistenceUnavailable) {
-          setPersistenceUnavailable(true);
-        }
-        setLoadError(isAr ? res.messageAr : res.messageEn);
-        return;
-      }
-      setSnapshot(res.data);
-    } finally {
-      setLoading(false);
-    }
-  }, [signedInUser, forcedDeletedNotice, isAr]);
+  const isMountedRef = useRef(true);
+  const statusReqSeqRef = useRef(0);
 
   useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      statusReqSeqRef.current += 1;
+    };
+  }, []);
+
+  const fetchAndApplyStatus = useCallback(
+    async (isCancelled?: () => boolean) => {
+      if (!signedInUser || forcedDeletedNotice) return;
+      const reqSeq = ++statusReqSeqRef.current;
+      setLoading(true);
+      setLoadError(null);
+      setPersistenceUnavailable(false);
+      try {
+        const res = await fetchAccountDeletionStatus();
+        if (
+          !isLatestRequest(
+            statusReqSeqRef.current,
+            reqSeq,
+            Boolean(isCancelled?.()) || !isMountedRef.current
+          )
+        ) {
+          return;
+        }
+        if (!res.ok) {
+          if (res.persistenceUnavailable) {
+            setPersistenceUnavailable(true);
+          }
+          setLoadError(isAr ? res.messageAr : res.messageEn);
+          return;
+        }
+        setSnapshot(res.data);
+      } catch {
+        if (
+          !isLatestRequest(
+            statusReqSeqRef.current,
+            reqSeq,
+            Boolean(isCancelled?.()) || !isMountedRef.current
+          )
+        ) {
+          return;
+        }
+        setLoadError(
+          isAr
+            ? 'تعذر تحميل حالة حذف الحساب. يرجى المحاولة مرة أخرى.'
+            : 'Unable to load account deletion status. Please try again.'
+        );
+      } finally {
+        if (
+          isLatestRequest(
+            statusReqSeqRef.current,
+            reqSeq,
+            Boolean(isCancelled?.()) || !isMountedRef.current
+          )
+        ) {
+          setLoading(false);
+        }
+      }
+    },
+    [signedInUser, forcedDeletedNotice, isAr]
+  );
+
+  const loadStatus = useCallback(() => fetchAndApplyStatus(), [fetchAndApplyStatus]);
+
+  useEffect(() => {
+    let cancelled = false;
     if (!signedInUser || forcedDeletedNotice) {
+      statusReqSeqRef.current += 1;
       setSnapshot(null);
       setLoadError(null);
-      return;
+      setLoading(false);
+      return () => {
+        cancelled = true;
+        statusReqSeqRef.current += 1;
+      };
     }
-    void loadStatus();
-  }, [signedInUser?.uid, forcedDeletedNotice, loadStatus]);
+    setSnapshot(null);
+    void fetchAndApplyStatus(() => cancelled);
+    return () => {
+      cancelled = true;
+      statusReqSeqRef.current += 1;
+    };
+  }, [signedInUser?.uid, forcedDeletedNotice, fetchAndApplyStatus]);
 
   const effectiveStatus: AccountStatus = useMemo(() => {
     if (forcedDeletedNotice) return 'DELETED';

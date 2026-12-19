@@ -35,6 +35,7 @@ import {
   type ClientPaymobStatus,
   type ClientPaymobTransaction,
 } from '../lib/paymobClient';
+import { isLatestRequest } from '../lib/batch3AsyncHelpers';
 
 interface WalletPanelProps {
   state: MarketplaceState;
@@ -246,9 +247,28 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
     }, 1500);
   }, []);
 
+  const isMountedRef = useRef(true);
+  const paymobTxSeqRef = useRef(0);
+  const paymobConfigSeqRef = useRef(0);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      paymobTxSeqRef.current += 1;
+      paymobConfigSeqRef.current += 1;
+    };
+  }, []);
+
   const refreshPaymobTransactions = useCallback(async () => {
-    const txs = await fetchUserPaymobTransactions(userId);
-    setPaymobTransactions(txs);
+    const reqSeq = ++paymobTxSeqRef.current;
+    try {
+      const txs = await fetchUserPaymobTransactions(userId);
+      if (!isLatestRequest(paymobTxSeqRef.current, reqSeq, !isMountedRef.current)) return;
+      setPaymobTransactions(txs);
+    } catch {
+      if (!isLatestRequest(paymobTxSeqRef.current, reqSeq, !isMountedRef.current)) return;
+    }
   }, [userId]);
 
   useEffect(() => {
@@ -258,16 +278,33 @@ export const WalletPanel: React.FC<WalletPanelProps> = React.memo(({
   }, [isCloudSession]);
 
   useEffect(() => {
+    let cancelled = false;
+    const cfgSeq = ++paymobConfigSeqRef.current;
     setLedgerPageSize(25);
     setCreditPageSize(25);
     setActiveCheckout(null);
     setPaymobNotice(null);
     setFormError(null);
     setExpandedDetailKeys({});
-    void fetchPaymobConfigStatus().then((cfg) => {
-      if (cfg) setPaymobConfig(cfg);
-    });
+    setPaymobTransactions([]);
+    void fetchPaymobConfigStatus()
+      .then((cfg) => {
+        if (!isLatestRequest(paymobConfigSeqRef.current, cfgSeq, cancelled || !isMountedRef.current)) {
+          return;
+        }
+        if (cfg) setPaymobConfig(cfg);
+      })
+      .catch(() => {
+        if (!isLatestRequest(paymobConfigSeqRef.current, cfgSeq, cancelled || !isMountedRef.current)) {
+          return;
+        }
+      });
     void refreshPaymobTransactions();
+    return () => {
+      cancelled = true;
+      paymobConfigSeqRef.current += 1;
+      paymobTxSeqRef.current += 1;
+    };
   }, [userId, refreshPaymobTransactions]);
 
   const effectiveNowMs = nowMs ?? Date.now();

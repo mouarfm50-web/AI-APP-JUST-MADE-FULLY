@@ -11,6 +11,7 @@ interface ConfirmDialogProps {
   cancelLabel?: string;
   tone?: 'danger' | 'primary';
   details?: string[];
+  busy?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -24,6 +25,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
   cancelLabel,
   tone = 'danger',
   details,
+  busy = false,
   onConfirm,
   onCancel,
 }) => {
@@ -32,14 +34,14 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onCancel();
+      if (e.key === 'Escape' && !busy) onCancel();
     };
     window.addEventListener('keydown', handleKey);
     return () => {
       document.body.style.overflow = prevOverflow;
       window.removeEventListener('keydown', handleKey);
     };
-  }, [open, onCancel]);
+  }, [open, onCancel, busy]);
 
   if (!open) return null;
 
@@ -52,7 +54,9 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
       aria-modal="true"
       aria-labelledby="confirm-dialog-title"
       aria-describedby="confirm-dialog-desc"
-      onClick={onCancel}
+      onClick={() => {
+        if (!busy) onCancel();
+      }}
     >
       <div
         className="w-full max-w-md max-h-[90dvh] overflow-y-auto overscroll-contain rounded-xl border border-stone-200 bg-white shadow-xl"
@@ -80,9 +84,10 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
           </div>
           <button
             type="button"
+            disabled={busy}
             onClick={onCancel}
             aria-label={isAr ? 'إغلاق' : 'Close'}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-stone-500 hover:bg-stone-100 hover:text-[#14171A]"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-stone-500 hover:bg-stone-100 hover:text-[#14171A] disabled:opacity-40"
           >
             <X className="h-4 w-4" />
           </button>
@@ -104,17 +109,19 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
         <div className="flex flex-wrap items-center justify-end gap-2 px-5 py-3.5">
           <button
             type="button"
+            disabled={busy}
             onClick={onCancel}
             data-testid="confirm-dialog-cancel"
-            className="min-h-[38px] rounded-lg border border-stone-300 bg-white px-4 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-50"
+            className="min-h-[38px] rounded-lg border border-stone-300 bg-white px-4 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-40"
           >
             {cancelLabel || (isAr ? 'إلغاء' : 'Cancel')}
           </button>
           <button
             type="button"
+            disabled={busy}
             onClick={onConfirm}
             data-testid="confirm-dialog-confirm"
-            className={`min-h-[38px] rounded-lg px-4 py-2 text-xs font-semibold text-white ${
+            className={`min-h-[38px] rounded-lg px-4 py-2 text-xs font-semibold text-white disabled:opacity-50 ${
               tone === 'danger'
                 ? 'bg-[#B91C1C] hover:bg-red-800'
                 : 'bg-[#0F766E] hover:bg-[#115E59]'
