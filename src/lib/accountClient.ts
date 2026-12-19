@@ -73,6 +73,9 @@ export interface ClientCloudProviderProfile {
   nationalIdFrontUrl: string;
   nationalIdBackUrl: string;
   storefrontPhotoUrl: string | null;
+  completedMatchesCount?: number;
+  ratingCount?: number;
+  ratingAverage?: number;
 }
 
 export interface ClientCloudAccountProfile {

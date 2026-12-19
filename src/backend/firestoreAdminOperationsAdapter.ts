@@ -62,7 +62,13 @@ import {
   validateWalkingDeliverySettingsPatch,
   type WalkingDeliverySettings,
 } from '../domain/walkingDelivery.ts';
-import { runWithContentionRetry } from '../lib/shardedCounters.ts';
+import {
+  DEFAULT_PROVIDER_SHARD_COUNT,
+  applyCounterShardDelta,
+  pickShardId,
+  runWithContentionRetry,
+  type ProviderCounterShard,
+} from '../lib/shardedCounters.ts';
 import {
   getPublicPaymobConfigStatus,
   type PublicPaymobConfigStatus,
@@ -6634,23 +6640,75 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
           };
         }
         const rd = snap.data()!;
+        const wasHidden = Boolean(rd.isHidden);
+        const nextHidden = Boolean(params.hide);
+        const visibilityChanged = wasHidden !== nextHidden;
+        const providerId = clampString(rd.providerId, 128);
+        const reviewRating = Math.max(1, Math.min(5, Math.round(Number(rd.rating ?? 0))));
+        const hasValidRating = Number.isFinite(Number(rd.rating)) && Number(rd.rating) >= 1 && Number(rd.rating) <= 5;
+
+        // Phase 1B: Read provider counter shard strictly BEFORE any transaction writes
+        const shouldAdjustCounterShard =
+          visibilityChanged && hasValidRating && Boolean(providerId) && VALID_ID_REGEX.test(providerId);
+        const counterShardId = shouldAdjustCounterShard
+          ? pickShardId(DEFAULT_PROVIDER_SHARD_COUNT, reviewId)
+          : null;
+        const counterShardRef =
+          shouldAdjustCounterShard && counterShardId
+            ? this.db.doc(`users/${providerId}/counter_shards/${counterShardId}`)
+            : null;
+        const counterShardSnap = counterShardRef ? await tx.get(counterShardRef) : null;
+
         const nowTs = this.toTimestamp(nowIso);
         tx.set(
           reviewRef,
           {
-            isHidden: Boolean(params.hide),
+            isHidden: nextHidden,
             moderationNote,
             updatedAt: nowTs,
           },
           { merge: true }
         );
+
+        if (counterShardRef && counterShardId) {
+          const existingRaw =
+            counterShardSnap?.exists && counterShardSnap.data() ? counterShardSnap.data()! : null;
+          const existingShard: ProviderCounterShard | undefined = existingRaw
+            ? {
+                shardId:
+                  typeof existingRaw.shardId === 'string' && existingRaw.shardId
+                    ? existingRaw.shardId
+                    : counterShardId,
+                completedMatchesCount: Math.max(
+                  0,
+                  Math.round(Number(existingRaw.completedMatchesCount ?? 0) || 0)
+                ),
+                ratingSum: Math.max(0, Math.round(Number(existingRaw.ratingSum ?? 0) || 0)),
+                ratingCount: Math.max(0, Math.round(Number(existingRaw.ratingCount ?? 0) || 0)),
+                updatedAt: toIsoString(existingRaw.updatedAt, nowIso),
+              }
+            : undefined;
+          const ratingDelta = nextHidden ? -reviewRating : reviewRating;
+          const countDelta = nextHidden ? -1 : 1;
+          const updatedShard = applyCounterShardDelta(
+            existingShard,
+            counterShardId,
+            { ratingSumDelta: ratingDelta, ratingCountDelta: countDelta },
+            nowIso
+          );
+          tx.set(counterShardRef, {
+            ...updatedShard,
+            updatedAt: nowTs,
+          });
+        }
+
         tx.set(auditRef, {
           id: auditId,
           actorId: authz.actorId,
-          action: params.hide ? 'REVIEW_HIDDEN' : 'REVIEW_RESTORED',
+          action: nextHidden ? 'REVIEW_HIDDEN' : 'REVIEW_RESTORED',
           targetType: 'REVIEW',
           targetId: reviewId,
-          summary: `${params.hide ? 'Hid' : 'Restored'} review ${reviewId}.`,
+          summary: `${nextHidden ? 'Hid' : 'Restored'} review ${reviewId}.`,
           createdAt: nowTs,
         });
 
@@ -6663,10 +6721,10 @@ export class FirestoreAdminOperationsAdapter implements FirestoreAdminOperations
               matchId: String(rd.matchId ?? reviewId),
               jobId: String(rd.jobId ?? rd.matchId ?? reviewId),
               customerId: String(rd.customerId ?? ''),
-              providerId: String(rd.providerId ?? ''),
+              providerId,
               rating: Number(rd.rating ?? 5),
               comment: String(rd.comment ?? ''),
-              isHidden: Boolean(params.hide),
+              isHidden: nextHidden,
               moderationNote,
               createdAt: toIsoString(rd.createdAt, nowIso),
             },

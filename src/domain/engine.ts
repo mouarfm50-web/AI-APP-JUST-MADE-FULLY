@@ -796,13 +796,15 @@ export function acceptJobMatch(
     };
   }
 
+  const walkingSettings = state.walkingDeliverySettings ?? DEFAULT_WALKING_DELIVERY_SETTINGS;
+  const isWalkingJob = isWalkingDeliveryCategory(job.craftId);
   const hasCategory =
     provider.primaryCategoryId === job.craftId ||
     provider.secondaryCategoryIds.includes(job.craftId);
   if (
     !hasCategory ||
     !isActivityCompatible(provider.activityType, job.activityType) ||
-    !provider.workRegionIds.includes(job.regionId)
+    (!isWalkingJob && !provider.workRegionIds.includes(job.regionId))
   ) {
     return {
       ok: false,
@@ -812,8 +814,6 @@ export function acceptJobMatch(
     };
   }
 
-  const walkingSettings = state.walkingDeliverySettings ?? DEFAULT_WALKING_DELIVERY_SETTINGS;
-  const isWalkingJob = isWalkingDeliveryCategory(job.craftId);
   const effectiveOrigin =
     isWalkingJob && params.liveLocation ? params.liveLocation : provider.baseLocation;
   const distanceMeters = calculateDistanceMeters(effectiveOrigin, job.location);
@@ -2947,12 +2947,55 @@ export function adminUpdateCategoryConfig(
     typeof params.nameEn === 'string' && params.nameEn.trim().length >= 1
       ? params.nameEn.trim().slice(0, 120)
       : cat.nameEn;
-  const nextParentId =
-    params.parentId === undefined
-      ? cat.parentId
-      : params.parentId && params.parentId !== cat.id
-        ? params.parentId
+  let nextParentId: string | null = cat.parentId;
+  if (params.parentId !== undefined) {
+    const requestedParentId =
+      typeof params.parentId === 'string' && params.parentId.trim()
+        ? params.parentId.trim()
         : null;
+    if (requestedParentId) {
+      if (requestedParentId === cat.id) {
+        return {
+          ok: false,
+          code: 'INVALID_PARENT_ID',
+          messageAr: 'لا يمكن أن تكون الفئة أماً لنفسها.',
+          messageEn: 'A category cannot be its own parent.',
+        };
+      }
+      const parentExists = state.categories.some((c) => c.id === requestedParentId);
+      if (!parentExists) {
+        return {
+          ok: false,
+          code: 'PARENT_CATEGORY_NOT_FOUND',
+          messageAr: 'الفئة الأم المختارة غير موجودة.',
+          messageEn: 'Selected parent category was not found.',
+        };
+      }
+      const parentLookup = new Map<string, string | null>(
+        state.categories.map((c) => [c.id, c.parentId ?? null])
+      );
+      parentLookup.set(cat.id, requestedParentId);
+      const visited = new Set<string>([cat.id]);
+      let curr: string | null = requestedParentId;
+      let steps = 0;
+      while (curr && steps <= parentLookup.size + 2) {
+        if (visited.has(curr)) {
+          return {
+            ok: false,
+            code: 'CATEGORY_PARENT_CYCLE',
+            messageAr: 'لا يمكن اختيار هذه الفئة الأم لأنها تؤدي إلى حلقة دائرية في التصنيفات.',
+            messageEn: 'Setting this parent would create a category hierarchy cycle.',
+          };
+        }
+        visited.add(curr);
+        curr = parentLookup.get(curr) ?? null;
+        steps += 1;
+      }
+      nextParentId = requestedParentId;
+    } else {
+      nextParentId = null;
+    }
+  }
 
   const clampedWindow =
     params.openWindowMinutes !== null

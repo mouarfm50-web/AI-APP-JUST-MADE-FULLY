@@ -105,6 +105,7 @@ import {
   deleteDraftJobViaServer,
   fetchMatchMessagesFromServer,
   fetchOpenJobsFromServer,
+  getCloudPublishFeedback,
   publishJobViaServer,
   saveDraftJobViaServer,
   sendMatchMessageViaServer,
@@ -240,7 +241,7 @@ function savePersistedActiveRole(role: UserRole): void {
 }
 
 interface ToastMessage {
-  kind: 'success' | 'error';
+  kind: 'success' | 'warning' | 'error';
   text: string;
 }
 
@@ -2039,7 +2040,9 @@ export default function App() {
               className={`max-w-6xl mx-auto px-4 py-3 rounded-xl border text-xs font-semibold flex items-center justify-between gap-3 ${
                 toast.kind === 'success'
                   ? 'bg-emerald-50/90 border-emerald-200 text-[#15803D]'
-                  : 'bg-red-50/90 border-red-200 text-[#B91C1C]'
+                  : toast.kind === 'warning'
+                    ? 'bg-amber-50/90 border-amber-300 text-[#92400E]'
+                    : 'bg-red-50/90 border-red-200 text-[#B91C1C]'
               }`}
             >
               <span>{toast.text}</span>
@@ -2456,12 +2459,13 @@ export default function App() {
                 if (!isSessionActiveFor(sessionRefs, reqSessionGen, reqUid)) return false;
                 if (srv.ok) {
                   void syncCloudAccountFromServer(firebaseUser, reqSessionGen);
-                  setToast({
-                    kind: 'success',
-                    text: isAr
-                      ? 'تم نشر الطلب وحجز الرسوم وتأكيدهما عبر الخادم بنجاح.'
-                      : 'Job published and Match Fee reserved authoritatively on the server.',
-                  });
+                  setToast(
+                    getCloudPublishFeedback({
+                      status: srv.job?.status,
+                      isAr,
+                      isDraft: false,
+                    })
+                  );
                   return true;
                 }
                 if (
@@ -2547,12 +2551,13 @@ export default function App() {
                       jobs: prev.jobs.filter((j) => j.id !== jobId),
                     }));
                     void syncCloudAccountFromServer(firebaseUser, reqSessionGen);
-                    setToast({
-                      kind: 'success',
-                      text: isAr
-                        ? 'تم نشر المسودة وحجز الرسوم على الخادم بنجاح.'
-                        : 'Draft published and fee reserved on the server.',
-                    });
+                    setToast(
+                      getCloudPublishFeedback({
+                        status: srv.job?.status,
+                        isAr,
+                        isDraft: true,
+                      })
+                    );
                     return;
                   }
                   if (

@@ -172,6 +172,33 @@ export async function deleteDraftJobViaServer(
   }
 }
 
+export function getCloudPublishFeedback(params: {
+  status: string | undefined;
+  isAr: boolean;
+  isDraft: boolean;
+}): { kind: 'success' | 'warning'; text: string } {
+  if (params.status === 'EXPIRED') {
+    return {
+      kind: 'warning',
+      text: params.isAr
+        ? 'لم يتوفر مقدمو خدمة مؤهلون — انتهى الطلب وفُك الحجز المالي تلقائياً.'
+        : params.isDraft
+          ? 'No eligible providers found — draft expired and fee hold released automatically.'
+          : 'No eligible providers found — job expired and fee hold released automatically.',
+    };
+  }
+  return {
+    kind: 'success',
+    text: params.isDraft
+      ? params.isAr
+        ? 'تم نشر المسودة وحجز الرسوم على الخادم بنجاح.'
+        : 'Draft published and fee reserved on the server.'
+      : params.isAr
+        ? 'تم نشر الطلب وحجز الرسوم وتأكيدهما عبر الخادم بنجاح.'
+        : 'Job published and Match Fee reserved authoritatively on the server.',
+  };
+}
+
 export async function publishJobViaServer(payload: {
   draftJobId?: string;
   craftId: string;

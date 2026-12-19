@@ -127,9 +127,18 @@ export function buildProviderProfileFromCloud(
     storefrontPhotoUrl: p.storefrontPhotoUrl ?? null,
     reviewRound: p.reviewRound,
     reviewVersion: p.reviewVersion,
-    ratingAverage: existing?.ratingAverage ?? 0,
-    ratingCount: existing?.ratingCount ?? 0,
-    completedMatchesCount: existing?.completedMatchesCount ?? 0,
+    ratingAverage:
+      typeof p.ratingAverage === 'number' && Number.isFinite(p.ratingAverage)
+        ? Math.max(0, p.ratingAverage)
+        : existing?.ratingAverage ?? 0,
+    ratingCount:
+      typeof p.ratingCount === 'number' && Number.isFinite(p.ratingCount)
+        ? Math.max(0, Math.round(p.ratingCount))
+        : existing?.ratingCount ?? 0,
+    completedMatchesCount:
+      typeof p.completedMatchesCount === 'number' && Number.isFinite(p.completedMatchesCount)
+        ? Math.max(0, Math.round(p.completedMatchesCount))
+        : existing?.completedMatchesCount ?? 0,
     createdAt: account.createdAt,
   };
 }
@@ -333,8 +342,35 @@ export function mergeCloudAccountStateIntoMarketplace(
   // Merge authoritative matches involving uid
   const serverMatches: MatchRecord[] = cloud.matches.map((m) => {
     const createdAt = typeof m.createdAt === 'string' ? m.createdAt : account.createdAt;
-    const customerFee = Number(m.customerFee ?? 0);
-    const providerFee = Number(m.providerFee ?? 0);
+    const customerGrossRaw = Number(m.customerGrossFee ?? m.customerFee ?? 0);
+    const providerGrossRaw = Number(m.providerGrossFee ?? m.providerFee ?? 0);
+    const customerGrossFeeEgp = Number.isFinite(customerGrossRaw) ? Math.max(0, customerGrossRaw) : 0;
+    const providerGrossFeeEgp = Number.isFinite(providerGrossRaw) ? Math.max(0, providerGrossRaw) : 0;
+
+    const customerCoverageRaw = Number(m.customerCoverage ?? m.customerPromoCoverage ?? 0);
+    const providerCoverageRaw = Number(m.providerCoverage ?? m.providerPromoCoverage ?? 0);
+    const customerPromotionCoverageEgp = Number.isFinite(customerCoverageRaw)
+      ? Math.max(0, customerCoverageRaw)
+      : 0;
+    const providerPromotionCoverageEgp = Number.isFinite(providerCoverageRaw)
+      ? Math.max(0, providerCoverageRaw)
+      : 0;
+
+    const customerNetRaw =
+      m.customerNetFee !== undefined && m.customerNetFee !== null
+        ? Number(m.customerNetFee)
+        : Math.max(0, customerGrossFeeEgp - customerPromotionCoverageEgp);
+    const providerNetRaw =
+      m.providerNetFee !== undefined && m.providerNetFee !== null
+        ? Number(m.providerNetFee)
+        : Math.max(0, providerGrossFeeEgp - providerPromotionCoverageEgp);
+    const customerNetPaidEgp = Number.isFinite(customerNetRaw)
+      ? Math.max(0, customerNetRaw)
+      : Math.max(0, customerGrossFeeEgp - customerPromotionCoverageEgp);
+    const providerNetPaidEgp = Number.isFinite(providerNetRaw)
+      ? Math.max(0, providerNetRaw)
+      : Math.max(0, providerGrossFeeEgp - providerPromotionCoverageEgp);
+
     const hoursRaw = Number(m.communicationWindowHours);
     const commHours =
       Number.isFinite(hoursRaw) && hoursRaw >= 1 && hoursRaw <= 720
@@ -361,12 +397,12 @@ export function mergeCloudAccountStateIntoMarketplace(
       craftId: typeof m.craftId === 'string' ? m.craftId : 'cat_plumbing',
       activityType:
         m.activityType === 'PRODUCTS_AND_GOODS' ? 'PRODUCTS_AND_GOODS' : 'SERVICES',
-      customerGrossFeeEgp: Number(m.customerGrossFee ?? customerFee),
-      customerPromotionCoverageEgp: Number(m.customerPromoCoverage ?? 0),
-      customerNetPaidEgp: customerFee,
-      providerGrossFeeEgp: Number(m.providerGrossFee ?? providerFee),
-      providerPromotionCoverageEgp: Number(m.providerPromoCoverage ?? 0),
-      providerNetPaidEgp: providerFee,
+      customerGrossFeeEgp,
+      customerPromotionCoverageEgp,
+      customerNetPaidEgp,
+      providerGrossFeeEgp,
+      providerPromotionCoverageEgp,
+      providerNetPaidEgp,
       customerPhoneRevealed:
         typeof m.customerPhoneRevealed === 'string' ? m.customerPhoneRevealed : '',
       providerPhoneRevealed:

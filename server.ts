@@ -279,36 +279,7 @@ export function createPaymobRouter(
     '/webhook',
     asyncRoute(async (req: Request, res: Response) => {
       if (!ensureDurablePersistence(res)) return;
-      const queryHmac = typeof req.query.hmac === 'string' ? req.query.hmac : '';
-      const headerHmac =
-        typeof req.headers['x-paymob-hmac'] === 'string' ? req.headers['x-paymob-hmac'] : '';
-      const receivedHmac = (queryHmac || headerHmac).trim();
-
-      const result = await service.handleWebhook({
-        body: req.body,
-        receivedHmac,
-      });
-
-      if (!result.ok) {
-        res.status(result.httpStatus).json({
-          ok: false,
-          code: result.code,
-          messageEn: result.messageEn,
-        });
-        return;
-      }
-
-      res.status(200).json({
-        ok: true,
-        received: true,
-        paymentId: result.data.paymentId,
-        paymobTransactionId: result.data.paymobTransactionId,
-        status: result.data.status,
-        duplicate: result.data.duplicate,
-        credited: result.data.credited,
-        amountEgp: result.data.amountEgp,
-        ledgerEntryId: result.data.ledgerEntry?.id ?? null,
-      });
+      await executePaymobWebhookRequest(req, res, service);
     })
   );
 
@@ -468,6 +439,58 @@ export interface WebhookOnlyAppOptions {
   }>;
 }
 
+async function executePaymobWebhookRequest(
+  req: Request,
+  res: Response,
+  service: PaymobPaymentService
+): Promise<void> {
+  const queryHmac = typeof req.query.hmac === 'string' ? req.query.hmac : '';
+  const headerHmac =
+    typeof req.headers['x-paymob-hmac'] === 'string' ? req.headers['x-paymob-hmac'] : '';
+  const receivedHmac = (queryHmac || headerHmac).trim();
+
+  let result;
+  try {
+    result = await service.handleWebhook({
+      body: req.body,
+      receivedHmac,
+    });
+  } catch (err) {
+    const classified = classifyFirestoreError(err);
+    res.status(classified.httpStatus).json({
+      ok: false,
+      code: classified.code === 'FIRESTORE_UNAVAILABLE' ? 'SERVICE_UNAVAILABLE' : classified.code,
+      messageEn: classified.messageEn,
+    });
+    return;
+  }
+
+  if (!result.ok) {
+    res.status(result.httpStatus).json({
+      ok: false,
+      code: result.code,
+      messageEn: result.messageEn,
+    });
+    return;
+  }
+
+  res.status(200).json({
+    ok: true,
+    received: true,
+    paymentId: result.data.paymentId,
+    paymobTransactionId: result.data.paymobTransactionId,
+    status: result.data.status,
+    duplicate: result.data.duplicate,
+    credited: result.data.credited,
+    reversed: Boolean(result.data.reversed),
+    recoveredReversalEgp: result.data.recoveredReversalEgp ?? 0,
+    unrecoveredShortfallEgp: result.data.unrecoveredShortfallEgp ?? 0,
+    amountEgp: result.data.amountEgp,
+    ledgerEntryId: result.data.ledgerEntry?.id ?? null,
+    reversalLedgerEntryId: result.data.reversalLedgerEntry?.id ?? null,
+  });
+}
+
 export function createWebhookOnlyApp(
   service: PaymobPaymentService = new PaymobPaymentService(),
   options?: WebhookOnlyAppOptions
@@ -597,53 +620,7 @@ export function createWebhookOnlyApp(
         });
         return;
       }
-
-      const queryHmac = typeof req.query.hmac === 'string' ? req.query.hmac : '';
-      const headerHmac =
-        typeof req.headers['x-paymob-hmac'] === 'string' ? req.headers['x-paymob-hmac'] : '';
-      const receivedHmac = (queryHmac || headerHmac).trim();
-
-      let result;
-      try {
-        result = await service.handleWebhook({
-          body: req.body,
-          receivedHmac,
-        });
-      } catch (err) {
-        const classified = classifyFirestoreError(err);
-        res.status(classified.httpStatus).json({
-          ok: false,
-          code:
-            classified.code === 'FIRESTORE_UNAVAILABLE' ? 'SERVICE_UNAVAILABLE' : classified.code,
-          messageEn: classified.messageEn,
-        });
-        return;
-      }
-
-      if (!result.ok) {
-        res.status(result.httpStatus).json({
-          ok: false,
-          code: result.code,
-          messageEn: result.messageEn,
-        });
-        return;
-      }
-
-      res.status(200).json({
-        ok: true,
-        received: true,
-        paymentId: result.data.paymentId,
-        paymobTransactionId: result.data.paymobTransactionId,
-        status: result.data.status,
-        duplicate: result.data.duplicate,
-        credited: result.data.credited,
-        reversed: Boolean(result.data.reversed),
-        recoveredReversalEgp: result.data.recoveredReversalEgp ?? 0,
-        unrecoveredShortfallEgp: result.data.unrecoveredShortfallEgp ?? 0,
-        amountEgp: result.data.amountEgp,
-        ledgerEntryId: result.data.ledgerEntry?.id ?? null,
-        reversalLedgerEntryId: result.data.reversalLedgerEntry?.id ?? null,
-      });
+      await executePaymobWebhookRequest(req, res, service);
     })
   );
 

@@ -69,7 +69,11 @@ import {
   isWalkingDeliveryCategory,
   normalizeWalkingDeliverySettings,
 } from '../domain/walkingDelivery.ts';
-import { runWithContentionRetry } from '../lib/shardedCounters.ts';
+import {
+  aggregateProviderCounterShards,
+  runWithContentionRetry,
+  type ProviderCounterShard,
+} from '../lib/shardedCounters.ts';
 import type { AdminActorIdentity } from '../domain/profileReview.ts';
 import { AdminAuthError } from './firebaseAdminAuth.ts';
 
@@ -185,6 +189,9 @@ export interface CloudProviderProfileSnapshot {
   nationalIdFrontUrl: string;
   nationalIdBackUrl: string;
   storefrontPhotoUrl: string | null;
+  completedMatchesCount: number;
+  ratingCount: number;
+  ratingAverage: number;
 }
 
 export interface CloudAccountProfileSnapshot {
@@ -411,6 +418,58 @@ export class FirestoreAccountService {
     return { ok: true, httpStatus: 200, data: actor };
   }
 
+  private async loadProviderCounters(
+    uid: string,
+    nowIso: string
+  ): Promise<{ completedMatchesCount: number; ratingCount: number; ratingAverage: number }> {
+    const shardDocs = await paginateAllSingleQueryDocs(() =>
+      this.db.collection(`users/${uid}/counter_shards`)
+    );
+    const shards: ProviderCounterShard[] = shardDocs
+      .filter((d) => Boolean(d.data()))
+      .map((d) => {
+        const raw = d.data()!;
+        return {
+          shardId: typeof raw.shardId === 'string' && raw.shardId ? raw.shardId : d.id,
+          completedMatchesCount: Math.max(
+            0,
+            Math.round(Number(raw.completedMatchesCount ?? 0) || 0)
+          ),
+          ratingSum: Math.max(0, Math.round(Number(raw.ratingSum ?? 0) || 0)),
+          ratingCount: Math.max(0, Math.round(Number(raw.ratingCount ?? 0) || 0)),
+          updatedAt: toIsoString(raw.updatedAt, nowIso),
+        };
+      });
+    const agg = aggregateProviderCounterShards(shards);
+    return {
+      completedMatchesCount: Math.max(0, agg.completedMatchesCount),
+      ratingCount: Math.max(0, agg.ratingCount),
+      ratingAverage: agg.ratingCount > 0 ? Math.max(0, agg.ratingAverage) : 0,
+    };
+  }
+
+  private async attachProviderCountersIfNeeded(
+    result: AccountServiceResult<CloudAccountProfileSnapshot>,
+    nowIso: string
+  ): Promise<AccountServiceResult<CloudAccountProfileSnapshot>> {
+    if (!result.ok || !result.data.providerProfile) {
+      return result;
+    }
+    const counters = await this.loadProviderCounters(result.data.uid, nowIso);
+    return {
+      ...result,
+      data: {
+        ...result.data,
+        providerProfile: {
+          ...result.data.providerProfile,
+          completedMatchesCount: counters.completedMatchesCount,
+          ratingCount: counters.ratingCount,
+          ratingAverage: counters.ratingAverage,
+        },
+      },
+    };
+  }
+
   private buildAccountSnapshot(params: {
     uid: string;
     userData: Record<string, unknown>;
@@ -418,6 +477,11 @@ export class FirestoreAccountService {
     walletData: Record<string, unknown> | undefined;
     adminRole: AdminRole | null;
     canBootstrapFounder?: boolean;
+    providerCounters?: {
+      completedMatchesCount: number;
+      ratingCount: number;
+      ratingAverage: number;
+    };
     fallbackEmail: string;
     fallbackDisplayName: string;
     nowIso: string;
@@ -429,6 +493,7 @@ export class FirestoreAccountService {
       walletData,
       adminRole,
       canBootstrapFounder = false,
+      providerCounters,
       fallbackEmail,
       fallbackDisplayName,
       nowIso,
@@ -510,6 +575,9 @@ export class FirestoreAccountService {
               uid,
               'storefront_photo_url'
             ) || null,
+          completedMatchesCount: Math.max(0, Math.round(providerCounters?.completedMatchesCount ?? 0)),
+          ratingCount: Math.max(0, Math.round(providerCounters?.ratingCount ?? 0)),
+          ratingAverage: Math.max(0, Number(providerCounters?.ratingAverage ?? 0)),
         }
       : null;
 
@@ -730,7 +798,7 @@ export class FirestoreAccountService {
         return { ok: true, httpStatus: 200, data: snapshot };
       })
     );
-    return retryRes.value;
+    return this.attachProviderCountersIfNeeded(retryRes.value, nowIso);
   }
 
   /**
@@ -925,7 +993,7 @@ export class FirestoreAccountService {
         };
       })
     );
-    return retryRes.value;
+    return this.attachProviderCountersIfNeeded(retryRes.value, nowIso);
   }
 
   /**
@@ -1371,8 +1439,7 @@ export class FirestoreAccountService {
           recentMatchIdsForChat.map((mid) =>
             this.db
               .collection(`matches/${mid}/messages`)
-              .orderBy('createdAt', 'asc')
-              .orderBy('__name__', 'asc')
+              .orderBy('createdAt', 'desc')
               .limit(50)
               .get()
           )
@@ -1465,7 +1532,7 @@ export class FirestoreAccountService {
       const provId = String(matchObj?.providerId ?? '');
       const snap = matchMessageSnaps[i];
       if (!snap) continue;
-      for (const d of snap.docs) {
+      for (const d of [...snap.docs].reverse()) {
         const data = d.data();
         if (!data) continue;
         const senderId = String(data.senderId ?? '');
@@ -2123,7 +2190,7 @@ export class FirestoreAccountService {
         return { ok: true, httpStatus: 201, data: snapshot };
       })
     );
-    return retryRes.value;
+    return this.attachProviderCountersIfNeeded(retryRes.value, nowIso);
   }
 
   /**
@@ -2422,7 +2489,7 @@ export class FirestoreAccountService {
         };
       })
     );
-    return retryRes.value;
+    return this.attachProviderCountersIfNeeded(retryRes.value, nowIso);
   }
 
   // ---------------------------------------------------------------------------

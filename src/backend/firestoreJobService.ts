@@ -29,7 +29,13 @@ import { isJobActivityAllowedForCategory } from '../domain/categories.ts';
 import { isMatchChatExpired } from '../domain/chatLifecycle.ts';
 import { resolveJobOpenWindow, resolveMatchFee } from '../domain/fees.ts';
 import { ADOPTED_REGIONS, createInitialMarketplaceState } from '../domain/seed.ts';
-import { runWithContentionRetry } from '../lib/shardedCounters.ts';
+import {
+  DEFAULT_PROVIDER_SHARD_COUNT,
+  applyCounterShardDelta,
+  pickShardId,
+  runWithContentionRetry,
+  type ProviderCounterShard,
+} from '../lib/shardedCounters.ts';
 import type {
   ActivityType,
   JobActivityType,
@@ -688,6 +694,8 @@ export class FirestoreJobService {
     const isWalkingCraft = isWalkingDeliveryCategory(craftId);
     let geohash5: string | undefined;
     let geohash6: string | undefined;
+    let regionFallbackLat: number | undefined;
+    let regionFallbackLng: number | undefined;
 
     if (input.lat !== undefined || input.lng !== undefined) {
       if (
@@ -758,10 +766,16 @@ export class FirestoreJobService {
         typeof fallbackLng === 'number' &&
         isValidCoordinate({ lat: fallbackLat, lng: fallbackLng })
       ) {
-        lat = fallbackLat;
-        lng = fallbackLng;
-        geohash5 = encodeGeohash(lat, lng, 5);
-        geohash6 = encodeGeohash(lat, lng, 6);
+        regionFallbackLat = fallbackLat;
+        regionFallbackLng = fallbackLng;
+        // When publishing a saved craft draft without explicit coordinates, do NOT overwrite
+        // persisted draft GPS with region center — defer to the transaction so saved draft GPS wins.
+        if (!draftJobIdRaw) {
+          lat = fallbackLat;
+          lng = fallbackLng;
+          geohash5 = encodeGeohash(lat, lng, 5);
+          geohash6 = encodeGeohash(lat, lng, 6);
+        }
       }
     }
 
@@ -1035,6 +1049,25 @@ export class FirestoreJobService {
             let effectiveGeohash5 = geohash5;
             let effectiveGeohash6 = geohash6;
 
+            const existingDraftData =
+              existingTargetJobSnap?.exists && existingTargetJobSnap.data()
+                ? existingTargetJobSnap.data()!
+                : undefined;
+
+            // Preserve valid saved GPS coordinates on persisted drafts when request omits lat/lng
+            if (
+              (effectiveLat === undefined || effectiveLng === undefined) &&
+              existingDraftData &&
+              typeof existingDraftData.lat === 'number' &&
+              typeof existingDraftData.lng === 'number' &&
+              isValidCoordinate({ lat: existingDraftData.lat, lng: existingDraftData.lng })
+            ) {
+              effectiveLat = existingDraftData.lat;
+              effectiveLng = existingDraftData.lng;
+              effectiveGeohash5 = encodeGeohash(effectiveLat, effectiveLng, 5);
+              effectiveGeohash6 = encodeGeohash(effectiveLat, effectiveLng, 6);
+            }
+
             if (isWalkingJob) {
               if (!walkingSettings.enabled) {
                 return {
@@ -1045,19 +1078,15 @@ export class FirestoreJobService {
                   messageAr: WALKING_DELIVERY_COPY.disabledAr,
                 };
               }
-              const draftDataForWalk =
-                existingTargetJobSnap?.exists && existingTargetJobSnap.data()
-                  ? existingTargetJobSnap.data()!
-                  : undefined;
               // Never silently fall back to draft values when caller explicitly supplied null/invalid values
               const rawDeliveryFee =
                 input.deliveryFeeEgp !== undefined
                   ? input.deliveryFeeEgp
-                  : draftDataForWalk?.deliveryFeeEgp;
+                  : existingDraftData?.deliveryFeeEgp;
               const rawCashTier =
                 input.purchaseCashTier !== undefined
                   ? input.purchaseCashTier
-                  : draftDataForWalk?.purchaseCashTier;
+                  : existingDraftData?.purchaseCashTier;
               const walkCheck = validateWalkingDeliveryJobFields({
                 deliveryFeeEgp: rawDeliveryFee,
                 purchaseCashTier: rawCashTier,
@@ -1071,18 +1100,6 @@ export class FirestoreJobService {
                   messageEn: walkCheck.messageEn,
                   messageAr: walkCheck.messageAr,
                 };
-              }
-              if (
-                (effectiveLat === undefined || effectiveLng === undefined) &&
-                draftDataForWalk &&
-                typeof draftDataForWalk.lat === 'number' &&
-                typeof draftDataForWalk.lng === 'number' &&
-                isValidCoordinate({ lat: draftDataForWalk.lat, lng: draftDataForWalk.lng })
-              ) {
-                effectiveLat = draftDataForWalk.lat;
-                effectiveLng = draftDataForWalk.lng;
-                effectiveGeohash5 = encodeGeohash(effectiveLat, effectiveLng, 5);
-                effectiveGeohash6 = encodeGeohash(effectiveLat, effectiveLng, 6);
               }
               if (
                 effectiveLat === undefined ||
@@ -1099,6 +1116,15 @@ export class FirestoreJobService {
               }
               validatedDeliveryFee = walkCheck.deliveryFeeEgp;
               validatedPurchaseCashTier = walkCheck.purchaseCashTier;
+            } else if (
+              (effectiveLat === undefined || effectiveLng === undefined) &&
+              regionFallbackLat !== undefined &&
+              regionFallbackLng !== undefined
+            ) {
+              effectiveLat = regionFallbackLat;
+              effectiveLng = regionFallbackLng;
+              effectiveGeohash5 = encodeGeohash(effectiveLat, effectiveLng, 5);
+              effectiveGeohash6 = encodeGeohash(effectiveLat, effectiveLng, 6);
             }
 
             if (
@@ -1512,10 +1538,10 @@ export class FirestoreJobService {
                     purchaseCashTier: validatedPurchaseCashTier,
                   }
                 : {}),
-              lat,
-              lng,
-              geohash5,
-              geohash6,
+              lat: effectiveLat,
+              lng: effectiveLng,
+              geohash5: effectiveGeohash5,
+              geohash6: effectiveGeohash6,
               status: 'OPEN',
               customerGrossFee,
               providerGrossFee,
@@ -2043,6 +2069,10 @@ export class FirestoreJobService {
     const providerRef = this.db.doc(`users/${providerId}`);
     const providerPrivateRef = this.db.doc(`users/${providerId}/private/info`);
     const providerWalletRef = this.db.doc(`wallets/${providerId}`);
+    const providerCounterShardId = pickShardId(DEFAULT_PROVIDER_SHARD_COUNT, jobId);
+    const providerCounterShardRef = this.db.doc(
+      `users/${providerId}/counter_shards/${providerCounterShardId}`
+    );
     const settingsRef = this.db.doc('platform_settings/global');
     const walkingSettingsRef = this.db.doc(WALKING_DELIVERY_SETTINGS_DOC_PATH);
 
@@ -2095,6 +2125,7 @@ export class FirestoreJobService {
             providerSnap,
             providerPrivateSnap,
             providerWalletSnap,
+            providerCounterShardSnap,
             settingsSnap,
             walkingSettingsSnap,
           ] = await Promise.all([
@@ -2104,6 +2135,7 @@ export class FirestoreJobService {
             tx.get(providerRef),
             tx.get(providerPrivateRef),
             tx.get(providerWalletRef),
+            tx.get(providerCounterShardRef),
             tx.get(settingsRef),
             tx.get(walkingSettingsRef),
           ]);
@@ -2894,6 +2926,40 @@ export class FirestoreJobService {
             createdAt: this.toTimestamp(nowIso),
           });
 
+          // Atomically increment provider's deterministic sharded completedMatchesCount counter
+          const existingCounterRaw =
+            providerCounterShardSnap.exists && providerCounterShardSnap.data()
+              ? providerCounterShardSnap.data()!
+              : null;
+          const existingCounterShard: ProviderCounterShard | undefined = existingCounterRaw
+            ? {
+                shardId:
+                  typeof existingCounterRaw.shardId === 'string' && existingCounterRaw.shardId
+                    ? existingCounterRaw.shardId
+                    : providerCounterShardId,
+                completedMatchesCount: Math.max(
+                  0,
+                  Math.round(Number(existingCounterRaw.completedMatchesCount ?? 0) || 0)
+                ),
+                ratingSum: Math.max(0, Math.round(Number(existingCounterRaw.ratingSum ?? 0) || 0)),
+                ratingCount: Math.max(
+                  0,
+                  Math.round(Number(existingCounterRaw.ratingCount ?? 0) || 0)
+                ),
+                updatedAt: toIsoString(existingCounterRaw.updatedAt, nowIso),
+              }
+            : undefined;
+          const updatedProviderCounterShard = applyCounterShardDelta(
+            existingCounterShard,
+            providerCounterShardId,
+            { completedMatchesDelta: 1 },
+            nowIso
+          );
+          tx.set(providerCounterShardRef, {
+            ...updatedProviderCounterShard,
+            updatedAt: this.toTimestamp(nowIso),
+          });
+
           // AUD-R1-09: Deterministic atomic audit log inside the same match transaction
           const matchAuditId = `aud_match_${jobId}`;
           const promoSummaryParts: string[] = [];
@@ -3050,8 +3116,7 @@ export class FirestoreJobService {
 
     const msgSnap = await this.db
       .collection(`matches/${matchId}/messages`)
-      .orderBy('createdAt', 'asc')
-      .orderBy('__name__', 'asc')
+      .orderBy('createdAt', 'desc')
       .limit(safeLimit)
       .get();
 
@@ -3070,7 +3135,8 @@ export class FirestoreJobService {
           body: String(data.body ?? ''),
           createdAt: toIsoString(data.createdAt, fallbackIso),
         };
-      });
+      })
+      .reverse();
 
     return {
       ok: true,
@@ -3751,6 +3817,20 @@ export class FirestoreJobService {
 
         const providerId = String(md.providerId ?? '');
         const jobId = String(md.jobId ?? matchId);
+
+        // Phase 1B: Read provider counter shard strictly BEFORE any writes
+        const hasValidProviderId = Boolean(providerId) && VALID_ID_REGEX.test(providerId);
+        const reviewShardId = hasValidProviderId
+          ? pickShardId(DEFAULT_PROVIDER_SHARD_COUNT, matchId)
+          : null;
+        const reviewCounterShardRef =
+          hasValidProviderId && reviewShardId
+            ? this.db.doc(`users/${providerId}/counter_shards/${reviewShardId}`)
+            : null;
+        const reviewCounterShardSnap = reviewCounterShardRef
+          ? await tx.get(reviewCounterShardRef)
+          : null;
+
         const nowTs = this.toTimestamp(nowIso);
         tx.set(reviewRef, {
           id: matchId,
@@ -3764,6 +3844,38 @@ export class FirestoreJobService {
           moderationNote: null,
           createdAt: nowTs,
         });
+
+        if (reviewCounterShardRef && reviewShardId) {
+          const existingRaw =
+            reviewCounterShardSnap?.exists && reviewCounterShardSnap.data()
+              ? reviewCounterShardSnap.data()!
+              : null;
+          const existingShard: ProviderCounterShard | undefined = existingRaw
+            ? {
+                shardId:
+                  typeof existingRaw.shardId === 'string' && existingRaw.shardId
+                    ? existingRaw.shardId
+                    : reviewShardId,
+                completedMatchesCount: Math.max(
+                  0,
+                  Math.round(Number(existingRaw.completedMatchesCount ?? 0) || 0)
+                ),
+                ratingSum: Math.max(0, Math.round(Number(existingRaw.ratingSum ?? 0) || 0)),
+                ratingCount: Math.max(0, Math.round(Number(existingRaw.ratingCount ?? 0) || 0)),
+                updatedAt: toIsoString(existingRaw.updatedAt, nowIso),
+              }
+            : undefined;
+          const updatedShard = applyCounterShardDelta(
+            existingShard,
+            reviewShardId,
+            { ratingSumDelta: rating, ratingCountDelta: 1 },
+            nowIso
+          );
+          tx.set(reviewCounterShardRef, {
+            ...updatedShard,
+            updatedAt: nowTs,
+          });
+        }
 
         const auditId = `aud_rev_${shortSha256(`${matchId}:${customerId}`, 24)}`;
         tx.set(this.db.doc(`audit_logs/${auditId}`), {

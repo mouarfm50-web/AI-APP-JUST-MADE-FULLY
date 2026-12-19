@@ -568,15 +568,18 @@ export function subscribeScopedMatchMessages(
     (emit, boundedLimit) => {
       const q = query(
         collection(db, path),
-        orderBy('createdAt', 'asc'),
-        orderBy(documentId(), 'asc'),
+        orderBy('createdAt', 'desc'),
         limit(boundedLimit)
       );
       return onSnapshot(
         q,
         (snap) => {
           marketplaceListenerManager.setOnlineStatus(!snap.metadata.fromCache);
-          emit(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
+          emit(
+            snap.docs
+              .map((d) => ({ id: d.id, ...d.data() }))
+              .reverse()
+          );
         },
         (err) => {
           console.error('Scoped match messages listener error:', err);
